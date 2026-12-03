@@ -187,16 +187,12 @@ impl LibraryDb {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Arc<Self>> {
-        let has_table = |name: &str| -> rusqlite::Result<bool> { conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?.exists([name]) };
-        let had_plays = has_table("plays")?;
-        let had_origins = has_table("track_origins")?;
-        conn.execute_batch(
+    fn init(mut conn: Connection) -> Result<Arc<Self>> {
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA foreign_keys = ON;
-
+            CREATE TABLE IF NOT EXISTS library_migrations (name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS tracks (
                 video_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -338,11 +334,13 @@ impl LibraryDb {
                 SELECT account, channel, playlist_id FROM local_smart_mirrors WHERE playlist_id IS NOT NULL;
 
             -- Each play here, for plays within a stretch of time.
-            CREATE TABLE IF NOT EXISTS plays (
+            CREATE TABLE IF NOT EXISTS play_events (
+                id INTEGER PRIMARY KEY,
                 video_id TEXT NOT NULL,
                 at INTEGER NOT NULL,
-                PRIMARY KEY (video_id, at)
+                import_key TEXT UNIQUE
             );
+            CREATE INDEX IF NOT EXISTS idx_play_events_at ON play_events(at);
 
             -- Where songs came from besides their own record: the Spotify playlist an
             -- import was of, the station a capture was on.
@@ -388,60 +386,74 @@ impl LibraryDb {
             );
             ",
         )?;
-        let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> { conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?.exists([table, column]) };
+        let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> { tx.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?.exists([table, column]) };
         if !has_column("tracks", "loved_at")? {
-            conn.execute_batch("ALTER TABLE tracks ADD COLUMN loved_at INTEGER; CREATE INDEX IF NOT EXISTS idx_tracks_loved_at ON tracks(loved_at);")?;
+            tx.execute_batch("ALTER TABLE tracks ADD COLUMN loved_at INTEGER;")?;
         }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_tracks_loved_at ON tracks(loved_at);")?;
         if !has_column("tracks", "first_played_at")? {
-            // A song played once has been played first when it was last.
-            conn.execute_batch("ALTER TABLE tracks ADD COLUMN first_played_at INTEGER; UPDATE tracks SET first_played_at = last_played_at WHERE play_count = 1;")?;
+            tx.execute_batch("ALTER TABLE tracks ADD COLUMN first_played_at INTEGER;")?;
         }
         if !has_column("tracks", "album_id")? {
-            conn.execute_batch("ALTER TABLE tracks ADD COLUMN album_id TEXT;")?;
+            tx.execute_batch("ALTER TABLE tracks ADD COLUMN album_id TEXT;")?;
         }
         if !has_column("smart_playlists", "output_json")? {
-            conn.execute_batch("ALTER TABLE smart_playlists ADD COLUMN output_json TEXT;")?;
+            tx.execute_batch("ALTER TABLE smart_playlists ADD COLUMN output_json TEXT;")?;
         }
-        if !had_plays {
-            // Each song's last play is the one play known of before plays were kept.
-            conn.execute_batch("INSERT OR IGNORE INTO plays (video_id, at) SELECT video_id, last_played_at FROM tracks WHERE last_played_at IS NOT NULL;")?;
-        }
-        let backfill_captures = !had_origins;
-
-        let db = Arc::new(Self { conn: Mutex::new(conn) });
-        db.seed_default_smart_playlists()?;
-        if backfill_captures {
-            // Songs captured before captures were indexed: sure matches, from their station.
-            for c in db.radio_captures(usize::MAX >> 1)?.iter().rev() {
-                db.index_capture(c)?;
+        let now = now_unix();
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('play_events_v1')", [])? != 0 {
+            // Recover partial upgrades too: these columns/tables may exist without their data.
+            tx.execute_batch("UPDATE tracks SET first_played_at = last_played_at WHERE play_count = 1 AND first_played_at IS NULL;")?;
+            tx.execute("INSERT INTO play_events (video_id, at) SELECT video_id, last_played_at FROM tracks WHERE last_played_at >= ?1", [play_cutoff(now)])?;
+            if tx.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plays'")?.exists([])? {
+                tx.execute("INSERT INTO play_events (video_id, at) SELECT p.video_id, p.at FROM plays p
+                    LEFT JOIN tracks t USING(video_id) WHERE p.at >= ?1 AND p.at IS NOT t.last_played_at", [play_cutoff(now)])?;
+                tx.execute_batch("DROP TABLE plays;")?;
             }
         }
-        Ok(db)
+        Self::prune_plays(&tx, now)?;
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('capture_origins_v1')", [])? != 0 {
+            for c in Self::read_radio_captures(&tx, i64::MAX)?.iter().rev() {
+                Self::index_capture(&tx, c)?;
+            }
+        }
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('spotify_match_flags_v1')", [])? != 0 {
+            Self::repair_spotify_matches(&tx)?;
+        }
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM smart_playlists", [], |r| r.get(0))?;
+        if count == 0 {
+            for sp in smart_playlist::starter_presets(now) {
+                Self::write_smart_playlist(&tx, &sp)?;
+            }
+            Self::validate_smart_graph(&tx)?;
+        }
+        tx.commit()?;
+        Ok(Arc::new(Self { conn: Mutex::new(conn) }))
     }
 
-    fn seed_default_smart_playlists(&self) -> Result<()> {
-        let count: i64 = {
-            let conn = self.conn.lock().unwrap();
-            conn.query_row("SELECT COUNT(*) FROM smart_playlists", [], |r| r.get(0))?
-        };
-        if count == 0 {
-            let now = now_unix();
-            for sp in smart_playlist::starter_presets(now) {
-                self.upsert_smart_playlist(&sp)?;
-            }
-        }
+    fn prune_plays(conn: &Connection, now: i64) -> Result<()> {
+        conn.execute("DELETE FROM play_events WHERE at < ?1", [play_cutoff(now)])?;
+        Ok(())
+    }
+
+    fn repair_spotify_matches(conn: &Connection) -> Result<()> {
+        conn.execute("UPDATE tracks SET is_upload = 0 WHERE is_upload AND source != 'upload'
+            AND (source = 'spotify_import' OR spotify_uri IS NOT NULL)", [])?;
         Ok(())
     }
 
     /// Upsert a track seen in YouTube Music (Liked Music, Uploads, playback, etc.).
     /// Never overwrites an existing richer liked_at, play_count, bpm, or spotify_uri.
     pub fn upsert_track(&self, track: &TrackInput, liked: Option<bool>) -> Result<()> {
+        Self::write_track(&self.conn.lock().unwrap(), track, liked)
+    }
+
+    fn write_track(conn: &Connection, track: &TrackInput, liked: Option<bool>) -> Result<()> {
         let now = now_unix();
         let liked_at = match liked {
             Some(true) => Some(now),
             _ => None,
         };
-        let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO tracks (
                 video_id, title, artist, album, duration_secs, art_url,
@@ -455,6 +467,7 @@ impl LibraryDb {
                 duration_secs = COALESCE(excluded.duration_secs, tracks.duration_secs),
                 art_url = COALESCE(excluded.art_url, tracks.art_url),
                 is_upload = MAX(tracks.is_upload, excluded.is_upload),
+                source = CASE WHEN excluded.is_upload THEN 'upload' ELSE tracks.source END,
                 liked_at = CASE
                     WHEN ?11 = 1 THEN COALESCE(tracks.liked_at, excluded.liked_at)
                     WHEN ?11 = 0 THEN NULL
@@ -504,14 +517,15 @@ impl LibraryDb {
             "INSERT INTO tracks (
                 video_id, title, artist, album, duration_secs, art_url,
                 is_upload, liked_at, first_seen_at, release_year, source, spotify_uri
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'spotify_import', ?11)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?7 THEN 'upload' ELSE 'spotify_import' END, ?11)
             ON CONFLICT(video_id) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                 artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
                 album = COALESCE(excluded.album, tracks.album),
                 duration_secs = COALESCE(excluded.duration_secs, tracks.duration_secs),
                 art_url = COALESCE(excluded.art_url, tracks.art_url),
-                is_upload = MAX(tracks.is_upload, excluded.is_upload),
+                is_upload = CASE WHEN tracks.source = 'upload' THEN 1 ELSE excluded.is_upload END,
+                source = CASE WHEN excluded.is_upload THEN 'upload' ELSE tracks.source END,
                 liked_at = CASE
                     WHEN excluded.liked_at IS NOT NULL AND tracks.liked_at IS NOT NULL
                         THEN MIN(tracks.liked_at, excluded.liked_at)
@@ -548,7 +562,8 @@ impl LibraryDb {
             "UPDATE tracks SET play_count = play_count + 1, last_played_at = ?2, first_played_at = COALESCE(first_played_at, ?2) WHERE video_id = ?1",
             params![video_id, at],
         )?;
-        tx.execute("INSERT OR IGNORE INTO plays (video_id, at) VALUES (?1, ?2)", params![video_id, at])?;
+        tx.execute("INSERT INTO play_events (video_id, at) VALUES (?1, ?2)", params![video_id, at])?;
+        Self::prune_plays(&tx, now_unix())?;
         tx.commit()?;
         Ok(())
     }
@@ -808,8 +823,8 @@ impl LibraryDb {
         let tx = conn.transaction()?;
         lib.smart = Self::read_smart_playlists(&tx)?;
         {
-            let mut stmt = tx.prepare("SELECT video_id, at FROM plays")?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let mut stmt = tx.prepare("SELECT video_id, at FROM play_events WHERE at >= ?1")?;
+            for row in stmt.query_map([play_cutoff(now)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (id, at) = row?;
                 lib.plays.entry(id).or_default().push(at);
             }
@@ -892,10 +907,11 @@ impl LibraryDb {
     }
 
     /// A sure capture's song, indexed as from its station.
-    fn index_capture(&self, c: &RadioCapture) -> Result<()> {
+    fn index_capture(conn: &Connection, c: &RadioCapture) -> Result<()> {
         let Some(input) = c.track_json.as_deref().filter(|_| c.sure).and_then(capture_input) else { return Ok(()) };
-        self.upsert_track(&input, None)?;
-        self.record_origin(&input.video_id, Source::Radio, &c.station)
+        Self::write_track(conn, &input, None)?;
+        conn.execute("INSERT OR IGNORE INTO track_origins (video_id, source, name, at) VALUES (?1, 'radio', ?2, ?3)", params![input.video_id, c.station.trim(), c.heard_at_ms / 1000])?;
+        Ok(())
     }
 
     /// Only create receipts can back a binding. Legacy marker-based bindings are
@@ -1311,23 +1327,28 @@ impl LibraryDb {
     // ---- Radio ----
 
     pub fn add_radio_capture(&self, c: &RadioCapture) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO radio_captures (id, station, heard_at_ms, title, artist, track_json, sure) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![c.id, c.station, c.heard_at_ms, c.title, c.artist, c.track_json, c.sure as i32],
         )?;
-        drop(conn);
-        self.index_capture(c)
+        Self::index_capture(&tx, c)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The newest first.
     pub fn radio_captures(&self, limit: usize) -> Result<Vec<RadioCapture>> {
-        let conn = self.conn.lock().unwrap();
+        Self::read_radio_captures(&self.conn.lock().unwrap(), i64::try_from(limit).unwrap_or(i64::MAX))
+    }
+
+    fn read_radio_captures(conn: &Connection, limit: i64) -> Result<Vec<RadioCapture>> {
         let mut stmt = conn.prepare(
             "SELECT id, station, heard_at_ms, title, artist, track_json, sure FROM radio_captures ORDER BY heard_at_ms DESC LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
+            .query_map([limit], |r| {
                 Ok(RadioCapture {
                     id: r.get(0)?,
                     station: r.get(1)?,
@@ -1431,7 +1452,8 @@ impl LibraryDb {
         let mut stats = TakeoutImportStats::default();
         let now = now_unix();
         let mut counts: std::collections::HashMap<String, (String, String, u32, i64, i64)> = std::collections::HashMap::new();
-        let mut events: Vec<(String, i64)> = Vec::new();
+        let mut events = Vec::new();
+        let mut occurrences = std::collections::HashMap::new();
 
         for entry in &entries {
             let header = entry["header"].as_str().unwrap_or("");
@@ -1463,7 +1485,13 @@ impl LibraryDb {
                 .map(|s| s.strip_suffix(" - Topic").unwrap_or(s).trim().to_owned())
                 .unwrap_or_default();
 
-            events.push((vid.clone(), ts));
+            if ts >= play_cutoff(now) {
+                let time = entry["time"].as_str().unwrap_or("");
+                let occurrence = occurrences.entry((vid.clone(), time)).or_insert(0u32);
+                let key = serde_json::to_string(&(&vid, time, *occurrence))?;
+                *occurrence += 1;
+                events.push((vid.clone(), ts, key));
+            }
             counts
                 .entry(vid)
                 .and_modify(|e| {
@@ -1475,9 +1503,10 @@ impl LibraryDb {
             stats.plays_imported += 1;
         }
 
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         for (vid, (title, artist, count, last_ts, first_ts)) in counts {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO tracks (
                     video_id, title, artist, is_upload, first_seen_at, play_count, last_played_at, source, first_played_at
                  ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, 'takeout', ?7)
@@ -1491,9 +1520,11 @@ impl LibraryDb {
             )?;
         }
         // Each play, for plays within a stretch of time.
-        for (vid, ts) in events {
-            conn.execute("INSERT OR IGNORE INTO plays (video_id, at) VALUES (?1, ?2)", params![vid, ts])?;
+        for (vid, ts, key) in events {
+            tx.execute("INSERT OR IGNORE INTO play_events (video_id, at, import_key) VALUES (?1, ?2, ?3)", params![vid, ts, key])?;
         }
+        Self::prune_plays(&tx, now)?;
+        tx.commit()?;
         Ok(stats)
     }
     /// Export a JSON-serializable cross-device sync snapshot (Mac <-> iOS via iCloud Drive).
@@ -1546,6 +1577,7 @@ impl LibraryDb {
                         duration_secs = COALESCE(tracks.duration_secs, excluded.duration_secs),
                         art_url = COALESCE(tracks.art_url, excluded.art_url),
                         is_upload = MAX(tracks.is_upload, excluded.is_upload),
+                        source = CASE WHEN excluded.source = 'upload' THEN 'upload' ELSE tracks.source END,
                         liked_at = CASE
                             WHEN tracks.liked_at IS NOT NULL AND excluded.liked_at IS NOT NULL
                                 THEN MIN(tracks.liked_at, excluded.liked_at)
@@ -1604,6 +1636,7 @@ impl LibraryDb {
                 )?;
                 merged += 1;
             }
+            Self::repair_spotify_matches(&tx)?;
             tx.commit()?;
         }
         for f in &snap.folders {
@@ -1624,6 +1657,10 @@ impl LibraryDb {
         }
         Ok(merged)
     }
+}
+
+fn play_cutoff(now: i64) -> i64 {
+    now.saturating_sub(2 * 365 * 86_400)
 }
 
 pub fn now_unix() -> i64 {
@@ -1843,13 +1880,14 @@ mod tests {
     fn plays_first_plays_and_origins_are_recorded() {
         let db = LibraryDb::open_in_memory().unwrap();
         let t = TrackInput { video_id: "v1".into(), title: "Song".into(), artist: "A".into(), album_id: Some("MPREb_9".into()), ..Default::default() };
-        db.record_play_input(&t).unwrap();
-        db.record_play_at("v1", 10).unwrap();
+        db.upsert_track(&t, None).unwrap();
+        let now = now_unix();
+        db.record_play_at("v1", now - 1).unwrap();
+        db.record_play_at("v1", now).unwrap();
         let rec = &db.all_tracks().unwrap()[0];
         assert_eq!((rec.play_count, rec.album_id.as_deref()), (2, Some("MPREb_9")));
-        // The first play stays the first; the last play is the latest recorded.
-        assert!(rec.first_played_at.is_some_and(|f| f > 10));
-        assert_eq!(rec.last_played_at, Some(10));
+        assert_eq!(rec.first_played_at, Some(now - 1));
+        assert_eq!(rec.last_played_at, Some(now));
         db.record_skip_input(&t).unwrap();
         assert_eq!(db.all_tracks().unwrap()[0].skip_count, 1);
         db.record_origin("v1", Source::Spotify, "Night Drive").unwrap();
@@ -1864,6 +1902,39 @@ mod tests {
         // A copy of a smart playlist isn't one of "my playlists".
         db.record_mirror_create(&scope, "sp-1", "PLx").unwrap();
         assert!(db.library_scoped(now_unix(), Some(&scope)).unwrap().playlists.is_empty());
+    }
+
+    #[test]
+    fn plays_in_the_same_second_are_distinct_and_old_events_are_pruned() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let now = now_unix();
+        let old = play_cutoff(now) - 1;
+        db.upsert_track(&TrackInput { video_id: "v1".into(), ..Default::default() }, None).unwrap();
+        for at in [old, now, now] { db.record_play_at("v1", at).unwrap(); }
+        assert_eq!(db.library(now).unwrap().plays["v1"], [now, now]);
+        assert_eq!(db.all_tracks().unwrap()[0].play_count, 3);
+        let count: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM play_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn spotify_match_repair_preserves_proven_uploads_and_resists_old_syncs() {
+        let conn = Connection::open_in_memory().unwrap();
+        let db = LibraryDb::init(conn).unwrap();
+        db.conn.lock().unwrap().execute_batch("DELETE FROM library_migrations WHERE name = 'spotify_match_flags_v1';
+            INSERT INTO tracks (video_id, title, artist, first_seen_at, source, is_upload, spotify_uri) VALUES
+            ('old-match', '', '', 0, 'spotify_import', 1, NULL),
+            ('enriched-match', '', '', 0, 'ytm', 1, 'spotify:track:x'),
+            ('actual-upload', '', '', 0, 'upload', 1, 'spotify:track:y');").unwrap();
+        let before = db.export_sync_snapshot().unwrap();
+        let db = LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
+        let check = || {
+            let flags: std::collections::HashMap<_, _> = db.all_tracks().unwrap().into_iter().map(|t| (t.video_id, t.is_upload)).collect();
+            assert!(!flags["old-match"] && !flags["enriched-match"] && flags["actual-upload"]);
+        };
+        check();
+        db.merge_sync_snapshot(&before).unwrap();
+        check();
     }
 
     #[test]
@@ -1905,7 +1976,8 @@ mod tests {
     }
 
     #[test]
-    fn a_database_from_before_groups_and_history_is_brought_forward() {
+    fn a_partially_migrated_database_is_brought_forward_once() {
+        let now = now_unix();
         let dir = std::env::temp_dir().join(format!("ytm-core-migrate-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         {
@@ -1921,9 +1993,14 @@ mod tests {
                  INSERT INTO smart_playlists VALUES ('sp-old', 'Old', 0, '[{\"field\":\"PlayCount\",\"op\":\"GreaterOrEqual\",\"value\":\"2\",\"value2\":\"\"},{\"field\":\"IsUpload\",\"op\":\"IsTrue\",\"value\":\"\",\"value2\":\"\"}]', '\"PlayCount\"', 1, 5, NULL, 1, 1);
                  INSERT INTO smart_playlists VALUES ('ss-s@2025-12-01', 'Winter', 0, '[{\"field\":\"LastPlayed\",\"op\":\"Between\",\"value\":\"2025-12-01\",\"value2\":\"2026-02-28\"},{\"field\":\"Title\",\"op\":\"Equals\",\"value\":\"x\",\"value2\":\"\"}]', '\"Title\"', 0, NULL, NULL, 1, 1);
                  CREATE TABLE radio_captures (id TEXT PRIMARY KEY, station TEXT NOT NULL, heard_at_ms INTEGER NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL, track_json TEXT, sure INTEGER NOT NULL DEFAULT 0);
-                 INSERT INTO radio_captures VALUES ('c1', 'NTS 2', 1, 'T', 'A', '{\"id\":\"vCap\",\"title\":\"T\",\"artists\":[{\"name\":\"A\"}]}', 1);",
+                 INSERT INTO radio_captures VALUES ('c1', 'NTS 2', 1, 'T', 'A', '{\"id\":\"vCap\",\"title\":\"T\",\"artists\":[{\"name\":\"A\"}]}', 1);
+                 ALTER TABLE tracks ADD COLUMN first_played_at INTEGER;
+                 CREATE TABLE plays (video_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (video_id, at));
+                 CREATE TABLE track_origins (video_id TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, PRIMARY KEY (video_id, source, name));",
             )
             .unwrap();
+            conn.execute("UPDATE tracks SET last_played_at = ?1 + last_played_at", [now]).unwrap();
+            conn.execute("INSERT INTO plays VALUES ('twice', ?1)", [now + 900]).unwrap();
         }
         let db = LibraryDb::open(&dir).unwrap();
         let old = db.list_smart_playlists().unwrap();
@@ -1935,14 +2012,15 @@ mod tests {
         let tracks = db.all_tracks().unwrap();
         let once = tracks.iter().find(|t| t.video_id == "once").unwrap();
         let twice = tracks.iter().find(|t| t.video_id == "twice").unwrap();
-        assert_eq!((once.first_played_at, twice.first_played_at), (Some(500), None));
-        let lib = db.library(0).unwrap();
-        assert_eq!((lib.plays["once"].as_slice(), lib.plays["twice"].as_slice()), (&[500][..], &[900][..]));
+        assert_eq!((once.first_played_at, twice.first_played_at), (Some(now + 500), None));
+        let lib = db.library(now).unwrap();
+        assert_eq!(lib.plays["once"], [now + 500]);
+        assert_eq!(lib.plays["twice"], [now + 900]);
         assert_eq!(lib.origins["vCap"][0].name, "NTS 2");
         drop(db);
         // Opening again backfills nothing twice.
         let db = LibraryDb::open(&dir).unwrap();
-        assert_eq!(db.library(0).unwrap().plays["once"].len(), 1);
+        assert_eq!(db.library(now).unwrap().plays["once"].len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

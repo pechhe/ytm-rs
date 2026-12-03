@@ -1245,14 +1245,39 @@ mod tests {
 
     #[test]
     fn flat_saved_rules_read_and_write_as_before() {
-        let old = r#"{"id":"sp-1","name":"Old","match_all":false,"rules":[{"field":"PlayCount","op":"GreaterOrEqual","value":"3","value2":""},{"field":"Artist","op":"Contains","value":"burial"}],"sort_by":"PlayCount","sort_desc":true,"limit":50,"created_at":1,"updated_at":2}"#;
+        // The pre-groups serde shape has no output field and ignores unknown keys.
+        #[derive(Serialize, Deserialize)]
+        struct LegacyPlaylist {
+            id: String,
+            name: String,
+            match_all: bool,
+            rules: Vec<LegacyRule>,
+            sort_by: SortBy,
+            sort_desc: bool,
+            limit: Option<usize>,
+            ytm_mirror_playlist_id: Option<String>,
+            created_at: i64,
+            updated_at: i64,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct LegacyRule {
+            field: RuleField,
+            op: RuleOp,
+            value: String,
+            value2: String,
+        }
+        let old = r#"{"id":"sp-1","name":"Old","match_all":false,"rules":[{"field":"PlayCount","op":"GreaterOrEqual","value":"3","value2":""},{"field":"Artist","op":"Contains","value":"burial","value2":""}],"sort_by":"PlayCount","sort_desc":true,"limit":50,"ytm_mirror_playlist_id":null,"created_at":1,"updated_at":2}"#;
         let p: SmartPlaylist = serde_json::from_str(old).unwrap();
         assert!(!p.match_all);
         assert_eq!(p.rules, [rule(RuleField::PlayCount, RuleOp::GreaterOrEqual, "3"), rule(RuleField::Artist, RuleOp::Contains, "burial")]);
         assert_eq!((p.limit, &p.output), (Some(50), &Output::default()));
-        // A flat list is still written as a list of plain rules, without the new keys.
-        let rules = serde_json::to_value(&p.rules).unwrap();
-        assert_eq!(rules[0], serde_json::json!({"field":"PlayCount","op":"GreaterOrEqual","value":"3","value2":""}));
+        let old_document: serde_json::Value = serde_json::from_str(old).unwrap();
+        let new_document = serde_json::to_value(&p).unwrap();
+        let mut expected = old_document.clone();
+        expected["output"] = serde_json::to_value(Output::default()).unwrap();
+        assert_eq!(new_document, expected);
+        let as_seen_by_old_build: LegacyPlaylist = serde_json::from_value(new_document).unwrap();
+        assert_eq!(serde_json::to_value(as_seen_by_old_build).unwrap(), old_document);
         // A group reads back as a group, nested in the same list.
         let nested = playlist("sp-2", true, vec![group(false, vec![not(rule(RuleField::Title, RuleOp::Contains, "x"))])]);
         let back: SmartPlaylist = serde_json::from_str(&serde_json::to_string(&nested).unwrap()).unwrap();
