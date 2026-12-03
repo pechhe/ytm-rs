@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use crate::backend::{Collection, Req};
+use crate::backend::{Collection, PlaylistAdd, Req};
 use crate::model::{Card, ShelfKind, Target, Track};
 use crate::ytm::Duplicates;
 
@@ -72,6 +72,10 @@ impl App {
     /// YouTube Music goes on listing it without them. With [`Duplicates::Ask`], YouTube
     /// Music adds none if it has some already, and the listener is asked (issue #339).
     pub(super) fn add_to_playlist(&mut self, playlist_id: String, tracks: &[Track], duplicates: Duplicates) {
+        self.send_playlist_add(playlist_id, tracks, PlaylistAdd::Manual(duplicates));
+    }
+
+    pub(super) fn send_playlist_add(&mut self, playlist_id: String, tracks: &[Track], kind: PlaylistAdd) {
         if !crate::smart_mirror::can_add_manually(&self.library_db, &playlist_id) {
             self.toast(crate::tr!("smart-add-blocked"));
             return;
@@ -85,7 +89,7 @@ impl App {
         } else {
             self.download_kept(&playlist_id, tracks);
         }
-        self.backend.request(Req::AddToPlaylist { playlist_id, tracks: tracks.to_vec(), duplicates, db: self.library_db.clone() });
+        self.backend.request(Req::AddToPlaylist { playlist_id, tracks: tracks.to_vec(), kind, db: self.library_db.clone() });
     }
 
     /// Songs added to a playlist are liked too, unless its "Adding songs likes them" is off.

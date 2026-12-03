@@ -16,7 +16,7 @@ use super::{Action, App};
 use crate::library_db::{TrackRecord, TrackRecordExt, track_input};
 use crate::model::{Target, Thumb, Track};
 use crate::theme::{self, icon};
-use crate::ytm::Duplicates;
+use crate::backend::PlaylistAdd;
 
 /// How long the offer stays after a like, unless the pointer is on it.
 const PROMPT_SECS: f64 = 8.0;
@@ -332,7 +332,7 @@ impl App {
         }
         self.suggest.added(&track.id, &playlist_id, now);
         // Its answer says "Added to playlist", as Add to playlist's does.
-        self.add_to_playlist(playlist_id, std::slice::from_ref(&track), Duplicates::Ask);
+        self.send_playlist_add(playlist_id, std::slice::from_ref(&track), PlaylistAdd::Suggestion);
     }
 
     /// Songs YouTube Music took into a playlist, from here or anywhere else in the app: in

@@ -715,10 +715,11 @@ impl App {
                 }
                 self.toast(error);
             }
-            Resp::AddedToPlaylist { id, video_ids, added, error: None } => {
+            Resp::AddedToPlaylist { id, video_ids, added, sorted, error: None } => {
                 self.like_added(&id, &added);
-                self.sorted_into(&id, &added);
-                self.lists.confirm_add(&id, &video_ids, &added);
+                let members = sorted.as_deref().unwrap_or(&added);
+                self.sorted_into(&id, members);
+                self.lists.confirm_add(&id, &video_ids, members);
                 self.on_playlist_changed(id, PlaylistChange::Added);
             }
             Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),

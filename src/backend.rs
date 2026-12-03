@@ -141,7 +141,7 @@ pub enum Req {
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
     SortPlaylist { id: String, actions: serde_json::Value },
-    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates, db: Arc<crate::library_db::LibraryDb> },
+    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, kind: PlaylistAdd, db: Arc<crate::library_db::LibraryDb> },
     /// Which of the account's playlists have the song, for the Add to playlist dialog's ticks.
     PlaylistsWith(String),
     /// `(videoId, setVideoId)` entries to take out of the playlist (a song without its
@@ -594,7 +594,7 @@ pub enum Resp {
     RemoveFailed { id: String, video_ids: Vec<String>, error: String },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
-    AddedToPlaylist { id: String, video_ids: Vec<String>, added: Vec<Track>, error: Option<String> },
+    AddedToPlaylist { id: String, video_ids: Vec<String>, added: Vec<Track>, sorted: Option<Vec<Track>>, error: Option<String> },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
     AlreadyInPlaylist { id: String, tracks: Vec<Track> },
     /// The playlists that have the song (`None`: YouTube Music didn't say).
@@ -1804,26 +1804,19 @@ impl Backend {
                         Resp::PlaylistChanged { id, change: PlaylistChange::SortFailed }
                     }
                 },
-                Req::AddToPlaylist { playlist_id, tracks, duplicates, db } => {
+                Req::AddToPlaylist { playlist_id, tracks, kind, db } => {
                     // Serialize the last check with mirror creation even if the UI is stale.
                     // The discovery scan does not hold this lock.
                     let _mirror_sync = self.smart_mirrors.lock().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     if !crate::smart_mirror::can_add_manually(&db, &playlist_id) {
                         return Ok(Some(Resp::AddedToPlaylist {
-                            id: playlist_id, video_ids, added: Vec::new(),
+                            id: playlist_id, video_ids, added: Vec::new(), sorted: None,
                             error: Some(crate::tr!("smart-add-blocked").to_owned()),
                         }));
                     }
-                    // A failure says which songs too, so they stop showing in the playlist.
-                    match ytm::add_videos_confirmed(api, &playlist_id, &video_ids, duplicates).await {
-                        Ok(Some(ids)) => Resp::AddedToPlaylist { id: playlist_id, video_ids, added: confirmed_tracks(tracks, ids), error: None },
-                        Ok(None) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
-                        Err(e) => {
-                            log::warn!("{what} failed: {e:#}");
-                            Resp::AddedToPlaylist { id: playlist_id, video_ids, added: Vec::new(), error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
-                        }
-                    }
+                    let result = ytm::add_videos_confirmed(api, &playlist_id, &video_ids, kind.duplicates()).await;
+                    playlist_add_answer(playlist_id, tracks, kind, result, what)
                 }
                 Req::PlaylistsWith(video_id) => {
                     let ids = ytm::playlists_with(api, &video_id).await.inspect_err(|e| log::warn!("playlists with {video_id}: {e:#}")).ok();
@@ -3260,6 +3253,48 @@ impl Backend {
 
 /// Make a smart playlist's copy on YouTube Music (a private playlist), or bring the one
 /// it has in step: songs it no longer has out, new ones in, and its name. Its id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistAdd {
+    Manual(ytm::Duplicates),
+    Suggestion,
+}
+
+impl PlaylistAdd {
+    fn duplicates(self) -> ytm::Duplicates {
+        match self {
+            Self::Manual(duplicates) => duplicates,
+            Self::Suggestion => ytm::Duplicates::Skip,
+        }
+    }
+}
+
+fn playlist_add_answer(id: String, tracks: Vec<Track>, kind: PlaylistAdd, result: anyhow::Result<Option<HashSet<String>>>, what: &str) -> Resp {
+    let video_ids = tracks.iter().map(|t| t.id.clone()).collect();
+    match result {
+        Ok(Some(ids)) => {
+            // A successful Skip confirms membership whether the entry is new or was already there.
+            let sorted = (kind == PlaylistAdd::Suggestion).then(|| tracks.clone());
+            Resp::AddedToPlaylist { id, video_ids, added: confirmed_tracks(tracks, ids), sorted, error: None }
+        }
+        Ok(None) if kind.duplicates() == ytm::Duplicates::Ask => Resp::AlreadyInPlaylist { id, tracks },
+        result => {
+            let e = result.err().unwrap_or_else(|| anyhow::anyhow!("unexpected duplicate response"));
+            log::warn!("{what} failed: {e:#}");
+            Resp::AddedToPlaylist { id, video_ids, added: Vec::new(), sorted: None, error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_suggestion_skips_duplicates_and_confirms_existing_membership() {
+    let song = Track { id: "v".to_owned(), ..Default::default() };
+    let kind = PlaylistAdd::Suggestion;
+    assert_eq!(kind.duplicates(), ytm::Duplicates::Skip);
+    let answer = playlist_add_answer("PL1".to_owned(), vec![song.clone()], kind, Ok(Some(HashSet::new())), "add");
+    assert!(matches!(answer, Resp::AddedToPlaylist { added, sorted: Some(sorted), error: None, .. } if added.is_empty() && sorted == [song]));
+}
+
 fn confirmed_tracks(tracks: Vec<Track>, mut added: HashSet<String>) -> Vec<Track> {
     tracks.into_iter().filter(|track| added.remove(&track.id)).collect()
 }
