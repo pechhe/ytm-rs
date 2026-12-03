@@ -2153,12 +2153,19 @@ fn confirmed_adds(value: &Value, duplicates: Duplicates) -> anyhow::Result<Optio
     if duplicates == Duplicates::Ask && asks_about_duplicates(value) {
         return Ok(None);
     }
-    anyhow::ensure!(!value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")), "YouTube Music rejected the change");
+    let status = value.get("status");
+    let succeeded = matches!(status.and_then(Value::as_str), Some("STATUS_SUCCEEDED" | "SUCCEEDED"));
+    anyhow::ensure!((succeeded || status.is_none()) && value["error"].is_null(), "YouTube Music rejected the change");
+    let mut has_receipt = false;
     let ids = arr(&value["playlistEditResults"]).iter().filter_map(|result| {
         let entry = &result["playlistEditVideoAddedResultData"];
         entry["setVideoId"].as_str().filter(|id| !id.is_empty())?;
+        has_receipt = true;
         entry["videoId"].as_str().map(str::to_owned)
     }).collect();
+    // Skip can succeed without a new entry when the song was already there. Without
+    // a success status or a receipt, an empty result tells us nothing about membership.
+    anyhow::ensure!(succeeded || has_receipt, "YouTube Music didn't confirm the add");
     Ok(Some(ids))
 }
 
@@ -2177,6 +2184,23 @@ fn only_confirmed_new_entries_can_trigger_likes() {
     assert!(confirmed_adds(&refused, Duplicates::Ask).unwrap().is_none());
     assert!(confirmed_adds(&refused, Duplicates::Add).is_err());
     assert!(confirmed_adds(&json!({"status": "STATUS_SUCCEEDED"}), Duplicates::Skip).unwrap().unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn playlist_add_requires_an_acknowledgement() {
+    let receipt = json!({"playlistEditVideoAddedResultData": {"setVideoId": "new-entry", "videoId": "new-song"}});
+    for rejected in [
+        json!({"responseContext": {}}),
+        json!({"playlistEditResults": [{"playlistEditVideoAddedResultData": {"videoId": "new-song"}}]}),
+        json!({"error": {"code": 403}}),
+        json!({"status": "STATUS_FAILED", "playlistEditResults": [receipt.clone()]}),
+        json!({"status": "STATUS_NOT_SUCCEEDED"}),
+    ] {
+        assert!(confirmed_adds(&rejected, Duplicates::Skip).is_err(), "{rejected}");
+    }
+    let accepted = json!({"playlistEditResults": [receipt]});
+    assert_eq!(confirmed_adds(&accepted, Duplicates::Skip).unwrap().unwrap(), HashSet::from(["new-song".to_owned()]));
 }
 
 /// The account's playlists that have the song, as youtube.com's "Save to playlist" ticks
