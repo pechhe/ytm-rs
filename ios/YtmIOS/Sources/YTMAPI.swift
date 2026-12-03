@@ -30,8 +30,8 @@ public struct YtmTrack: Hashable, Codable {
 public struct PlaylistEntry: Codable, Hashable {
     public let videoId: String
     /// YouTube Music's id for this entry (`setVideoId`). Nil when it isn't known (a cache
-    /// from before it was kept, or an add YouTube Music didn't name), and then a removal
-    /// takes the song out wherever it is, as YouTube Music does.
+    /// from before it was kept, or an add YouTube Music didn't name): such an entry can't be
+    /// taken out until a sync names it.
     public let setVideoId: String?
 
     public init(videoId: String, setVideoId: String?) {
@@ -388,13 +388,12 @@ public final class YTMAPI: @unchecked Sendable {
         }.first
     }
 
-    /// Takes one entry out of a playlist, as the desktop app's `remove_videos` does; one
-    /// without its `setVideoId`, the song wherever it is.
-    public func removeFromPlaylist(_ playlistId: String, entry: PlaylistEntry) async throws {
-        let action: [String: Any] = entry.setVideoId.map {
-            ["action": "ACTION_REMOVE_VIDEO", "removedVideoId": entry.videoId, "setVideoId": $0]
-        } ?? ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": entry.videoId]
-        try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [action]])
+    /// Takes one entry out of a playlist, as the desktop app's `remove_videos` does. Only
+    /// that entry: the same song elsewhere in the playlist stays.
+    public func removeFromPlaylist(_ playlistId: String, videoId: String, setVideoId: String) async throws {
+        try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
+            ["action": "ACTION_REMOVE_VIDEO", "removedVideoId": videoId, "setVideoId": setVideoId],
+        ]])
     }
 
     /// The playlists saved in the library, Liked Music among them.

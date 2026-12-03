@@ -44,7 +44,7 @@ enum SongActions {
                     })
                 })))
             }
-            if let origin, client.isOwnPlaylist(origin.playlistId) {
+            if let origin, client.canRemove(origin) {
                 account.append(SongAction(id: "remove", title: String(localized: "Remove from this playlist"), icon: "minus.circle", role: .destructive, kind: .run {
                     Task {
                         if await client.remove(origin) { player.forget(origin) }
@@ -62,16 +62,18 @@ enum SongActions {
             store.upsertTrack(track)
             return store.tracks.first { $0.video_id == track.video_id }
         }
+        // Queued with the entry it's from, as a play from the playlist is, so its menu
+        // there can still take it out.
         let queue = [
             SongAction(id: "next", title: String(localized: "Play next"), icon: "text.insert", kind: .run {
                 if let rec = record() {
-                    player.playNext(rec)
+                    player.playNext(rec, from: origin)
                     client.notice = String(localized: "Plays next")
                 }
             }),
             SongAction(id: "queue", title: String(localized: "Add to queue"), icon: "text.append", kind: .run {
                 if let rec = record() {
-                    player.addToQueue(rec)
+                    player.addToQueue(rec, from: origin)
                     client.notice = String(localized: "Added to queue")
                 }
             }),

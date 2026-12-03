@@ -135,13 +135,14 @@ public final class DjAudioEngine: ObservableObject {
         startCurrentTrack()
     }
 
-    /// Plays `track` right after the current song; with nothing playing, now.
-    public func playNext(_ track: TrackRecordDTO) {
+    /// Plays `track` right after the current song; with nothing playing, now. `origin` is
+    /// the playlist entry it was picked from.
+    public func playNext(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
+        let item = QueueItem(track, from: origin)
         guard let current = currentItem, let idx = currentIndex else {
-            playList([track], startAt: 0)
+            playList([item], startAt: 0)
             return
         }
-        let item = QueueItem(track)
         queue.insert(item, at: idx + 1)
         if var original = unshuffledQueue {
             let at = original.firstIndex { $0.id == current.id }.map { $0 + 1 } ?? original.count
@@ -151,13 +152,14 @@ public final class DjAudioEngine: ObservableObject {
         recomputeTransitionPlan()
     }
 
-    /// Plays `track` after everything queued; with nothing playing, now.
-    public func addToQueue(_ track: TrackRecordDTO) {
+    /// Plays `track` after everything queued; with nothing playing, now. `origin` is the
+    /// playlist entry it was picked from.
+    public func addToQueue(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
+        let item = QueueItem(track, from: origin)
         guard currentItem != nil else {
-            playList([track], startAt: 0)
+            playList([item], startAt: 0)
             return
         }
-        let item = QueueItem(track)
         queue.append(item)
         unshuffledQueue?.append(item)
         recomputeTransitionPlan()

@@ -70,12 +70,11 @@ public final class YTMClient: ObservableObject {
 
     private let api: YTMAPI
 
-    /// The song menus' changes to playlists (Liked Music among them), each with when it
-    /// was made. A sync lays them over what it reads: one that read a playlist before the
-    /// change, or before YouTube Music listed it, would otherwise put a removed song back.
-    private var recentEdits: [(playlistId: String, change: PlaylistChange, made: Date)] = []
-    /// How long YouTube Music may go on listing a playlist as it was before an edit.
-    private static let editLag: TimeInterval = 180
+    /// The song menus' changes to playlists (Liked Music among them), each with when
+    /// YouTube Music took it. A sync lays them over what it reads: one that began before
+    /// the change may have read the playlist without it, and would otherwise put a removed
+    /// song back. An edit goes once a sync that began after it has finished.
+    private var recentEdits: [(playlistId: String, change: PlaylistChange, made: ContinuousClock.Instant)] = []
 
     private struct Cache: Codable {
         var playlists: [YtmPlaylistSummary]
@@ -147,7 +146,7 @@ public final class YTMClient: ObservableObject {
     /// Songs and uploads, into the shared store.
     public func syncLibrary(into store: YtmCoreStore) async {
         guard isSignedIn, !isSyncing else { return }
-        let started = Date()
+        let started = ContinuousClock.now
         isSyncing = true
         defer { isSyncing = false }
         do {
@@ -191,9 +190,8 @@ public final class YTMClient: ObservableObject {
             songs.formUnion(saved.map(\.videoId))
             songs.formUnion(uploads.map(\.videoId))
 
-            // Edits from before this sync began, and long enough ago, are in what it read.
-            let now = Date()
-            recentEdits.removeAll { $0.made < started && now.timeIntervalSince($0.made) > Self.editLag }
+            // Edits from before this sync began are in what it read.
+            recentEdits.removeAll { $0.made < started }
             playlists = lists
             playlistEntries = Dictionary(uniqueKeysWithValues: entries.map { id, read in (id, withRecentEdits(read, of: id)) })
             ownPlaylistIds = own
@@ -232,6 +230,12 @@ public final class YTMClient: ObservableObject {
         playlistId != "LM" && (ownPlaylistIds?.contains(playlistId) ?? false)
     }
 
+    /// Whether the entry `origin` names can come out of its playlist: one of the account's
+    /// own, with the entry's id known (a cache from before it was kept has none until a sync).
+    public func canRemove(_ origin: PlaylistOrigin) -> Bool {
+        origin.entry.setVideoId != nil && isOwnPlaylist(origin.playlistId)
+    }
+
     /// `entries` as a sync read them, with the changes made here since laid over them.
     private func withRecentEdits(_ entries: [PlaylistEntry], of playlistId: String) -> [PlaylistEntry] {
         recentEdits.filter { $0.playlistId == playlistId }.reduce(entries) { $0.applying($1.change) }
@@ -246,7 +250,7 @@ public final class YTMClient: ObservableObject {
                 return entry.setVideoId == nil || gone.setVideoId == nil || entry.setVideoId == gone.setVideoId
             }
         }
-        recentEdits.append((playlistId, change, Date()))
+        recentEdits.append((playlistId, change, ContinuousClock.now))
         if let entries = playlistEntries[playlistId] {
             playlistEntries[playlistId] = entries.applying(change)
         }
@@ -281,11 +285,13 @@ public final class YTMClient: ObservableObject {
     }
 
     /// Takes the entry `origin` names out of its playlist. True when YouTube Music did.
+    /// Never without the entry's id: YouTube Music would take every copy of the song.
     @discardableResult
     public func remove(_ origin: PlaylistOrigin) async -> Bool {
+        guard let setVideoId = origin.entry.setVideoId else { return false }
         let title = playlists.first { $0.id == origin.playlistId }?.title
         do {
-            try await api.removeFromPlaylist(origin.playlistId, entry: origin.entry)
+            try await api.removeFromPlaylist(origin.playlistId, videoId: origin.entry.videoId, setVideoId: setVideoId)
             record(.removed(origin.entry), in: origin.playlistId)
             notice = title.map { String(localized: "Removed from \($0)") } ?? String(localized: "Removed from the playlist")
             return true
