@@ -137,19 +137,34 @@ private func recipe(_ session: LanguageModelSession, _ prompt: String) async thr
 @Generable
 struct Rule {
     @Guide(.anyOf([
-        "LikedDate", "LovedDate", "LikeLevel", "PlayCount", "SkipCount", "LastPlayed", "Artist", "Album", "Title",
-        "Bpm", "MusicalKey", "ReleaseYear", "DurationSecs", "IsUpload",
+        "LikedDate", "LovedDate", "LikeLevel", "PlayCount", "RecentPlays", "SkipCount", "SkipRate", "LastPlayed",
+        "FirstPlayed", "Playlist", "Source", "AlbumRating", "Artist", "Album", "Title", "Bpm", "MusicalKey",
+        "ReleaseYear", "DurationSecs",
     ]))
     var field: String
     @Guide(.anyOf([
-        "InLastDays", "NotInLastDays", "Between", "After", "Before", "IsSet", "IsNotSet", "GreaterOrEqual",
-        "LessOrEqual", "Equals", "Contains", "NotContains", "HarmonicCompatible", "IsTrue", "IsFalse", "IsAnyOf",
+        "InLastDays", "NotInLastDays", "InThis", "Between", "After", "Before", "IsSet", "IsNotSet", "GreaterOrEqual",
+        "LessOrEqual", "Equals", "Contains", "NotContains", "HarmonicCompatible", "IsAnyOf", "IsIn", "IsNotIn",
     ]))
     var op: String
-    @Guide(description: "date, number, text or levels")
+    @Guide(description: "date, number, text, levels, playlist or source")
     var value: String
-    @Guide(description: "Between's end, else empty")
+    @Guide(description: "Between's end; RecentPlays' count of units; Source's playlist or station; else empty")
     var value2: String
+    @Guide(.anyOf(["", "days", "weeks", "months", "years"]))
+    var unit: String
+    var negate: Bool
+    @Guide(description: "0 or a group's number")
+    var group: Int
+}
+
+@available(macOS 26.0, *)
+@Generable
+struct Group {
+    var matchAll: Bool
+    var negate: Bool
+    @Guide(description: "0 or an earlier group's number")
+    var parent: Int
 }
 
 @available(macOS 26.0, *)
@@ -179,13 +194,22 @@ struct Recipe {
     var series: Series?
     var matchAll: Bool
     var rules: [Rule]
+    @Guide(description: "numbered from 1; usually none")
+    var groups: [Group]
     @Guide(.anyOf([
-        "LikedDate", "LovedDate", "PlayCount", "LastPlayed", "Title", "Artist", "Bpm", "DurationSecs", "ReleaseYear",
+        "LikedDate", "LovedDate", "PlayCount", "RecentPlays", "SkipRate", "LastPlayed", "FirstPlayed", "Title",
+        "Artist", "AlbumRating", "Bpm", "DurationSecs", "ReleaseYear", "Shuffle",
     ]))
     var sortBy: String
     var sortDescending: Bool
-    @Guide(description: "0: no limit")
+    @Guide(description: "songs; 0: no limit")
     var limit: Int
+    @Guide(description: "0: no limit")
+    var maxMinutes: Int
+    @Guide(description: "songs per artist; 0: no limit")
+    var perArtist: Int
+    var djOrder: Bool
+    var refreshDaily: Bool
 }
 
 @available(macOS 26.0, *)
@@ -201,7 +225,9 @@ struct CountSongs: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        let rules = arguments.rules.map { ["field": $0.field, "op": $0.op, "value": $0.value, "value2": $0.value2] }
+        let rules = arguments.rules.map {
+            ["field": $0.field, "op": $0.op, "value": $0.value, "value2": $0.value2, "unit": $0.unit, "negate": $0.negate] as [String: Any]
+        }
         return try bridge.ask(name, ["matchAll": arguments.matchAll, "rules": rules])
     }
 }
@@ -210,11 +236,11 @@ struct CountSongs: Tool {
 struct TopMatches: Tool {
     let bridge: Bridge
     let name = "topMatches"
-    let description = "Top artists or albums containing a term"
+    let description = "Top artists, albums or playlists containing a term"
 
     @Generable
     struct Arguments {
-        @Guide(.anyOf(["artist", "album"]))
+        @Guide(.anyOf(["artist", "album", "playlist"]))
         var kind: String
         var term: String
     }

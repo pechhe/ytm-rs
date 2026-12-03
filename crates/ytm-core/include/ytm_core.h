@@ -25,7 +25,7 @@ bool ytm_core_record_skip_json(const YtmCoreHandle *handle, const char *track_js
 char *ytm_core_list_smart_playlists_json(const YtmCoreHandle *handle);
 bool ytm_core_upsert_smart_playlist_json(const YtmCoreHandle *handle, const char *playlist_json);
 bool ytm_core_delete_smart_playlist(const YtmCoreHandle *handle, const char *id);
-char *ytm_core_evaluate_smart_playlist_json(const YtmCoreHandle *handle, const char *playlist_json, bool dj_order);
+char *ytm_core_evaluate_smart_playlist_json(const YtmCoreHandle *handle, const char *playlist_json, bool dj_order, const char *account_scope);
 
 char *ytm_core_list_folders_json(const YtmCoreHandle *handle);
 bool ytm_core_upsert_folder(const YtmCoreHandle *handle, const char *id, const char *name, const char *parent_id);
