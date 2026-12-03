@@ -1422,7 +1422,7 @@ fn dj_start(status: &AudioStatus, generation: u64, fading: &mut [Fading], decode
         return Some(cut);
     }
     let pos = f.song_ms.as_ref().map_or(0, |m| m.load(Ordering::Relaxed)) as f64;
-    let Some((start, len)) = dj::start_at(&armed.plan, pos, armed.out_end_ms) else {
+    let Some((start, len)) = dj::start_at(&armed.plan, pos, armed.out_end_ms, status.speed()) else {
         log::debug!("audio: no room left to mix into generation {generation}, cutting over");
         return Some(cut);
     };

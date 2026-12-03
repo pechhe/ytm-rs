@@ -439,11 +439,11 @@ impl<S: rodio::Source> rodio::Source for DjDeck<S> {
 /// the music that's left), if it's a skip. If the next song came late, as planned a
 /// whole number of phrases on, so it lands on a phrase as chosen. None if it doesn't fit
 /// in the music that's left.
-pub fn start_at(plan: &Plan, pos_ms: f64, music_end_ms: f64) -> Option<(f64, f64)> {
+pub fn start_at(plan: &Plan, pos_ms: f64, music_end_ms: f64, speed: f32) -> Option<(f64, f64)> {
     // Room for the incoming deck's first block to be pulled before it begins.
     const SAFETY_MS: f64 = 150.0;
     let bar = plan.out_beat_ms * 4.0;
-    if pos_ms + SAFETY_MS <= plan.mix_out_ms && plan.mix_out_ms - pos_ms > LEAD.as_millis() as f64 + 1_000.0 {
+    if pos_ms + SAFETY_MS <= plan.mix_out_ms && plan.mix_out_ms - pos_ms > (LEAD.as_millis() as f64 + 1_000.0) * speed as f64 {
         // Well before it: a skip, not the song running into the next.
         let start = plan.out_downbeat_after(pos_ms + SAFETY_MS);
         let room = ((music_end_ms - start) / bar).floor() * bar;
@@ -899,15 +899,20 @@ mod tests {
     #[test]
     fn a_cut_lands_on_its_phrase_and_ends_on_time_at_any_speed() {
         let sr = 44_100;
-        let flat = vec![0.5f32; sr as usize * 2 * 20];
-        let p = flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0);
+        let flat = vec![0.5f32; sr as usize * 2 * 80];
+        let p = Plan { mix_out_ms: 62_000.0, ..flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0) };
         for speed in [1.0f32, 1.05, 1.5] {
-            let r = render_mix_at(&flat, &flat, 2, sr, &p, 0.0, 1_000.0, speed);
+            // The next song can be in place as soon as the speed-adjusted preroll starts.
+            let ready_at = p.mix_out_ms - LEAD.as_secs_f64() * 1_000.0 * speed as f64;
+            let (start, len) = start_at(&p, ready_at, 200_000.0, speed).expect("fits");
+            assert_eq!((start, len), (p.mix_out_ms, p.len_ms), "{speed}x: promptly loaded");
+            let from_ms = p.mix_out_ms - 6_000.0;
+            let r = render_mix_at(&flat, &flat, 2, sr, &Plan { mix_out_ms: start, len_ms: len, ..p }, from_ms, 1_000.0, speed);
             let begun = r.begun_at.expect("began");
             let (end, end_ms) = r.out_ended_at.expect("the outgoing song's part ended");
             // Where it began and ended on the outgoing song's clock, and how long it's heard.
             let song_ms = |frame: usize| p.mix_out_ms + (frame - begun) as f64 * 1000.0 / sr as f64 * speed as f64;
-            assert!((begun as f64 * 1000.0 / sr as f64 * speed as f64 - p.mix_out_ms).abs() < 2.0, "{speed}x: began at frame {begun}");
+            assert!((from_ms + begun as f64 * 1000.0 / sr as f64 * speed as f64 - p.mix_out_ms).abs() < 2.0, "{speed}x: began at frame {begun}");
             assert!((end_ms as f64 - (p.mix_out_ms + p.len_ms)).abs() < 3.0, "{speed}x: ended at {end_ms} ms on its clock");
             let heard = (end - begun) as f64 * 1000.0 / sr as f64;
             assert!((heard - p.len_ms / speed as f64).abs() < 2.0, "{speed}x: heard for {heard} ms");
@@ -924,15 +929,15 @@ mod tests {
         let p = Plan { mix_out_ms: 60_000.0, ..flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0) };
         let phrase = 500.0 * 4.0 * transition::PHRASE_BARS;
         // In time: as planned.
-        assert_eq!(start_at(&p, 58_000.0, 200_000.0), Some((60_000.0, 8_000.0)));
+        assert_eq!(start_at(&p, 58_000.0, 200_000.0, 1.0), Some((60_000.0, 8_000.0)));
         // Late by a beat: a whole phrase on, so the cut lands on a phrase, not the next downbeat.
-        assert_eq!(start_at(&p, 60_500.0, 200_000.0), Some((60_000.0 + phrase, 8_000.0)));
-        assert_eq!(start_at(&p, 60_000.0 + phrase + 10.0, 200_000.0), Some((60_000.0 + 2.0 * phrase, 8_000.0)));
+        assert_eq!(start_at(&p, 60_500.0, 200_000.0, 1.0), Some((60_000.0 + phrase, 8_000.0)));
+        assert_eq!(start_at(&p, 60_000.0 + phrase + 10.0, 200_000.0, 1.0), Some((60_000.0 + 2.0 * phrase, 8_000.0)));
         // No room for it a phrase on: none (the engine cuts over instead).
-        assert_eq!(start_at(&p, 60_500.0, 60_000.0 + phrase + 7_000.0), None);
+        assert_eq!(start_at(&p, 60_500.0, 60_000.0 + phrase + 7_000.0, 1.0), None);
         // A skip well before: from the next downbeat, over at most `SKIP_BARS`.
         let skip = Plan { spec: TransitionSpec::preset(Preset::Blend, true), len_ms: 32_000.0, ..p };
-        assert_eq!(start_at(&skip, 30_100.0, 200_000.0), Some((32_000.0, 8_000.0)));
+        assert_eq!(start_at(&skip, 30_100.0, 200_000.0, 1.0), Some((32_000.0, 8_000.0)));
     }
 
     #[test]
