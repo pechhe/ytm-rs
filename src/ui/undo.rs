@@ -237,6 +237,7 @@ impl App {
 
     fn after_liking(&mut self, before: usize, tracks: &[Track], loves_changed: bool) {
         if before != self.pending_unlikes().len() {
+            self.backend.set_pending_unlikes(self.pending_unlikes());
             match (&self.undo, &mut self.toast) {
                 (Some(Undo::Unlike(pending)), Some((msg, _))) => *msg = pending.notice(),
                 (None, _) => self.toast = None,
@@ -262,6 +263,7 @@ impl App {
         self.settle();
         self.toast = Some((msg.into(), -1.0));
         self.undo = Some(undo);
+        self.backend.set_pending_unlikes(self.pending_unlikes());
     }
 
     fn take_undo_request(&mut self) -> Option<Req> {
@@ -281,6 +283,7 @@ impl App {
             self.lists.edits.remove(playlist_id, items);
         }
         self.backend.request(req);
+        self.backend.set_pending_unlikes(&[]);
     }
 
     /// The same, waited for: the app closing, or signing out or switching channel,
@@ -291,6 +294,7 @@ impl App {
         }
         let req = self.take_undo_request();
         self.backend.settle_now(req);
+        self.backend.set_pending_unlikes(&[]);
     }
 
     /// Likes of `tracks` taken away here at once, and from YouTube Music (by `send`) once
@@ -377,6 +381,7 @@ impl App {
             self.confirm_unliked(&pending.targets);
             self.backend.request(pending.into_req());
         }
+        self.backend.set_pending_unlikes(&[]);
     }
 
     /// Gone from here at once, and from YouTube Music once the Undo is: it can't bring
@@ -432,6 +437,7 @@ impl App {
         if matches!(self.undo, Some(Undo::Unlike(_))) {
             match self.like_state().undo_unlike() {
                 Ok(changed) => {
+                    self.backend.set_pending_unlikes(&[]);
                     self.toast = None;
                     if changed { self.smart_ui.mark_dirty(); }
                     self.after_put_back(LIKED_MUSIC);

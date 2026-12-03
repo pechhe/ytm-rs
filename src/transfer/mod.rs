@@ -613,9 +613,10 @@ impl Transfer {
         *self.job.lock().unwrap() = Some(Job::new(source, dest));
         let (this, api, http) = (self.clone(), rt.api(), rt.http());
         let rt_clone = rt.clone();
-        *self.pinned.lock().unwrap() = Some((api.clone(), api.epoch()));
+        let ratings = rt.transfer_ratings();
+        *self.pinned.lock().unwrap() = Some((api.clone(), ratings.epoch()));
         rt.spawn(async move {
-            let res = this.run(&api, &http).await;
+            let res = this.run(&api, &http, &ratings).await;
             let mut next_item: Option<BatchItem> = None;
             {
                 let mut guard = this.job.lock().unwrap();
@@ -726,7 +727,7 @@ impl Transfer {
         Ok(())
     }
 
-    async fn run(&self, api: &Arc<Api>, http: &reqwest::Client) -> Result<()> {
+    async fn run(&self, api: &Arc<Api>, http: &reqwest::Client, ratings: &crate::backend::TransferRatings) -> Result<()> {
         anyhow::ensure!(api.account().is_some(), crate::tr!("transfer-youtube-sign-in"));
         let source = self.with_job(|j| j.source.clone());
 
@@ -881,7 +882,7 @@ impl Transfer {
                     (self.create_playlists(api, title, &ids).await?, 0)
                 }
             }
-            Dest::Liked => (Vec::new(), self.like_all(api, &ids).await?),
+            Dest::Liked => (Vec::new(), self.like_all(api, ratings, &ids).await?),
         };
 
         // ---- Persist rich Spotify metadata (liked_at, album, release_year, uri) into LibraryDb
@@ -1087,7 +1088,7 @@ impl Transfer {
     /// Like every song that isn't liked yet, oldest first, so Liked Music ends up in
     /// Spotify's order (newest at the top). Returns how many were liked before the
     /// transfer. Resuming skips what's liked by then, this transfer's likes included.
-    async fn like_all(&self, api: &Api, ids: &[String]) -> Result<usize> {
+    async fn like_all(&self, api: &Api, ratings: &crate::backend::TransferRatings, ids: &[String]) -> Result<usize> {
         let mut turn = None;
         self.like_checkpoint(&mut turn).await?;
         let read_liked = || async {
@@ -1102,10 +1103,14 @@ impl Transfer {
             j.liked
         });
         let mut last_save = Instant::now();
+        let mut skipped = HashSet::new();
         for id in &todo {
-            self.like_checkpoint(&mut turn).await?;
-            self.like_one(api, id, true).await?;
-            tokio::time::sleep(crate::backend::LIKE_GAP).await;
+            if self.like_one(api, ratings, &mut turn, id, true).await? {
+                tokio::time::sleep(crate::backend::LIKE_GAP).await;
+            } else {
+                skipped.insert(*id);
+                self.with_job(|j| j.saving.1 -= 1);
+            }
             if last_save.elapsed() > SAVE_EVERY {
                 self.save();
                 last_save = Instant::now();
@@ -1120,7 +1125,7 @@ impl Transfer {
             tokio::time::sleep(Duration::from_secs(2)).await;
             self.like_checkpoint(&mut turn).await?;
             let now = read_liked().await?;
-            let missing: Vec<&String> = ids.iter().rev().filter(|id| !now.contains(*id)).collect();
+            let missing: Vec<&String> = ids.iter().rev().filter(|id| !now.contains(*id) && !skipped.contains(*id)).collect();
             if round == 0 {
                 // Of those, the ones skipped as liked count as liked by this transfer now.
                 gone = missing.iter().filter(|id| liked.contains(**id)).count();
@@ -1134,10 +1139,16 @@ impl Transfer {
             self.with_job(|j| j.redo = Some((0, missing.len())));
             self.wake();
             for (i, id) in missing.iter().enumerate() {
-                self.like_checkpoint(&mut turn).await?;
-                self.like_one(api, id, round == 0 && liked.contains(*id)).await?;
+                let count = round == 0 && liked.contains(*id);
+                if self.like_one(api, ratings, &mut turn, id, count).await? {
+                    tokio::time::sleep(crate::backend::LIKE_GAP).await;
+                } else {
+                    skipped.insert(*id);
+                    if count {
+                        self.with_job(|j| j.saving.1 -= 1);
+                    }
+                }
                 self.with_job(|j| j.redo = Some((i + 1, missing.len())));
-                tokio::time::sleep(crate::backend::LIKE_GAP).await;
             }
         }
         self.with_job(|j| j.redo = None);
@@ -1146,14 +1157,23 @@ impl Transfer {
     }
 
     /// Like one song; `count`: it adds to the transfer's liked songs (not when it's one
-    /// liked once already that YouTube Music dropped).
-    async fn like_one(&self, api: &Api, id: &str, count: bool) -> Result<()> {
-        let epoch = self.pinned.lock().unwrap().as_ref().expect("running transfer is pinned").1;
+    /// liked once already that YouTube Music dropped). False when a user rating wins.
+    async fn like_one(
+        &self, api: &Api, ratings: &crate::backend::TransferRatings,
+        turn: &mut Option<tokio::sync::MutexGuard<'static, ()>>, id: &str, count: bool,
+    ) -> Result<bool> {
         let (mut tries, mut hung) = (0, 0);
         loop {
+            self.like_checkpoint(turn).await?;
+            let Some(rating) = ratings.try_like(id) else {
+                log::info!("transfer: skipped {id}: you changed this rating or an edit is still pending");
+                return Ok(false);
+            };
             // Refusals are held seconds before they're answered: send a slow one again
             // right away (it isn't a refusal yet, so no pause).
-            let Ok(sent) = tokio::time::timeout(crate::backend::LIKE_WAIT, ytm::set_like(api, epoch, id, true)).await else {
+            let sent = tokio::time::timeout(crate::backend::LIKE_WAIT, ytm::set_like(api, ratings.epoch(), id, true)).await;
+            drop(rating);
+            let Ok(sent) = sent else {
                 log::debug!("like {id}: no answer in {:?}; sending it again", crate::backend::LIKE_WAIT);
                 hung += 1;
                 if hung == 10 {
@@ -1183,7 +1203,7 @@ impl Transfer {
         if count && n.is_multiple_of(25) {
             log::debug!("transfer: {n} liked");
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1439,9 +1459,116 @@ fn score(hit: &YtTrack, t: &Track) -> i32 {
 mod tests {
     use super::*;
     use crate::model::Link;
+    use serde_json::{Value, json};
+
+    static LIKES_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn liked_page<'a>(ids: impl IntoIterator<Item = &'a str>) -> Value {
+        let rows: Vec<_> = ids.into_iter().map(|id| json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": id},
+            "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": id}]}}}]
+        }})).collect();
+        json!({"contents": {"twoColumnBrowseResultsRenderer": {
+            "tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicResponsiveHeaderRenderer": {
+                "title": {"runs": [{"text": "Liked Music"}]}
+            }}]}}}}],
+            "secondaryContents": {"sectionListRenderer": {"contents": [{"musicPlaylistShelfRenderer": {"contents": rows}}]}}
+        }}})
+    }
+
+    fn test_transfer() -> Arc<Transfer> {
+        let dir = std::env::temp_dir().join(format!("ytm-transfer-ratings-{}", uuid::Uuid::new_v4()));
+        let transfer = Transfer::new(&dir, Arc::new(|| {}), crate::library_db::LibraryDb::open(&dir).unwrap());
+        *transfer.job.lock().unwrap() = Some(Job::new(Source::Liked, Dest::Liked));
+        transfer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verification_after_pause_does_not_restore_a_confirmed_unlike() {
+        let _serial = LIKES_TEST.lock().await;
+        let transfer = test_transfer();
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let api = Api::mocked({
+            let (transfer, paused, sent) = (transfer.clone(), paused.clone(), sent.clone());
+            let state = Mutex::new((true, false, false));
+            move |endpoint, body, _| {
+                let mut state = state.lock().unwrap();
+                if endpoint == "browse" {
+                    if !state.2 {
+                        state.2 = true;
+                        transfer.with_job(|j| j.paused = true);
+                        paused.notify_one();
+                    }
+                    return Ok(liked_page(state.0.then_some("song").into_iter().chain(state.1.then_some("new"))));
+                }
+                let id = body["target"]["videoId"].as_str().unwrap();
+                sent.lock().unwrap().push((endpoint.to_owned(), id.to_owned()));
+                match (endpoint, id) {
+                    ("like/removelike", "song") => state.0 = false,
+                    ("like/like", "new") => state.1 = true,
+                    ("like/like", "song") => state.0 = true,
+                    _ => panic!("unexpected request: {endpoint} {id}"),
+                }
+                Ok(json!({"status": "STATUS_SUCCEEDED"}))
+            }
+        });
+        api.switch_mock_account("A");
+        let ratings = crate::backend::TransferRatings::mocked(api.epoch());
+        let ids = ["song".into(), "new".into()];
+        let transfer_and_unlike = async {
+            tokio::join!(transfer.like_all(&api, &ratings, &ids), async {
+                paused.notified().await;
+                let _turn = crate::backend::LIKES.lock().await;
+                let unlike = ratings.mock_unlike("song");
+                ytm::set_like(&api, ratings.epoch(), "song", false).await.unwrap();
+                drop(unlike);
+                transfer.with_job(|j| j.paused = false);
+            })
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), transfer_and_unlike).await
+            .expect("the pause must let ratings run");
+        assert_eq!(*sent.lock().unwrap(), [("like/removelike".into(), "song".into()), ("like/like".into(), "new".into())]);
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(transfer.with_job(|j| j.saving), (1, 1));
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transfer_does_not_wait_on_an_in_flight_ui_unlike() {
+        let _serial = LIKES_TEST.lock().await;
+        let transfer = test_transfer();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let api = Api::mocked({
+            let sent = sent.clone();
+            move |endpoint, body, _| {
+                if endpoint == "browse" {
+                    return Ok(liked_page([]));
+                }
+                sent.lock().unwrap().push((endpoint.to_owned(), body["target"]["videoId"].as_str().unwrap().to_owned()));
+                Ok(json!({"status": "STATUS_SUCCEEDED"}))
+            }
+        });
+        api.switch_mock_account("A");
+        let ratings = crate::backend::TransferRatings::mocked(api.epoch());
+        let unlike = ratings.mock_unlike("song");
+        // An already active edit is older than the job, so only the active
+        // reservation, not the generation check, protects it.
+        let ratings = ratings.snapshot_for_test();
+        ytm::set_like(&api, ratings.epoch(), "song", false).await.unwrap();
+        let ids = ["song".into()];
+        let result = tokio::time::timeout(Duration::from_secs(8), transfer.like_all(&api, &ratings, &ids)).await
+            .expect("the transfer must finish without waiting for the unlike");
+        assert_eq!(*sent.lock().unwrap(), [("like/removelike".into(), "song".into())]);
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(transfer.with_job(|j| j.saving), (0, 0));
+        drop(unlike);
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
 
     #[tokio::test]
     async fn pausing_a_likes_transfer_yields_to_app_ratings() {
+        let _serial = LIKES_TEST.lock().await;
         let dir = std::env::temp_dir().join(format!("ytm-transfer-pause-{}", std::process::id()));
         {
             let transfer = Transfer::new(&dir, Arc::new(|| {}), crate::library_db::LibraryDb::open(&dir).unwrap());

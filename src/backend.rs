@@ -39,6 +39,7 @@ struct RatingWrites {
     latest: HashMap<String, u64>,
     active: Vec<(RatingTargets, watch::Receiver<()>)>,
     epoch: u64,
+    pending_unlikes: (u64, HashSet<String>),
 }
 
 struct RatingTargets {
@@ -74,6 +75,43 @@ impl RatingTargets {
 pub struct RatingStamp {
     epoch: u64,
     serial: u64,
+}
+
+/// The user-rating baseline for one transfer job, including its in-process pauses.
+pub(crate) struct TransferRatings {
+    writes: Arc<std::sync::Mutex<RatingWrites>>,
+    baseline: RatingStamp,
+}
+
+impl TransferRatings {
+    fn new(writes: Arc<std::sync::Mutex<RatingWrites>>, epoch: u64) -> Self {
+        let serial = writes.lock().unwrap().serial;
+        Self { writes, baseline: RatingStamp { epoch, serial } }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.baseline.epoch
+    }
+
+    pub(crate) fn try_like(&self, id: &str) -> Option<watch::Sender<()>> {
+        self.writes.lock().unwrap().reserve_transfer_like(self.baseline, id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mocked(epoch: u64) -> Self {
+        Self::new(Default::default(), epoch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_test(&self) -> Self {
+        Self::new(self.writes.clone(), self.epoch())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_unlike(&self, id: &str) -> watch::Sender<()> {
+        let req = Req::UnlikeBoth { song: id.into(), video: "video".into() };
+        self.writes.lock().unwrap().reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done
+    }
 }
 
 struct RatingTurn {
@@ -137,6 +175,38 @@ impl RatingWrites {
         let (done, end) = watch::channel(());
         self.active.push((targets, end));
         RatingTurn { stamp, waits, done }
+    }
+
+    fn reserve_transfer_like(&mut self, baseline: RatingStamp, id: &str) -> Option<watch::Sender<()>> {
+        let (pending_epoch, pending) = &self.pending_unlikes;
+        let blocked = (*pending_epoch == baseline.epoch && pending.contains(id))
+            || (self.epoch == baseline.epoch && self.latest.get(id).is_some_and(|serial| *serial > baseline.serial));
+        if blocked {
+            return None;
+        }
+        self.active.retain(|(_, end)| end.has_changed().is_ok());
+        let targets = RatingTargets { ids: [id.to_owned()].into(), discovers_pair: false };
+        // Never wait on a user rating with LIKES held. An unlike discovering its
+        // counterpart can still be writing to this ID, so it counts as an overlap.
+        if self.active.iter().any(|(other, _)| targets.overlaps(other)) {
+            return None;
+        }
+        // A UI rating queued from here on must wait for us, but transfer writes do
+        // not supersede user ratings or change the UI's response generations.
+        let (done, end) = watch::channel(());
+        self.active.push((targets, end));
+        Some(done)
+    }
+
+    fn remember_counterparts(&mut self, stamp: RatingStamp, response: &Resp) {
+        if stamp.epoch == self.epoch
+            && let Resp::Liked { like: false, others, .. } | Resp::LikedMany { like: false, others, .. } = response
+        {
+            for id in others {
+                let generation = self.latest.entry(id.clone()).or_default();
+                *generation = (*generation).max(stamp.serial);
+            }
+        }
     }
 
     fn current_response(&self, stamp: RatingStamp, epoch: u64, mut response: Resp) -> Option<Resp> {
@@ -1448,6 +1518,14 @@ impl Backend {
         Some(self.rating_writes.lock().unwrap().reserve(targets, epoch))
     }
 
+    pub(crate) fn transfer_ratings(&self) -> TransferRatings {
+        TransferRatings::new(self.rating_writes.clone(), self.api.epoch())
+    }
+
+    pub fn set_pending_unlikes(&self, ids: &[String]) {
+        self.rating_writes.lock().unwrap().pending_unlikes = (self.api.epoch(), ids.iter().cloned().collect());
+    }
+
     pub fn current_rating_response(&self, stamp: RatingStamp, response: Resp) -> Option<Resp> {
         self.rating_writes.lock().unwrap().current_response(stamp, self.api.epoch(), response)
     }
@@ -1497,6 +1575,9 @@ impl Backend {
                 return None;
             }
             let r = this.handle(req, stamp).await;
+            if let (Some(stamp), Some(response)) = (stamp, &r) {
+                this.rating_writes.lock().unwrap().remember_counterparts(stamp, response);
+            }
             log::debug!("{what}: done in {:?}", t0.elapsed());
             r
         });
@@ -1657,6 +1738,9 @@ impl Backend {
                 if self.api.epoch() == epoch {
                     started = true;
                     let response = self.handle(req, Some(turn.stamp)).await;
+                    if let Some(response) = &response {
+                        self.rating_writes.lock().unwrap().remember_counterparts(turn.stamp, response);
+                    }
                     report_closing_rating_failures(response, |failed| {
                         log::warn!("{what}: failed to save ratings before closing: {failed:?}");
                     });
@@ -3692,6 +3776,23 @@ mod rating_write_tests {
         assert_eq!(drain.await, ["song"], "only the unfinished write is reported at the deadline");
         drop(expired.done);
         assert!(drain_rating_writes(writes.pending()).await.is_empty());
+    }
+
+    #[test]
+    fn a_transfer_respects_the_local_undo_and_a_later_ui_rating_waits_for_its_write() {
+        let mut writes = RatingWrites::default();
+        let baseline = RatingStamp { epoch: 1, serial: 0 };
+        writes.pending_unlikes = (1, ["song".to_owned()].into());
+        assert!(writes.reserve_transfer_like(baseline, "song").is_none());
+        writes.pending_unlikes.1.clear();
+        let transfer = writes.reserve_transfer_like(baseline, "song").expect("the unlike was undone");
+        assert_eq!(writes.serial, baseline.serial, "a transfer is not a user rating");
+        let ui = reserve(&mut writes, like("song", false), 1);
+        let mut waiting = std::pin::pin!(wait_for_rating_writes(ui.waits));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(transfer);
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]
