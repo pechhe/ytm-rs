@@ -28,6 +28,7 @@ public enum YTMError: LocalizedError {
     case http(Int)
     case unplayable(String)
     case noVisitor
+    case rejected
 
     public var errorDescription: String? {
         switch self {
@@ -35,6 +36,7 @@ public enum YTMError: LocalizedError {
         case let .http(code): return "YouTube Music answered \(code)."
         case let .unplayable(why): return why
         case .noVisitor: return "Couldn't reach YouTube Music."
+        case .rejected: return "YouTube Music didn't make the change."
         }
     }
 }
@@ -280,7 +282,13 @@ public final class YTMAPI: @unchecked Sendable {
 
     /// Every row of a list, page after page (`maxPages` at most).
     public func browseList(_ browseId: String, maxPages: Int = 100) async throws -> [Any] {
-        var (rows, token) = Self.listPage(try await call("browse", ["browseId": browseId]))
+        try await browsePages(browseId, maxPages: maxPages).rows
+    }
+
+    /// A list's first page as it came, and every row of it.
+    private func browsePages(_ browseId: String, maxPages: Int = 100) async throws -> (first: [String: Any], rows: [Any]) {
+        let first = try await call("browse", ["browseId": browseId])
+        var (rows, token) = Self.listPage(first)
         var seen = Set<String>()
         for _ in 1..<maxPages {
             guard let t = token, seen.insert(t).inserted else { break }
@@ -288,12 +296,44 @@ public final class YTMAPI: @unchecked Sendable {
             rows += next.rows
             token = next.token
         }
-        return rows
+        return (first, rows)
     }
 
-    /// The songs of a playlist (`LM`: Liked Music), in order.
-    public func playlistTracks(_ id: String) async throws -> [YtmTrack] {
-        Self.tracks(in: try await browseList("VL" + id))
+    /// The songs of a playlist (`LM`: Liked Music), in order, and whether it's the
+    /// account's own (its page has the editable header), so songs can come out of it.
+    public func playlistTracks(_ id: String) async throws -> (tracks: [YtmTrack], own: Bool) {
+        let (first, rows) = try await browsePages("VL" + id)
+        let own = Self.dig(first, ["contents", "twoColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents", 0, "musicEditablePlaylistDetailHeaderRenderer"]) != nil
+        return (Self.tracks(in: rows), own)
+    }
+
+    // MARK: - Library edits (`src/ytm.rs`: `set_like`, `add_videos`, `remove_videos`)
+
+    /// A change the response says didn't happen.
+    private func edit(_ endpoint: String, _ body: [String: Any]) async throws {
+        let json = try await call(endpoint, body)
+        if let status = json["status"] as? String, !status.contains("SUCCEEDED") {
+            throw YTMError.rejected
+        }
+    }
+
+    /// Likes or un-likes a song for the signed-in account.
+    public func setLike(videoId: String, like: Bool) async throws {
+        try await edit(like ? "like/like" : "like/removelike", ["target": ["videoId": videoId]])
+    }
+
+    /// Adds a song to a playlist, unless it's there already.
+    public func addToPlaylist(_ playlistId: String, videoId: String) async throws {
+        try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
+            ["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId, "dedupeOption": "DEDUPE_OPTION_DROP_DUPLICATE"],
+        ]])
+    }
+
+    /// Takes a song out of a playlist, wherever it is in it.
+    public func removeFromPlaylist(_ playlistId: String, videoId: String) async throws {
+        try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
+            ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": videoId],
+        ]])
     }
 
     /// The playlists saved in the library, Liked Music among them.

@@ -1,6 +1,20 @@
 import AVFoundation
 import Foundation
 import MediaPlayer
+import UIKit
+
+/// What happens at the end of the queue, or of a song.
+public enum RepeatMode: CaseIterable {
+    case off, all, one
+
+    var next: RepeatMode {
+        switch self {
+        case .off: return .all
+        case .all: return .one
+        case .one: return .off
+        }
+    }
+}
 
 @MainActor
 public final class DjAudioEngine: ObservableObject {
@@ -13,10 +27,21 @@ public final class DjAudioEngine: ObservableObject {
     @Published public var djPreset: DjPreset = .blend
     @Published public var activeTransitionPlan: DjTransitionPlanDTO?
     @Published public var statusBanner: String?
+    /// Where the queue came from (a playlist's name), for Now Playing's top bar.
+    @Published public var contextName: String?
+    @Published public private(set) var repeatMode: RepeatMode = .off
+    /// Whether the songs after the current one play in a random order.
+    @Published public private(set) var shuffleEnabled = false
+    /// The queue in its own order while shuffled, to put back when shuffle goes off.
+    private var unshuffledQueue: [TrackRecordDTO]?
 
     private var activePlayer: AVPlayer?
     private var incomingPlayer: AVPlayer?
     private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
+    /// The current song's cover, for the lock screen.
+    private var lockScreenArt: (url: String, art: MPMediaItemArtwork)?
+    private var lockScreenArtLoading: String?
     private var crossfadeTriggeredForId: String?
 
     // Real-time Rust DJ filter DSP engine for local audio files & offline playback
@@ -68,12 +93,86 @@ public final class DjAudioEngine: ObservableObject {
         }
     }
 
-    public func playList(_ tracks: [TrackRecordDTO], startAt index: Int = 0) {
+    public func playList(_ tracks: [TrackRecordDTO], startAt index: Int = 0, context: String? = nil) {
         guard !tracks.isEmpty else { return }
-        queue = tracks
         let clamped = min(max(0, index), tracks.count - 1)
-        currentIndex = clamped
+        contextName = context
+        if shuffleEnabled {
+            // The chosen song first, the rest in a random order.
+            unshuffledQueue = tracks
+            var rest = tracks
+            let first = rest.remove(at: clamped)
+            queue = [first] + rest.shuffled()
+            currentIndex = 0
+        } else {
+            queue = tracks
+            currentIndex = clamped
+        }
         startCurrentTrack()
+    }
+
+    /// Plays `track` right after the current song; with nothing playing, now.
+    public func playNext(_ track: TrackRecordDTO) {
+        guard let idx = currentIndex, idx < queue.count else {
+            playList([track], startAt: 0)
+            return
+        }
+        queue.insert(track, at: idx + 1)
+        if var original = unshuffledQueue {
+            let at = original.firstIndex { $0.video_id == queue[idx].video_id }.map { $0 + 1 } ?? original.count
+            original.insert(track, at: at)
+            unshuffledQueue = original
+        }
+        recomputeTransitionPlan()
+    }
+
+    /// Plays `track` after everything queued; with nothing playing, now.
+    public func addToQueue(_ track: TrackRecordDTO) {
+        guard currentIndex != nil, !queue.isEmpty else {
+            playList([track], startAt: 0)
+            return
+        }
+        queue.append(track)
+        unshuffledQueue?.append(track)
+        recomputeTransitionPlan()
+    }
+
+    /// Plays the queue's song at `index`, leaving the queue as it is.
+    public func jump(to index: Int) {
+        guard queue.indices.contains(index) else { return }
+        currentIndex = index
+        startCurrentTrack()
+    }
+
+    public func cycleRepeat() {
+        repeatMode = repeatMode.next
+        recomputeTransitionPlan()
+    }
+
+    /// Shuffles the songs after the current one, or puts them back in their own order.
+    public func toggleShuffle() {
+        shuffleEnabled.toggle()
+        guard let idx = currentIndex, queue.indices.contains(idx) else {
+            unshuffledQueue = nil
+            return
+        }
+        if shuffleEnabled {
+            unshuffledQueue = queue
+            queue = Array(queue[...idx]) + queue[(idx + 1)...].shuffled()
+        } else if let original = unshuffledQueue {
+            let current = queue[idx]
+            queue = original
+            currentIndex = original.firstIndex { $0.video_id == current.video_id } ?? 0
+            unshuffledQueue = nil
+        }
+        recomputeTransitionPlan()
+    }
+
+    /// The song after the current one: past the end, the first when repeating all.
+    public var upcomingIndex: Int? {
+        guard let idx = currentIndex, !queue.isEmpty else { return nil }
+        if idx + 1 < queue.count { return idx + 1 }
+        return repeatMode == .all ? 0 : nil
     }
 
     public func togglePlayPause() {
@@ -104,15 +203,26 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     public func next(manual: Bool = true) {
-        guard let idx = currentIndex else { return }
+        guard currentIndex != nil else { return }
         if manual, let cur = currentTrack, positionSecs >= 2, durationSecs > 0, positionSecs < durationSecs * 0.5 {
             store?.recordSkip(cur.toInput())
         }
-        if idx + 1 < queue.count {
-            currentIndex = idx + 1
+        if let upcoming = upcomingIndex {
+            currentIndex = upcoming
             startCurrentTrack()
         } else {
             pause()
+        }
+    }
+
+    /// The song played to its end: again when repeating it, else the next.
+    private func finished(trackId: String) {
+        guard currentTrack?.video_id == trackId, crossfadeTriggeredForId != trackId else { return }
+        if repeatMode == .one {
+            seek(to: 0)
+            resume()
+        } else {
+            next(manual: false)
         }
     }
 
@@ -139,13 +249,13 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     public func recomputeTransitionPlan() {
-        guard let store, let idx = currentIndex, idx + 1 < queue.count else {
+        guard let store, let idx = currentIndex, repeatMode != .one, let upcoming = upcomingIndex, upcoming != idx else {
             activeTransitionPlan = nil
             return
         }
         activeTransitionPlan = store.planDjTransition(
             outgoingId: queue[idx].video_id,
-            incomingId: queue[idx + 1].video_id,
+            incomingId: queue[upcoming].video_id,
             preset: djPreset,
             baseCrossfadeMs: djPreset == .quickCut ? 4_000 : 8_000
         )
@@ -192,6 +302,10 @@ public final class DjAudioEngine: ObservableObject {
             activePlayer?.removeTimeObserver(obs)
             timeObserver = nil
         }
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
 
         // Support both local imported files (file:// in video_id) and YouTube Music stream URLs
         if track.video_id.hasPrefix("file://"), let fileURL = URL(string: track.video_id) {
@@ -223,6 +337,10 @@ public final class DjAudioEngine: ObservableObject {
         activePlayer = player
         player.play()
         isPlaying = true
+        let trackId = track.video_id
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.finished(trackId: trackId) }
+        }
 
         // Apply per-deck Rust DJ filter DSP hook for transition fade curves when crossfading
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
@@ -242,7 +360,8 @@ public final class DjAudioEngine: ObservableObject {
     private func checkDjTransition(remaining: Double, trackId: String) {
         guard djMixEnabled,
               crossfadeTriggeredForId != trackId,
-              let idx = currentIndex, idx + 1 < queue.count
+              repeatMode != .one,
+              let idx = currentIndex, let upcoming = upcomingIndex, upcoming != idx
         else { return }
         let windowSecs = Double(activeTransitionPlan?.transition_ms ?? (djPreset == .quickCut ? 4000 : 8000)) / 1000.0
         if remaining > 0.2, remaining <= windowSecs {
@@ -279,6 +398,25 @@ public final class DjAudioEngine: ObservableObject {
         if let album = track.album {
             info[MPMediaItemPropertyAlbumTitle] = album
         }
+        if let url = track.art_url {
+            if lockScreenArt?.url == url {
+                info[MPMediaItemPropertyArtwork] = lockScreenArt?.art
+            } else {
+                loadLockScreenArt(url)
+            }
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func loadLockScreenArt(_ url: String) {
+        guard lockScreenArtLoading != url, let big = Artwork.url(url, px: 600) else { return }
+        lockScreenArtLoading = url
+        Task {
+            let image = await ArtworkLoader.shared.image(big)
+            if lockScreenArtLoading == url { lockScreenArtLoading = nil }
+            guard let image, currentTrack?.art_url == url else { return }
+            lockScreenArt = (url, MPMediaItemArtwork(boundsSize: image.size) { _ in image })
+            updateNowPlayingInfo()
+        }
     }
 }

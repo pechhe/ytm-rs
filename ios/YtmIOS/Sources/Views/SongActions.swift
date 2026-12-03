@@ -1,0 +1,219 @@
+import SwiftUI
+
+/// One thing a song menu offers: run it, pick from more (a playlist), or share a link.
+struct SongAction: Identifiable {
+    enum Kind {
+        case run(() -> Void)
+        case choose([SongAction])
+        case share(URL)
+    }
+
+    let id: String
+    let title: String
+    let icon: String
+    var role: ButtonRole?
+    let kind: Kind
+}
+
+/// The song menu, as the desktop app's right-click one has it (`ui::widgets::song_actions`)
+/// less what this app has no page or plumbing for. Rows' long-press menus and Now
+/// Playing's "…" both show this list, in its groups.
+@MainActor
+enum SongActions {
+    static func groups(
+        for track: TrackInputDTO,
+        inPlaylist playlistId: String?,
+        store: YtmCoreStore,
+        client: YTMClient,
+        player: DjAudioEngine
+    ) -> [[SongAction]] {
+        let local = track.video_id.hasPrefix("file://")
+        let online = client.isSignedIn && !local
+        let liked = store.tracks.first { $0.video_id == track.video_id }?.liked_at != nil
+
+        var account: [SongAction] = []
+        if online {
+            account.append(SongAction(id: "like", title: liked ? "Remove from Liked Music" : "Like", icon: liked ? "heart.slash" : "heart", kind: .run {
+                Task { await client.setLiked(track, !liked, store: store) }
+            }))
+            let lists = client.editablePlaylists
+            if !lists.isEmpty {
+                account.append(SongAction(id: "add", title: "Add to playlist", icon: "plus.circle", kind: .choose(lists.map { list in
+                    SongAction(id: "add-\(list.id)", title: list.title, icon: "music.note.list", kind: .run {
+                        Task { await client.add(track, to: list, store: store) }
+                    })
+                })))
+            }
+            if let playlistId, client.isOwnPlaylist(playlistId) {
+                account.append(SongAction(id: "remove", title: "Remove from this playlist", icon: "minus.circle", role: .destructive, kind: .run {
+                    Task { await client.remove(track, from: playlistId) }
+                }))
+            }
+        }
+        if !local, let link = URL(string: "https://music.youtube.com/watch?v=\(track.video_id)") {
+            account.append(SongAction(id: "share", title: "Share", icon: "square.and.arrow.up", kind: .share(link)))
+        }
+
+        /// The song as the queue holds it, saved to the library first when it isn't (a search result).
+        func record() -> TrackRecordDTO? {
+            if let rec = store.tracks.first(where: { $0.video_id == track.video_id }) { return rec }
+            store.upsertTrack(track)
+            return store.tracks.first { $0.video_id == track.video_id }
+        }
+        let queue = [
+            SongAction(id: "next", title: "Play next", icon: "text.insert", kind: .run {
+                if let rec = record() {
+                    player.playNext(rec)
+                    client.notice = "Plays next"
+                }
+            }),
+            SongAction(id: "queue", title: "Add to queue", icon: "text.append", kind: .run {
+                if let rec = record() {
+                    player.addToQueue(rec)
+                    client.notice = "Added to queue"
+                }
+            }),
+        ]
+        return [account, queue].filter { !$0.isEmpty }
+    }
+}
+
+/// The song menu as a context menu's items: long-press on a song row.
+struct SongMenuItems: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var player: DjAudioEngine
+
+    let track: TrackInputDTO
+    var playlistId: String?
+
+    var body: some View {
+        let groups = SongActions.groups(for: track, inPlaylist: playlistId, store: store, client: client, player: player)
+        ForEach(groups.indices, id: \.self) { i in
+            Section {
+                ForEach(groups[i]) { item($0) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func item(_ action: SongAction) -> some View {
+        switch action.kind {
+        case let .run(run):
+            Button(role: action.role, action: run) { Label(action.title, systemImage: action.icon) }
+        case let .choose(options):
+            Menu {
+                ForEach(options) { option in
+                    if case let .run(run) = option.kind {
+                        Button(action: run) { Label(option.title, systemImage: option.icon) }
+                    }
+                }
+            } label: {
+                Label(action.title, systemImage: action.icon)
+            }
+        case let .share(url):
+            ShareLink(item: url) { Label(action.title, systemImage: action.icon) }
+        }
+    }
+}
+
+extension View {
+    /// Long-press for the song menu.
+    func songContextMenu(_ track: TrackInputDTO, inPlaylist playlistId: String? = nil) -> some View {
+        contextMenu { SongMenuItems(track: track, playlistId: playlistId) }
+    }
+}
+
+/// The song menu as a sheet: Now Playing's "…".
+struct SongActionSheet: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var player: DjAudioEngine
+    @Environment(\.dismiss) private var dismiss
+
+    let track: TrackInputDTO
+    var playlistId: String?
+
+    var body: some View {
+        let groups = SongActions.groups(for: track, inPlaylist: playlistId, store: store, client: client, player: player)
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        ArtworkView(url: track.art_url, placeholder: "music.note", size: 52)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title).font(.headline).lineLimit(1)
+                            Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                }
+                ForEach(groups.indices, id: \.self) { i in
+                    Section {
+                        ForEach(groups[i]) { row($0) }
+                    }
+                }
+            }
+            .listSectionSpacing(.compact)
+            .contentMargins(.top, 4, for: .scrollContent)
+            .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ action: SongAction) -> some View {
+        let label = Label(action.title, systemImage: action.icon).symbolRenderingMode(.monochrome)
+        switch action.kind {
+        case let .run(run):
+            Button(role: action.role) {
+                run()
+                dismiss()
+            } label: { label }
+            .foregroundStyle(action.role == .destructive ? .red : .primary)
+        case let .choose(options):
+            NavigationLink {
+                List(options) { option in
+                    Button {
+                        if case let .run(run) = option.kind { run() }
+                        dismiss()
+                    } label: {
+                        Label(option.title, systemImage: option.icon)
+                    }
+                    .foregroundStyle(.primary)
+                }
+                .navigationTitle(action.title)
+                .navigationBarTitleDisplayMode(.inline)
+            } label: { label.foregroundStyle(.primary) }
+        case let .share(url):
+            ShareLink(item: url) { label }
+                .foregroundStyle(.primary)
+        }
+    }
+}
+
+/// A song menu action's outcome, shown along the top for a moment.
+struct SongNotice: ViewModifier {
+    @EnvironmentObject private var client: YTMClient
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .top) {
+            if let notice = client.notice {
+                Text(notice)
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .task(id: notice) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        if client.notice == notice { client.notice = nil }
+                    }
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: client.notice)
+    }
+}
+
+extension View {
+    func songNotices() -> some View { modifier(SongNotice()) }
+}

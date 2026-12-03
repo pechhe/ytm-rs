@@ -54,14 +54,20 @@ public final class YTMClient: ObservableObject {
     /// The library's playlists, and each one's songs (video ids, in order).
     @Published public private(set) var playlists: [YtmPlaylistSummary] = []
     @Published public private(set) var playlistTrackIds: [String: [String]] = [:]
+    /// The playlists that are the account's own, which songs can go into and out of.
+    /// Nil until a sync has read them (a cache from before kept none).
+    @Published public private(set) var ownPlaylistIds: Set<String>?
     @Published public private(set) var searchResults: [TrackInputDTO] = []
     @Published public var lastStatus: String?
+    /// What a song menu's action did, shown for a moment.
+    @Published public var notice: String?
 
     private let api: YTMAPI
 
     private struct Cache: Codable {
         var playlists: [YtmPlaylistSummary]
         var trackIds: [String: [String]]
+        var own: [String]?
     }
 
     private static var cacheURL: URL {
@@ -79,6 +85,14 @@ public final class YTMClient: ObservableObject {
         if let data = try? Data(contentsOf: Self.cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
             playlists = cache.playlists
             playlistTrackIds = cache.trackIds
+            ownPlaylistIds = cache.own.map(Set.init)
+        }
+    }
+
+    private func saveCache() {
+        let cache = Cache(playlists: playlists, trackIds: playlistTrackIds, own: ownPlaylistIds.map { Array($0).sorted() })
+        if let data = try? JSONEncoder().encode(cache) {
+            try? data.write(to: Self.cacheURL, options: .atomic)
         }
     }
 
@@ -95,6 +109,7 @@ public final class YTMClient: ObservableObject {
         isSignedIn = false
         playlists = []
         playlistTrackIds = [:]
+        ownPlaylistIds = nil
         lastStatus = nil
         try? FileManager.default.removeItem(at: Self.cacheURL)
     }
@@ -132,12 +147,14 @@ public final class YTMClient: ObservableObject {
             lastStatus = "Reading your playlists…"
             let lists = try await api.libraryPlaylists()
             var ids: [String: [String]] = [:]
+            var own = Set<String>()
             var songs = Set<String>()
             for (i, p) in lists.enumerated() {
                 lastStatus = "Reading \(p.title) (\(i + 1) of \(lists.count))…"
-                let tracks = try await api.playlistTracks(p.id)
+                let (tracks, isOwn) = try await api.playlistTracks(p.id)
                 store.upsertTracks(tracks.map { Self.input($0) }, liked: p.id == "LM" ? true : nil)
                 ids[p.id] = tracks.map(\.videoId)
+                if isOwn, p.id != "LM" { own.insert(p.id) }
                 songs.formUnion(ids[p.id] ?? [])
             }
             lastStatus = "Reading your library's songs and uploads…"
@@ -150,9 +167,8 @@ public final class YTMClient: ObservableObject {
 
             playlists = lists
             playlistTrackIds = ids
-            if let data = try? JSONEncoder().encode(Cache(playlists: lists, trackIds: ids)) {
-                try? data.write(to: Self.cacheURL, options: .atomic)
-            }
+            ownPlaylistIds = own
+            saveCache()
             lastStatus = "Synced \(lists.count) playlists, \(songs.count) songs"
         } catch {
             lastStatus = "Sync failed: \(error.localizedDescription)"
@@ -173,6 +189,71 @@ public final class YTMClient: ObservableObject {
             lastStatus = "Search failed: \(error.localizedDescription)"
         }
     }
+
+    // MARK: - Song menu actions
+
+    /// The playlists a song can be added to: the account's own (all but Liked Music
+    /// until a sync has said which are).
+    public var editablePlaylists: [YtmPlaylistSummary] {
+        playlists.filter { $0.id != "LM" && (ownPlaylistIds?.contains($0.id) ?? true) }
+    }
+
+    /// Whether `playlistId` is one of the account's own, so songs can come out of it.
+    public func isOwnPlaylist(_ playlistId: String) -> Bool {
+        playlistId != "LM" && (ownPlaylistIds?.contains(playlistId) ?? false)
+    }
+
+    /// Likes or un-likes a song, here and on YouTube Music.
+    public func setLiked(_ track: TrackInputDTO, _ like: Bool, store: YtmCoreStore) async {
+        do {
+            try await api.setLike(videoId: track.video_id, like: like)
+            store.upsertTrack(track, liked: like)
+            var liked = playlistTrackIds["LM"] ?? []
+            liked.removeAll { $0 == track.video_id }
+            if like { liked.insert(track.video_id, at: 0) }
+            if playlistTrackIds["LM"] != nil || like { playlistTrackIds["LM"] = liked }
+            saveCache()
+            notice = like ? "Added to Liked Music" : "Removed from Liked Music"
+        } catch {
+            notice = "Couldn't \(like ? "like" : "unlike") \(track.title): \(error.localizedDescription)"
+        }
+    }
+
+    public func add(_ track: TrackInputDTO, to playlist: YtmPlaylistSummary, store: YtmCoreStore) async {
+        do {
+            try await api.addToPlaylist(playlist.id, videoId: track.video_id)
+            store.upsertTrack(track)
+            if playlistTrackIds[playlist.id]?.contains(track.video_id) == false {
+                playlistTrackIds[playlist.id]?.append(track.video_id)
+            }
+            saveCache()
+            notice = "Added to \(playlist.title)"
+        } catch {
+            notice = "Couldn't add to \(playlist.title): \(error.localizedDescription)"
+        }
+    }
+
+    public func remove(_ track: TrackInputDTO, from playlistId: String) async {
+        let title = playlists.first { $0.id == playlistId }?.title ?? "the playlist"
+        do {
+            try await api.removeFromPlaylist(playlistId, videoId: track.video_id)
+            playlistTrackIds[playlistId]?.removeAll { $0 == track.video_id }
+            saveCache()
+            notice = "Removed from \(title)"
+        } catch {
+            notice = "Couldn't remove from \(title): \(error.localizedDescription)"
+        }
+    }
+
+    #if DEBUG
+    /// Screenshot runs (`-YtmDemo`): playlists to show without signing in. Never saved.
+    public func showDemoPlaylists(_ lists: [YtmPlaylistSummary], trackIds: [String: [String]]) {
+        isSignedIn = true
+        playlists = lists
+        playlistTrackIds = trackIds
+        ownPlaylistIds = Set(lists.map(\.id).filter { $0 != "LM" })
+    }
+    #endif
 
     /// Where a song's audio plays from.
     public func streamURL(videoId: String) async throws -> URL {
