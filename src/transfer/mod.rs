@@ -264,7 +264,7 @@ pub struct Transfer {
     cancel: AtomicBool,
     /// The YouTube Music sign-in and channel the running job goes to (`Api::epoch`).
     pinned: Mutex<Option<(Arc<Api>, u64)>>,
-    review_done: tokio::sync::Notify,
+    job_changed: tokio::sync::Notify,
     data_dir: PathBuf,
     db: Arc<crate::library_db::LibraryDb>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -304,7 +304,7 @@ impl Transfer {
             account_gen: Default::default(),
             cancel: AtomicBool::new(false),
             pinned: Mutex::new(None),
-            review_done: tokio::sync::Notify::new(),
+            job_changed: tokio::sync::Notify::new(),
             data_dir: data_dir.to_owned(),
             db,
             wake,
@@ -452,6 +452,7 @@ impl Transfer {
         if let Some(j) = self.job.lock().unwrap().as_mut() {
             j.paused = paused;
         }
+        self.job_changed.notify_one();
     }
 
     /// Stop the transfer (and any remaining batch) and forget its progress.
@@ -459,7 +460,7 @@ impl Transfer {
         self.cancel.store(true, Ordering::Relaxed);
         *self.batch.lock().unwrap() = BatchState::default();
         self.miss_uploads.lock().unwrap().clear();
-        self.review_done.notify_one();
+        self.job_changed.notify_one();
     }
 
     /// Queue a local audio file for Upload-on-Miss during review.
@@ -478,7 +479,7 @@ impl Transfer {
         }
         d.decision = Some(Decision::Upload);
         if job.current_doubt().is_none() {
-            self.review_done.notify_one();
+            self.job_changed.notify_one();
         }
     }
 
@@ -517,7 +518,7 @@ impl Transfer {
         if let Some(d) = job.doubts.get_mut(doubt) {
             d.decision = Some(decision);
             if job.current_doubt().is_none() {
-                self.review_done.notify_one();
+                self.job_changed.notify_one();
             }
         }
     }
@@ -541,7 +542,7 @@ impl Transfer {
             d.loading = false;
             d.decision = Some(Decision::Pick(k));
             if job.current_doubt().is_none() {
-                self.review_done.notify_one();
+                self.job_changed.notify_one();
             }
         }
         self.wake();
@@ -581,7 +582,7 @@ impl Transfer {
         for d in &mut job.doubts {
             d.decision.get_or_insert(Decision::Keep);
         }
-        self.review_done.notify_one();
+        self.job_changed.notify_one();
     }
 
     /// Start a single transfer; `resume` picks up the saved progress for the same source and
@@ -839,7 +840,7 @@ impl Transfer {
                 self.with_job(|j| j.phase = Phase::Review);
                 self.wake();
                 while self.with_job(|j| j.current_doubt().is_some()) {
-                    self.review_done.notified().await;
+                    self.job_changed.notified().await;
                     self.checkpoint().await?;
                 }
             }
@@ -1089,17 +1090,30 @@ impl Transfer {
             if turn.is_some() {
                 return Ok(());
             }
-            *turn = Some(match crate::backend::LIKES.try_lock() {
-                Ok(turn) => turn,
-                Err(_) => {
-                    self.with_job(|j| j.waiting = true);
-                    self.wake();
-                    let turn = crate::backend::LIKES.lock().await;
-                    self.with_job(|j| j.waiting = false);
-                    turn
-                }
-            });
+            *turn = self.lock_likes().await?;
         }
+    }
+
+    /// Yield a deferred turn on pause, and stop immediately on cancel.
+    async fn like_interrupted(&self) -> Result<()> {
+        while !self.paused()? {
+            self.job_changed.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn lock_likes(&self) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>> {
+        if let Ok(turn) = crate::backend::LIKES.try_lock() {
+            return Ok(Some(turn));
+        }
+        self.with_job(|j| j.waiting = true);
+        self.wake();
+        let turn = tokio::select! {
+            interrupt = self.like_interrupted() => interrupt.map(|()| None),
+            turn = crate::backend::LIKES.lock() => Ok(Some(turn)),
+        };
+        self.with_job(|j| j.waiting = false);
+        turn
     }
 
     /// Like every song that isn't liked yet, oldest first, so Liked Music ends up in
@@ -1183,23 +1197,34 @@ impl Transfer {
         let (mut tries, mut hung) = (0, 0);
         loop {
             self.like_checkpoint(turn).await?;
-            let rating = match ratings.try_like(id) {
-                crate::backend::TransferLike::Ready(rating) => rating,
-                crate::backend::TransferLike::Skip => {
+            let Some(crate::backend::TransferLike { done, waits }) = ratings.try_like(id) else {
+                log::info!("transfer: skipped {id}: you changed this rating or an edit is still pending");
+                return Ok(false);
+            };
+            if !waits.is_empty() {
+                // Older discovering batches may need LIKES. Keep our place in the
+                // rating queue, not the lock; pause/Stop drops that place too.
+                *turn = None;
+                tokio::select! {
+                    interrupt = self.like_interrupted() => {
+                        interrupt?;
+                        continue;
+                    }
+                    () = crate::backend::wait_for_rating_writes(waits) => {}
+                }
+                *turn = self.lock_likes().await?;
+                if self.paused()? || turn.is_none() {
+                    continue;
+                }
+                if ratings.user_changed(id) {
                     log::info!("transfer: skipped {id}: you changed this rating or an edit is still pending");
                     return Ok(false);
                 }
-                crate::backend::TransferLike::Defer(mut done) => {
-                    // A discovering batch can be waiting for LIKES itself.
-                    *turn = None;
-                    let _ = done.changed().await;
-                    continue;
-                }
-            };
+            }
             // Refusals are held seconds before they're answered: send a slow one again
             // right away (it isn't a refusal yet, so no pause).
             let sent = tokio::time::timeout(crate::backend::LIKE_WAIT, ytm::set_like(api, ratings.epoch(), id, true)).await;
-            drop(rating);
+            drop(done);
             let Ok(sent) = sent else {
                 log::debug!("like {id}: no answer in {:?}; sending it again", crate::backend::LIKE_WAIT);
                 hung += 1;
@@ -1556,6 +1581,63 @@ mod tests {
         assert_eq!(result.unwrap(), (0, HashSet::new()));
         assert_eq!(transfer.with_job(|j| j.saving), (100, 100));
         assert_eq!(*listed.lock().unwrap(), ids.into_iter().collect());
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_a_deferred_like_does_not_wait_for_discovery() {
+        let _serial = LIKES_TEST.lock().await;
+        let transfer = test_transfer();
+        let api = Api::mocked(|endpoint, _, _| panic!("unexpected request: {endpoint}"));
+        api.switch_mock_account("A");
+        let ratings = crate::backend::TransferRatings::mocked(api.epoch());
+        let discovery = ratings.mock_batch_unlike("unlike");
+        let mut turn = None;
+        let mut like = std::pin::pin!(transfer.like_one(&api, &ratings, &mut turn, "song", true));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(like.as_mut().poll(&mut cx).is_pending());
+        assert!(crate::backend::LIKES.try_lock().is_ok(), "discovery must be able to run");
+        transfer.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(1), like).await
+            .expect("Stop must interrupt the wait even with discovery still pending").unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+        assert!(ratings.try_like("song").is_some(), "Stop must release the song's queue position");
+        drop(discovery);
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successive_discoveries_cannot_starve_a_deferred_like() {
+        let _serial = LIKES_TEST.lock().await;
+        let transfer = test_transfer();
+        let api = Api::mocked(|endpoint, body, _| {
+            assert_eq!(endpoint, "like/like");
+            assert_eq!(body["target"]["videoId"], "song");
+            Ok(json!({"status": "STATUS_SUCCEEDED"}))
+        });
+        api.switch_mock_account("A");
+        let ratings = crate::backend::TransferRatings::mocked(api.epoch());
+        let mut discovery = ratings.mock_batch_unlike("unlike");
+        let mut turn = None;
+        let mut like = std::pin::pin!(transfer.like_one(&api, &ratings, &mut turn, "song", true));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(like.as_mut().poll(&mut cx).is_pending());
+
+        let mut completed = false;
+        // Allow no moment without a discovery reservation. The current song must
+        // finish after its predecessors, not after an endless stream of newcomers.
+        for i in 0..100 {
+            let later = ratings.mock_batch_unlike(&format!("unlike{i}"));
+            drop(discovery);
+            discovery = later;
+            if let std::task::Poll::Ready(result) = like.as_mut().poll(&mut cx) {
+                completed = result.unwrap();
+                break;
+            }
+        }
+        assert!(completed, "new discoveries must not repeatedly defer the same like");
+        assert_eq!(transfer.with_job(|j| j.liked), 1);
+        drop(discovery);
         std::fs::remove_dir_all(&transfer.data_dir).unwrap();
     }
 

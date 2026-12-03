@@ -86,10 +86,9 @@ pub(crate) struct TransferRatings {
     baseline: RatingStamp,
 }
 
-pub(crate) enum TransferLike {
-    Ready(watch::Sender<Vec<String>>),
-    Skip,
-    Defer(RatingDone),
+pub(crate) struct TransferLike {
+    pub done: watch::Sender<Vec<String>>,
+    pub waits: Vec<RatingDone>,
 }
 
 impl TransferRatings {
@@ -106,7 +105,7 @@ impl TransferRatings {
         self.writes.lock().unwrap().user_changed(self.baseline, id)
     }
 
-    pub(crate) fn try_like(&self, id: &str) -> TransferLike {
+    pub(crate) fn try_like(&self, id: &str) -> Option<TransferLike> {
         self.writes.lock().unwrap().reserve_transfer_like(self.baseline, id)
     }
 
@@ -150,7 +149,7 @@ fn request_now_wait(req: &Req) -> std::time::Duration {
     }
 }
 
-async fn wait_for_rating_writes(waits: Vec<RatingDone>) {
+pub(crate) async fn wait_for_rating_writes(waits: Vec<RatingDone>) {
     for mut previous in waits {
         let _ = previous.changed().await;
     }
@@ -215,24 +214,21 @@ impl RatingWrites {
             || (self.epoch == baseline.epoch && self.latest.get(id).is_some_and(|serial| *serial > baseline.serial))
     }
 
-    fn reserve_transfer_like(&mut self, baseline: RatingStamp, id: &str) -> TransferLike {
+    fn reserve_transfer_like(&mut self, baseline: RatingStamp, id: &str) -> Option<TransferLike> {
         if self.user_changed(baseline, id) {
-            return TransferLike::Skip;
+            return None;
         }
         self.active.retain(|(_, end)| end.has_changed().is_ok());
         if self.active.iter().any(|(other, _)| other.ids.contains(id)) {
-            return TransferLike::Skip;
+            return None;
         }
-        // Discovery may find this ID, but until it does, don't skip the song.
-        if let Some((_, end)) = self.active.iter().find(|(other, _)| other.discovers_pair) {
-            return TransferLike::Defer(end.clone());
-        }
-        // A UI rating queued from here on must wait for us, but transfer writes do
-        // not supersede user ratings or change the UI's response generations.
+        // Take a turn behind discoveries already queued, so new ones can't overtake
+        // this song. This turn does not supersede user ratings or their generations.
+        let waits = self.active.iter().filter(|(other, _)| other.discovers_pair).map(|(_, end)| end.clone()).collect();
         let targets = RatingTargets { ids: [id.to_owned()].into(), discovers_pair: false };
         let (done, end) = watch::channel(Vec::new());
         self.active.push((targets, end));
-        TransferLike::Ready(done)
+        Some(TransferLike { done, waits })
     }
 
     fn remember_counterparts(&mut self, stamp: RatingStamp, response: &Resp) {
@@ -3875,11 +3871,10 @@ mod rating_write_tests {
         let mut writes = RatingWrites::default();
         let baseline = RatingStamp { epoch: 1, serial: 0 };
         writes.pending_unlikes = (1, ["song".to_owned()].into());
-        assert!(matches!(writes.reserve_transfer_like(baseline, "song"), TransferLike::Skip));
+        assert!(writes.reserve_transfer_like(baseline, "song").is_none());
         writes.pending_unlikes.1.clear();
-        let TransferLike::Ready(transfer) = writes.reserve_transfer_like(baseline, "song") else {
-            panic!("the unlike was undone");
-        };
+        let transfer = writes.reserve_transfer_like(baseline, "song").expect("the unlike was undone");
+        assert!(transfer.waits.is_empty());
         assert_eq!(writes.serial, baseline.serial, "a transfer is not a user rating");
         let ui = reserve(&mut writes, like("song", false), 1);
         let mut waiting = std::pin::pin!(wait_for_rating_writes(ui.waits));
