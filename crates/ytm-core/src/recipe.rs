@@ -310,12 +310,19 @@ impl Recipe {
 fn requests_series(prompt: &str) -> bool {
     let words: Vec<_> = prompt.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let period = |w: &str| WindowUnit::from_key(w).is_some() || matches!(w.trim_end_matches('s'), "season" | "quarter" | "decade" | "period" | "spring" | "summer" | "fall" | "autumn" | "winter");
+    let mentions_playlist = words.iter().any(|w| matches!(*w, "playlist" | "playlists"));
+    // People can ask for another named window without using the words “each” or “per”.
+    if mentions_playlist && named_windows(prompt).len() > 1
+        && words.windows(2).any(|pair| matches!(pair, ["new", "one" | "playlist"]))
+    {
+        return true;
+    }
     words.iter().enumerate().any(|(i, w)| {
         let mut tail = words[i + 1..].iter().copied();
         let unit = tail.find(|w| *w != "calendar" && w.parse::<u32>().is_err());
         match *w {
             "each" | "every" => unit.is_some_and(period),
-            "per" => unit.is_some_and(period) && words[..i].iter().any(|w| matches!(*w, "playlist" | "playlists" | "one")),
+            "per" => unit.is_some_and(period) && (mentions_playlist || words[..i].last().is_some_and(|w| matches!(*w, "songs" | "tracks"))),
             _ => false,
         }
     })
@@ -415,8 +422,8 @@ top matchAll true; LikedDate InLastDays 3 months group 0; LikeLevel IsAnyOf love
 A series makes one playlist per repeating date window (per season, month, week, year), from now back to the earliest date, \
 and a new one as each window starts. Use it only when the listener asks for one playlist per period, else no series. Its startMonth is the month the first label's window starts in; \
 labels cycle over windows from there; nameTemplate uses {{label}} {{year}} {{month}} {{start}} {{end}}. Never compute windows' dates. \
-Example: \"liked songs per season, winter being December to February\" is series field LikedDate, length 3, unit months, startMonth December, \
-labels Winter, Spring, Summer, Autumn, nameTemplate \"{{label}} {{year}} · Liked\", and no rules. {{year}} is the year a window's middle falls in.\n\
+Example: \"one playlist of liked songs per season, winter being December to February\" is series field LikedDate, length 3, unit months, startMonth December, \
+labels Winter, Spring, Summer, Autumn, nameTemplate \"{{label}} {{year}} · Liked\", and no rules. {{year}} is the year a window's middle falls in. \"One playlist of songs I liked this month\" has no series and uses a LikedDate InThis month rule.\n\
 Use the tools at most twice, only to check an artist or album name or the library's dates; never to work out windows. Keep the name short."
     )
 }
@@ -662,6 +669,7 @@ mod tests {
         assert!(recipe.grounded("songs I liked: a playlist for each month", &lib).series.is_some());
         assert!(recipe.grounded("create one playlist per 3 months", &lib).series.is_some());
         assert!(recipe.grounded("make a playlist for every calendar month", &lib).series.is_some());
+        assert!(recipe.grounded("a playlist for winter 2026 and a new one for spring 2026", &lib).series.is_some());
         recipe.rules[0].group = 2;
         assert!(recipe.grounded("every month", &lib).build("sp-1", now).is_err());
         recipe.rules[0].group = 1;
