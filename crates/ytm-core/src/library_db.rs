@@ -423,6 +423,9 @@ impl LibraryDb {
                 tx.execute_batch("DROP TABLE plays;")?;
             }
         }
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('takeout_instants_v1')", [])? != 0 {
+            Self::normalize_takeout_keys(&tx)?;
+        }
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('capture_origins_v1')", [])? != 0 {
             for c in Self::read_radio_captures(&tx, i64::MAX)? {
                 Self::index_capture(&tx, &c, true)?;
@@ -440,6 +443,24 @@ impl LibraryDb {
         }
         tx.commit()?;
         Ok(Arc::new(Self { conn: Mutex::new(conn) }))
+    }
+
+    fn normalize_takeout_keys(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare("SELECT id, import_key FROM play_events WHERE import_key IS NOT NULL ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut occurrences = std::collections::HashMap::new();
+        let mut update = conn.prepare("UPDATE play_events SET import_key = ?2 WHERE id = ?1")?;
+        for (id, key) in rows {
+            let Ok((vid, time, _)) = serde_json::from_str::<(String, &str, u32)>(&key) else { continue };
+            let TakeoutTime::Instant(instant) = takeout_time(time) else { continue };
+            // Keep every old play, even if previous imports used multiple spellings.
+            let occurrence = occurrences.entry((vid.clone(), instant)).or_insert(0u32);
+            let key = serde_json::to_string(&(&vid, instant, *occurrence))?;
+            *occurrence += 1;
+            update.execute(params![id, key])?;
+        }
+        Ok(())
     }
 
     fn repair_spotify_matches(conn: &Connection) -> Result<()> {
@@ -1547,7 +1568,8 @@ impl LibraryDb {
                 continue;
             }
             let time = entry["time"].as_str().unwrap_or("");
-            let recorded_at = parse_iso_timestamp(time);
+            let time = takeout_time(time);
+            let recorded_at = match time { TakeoutTime::Instant((seconds, _)) => Some(seconds), TakeoutTime::Raw(_) => None };
             let ts = recorded_at.unwrap_or(now);
             let title = entry["title"]
                 .as_str()
@@ -1740,6 +1762,25 @@ impl LibraryDb {
 
 pub fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+// A numeric pair distinguishes normalized keys from legacy timestamp strings and
+// preserves subsecond precision. Unparseable times keep their original identity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(untagged)]
+enum TakeoutTime<'a> {
+    Instant((i64, u32)),
+    Raw(&'a str),
+}
+
+fn takeout_time(s: &str) -> TakeoutTime<'_> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
+        TakeoutTime::Instant((dt.timestamp(), dt.timestamp_subsec_nanos()))
+    } else if let Some(seconds) = parse_iso_timestamp(s) {
+        TakeoutTime::Instant((seconds, 0))
+    } else {
+        TakeoutTime::Raw(s)
+    }
 }
 
 pub fn parse_iso_timestamp(s: &str) -> Option<i64> {
@@ -1994,6 +2035,37 @@ mod tests {
         let db = LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
         assert_eq!(db.library(now).unwrap().plays["v1"], [old, now, now]);
         assert_eq!(db.all_tracks().unwrap()[0].play_count, 3);
+    }
+
+    #[test]
+    fn takeout_reimport_matches_instants_and_keeps_distinct_plays() {
+        let file = std::env::temp_dir().join(format!("ytm-takeout-{}.json", uuid::Uuid::new_v4()));
+        let db = LibraryDb::open_in_memory().unwrap();
+        let at = parse_iso_timestamp("2025-07-04T18:30:00Z").unwrap();
+        db.upsert_track(&TrackInput { video_id: "v1".into(), ..Default::default() }, None).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM library_migrations WHERE name = 'takeout_instants_v1'", []).unwrap();
+            for occurrence in 0..2 {
+                let key = serde_json::to_string(&("v1", "2025-07-04T18:30:00.10Z", occurrence)).unwrap();
+                conn.execute("INSERT INTO play_events (video_id, at, import_key) VALUES ('v1', ?1, ?2)", params![at, key]).unwrap();
+            }
+        }
+        let db = LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
+        let import = |times: &[&str]| {
+            let entries: Vec<_> = times.iter().map(|time| serde_json::json!({
+                "header": "YouTube Music", "title": "Watched Track",
+                "titleUrl": "https://music.youtube.com/watch?v=v1", "time": time,
+            })).collect();
+            std::fs::write(&file, serde_json::to_vec(&entries).unwrap()).unwrap();
+            db.import_takeout_watch_history_json(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+        };
+        import(&["2025-07-04T18:30:00.1+00:00", "2025-07-04T20:30:00.100+02:00"]);
+        assert_eq!(db.library(at).unwrap().plays["v1"], [at; 2]);
+        import(&["2025-07-04T18:30:00.100Z", "2025-07-04T18:30:00.2Z", "2025-07-04T18:30:00.1Z"]);
+        import(&["2025-07-04T18:30:00.2+00:00"]);
+        assert_eq!(db.library(at).unwrap().plays["v1"], [at; 3]);
     }
 
     #[test]
