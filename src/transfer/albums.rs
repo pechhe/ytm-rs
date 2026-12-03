@@ -3,120 +3,125 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::OnceCell;
+use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
-use super::{Api, Track, YtTrack, gap, norm, ytm};
+use super::{Api, Track, YtTrack, gap, norm, recording::{exact_title, primary_name, same_recording}, ytm};
 use crate::backend::Collection;
 use crate::model::{Card, Target};
 
-type AlbumKey = (String, String);
-type AlbumSlot = Arc<OnceCell<Option<Collection>>>;
+type AlbumKey = (String, String, Option<i32>);
+type AlbumSlot = Arc<AsyncMutex<Lookup>>;
+const RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+enum Lookup {
+    #[default]
+    Untried,
+    RetryAt(Instant),
+    Failed,
+    Ready(Vec<Collection>),
+}
 
 #[derive(Default)]
 pub(super) struct Albums(Mutex<HashMap<AlbumKey, AlbumSlot>>);
 
 impl Albums {
-    pub(super) async fn find(&self, api: &Api, track: &Track) -> Option<YtTrack> {
-        let album = track.album.as_deref()?.trim();
-        let artist = track.artists.first()?.trim();
-        let key = (norm(artist), exact_title(album));
+    /// No rows allows a title search; multiple rows are plausible and must go to review.
+    pub(super) async fn find(&self, api: &Api, track: &Track) -> Vec<YtTrack> {
+        let (Some(album), Some(artist)) = (&track.album, track.artists.first()) else { return Vec::new() };
+        let artist = primary_name(artist);
+        let key = (norm(artist), exact_title(album), track.release_year);
         if key.0.is_empty() || key.1.is_empty() {
-            return None;
+            return Vec::new();
         }
         self.find_with(&key, track, || async {
-            let query = format!("{artist} {album}");
-            let Ok(cards) = ytm::search_albums_in_english(api, &query)
-                .await
-                .inspect_err(|e| log::debug!("transfer album search: {e:#}"))
-            else {
-                return None;
-            };
-            let id = album_id(&cards, &key)?;
-            ytm::album_in_english(api, id).await.inspect_err(|e| log::debug!("transfer album browse: {e:#}")).ok()
-        })
-        .await
+            let query = format!("{} {}", artist.trim(), album.trim());
+            let cards = ytm::search_albums_in_english(api, &query).await?;
+            let releases = album_ids(&cards, &key);
+            futures_util::future::try_join_all(releases.into_iter().map(|id| ytm::album_in_english(api, id))).await
+        }).await
     }
 
-    async fn find_with<F: Future<Output = Option<Collection>>>(&self, key: &AlbumKey, track: &Track, load: impl FnOnce() -> F) -> Option<YtTrack> {
+    async fn find_with<F: Future<Output = anyhow::Result<Vec<Collection>>>>(&self, key: &AlbumKey, track: &Track, load: impl FnOnce() -> F) -> Vec<YtTrack> {
         let slot = self.0.lock().unwrap().entry(key.clone()).or_default().clone();
-        let album = slot.get_or_init(load).await.as_ref()?;
-        album_track(album, key, track).cloned()
+        // Same-album requests share one in-flight load, including on the single retry.
+        let mut state = slot.lock().await;
+        let retry = match &*state {
+            Lookup::Ready(albums) => return album_tracks(albums, key, track),
+            Lookup::Untried => false,
+            Lookup::RetryAt(at) if Instant::now() >= *at => true,
+            Lookup::RetryAt(_) | Lookup::Failed => return Vec::new(),
+        };
+        *state = match load().await {
+            Ok(albums) => Lookup::Ready(albums), // An empty search is a definitive miss.
+            Err(e) => {
+                log::debug!("transfer album lookup: {e:#}");
+                if retry { Lookup::Failed } else { Lookup::RetryAt(Instant::now() + RETRY_COOLDOWN) }
+            }
+        };
+        match &*state {
+            Lookup::Ready(albums) => album_tracks(albums, key, track),
+            _ => Vec::new(),
+        }
     }
 }
 
-// Exact artist and album names prevent a similarly titled album or cover from being
-// trusted. The remaining ties (e.g. two releases) retain YouTube's search order.
-fn album_id<'a>(cards: &'a [Card], (artist, album): &AlbumKey) -> Option<&'a str> {
-    cards.iter().find_map(|card| {
+fn year(subtitle: &str) -> Option<i32> {
+    subtitle.rsplit(" • ").next().filter(|s| s.len() == 4)?.parse().ok()
+}
+
+// Prefer exact release years over undated cards; a known different year isn't
+// evidence for this album. Check the browse year too when search left it out.
+fn album_ids<'a>(cards: &'a [Card], (artist, album, want_year): &AlbumKey) -> Vec<&'a str> {
+    let mut hits: Vec<_> = cards.iter().filter_map(|card| {
         let Target::Album(id) = &card.target else { return None };
-        (exact_title(&card.title) == *album && card.links.iter().any(|a| norm(&a.name) == *artist)).then_some(id.as_str())
-    })
+        let release = year(&card.subtitle);
+        (exact_title(&card.title) == *album && card.links.iter().any(|a| norm(&a.name) == *artist) && years_agree(release, *want_year))
+            .then_some((want_year.is_some() && release == *want_year, id.as_str()))
+    }).collect();
+    if hits.iter().any(|&(same_year, _)| same_year) {
+        hits.retain(|&(same_year, _)| same_year);
+    }
+    let mut ids: Vec<_> = hits.into_iter().map(|(_, id)| id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
-fn album_track<'a>(album: &'a Collection, (artist, name): &AlbumKey, track: &Track) -> Option<&'a YtTrack> {
-    if exact_title(&album.title) != *name || !album.artists.iter().any(|a| norm(&a.name) == *artist) {
-        return None;
-    }
+fn years_agree(got: Option<i32>, want: Option<i32>) -> bool {
+    got.zip(want).is_none_or(|(got, want)| got == want)
+}
+
+fn album_tracks(albums: &[Collection], (artist, name, want_year): &AlbumKey, track: &Track) -> Vec<YtTrack> {
     let title = exact_title(&track.name);
     if title.is_empty() {
-        return None;
+        return Vec::new();
     }
-    album
-        .tracks
-        .iter()
-        .filter_map(|hit| {
+    let at_position = |hit: &YtTrack| track.track_nr.is_some() && hit.track_nr == track.track_nr;
+    let mut releases = Vec::new();
+    for album in albums {
+        let release = year(&album.subtitle);
+        if exact_title(&album.title) != *name || !album.artists.iter().any(|a| norm(&a.name) == *artist) || !years_agree(release, *want_year) {
+            continue;
+        }
+        let mut hits: Vec<_> = album.tracks.iter().filter_map(|hit| {
             let seconds = gap(hit, track).filter(|&g| g <= 3)?;
-            (exact_title(&hit.title) == title && hit.artists.iter().any(|a| norm(&a.name) == *artist) && guests_match(hit, track)).then_some(((hit.has_video(), seconds), hit))
-        })
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, hit)| hit)
-}
-
-/// Unlike the looser song-search heuristics, don't flatten recording variants such
-/// as "(Live)" into the original when choosing inside a particular album.
-pub(super) fn exact_title(title: &str) -> String {
-    norm(title_parts(title).0)
-}
-
-/// The featured artists can be in the title or byline. A track missing explicit
-/// guests may be another recording of the same length (e.g. the solo "Levitating").
-pub(super) fn guests_match(hit: &YtTrack, track: &Track) -> bool {
-    if track.artists.len() <= 1 || !title_parts(&track.name).1 {
-        return true;
-    }
-    let credits = norm(&format!("{} {}", hit.title, hit.artist_line()));
-    track.artists.iter().skip(1).all(|a| credits.contains(&norm(a)))
-}
-
-/// The base title and whether a removed decoration mentioned featured artists.
-fn title_parts(title: &str) -> (&str, bool) {
-    fn decoration(s: &str) -> Option<bool> {
-        let lower = s.trim().to_lowercase();
-        let first = lower.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
-        if matches!(first, "feat" | "ft" | "featuring") {
-            Some(true)
-        } else {
-            lower.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "remaster" | "remastered")).then_some(false)
+            (exact_title(&hit.title) == title && hit.artists.iter().any(|a| norm(&a.name) == *artist) && same_recording(hit, track))
+                .then_some(((at_position(hit), !hit.has_video(), 3 - seconds), hit))
+        }).collect();
+        if let Some(best) = hits.iter().map(|&(rank, _)| rank).max() {
+            hits.retain(|&(rank, _)| rank == best);
+            releases.push(((want_year.is_some() && release == *want_year, best.0), hits));
         }
     }
-    let (mut title, mut featured) = (title.trim(), false);
-    loop {
-        if title.ends_with([')', ']'])
-            && let Some(open) = title.rfind(['(', '['])
-            && let Some(guest) = decoration(&title[open + 1..title.len() - 1])
-        {
-            featured |= guest;
-            title = title[..open].trim_end();
-        } else if let Some((base, suffix)) = title.rsplit_once(" - ")
-            && let Some(guest) = decoration(suffix)
-        {
-            featured |= guest;
-            title = base.trim_end();
-        } else {
-            return (title, featured);
-        }
-    }
+    let Some(best) = releases.iter().map(|(rank, _)| *rank).max() else { return Vec::new() };
+    let mut result: Vec<_> = releases.into_iter().filter(|(rank, _)| *rank == best)
+        .flat_map(|(_, hits)| hits.into_iter().map(|(_, hit)| hit.clone())).collect();
+    result.sort_by(|a, b| a.id.cmp(&b.id));
+    result.dedup_by(|a, b| a.id == b.id);
+    result
 }
 
 #[cfg(test)]
@@ -143,7 +148,7 @@ mod tests {
     async fn afterglow_matches_in_one_album_lookup() {
         let search = fixture(include_str!("../testdata/transfer-afterglow-album-search.json"));
         let tracks = afterglow_tracks();
-        let key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"));
+        let key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"), Some(2025));
         let albums = Albums::default();
         let lookups = AtomicUsize::new(0);
         use futures_util::{StreamExt, stream};
@@ -155,9 +160,9 @@ mod tests {
                     let cards = ytm::parse_album_search(&search);
                     // Don't mistake EUSEXUA for EUSEXUA Afterglow, regardless of search order.
                     let cards: Vec<_> = cards.into_iter().rev().collect();
-                    let id = album_id(&cards, &key).unwrap();
-                    assert_eq!(id, "MPREb_SbChNsf7tlk");
-                    Some(album_fixture(id))
+                    let ids = album_ids(&cards, &key);
+                    assert_eq!(ids, ["MPREb_SbChNsf7tlk"]);
+                    Ok(vec![album_fixture(ids[0])])
                 })
             })
             .buffered(tracks.len())
@@ -165,7 +170,7 @@ mod tests {
             .await;
         assert_eq!(lookups.load(Ordering::Relaxed), 1);
         for (i, (t, hit)) in tracks.iter().zip(hits.iter()).enumerate() {
-            let song = hit.as_ref().unwrap();
+            let [song] = hit.as_slice() else { panic!("expected one album song: {}", t.name) };
             assert!(!song.has_video());
             assert_eq!(song.track_nr, Some(i as u16 + 1));
             assert_eq!(song.album.as_ref().unwrap().name, "EUSEXUA Afterglow");
@@ -178,15 +183,39 @@ mod tests {
         assert_eq!(videos[0].title, "Cheap Hotel");
         assert_eq!(videos[0].duration, Some(427));
         let choices = rank_candidates(hits[4].clone(), songs, videos, &tracks[4]);
-        assert_eq!(choices[0].0.id, "1FlambHOszQ");
-        assert_eq!(choices[0].0.duration, Some(213));
-        assert!(!choices[0].1);
-        assert!(choices.iter().any(|(h, video)| h.title == "Cheap Hotel" && *video));
+        assert_eq!(choices.rows[0].0.id, "1FlambHOszQ");
+        assert_eq!(choices.rows[0].0.duration, Some(213));
+        assert!(!choices.rows[0].1);
+        assert!(choices.rows.iter().any(|(h, video)| h.title == "Cheap Hotel" && *video));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_lookup_is_retried_after_cooldown() {
+        let albums = Albums::default();
+        let key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"), None);
+        let track = &afterglow_tracks()[4];
+        let failure = || async { anyhow::bail!("temporary search/browse failure") };
+        assert!(albums.find_with(&key, track, failure).await.is_empty());
+        assert!(albums.find_with(&key, track, || async { panic!("retried before cooldown") }).await.is_empty());
+        tokio::time::advance(RETRY_COOLDOWN).await;
+        let hits = albums.find_with(&key, track, || async { Ok(vec![album_fixture("MPREb_SbChNsf7tlk")]) }).await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "1FlambHOszQ");
+
+        let failed = Albums::default();
+        assert!(failed.find_with(&key, track, failure).await.is_empty());
+        tokio::time::advance(RETRY_COOLDOWN).await;
+        assert!(failed.find_with(&key, track, failure).await.is_empty());
+        let missed = Albums::default();
+        assert!(missed.find_with(&key, track, || async { Ok(Vec::new()) }).await.is_empty());
+        tokio::time::advance(RETRY_COOLDOWN).await;
+        assert!(failed.find_with(&key, track, || async { panic!("third attempt") }).await.is_empty());
+        assert!(missed.find_with(&key, track, || async { panic!("retried a definitive miss") }).await.is_empty());
     }
 
     #[test]
     fn album_duration_and_song_preference() {
-        let key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"));
+        let key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"), None);
         let mut album = album_fixture("MPREb_SbChNsf7tlk");
         let song = album.tracks[4].clone();
         let mut track = afterglow_tracks().remove(4);
@@ -199,11 +228,56 @@ mod tests {
         };
         album.tracks.insert(0, video);
         // Both titles match and the video is closer in length, but favor the album song.
-        assert_eq!(album_track(&album, &key, &track), Some(&song));
+        assert_eq!(album_tracks(std::slice::from_ref(&album), &key, &track), [song]);
         track.duration = Some(209);
-        assert!(album_track(&album, &key, &track).unwrap().has_video());
+        assert!(album_tracks(std::slice::from_ref(&album), &key, &track)[0].has_video());
         track.duration = Some(206);
-        assert!(album_track(&album, &key, &track).is_none());
+        assert!(album_tracks(&[album], &key, &track).is_empty());
+    }
+
+    #[test]
+    fn tied_release_and_track_ids_are_not_clean() {
+        let search = fixture(include_str!("../testdata/transfer-afterglow-album-search.json"));
+        let mut key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"), None);
+        let mut cards = ytm::parse_album_search(&search);
+        let mut second = cards.iter().find(|c| exact_title(&c.title) == key.1).unwrap().clone();
+        second.target = Target::Album("other-release".into());
+        second.subtitle = second.subtitle.replace("2025", "2024");
+        cards.insert(0, second);
+        assert_eq!(album_ids(&cards, &key), ["MPREb_SbChNsf7tlk", "other-release"]);
+        key.2 = Some(2025);
+        assert_eq!(album_ids(&cards, &key), ["MPREb_SbChNsf7tlk"]);
+        key.2 = None;
+
+        let mut track = afterglow_tracks().remove(4);
+        track.track_nr = None;
+        let mut album = album_fixture("MPREb_SbChNsf7tlk");
+        let song = album.tracks[4].clone();
+        let other = YtTrack { id: "other-recording".into(), track_nr: Some(12), ..song.clone() };
+        let mut second_album = album_fixture("other-release");
+        second_album.tracks[4] = other.clone();
+        let rows = album_tracks(&[second_album, album_fixture("MPREb_SbChNsf7tlk")], &key, &track);
+        assert_eq!(rows, [song.clone(), other.clone()]);
+        let candidates = rank_candidates(rows, vec![], vec![], &track);
+        assert!(candidates.automatic_pick(&track).is_none());
+
+        album.tracks.insert(0, other.clone());
+        let rows = album_tracks(std::slice::from_ref(&album), &key, &track);
+        assert_eq!(rows, [song.clone(), other]);
+        assert!(rank_candidates(rows, vec![song.clone()], vec![], &track).automatic_pick(&track).is_none());
+        track.track_nr = song.track_nr;
+        assert_eq!(album_tracks(&[album], &key, &track), [song]);
+    }
+
+    #[test]
+    fn equal_length_live_video_from_search_stays_in_review() {
+        let track = &afterglow_tracks()[4];
+        let page = ytm::track_page(&fixture(include_str!("../testdata/transfer-live-recording.json")));
+        let choices = rank_candidates(vec![], vec![], page.tracks, track);
+        assert_eq!(choices.rows.len(), 1);
+        assert!(choices.rows[0].1);
+        assert_eq!(choices.rows[0].0.duration, track.duration);
+        assert!(choices.automatic_pick(track).is_none());
     }
 
     #[test]
@@ -212,5 +286,6 @@ mod tests {
         assert_eq!(exact_title("Come Together (Remastered 2009)"), exact_title("COME TOGETHER - 2009 Remaster"));
         assert_eq!(exact_title("What’s Your Pleasure? - Remastered"), exact_title("What's Your Pleasure"));
         assert_ne!(exact_title("Cheap Hotel (Live)"), exact_title("Cheap Hotel"));
+        assert_eq!(exact_title("Cheap Hotel - Remastered 2011 / Live"), exact_title("Cheap Hotel (Live)"));
     }
 }

@@ -28,8 +28,11 @@ pub(super) fn afterglow_tracks() -> Vec<Track> {
         ("Stereo Boy", 291568),
     ]
     .into_iter()
-    .map(|(name, ms)| {
+    .enumerate()
+    .map(|(i, (name, ms))| {
         let mut t = track(name, &["FKA twigs"], Some("EUSEXUA Afterglow"), ms);
+        t.release_year = Some(2025);
+        t.track_nr = Some(i as u16 + 1);
         if name.starts_with("Wild And Alone") {
             t.artists.push("PinkPantheress".into());
         }
@@ -67,8 +70,19 @@ async fn afterglow_live() {
         .buffered(SEARCHES)
         .collect()
         .await;
-    let mut afterglow_clean = 0;
-    for (i, (t, result)) in results.into_iter().enumerate() {
+    let expected: Vec<_> = [
+        "yNq9IitRyko", "4Dl9FJ2Yo94", "gul4RBQEVtA", "F2BN5kHheGQ", "1FlambHOszQ", "tckA9Sr59ak",
+        "hEKlZLyIAOE", "Wxk_Y3v5yxA", "rzTahGXdr68", "MOrJHlbOojk", "Gyz2ygaTWYI",
+    ].into_iter().map(|id| (id, "EUSEXUA Afterglow")).chain([
+        ("uVUD-REx5hg", "EP2"), ("x6q8gWKKv3A", "EP2"), ("TrRLNmcp4NE", "EP2"),
+        ("oolpPmuK2I8", "Abbey Road (Remastered 2009)"), ("VWO3nEuWo4k", "Abbey Road (Remastered 2009)"),
+        ("84J_XmGkX48", "Hybrid Theory (Bonus Edition)"), ("BLZWkjBXfN8", "Hybrid Theory (Bonus Edition)"),
+        ("phLb_SoPBlA", "Not Like Us"), ("cCfPDrRQp9k", "Radical Optimism"), ("5G-rzr2FxTw", "Future Nostalgia"),
+    ]).collect();
+    assert_eq!(results.len(), 21);
+    assert_eq!(results.len(), expected.len());
+    let mut unexpected = Vec::new();
+    for ((t, result), (expected_id, expected_album)) in results.into_iter().zip(expected) {
         match result {
             Ok(Some((h, clean))) => {
                 let kind = if h.has_video() { "video" } else { "song" };
@@ -82,11 +96,22 @@ async fn afterglow_live() {
                     h.duration,
                     h.id
                 );
-                afterglow_clean += usize::from(i < afterglow.len() && clean && !h.has_video() && h.album.is_some_and(|a| a.name == "EUSEXUA Afterglow"));
+                if !clean || h.has_video() || h.id != expected_id || !matches(&h, t)
+                    || recording::exact_title(&h.title) != recording::exact_title(&t.name) || !artist_matches(&h, t)
+                    || !gap(&h, t).is_some_and(|g| g <= 3) || h.album.as_ref().is_none_or(|a| a.name != expected_album)
+                {
+                    unexpected.push(format!("{}: expected Clean song {expected_id} from {expected_album} within 3 seconds", t.name));
+                }
             }
-            Ok(None) => println!("{} | missing", t.name),
-            Err(e) => println!("{} | error: {e:#}", t.name),
+            Ok(None) => {
+                println!("{} | missing", t.name);
+                unexpected.push(format!("{}: missing", t.name));
+            }
+            Err(e) => {
+                println!("{} | error: {e:#}", t.name);
+                unexpected.push(format!("{}: {e:#}", t.name));
+            }
         }
     }
-    assert_eq!(afterglow_clean, afterglow.len());
+    assert!(unexpected.is_empty(), "{}", unexpected.join("\n"));
 }
