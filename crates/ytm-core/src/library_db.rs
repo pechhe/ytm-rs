@@ -687,7 +687,10 @@ impl LibraryDb {
     // ---- Smart Playlists ----
 
     pub fn list_smart_playlists(&self) -> Result<Vec<SmartPlaylist>> {
-        let conn = self.conn.lock().unwrap();
+        Self::read_smart_playlists(&self.conn.lock().unwrap())
+    }
+
+    fn read_smart_playlists(conn: &Connection) -> Result<Vec<SmartPlaylist>> {
         let mut stmt = conn.prepare(
             "SELECT id, name, match_all, rules_json, sort_by, sort_desc, limit_count,
                     NULL, created_at, updated_at, output_json
@@ -727,7 +730,12 @@ impl LibraryDb {
     }
 
     pub fn upsert_smart_playlist(&self, sp: &SmartPlaylist) -> Result<()> {
-        Self::write_smart_playlist(&self.conn.lock().unwrap(), sp)
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::write_smart_playlist(&tx, sp)?;
+        Self::validate_smart_graph(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn write_smart_playlist(conn: &Connection, sp: &SmartPlaylist) -> Result<()> {
@@ -967,19 +975,31 @@ impl LibraryDb {
     // ---- Smart Playlist series ----
 
     pub fn list_smart_series(&self) -> Result<Vec<SmartSeries>> {
-        let conn = self.conn.lock().unwrap();
+        Self::read_smart_series(&self.conn.lock().unwrap())
+    }
+
+    fn read_smart_series(conn: &Connection) -> Result<Vec<SmartSeries>> {
         let mut stmt = conn.prepare("SELECT def_json FROM smart_series ORDER BY updated_at ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
         rows.iter().map(|j| serde_json::from_str(j).map_err(Into::into)).collect()
     }
 
     pub fn upsert_smart_series(&self, s: &SmartSeries) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO smart_series (id, def_json, updated_at) VALUES (?1, ?2, ?3)",
-            params![s.id, serde_json::to_string(s)?, s.updated_at],
-        )?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::write_smart_series(&tx, s)?;
+        Self::validate_smart_graph(&tx)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    fn write_smart_series(conn: &Connection, s: &SmartSeries) -> Result<()> {
+        conn.execute("INSERT OR REPLACE INTO smart_series (id, def_json, updated_at) VALUES (?1, ?2, ?3)", params![s.id, serde_json::to_string(s)?, s.updated_at])?;
+        Ok(())
+    }
+
+    fn validate_smart_graph(conn: &Connection) -> Result<()> {
+        smart_playlist::validate_graph(&Self::read_smart_playlists(conn)?, &Self::read_smart_series(conn)?)
     }
 
     /// Validate before changing anything; apply the new definition and its windows together.
@@ -991,13 +1011,14 @@ impl LibraryDb {
         let first = s.member_id(&current);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        tx.execute("INSERT OR REPLACE INTO smart_series (id, def_json, updated_at) VALUES (?1, ?2, ?3)", params![s.id, serde_json::to_string(s)?, s.updated_at])?;
+        Self::write_smart_series(&tx, s)?;
         for p in up.add.iter().chain(&up.replace) {
             Self::write_smart_playlist(&tx, p)?;
         }
         for id in up.remove.iter().map(String::as_str).chain(replaces) {
             tx.execute("DELETE FROM smart_playlists WHERE id = ?1", params![id])?;
         }
+        Self::validate_smart_graph(&tx)?;
         tx.commit()?;
         Ok(first)
     }
@@ -1031,15 +1052,22 @@ impl LibraryDb {
                 }
                 Err(e) => return Err(e.into()),
             };
-            for p in up.add.iter().chain(&up.replace) {
-                self.upsert_smart_playlist(p)?;
-                changed.push(p.id.clone());
-            }
-            for id in &up.remove {
-                if let Some(p) = existing.iter().find(|p| &p.id == id) {
-                    removed.push(p.clone());
+            if !up.add.is_empty() || !up.replace.is_empty() || !up.remove.is_empty() {
+                let mut conn = self.conn.lock().unwrap();
+                let tx = conn.transaction()?;
+                for p in up.add.iter().chain(&up.replace) {
+                    Self::write_smart_playlist(&tx, p)?;
+                    changed.push(p.id.clone());
                 }
-                self.delete_smart_playlist(id)?;
+                for id in &up.remove {
+                    if let Some(p) = existing.iter().find(|p| &p.id == id) {
+                        removed.push(p.clone());
+                    }
+                    tx.execute("DELETE FROM smart_playlists WHERE id = ?1", [id])?;
+                    tx.execute("DELETE FROM smart_frozen WHERE playlist_id = ?1", [id])?;
+                }
+                Self::validate_smart_graph(&tx)?;
+                tx.commit()?;
             }
         }
         if let Some(e) = invalid {
@@ -1467,9 +1495,25 @@ impl LibraryDb {
     pub fn merge_sync_snapshot(&self, snap: &SyncSnapshot) -> Result<usize> {
         let mut merged = 0usize;
         {
-            let conn = self.conn.lock().unwrap();
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            let existing = Self::read_smart_playlists(&tx)?;
+            for sp in &snap.smart_playlists {
+                if existing.iter().find(|e| e.id == sp.id).is_none_or(|e| sp.updated_at >= e.updated_at) {
+                    let mut sp = sp.clone();
+                    smart_playlist::migrate_series_member(&mut sp);
+                    Self::write_smart_playlist(&tx, &sp)?;
+                }
+            }
+            let existing_series = Self::read_smart_series(&tx)?;
+            for s in &snap.smart_series {
+                if existing_series.iter().find(|e| e.id == s.id).is_none_or(|e| s.updated_at >= e.updated_at) {
+                    Self::write_smart_series(&tx, s)?;
+                }
+            }
+            Self::validate_smart_graph(&tx)?;
             for t in &snap.tracks {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO tracks (
                         video_id, title, artist, album, duration_secs, art_url,
                         is_upload, liked_at, first_seen_at, play_count, skip_count,
@@ -1541,26 +1585,12 @@ impl LibraryDb {
                 )?;
                 merged += 1;
             }
-        }
-        let existing_sps = self.list_smart_playlists().unwrap_or_default();
-        for sp in &snap.smart_playlists {
-            let existing = existing_sps.iter().find(|e| e.id == sp.id);
-            if existing.is_none_or(|e| sp.updated_at >= e.updated_at) {
-                let mut sp = sp.clone();
-                smart_playlist::migrate_series_member(&mut sp);
-                self.upsert_smart_playlist(&sp)?;
-            }
+            tx.commit()?;
         }
         for f in &snap.folders {
             self.upsert_folder(&f.id, &f.name, f.parent_id.as_deref(), f.source_uri.as_deref())?;
             for pid in &f.playlist_ids {
                 self.assign_playlist_to_folder(&f.id, pid)?;
-            }
-        }
-        let existing_series = self.list_smart_series().unwrap_or_default();
-        for s in &snap.smart_series {
-            if existing_series.iter().find(|e| e.id == s.id).is_none_or(|e| s.updated_at >= e.updated_at) {
-                self.upsert_smart_series(s)?;
             }
         }
         let existing_ratings = self.album_ratings().unwrap_or_default();
@@ -1763,6 +1793,31 @@ mod tests {
         assert_eq!(rows[0].playlist_id, "PLours");
         db.forget_smart_mirror(&scope, &p.id).unwrap();
         assert!(db.smart_mirrors(&scope).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cyclic_snapshot_rolls_back_and_even_negated_cycles_fail_closed() {
+        use smart_playlist::{Evaluator, Node, Rule, RuleField, RuleOp};
+        let db = LibraryDb::open_in_memory().unwrap();
+        let template = smart_playlist::starter_presets(0).remove(0);
+        let playlist = |id: &str, target: &str| SmartPlaylist {
+            id: id.into(),
+            rules: vec![Node::Rule(Rule { field: RuleField::Playlist, op: RuleOp::IsTrue, value: target.into(), value2: String::new(), negate: true })],
+            ..template.clone()
+        };
+        let a = playlist("sp-a", "sp-b");
+        let b = playlist("sp-b", "sp-a");
+        let before = db.list_smart_playlists().unwrap();
+        let snap = SyncSnapshot { smart_playlists: vec![a.clone(), b.clone()], ..Default::default() };
+        assert!(db.merge_sync_snapshot(&snap).is_err());
+        assert_eq!(db.list_smart_playlists().unwrap(), before);
+        db.upsert_smart_playlist(&a).unwrap();
+        assert!(db.upsert_smart_playlist(&b).is_err());
+        db.upsert_track(&TrackInput { video_id: "v1".into(), ..Default::default() }, None).unwrap();
+        let mut lib = db.library(0).unwrap();
+        lib.smart.push(b);
+        assert!(Evaluator::new(&lib, 0).playlist(&a).is_err());
+        assert!(smart_playlist::evaluate(&a, &lib, 0).is_empty());
     }
 
     #[test]

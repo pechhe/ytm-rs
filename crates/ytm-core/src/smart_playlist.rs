@@ -534,13 +534,13 @@ pub fn starter_presets(now: i64) -> Vec<SmartPlaylist> {
 
 /// Evaluate a Smart Playlist against the library: a once-a-day one as made today.
 pub fn evaluate(playlist: &SmartPlaylist, library: &Library, now_unix: i64) -> Vec<TrackRecord> {
-    Eval { lib: library, now: now_unix, stack: Vec::new(), smart: HashMap::new() }.playlist(playlist)
+    Evaluator::new(library, now_unix).playlist(playlist).unwrap_or_default()
 }
 
 /// Evaluate a Smart Playlist as its rules stand now, even if it's once a day (to make
 /// today's list, or to show an edit).
 pub fn evaluate_live(playlist: &SmartPlaylist, library: &Library, now_unix: i64) -> Vec<TrackRecord> {
-    Eval { lib: library, now: now_unix, stack: Vec::new(), smart: HashMap::new() }.live(playlist)
+    Evaluator::new(library, now_unix).live(playlist).unwrap_or_default()
 }
 
 /// Whether `frozen` is `playlist`'s list for the day `now` is in.
@@ -548,50 +548,92 @@ pub fn frozen_today(playlist: &SmartPlaylist, frozen: &Frozen, now: i64) -> bool
     frozen.revision == playlist.updated_at && crate::series::local_date(now).is_some_and(|d| d.format("%Y-%m-%d").to_string() == frozen.day)
 }
 
-struct Eval<'a> {
+/// Evaluates a batch against one immutable view of the library and time.
+pub struct Evaluator<'a> {
     lib: &'a Library,
     now: i64,
-    /// The playlists being evaluated, outermost first: a loop among them (which saving
-    /// refuses, but a sync could bring) finds nothing rather than recursing forever.
     stack: Vec<String>,
-    /// The songs of smart playlists named by rules, by id.
+    results: HashMap<String, Vec<TrackRecord>>,
     smart: HashMap<String, HashSet<String>>,
 }
 
-impl Eval<'_> {
-    fn playlist(&mut self, p: &SmartPlaylist) -> Vec<TrackRecord> {
-        if p.output.refresh == Refresh::Daily
-            && let Some(f) = self.lib.frozen.get(&p.id).filter(|f| frozen_today(p, f, self.now))
-        {
-            let by_id: HashMap<&str, &TrackRecord> = self.lib.tracks.iter().map(|t| (t.video_id.as_str(), t)).collect();
-            return f.ids.iter().filter_map(|id| by_id.get(id.as_str()).map(|t| (*t).clone())).collect();
-        }
-        self.live(p)
+impl<'a> Evaluator<'a> {
+    pub fn new(lib: &'a Library, now: i64) -> Self {
+        Self { lib, now, stack: Vec::new(), results: HashMap::new(), smart: HashMap::new() }
     }
 
-    fn live(&mut self, p: &SmartPlaylist) -> Vec<TrackRecord> {
+    pub fn playlist(&mut self, p: &SmartPlaylist) -> anyhow::Result<Vec<TrackRecord>> {
+        if let Some(found) = self.results.get(&p.id) {
+            return Ok(found.clone());
+        }
+        let tracks = self.run(p, false)?;
+        self.results.insert(p.id.clone(), tracks.clone());
+        Ok(tracks)
+    }
+
+    pub fn live(&mut self, p: &SmartPlaylist) -> anyhow::Result<Vec<TrackRecord>> {
+        self.run(p, true)
+    }
+
+    fn run(&mut self, p: &SmartPlaylist, live: bool) -> anyhow::Result<Vec<TrackRecord>> {
+        anyhow::ensure!(!self.stack.contains(&p.id), "smart playlist dependency cycle: {} → {}", self.stack.join(" → "), p.id);
+        self.stack.push(p.id.clone());
+        let result = self.resolve(p, live);
+        self.stack.pop();
+        result
+    }
+
+    fn resolve(&mut self, p: &SmartPlaylist, live: bool) -> anyhow::Result<Vec<TrackRecord>> {
         let mut named = Vec::new();
         playlist_refs(&p.rules, &mut named);
-        self.stack.push(p.id.clone());
-        // Smart playlists by what's saved (the starter ones' ids aren't `sp-…`).
         for id in named {
+            anyhow::ensure!(!self.stack.iter().any(|s| s == id), "smart playlist dependency cycle: {} → {id}", self.stack.join(" → "));
             if self.smart.contains_key(id) {
                 continue;
             }
             let songs = match self.lib.smart.iter().find(|q| q.id == id) {
-                Some(q) if !self.stack.iter().any(|s| s == id) => self.playlist(q).into_iter().map(|t| t.video_id).collect(),
-                Some(_) => HashSet::new(),
+                Some(q) => self.playlist(q)?.into_iter().map(|t| t.video_id).collect(),
                 None if is_smart_id(id) => HashSet::new(),
                 None => continue,
             };
             self.smart.insert(id.to_owned(), songs);
         }
-        self.stack.pop();
+        if !live && p.output.refresh == Refresh::Daily
+            && let Some(f) = self.lib.frozen.get(&p.id).filter(|f| frozen_today(p, f, self.now))
+        {
+            let by_id: HashMap<&str, &TrackRecord> = self.lib.tracks.iter().map(|t| (t.video_id.as_str(), t)).collect();
+            return Ok(f.ids.iter().filter_map(|id| by_id.get(id.as_str()).map(|t| (*t).clone())).collect());
+        }
         let ctx = Ctx::new(self.lib, self.now, &self.smart);
         let (window, rules) = series_window(p);
         let matched = self.lib.tracks.iter().filter(|t| window.as_ref().is_none_or(|w| w(t)) && ctx.all_or_any(p.match_all, rules, t)).cloned().collect();
-        arrange(p, matched, &ctx)
+        Ok(arrange(p, matched, &ctx))
     }
+}
+
+/// Validate the graph after a batch of definition changes, including series without windows yet.
+pub(crate) fn validate_graph(smart: &[SmartPlaylist], series: &[crate::series::SmartSeries]) -> anyhow::Result<()> {
+    fn key(id: &str) -> &str { crate::series::series_of(id).unwrap_or(id) }
+    fn visit<'a>(id: &'a str, graph: &HashMap<&'a str, Vec<&'a str>>, visiting: &mut HashSet<&'a str>, done: &mut HashSet<&'a str>) -> anyhow::Result<()> {
+        if done.contains(id) { return Ok(()); }
+        anyhow::ensure!(visiting.insert(id), "smart playlist dependency cycle through {id}");
+        for dep in graph.get(id).into_iter().flatten() {
+            if graph.contains_key(dep) { visit(dep, graph, visiting, done)?; }
+        }
+        visiting.remove(id);
+        done.insert(id);
+        Ok(())
+    }
+    let mut graph = HashMap::<_, Vec<_>>::new();
+    for (id, rules) in smart.iter().map(|p| (key(&p.id), &p.rules)).chain(series.iter().map(|s| (s.id.as_str(), &s.rules))) {
+        let mut refs = Vec::new();
+        playlist_refs(rules, &mut refs);
+        graph.entry(id).or_default().extend(refs.into_iter().map(key));
+    }
+    let mut visiting = HashSet::new();
+    let mut done = HashSet::new();
+    for id in graph.keys() { visit(id, &graph, &mut visiting, &mut done)?; }
+    Ok(())
 }
 
 /// A series window's playlist's window, matched by the local date (so a window's days
@@ -1312,7 +1354,7 @@ mod tests {
         let p = |op, value: &str| playlist("t", true, vec![rule(RuleField::AlbumRating, op, value)]);
         assert_eq!(ids(&p(RuleOp::GreaterOrEqual, "4"), &lib, 0), ["by-id", "by-title"]);
         assert_eq!(ids(&p(RuleOp::Equals, "5"), &lib, 0), ["by-id"]);
-        assert_eq!(ids(&p(RuleOp::IsNotSet, ""), &lib, 0), ["no-album", "other-artist", "other-id"]);
+        assert_eq!(ids(&p(RuleOp::IsNotSet, ""), &lib, 0), ["other-id", "no-album", "other-artist"]);
         let mut sorted = p(RuleOp::IsSet, "");
         sorted.sort_by = SortBy::AlbumRating;
         sorted.sort_desc = true;

@@ -11,7 +11,7 @@ use ytm_core::series::{self, SmartSeries};
 
 use crate::backend::Collection;
 use crate::library_db::{LibraryDb, SmartMirror, now_unix};
-use crate::smart_playlist::{Library, SmartPlaylist, evaluate};
+use crate::smart_playlist::{Evaluator, Library, SmartPlaylist};
 use crate::ytm::{mirror::{Inspection, Remote}, playlist_title};
 use crate::ytmapi::Api;
 
@@ -110,6 +110,7 @@ impl Sync {
             }
         }
         let (playlists, library) = inputs(db, now).inspect_err(|e| log::warn!("skipping mirror sync: {e:#}")).unwrap_or_default();
+        let mut evaluator = Evaluator::new(&library, now);
         let mut more = false;
         let start = self.resume.take().and_then(|id| playlists.iter().position(|p| p.id == id)).unwrap_or(0);
         for p in playlists[start..].iter().chain(&playlists[..start]) {
@@ -119,7 +120,14 @@ impl Sync {
             }
             if self.retry_at.get(&p.id).is_some_and(|at| now < *at) { continue; }
             let title = playlist_title(&p.name);
-            let ids = video_ids(p, &library, now);
+            let ids = match video_ids(p, &mut evaluator) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    self.inspected.remove(&p.id);
+                    log::warn!("skipping mirror of {}: {e:#}", p.id);
+                    continue;
+                }
+            };
             let hash = hash(&title, &ids);
             if self.inspected.get(&p.id) == Some(&(hash, day)) { continue; }
             used += 1;
@@ -170,8 +178,8 @@ fn inputs(db: &LibraryDb, now: i64) -> Result<(Vec<SmartPlaylist>, Library)> {
     Ok((playlists, library))
 }
 
-fn video_ids(p: &SmartPlaylist, library: &Library, now: i64) -> Vec<String> {
-    evaluate(p, library, now).into_iter().filter(|t| t.source != "spotify").map(|t| t.video_id).collect()
+fn video_ids(p: &SmartPlaylist, evaluator: &mut Evaluator<'_>) -> Result<Vec<String>> {
+    Ok(evaluator.playlist(p)?.into_iter().filter(|t| t.source != "spotify").map(|t| t.video_id).collect())
 }
 
 fn new_marker() -> String {
@@ -641,7 +649,7 @@ mod tests {
         db.upsert_smart_playlist(&p).unwrap();
         let (playlists, library) = inputs(&db, 0).unwrap();
         let stored = playlists.iter().find(|playlist| playlist.id == p.id).unwrap();
-        assert!(video_ids(stored, &library, 0).is_empty());
+        assert!(video_ids(stored, &mut Evaluator::new(&library, 0)).unwrap().is_empty());
         rusqlite::Connection::open(dir.0.join("library.db")).unwrap().execute("DROP TABLE tracks", []).unwrap();
         assert!(inputs(&db, 0).is_err());
     }

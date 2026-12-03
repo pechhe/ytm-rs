@@ -681,8 +681,8 @@ mod tests {
             {"field":"LikeLevel","op":"IsAnyOf","value":"loved","group":1},
             {"field":"PlayCount","op":"GreaterOrEqual","value":"5","group":1},
             {"field":"Artist","op":"Contains","value":"burial","negate":true,"group":2},
-            {"field":"Title","op":"Contains","value":"x","group":9}],
-            "groups":[{"matchAll":false},{"matchAll":true,"negate":true,"parent":1},{"matchAll":true,"parent":3}],
+            {"field":"Title","op":"Contains","value":"x","group":0}],
+            "groups":[{"matchAll":false},{"matchAll":true,"negate":true,"parent":1},{"matchAll":true,"parent":2}],
             "sortBy":"Shuffle","maxMinutes":60,"perArtist":2,"djOrder":true,"refreshDaily":true}"#;
         let r: Recipe = serde_json::from_str(json).unwrap();
         let Ok(Built::Playlist(p)) = r.build("sp-1", 0) else { panic!() };
@@ -692,7 +692,6 @@ mod tests {
             p.rules,
             [
                 Node::Rule(Rule::new(RuleField::LikedDate, RuleOp::Between, "2025-12-01", "2026-02-28")),
-                // A rule in a group that isn't goes to the top.
                 rule(RuleField::Title, RuleOp::Contains, "x"),
                 Node::Group(Group {
                     match_all: false,

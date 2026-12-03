@@ -188,7 +188,9 @@ pub unsafe extern "C" fn ytm_core_evaluate_smart_playlist_json(
     let Ok(library) = h.db.library(now) else {
         return std::ptr::null_mut();
     };
-    let mut matched = smart_playlist::evaluate(&sp, &library, now);
+    let Ok(mut matched) = smart_playlist::Evaluator::new(&library, now).playlist(&sp) else {
+        return std::ptr::null_mut();
+    };
     if dj_order && !sp.output.dj_order {
         matched = dj::order_for_dj_mix(&matched);
     }
