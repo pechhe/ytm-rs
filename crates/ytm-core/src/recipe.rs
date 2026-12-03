@@ -379,10 +379,11 @@ PlayCount, SkipCount, ReleaseYear, Bpm, DurationSecs take GreaterOrEqual, LessOr
 RecentPlays is plays in the last value2 units: value the count to compare. Artist, Album, Title take Contains, NotContains, Equals. \
 LikeLevel takes IsAnyOf, value a comma list of not_liked, liked, loved (liked songs: \"liked,loved\"). MusicalKey takes Equals or HarmonicCompatible. \
 Playlist takes IsIn or IsNotIn, value a playlist's name, or \"any\" for any of mine. Source takes IsIn or IsNotIn, value spotify, upload or radio, value2 the Spotify playlist or station, else empty.\n\
-Any rule can be negated. For \"A and (B or C)\", put B and C in group 1, matchAll false, and the top matchAll true; groups nest by parent. \
-Only use limit, maxMinutes, perArtist, djOrder (a DJ mix order), refreshDaily (a new list each day) and Shuffle when asked.\n\
+Any rule can be negated. Rules sit in group 0 (the top, its matchAll) or a numbered group. Example: \"liked in the last 3 months and either loved or played 5+ times\" is \
+top matchAll true; LikedDate InLastDays 3 months group 0; LikeLevel IsAnyOf loved group 1; PlayCount GreaterOrEqual 5 group 1; groups [matchAll false, parent 0]. \
+\"not in my Gym playlist\" is Playlist IsNotIn Gym. Only use limit, maxMinutes, perArtist, djOrder (a DJ mix order), refreshDaily (a new list each day) and Shuffle when asked.\n\
 A series makes one playlist per repeating date window (per season, month, week, year), from now back to the earliest date, \
-and a new one as each window starts. Use it only for one playlist per period. Its startMonth is the month the first label's window starts in; \
+and a new one as each window starts. Use it only when the listener asks for one playlist per period, else no series. Its startMonth is the month the first label's window starts in; \
 labels cycle over windows from there; nameTemplate uses {{label}} {{year}} {{month}} {{start}} {{end}}. Never compute windows' dates. \
 Example: \"liked songs per season, winter being December to February\" is series field LikedDate, length 3, unit months, startMonth December, \
 labels Winter, Spring, Summer, Autumn, nameTemplate \"{{label}} {{year}} · Liked\", and no rules. {{year}} is the year a window's middle falls in.\n\

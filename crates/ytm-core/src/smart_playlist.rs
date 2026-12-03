@@ -573,13 +573,16 @@ impl Eval<'_> {
         let mut named = Vec::new();
         playlist_refs(&p.rules, &mut named);
         self.stack.push(p.id.clone());
-        for id in named.into_iter().filter(|id| is_smart_id(id)) {
+        // Smart playlists by what's saved (the starter ones' ids aren't `sp-…`).
+        for id in named {
             if self.smart.contains_key(id) {
                 continue;
             }
             let songs = match self.lib.smart.iter().find(|q| q.id == id) {
                 Some(q) if !self.stack.iter().any(|s| s == id) => self.playlist(q).into_iter().map(|t| t.video_id).collect(),
-                _ => HashSet::new(),
+                Some(_) => HashSet::new(),
+                None if is_smart_id(id) => HashSet::new(),
+                None => continue,
             };
             self.smart.insert(id.to_owned(), songs);
         }
@@ -644,7 +647,8 @@ pub fn dependency_cycle(id: &str, rules: &[Node], smart: &[SmartPlaylist]) -> Op
             }
         }
         let mut seen = HashSet::new();
-        out.into_iter().filter(|r| is_smart_id(r)).map(key).filter(|k| seen.insert(*k)).collect()
+        let smart_id = |r: &str| is_smart_id(r) || key(r) == start || smart.iter().any(|p| p.id == r);
+        out.into_iter().filter(|r| smart_id(r)).map(key).filter(|k| seen.insert(*k)).collect()
     }
     fn walk<'a>(k: &'a str, start: &'a str, rules: &'a [Node], smart: &'a [SmartPlaylist], path: &mut Vec<&'a str>, done: &mut HashSet<&'a str>) -> bool {
         for d in deps(k, start, rules, smart) {
@@ -721,8 +725,8 @@ impl<'a> Ctx<'a> {
         if id == ANY_PLAYLIST {
             return self.lib.playlists.iter().any(|p| p.id != LIKED_MUSIC && p.songs.contains(&t.video_id));
         }
-        if is_smart_id(id) {
-            return self.smart.get(id).is_some_and(|s| s.contains(&t.video_id));
+        if let Some(songs) = self.smart.get(id) {
+            return songs.contains(&t.video_id);
         }
         self.lib.playlists.iter().any(|p| p.id == id && p.songs.contains(&t.video_id))
     }
@@ -1251,6 +1255,9 @@ mod tests {
         assert_eq!(ids(&p(RuleOp::IsIn, ANY_PLAYLIST), &lib, now), ["a", "b"]);
         assert_eq!(ids(&p(RuleOp::IsNotIn, ANY_PLAYLIST), &lib, now), ["c", "d"]);
         assert_eq!(ids(&p(RuleOp::IsIn, "sp-loved"), &lib, now), ["c"]);
+        // A starter one, whose id isn't `sp-…`.
+        let starter = Library { smart: vec![playlist("smart-loved", true, vec![rule(RuleField::LikeLevel, RuleOp::IsAnyOf, "loved")])], ..lib.clone() };
+        assert_eq!(ids(&p(RuleOp::IsIn, "smart-loved"), &starter, now), ["c"]);
         assert_eq!(ids(&p(RuleOp::IsNotIn, "sp-loved"), &lib, now), ["a", "b", "d"]);
         // A loop a sync brought in finds nothing rather than recursing.
         let looped = Library { smart: vec![playlist("sp-a", true, vec![rule(RuleField::Playlist, RuleOp::IsIn, "sp-b")]), playlist("sp-b", true, vec![rule(RuleField::Playlist, RuleOp::IsIn, "sp-a")])], ..lib.clone() };
@@ -1274,6 +1281,10 @@ mod tests {
         // A series' windows stand for the series: a window can't name its siblings.
         assert_eq!(dependency_cycle("ss-s", &[in_("ss-s@2026-01-01")], &smart), Some(vec!["ss-s".into(), "ss-s".into()]));
         assert_eq!(dependency_cycle("sp-c", &[in_("ss-s@2026-02-01")], &smart).map(|p| p.len()), Some(5));
+        // Starter playlists' ids aren't `sp-…`, but they're smart playlists all the same.
+        let mut starter = smart.clone();
+        starter.push(playlist("smart-most-played", true, vec![in_("sp-c")]));
+        assert!(dependency_cycle("sp-c", &[in_("smart-most-played")], &starter).is_some());
         // No loop.
         assert_eq!(dependency_cycle("sp-c", &[in_("PLother")], &smart), None);
         assert_eq!(dependency_cycle("sp-new", &[in_("sp-a"), in_("ss-s@2026-01-01")], &smart), None);

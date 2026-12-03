@@ -57,6 +57,12 @@ pub struct Described {
 /// Ask the model for a recipe for `prompt`, its tools answered from `library`. Blocks for
 /// a few seconds: run it off the UI thread.
 pub fn describe(prompt: &str, library: Library, now: i64) -> Result<Described, String> {
+    // Dev hook: YTM_RECIPE=<recipe JSON> answers in the model's place, grounded and
+    // expanded as its answers are: the editor's side of a description, without the model.
+    if let Ok(json) = std::env::var("YTM_RECIPE") {
+        let recipe: Recipe = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        return Ok(Described { recipe: recipe.grounded(prompt, &library), asked: Vec::new() });
+    }
     #[cfg(ytm_ai)]
     {
         bridge::describe(prompt, library, now)
