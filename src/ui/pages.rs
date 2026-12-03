@@ -1618,6 +1618,36 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
 
 // ------------------------------------------------------------------ library
 
+/// The library's fixed-size cards still wrap at the same widths, but only the rows
+/// intersecting the clip need widgets. Reserve the full grid for scrolling.
+fn library_grid(ui: &mut Ui, len: usize, mut card: impl FnMut(&mut Ui, usize)) {
+    if len == 0 {
+        ui.horizontal_wrapped(|_| {});
+        return;
+    }
+    let spacing = vec2(20.0, 22.0);
+    let width = ui.available_width();
+    let cols = (((width + spacing.x) / (CARD + spacing.x)) as usize).max(1);
+    let rows = len.div_ceil(cols);
+    let card_h = widgets::card_height(CARD);
+    let stride = card_h + spacing.y;
+    let (_, grid) = ui.allocate_space(vec2(cols.min(len) as f32 * (CARD + spacing.x) - spacing.x, rows as f32 * stride - spacing.y));
+    // Allow the same 16-point entrance rise as the cards' drawing below.
+    let clip = ui.clip_rect().expand2(vec2(0.0, 16.0));
+    let first = (((clip.top() - grid.top()) / stride).floor() as usize).min(rows);
+    let end = (((clip.bottom() - grid.top()) / stride).ceil() as usize).clamp(first, rows);
+    for row in first..end {
+        let start = row * cols;
+        let y = grid.top() + row as f32 * stride;
+        let rect = Rect::from_min_size(pos2(grid.left(), y), vec2(width, card_h));
+        let mut line = ui.new_child(egui::UiBuilder::new().id_salt(row).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        line.spacing_mut().item_spacing = spacing;
+        for i in start..(start + cols).min(len) {
+            card(&mut line, i);
+        }
+    }
+}
+
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     page_title(ui, tr!("nav-library"));
     ui.add_space(12.0);
@@ -1650,12 +1680,10 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     // `pinned`: on Library › Playlists, where playlists are pinned.
     let grid = |ui: &mut Ui, cards: &[Card], order: &[usize], pinned: Option<&[String]>, acts: &mut Vec<Action>| {
         let g = arrive::group(ui, "library-grid");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
-            for (k, &i) in order.iter().enumerate() {
-                let pin = pinned.map(|p| matches!(&cards[i].target, Target::Playlist(id) if p.contains(id)));
-                arrive::item(ui, g, k, 16.0, |ui| card(ui, &cards[i], CARD, false, pin, acts));
-            }
+        library_grid(ui, order.len(), |ui, k| {
+            let i = order[k];
+            let pin = pinned.map(|p| matches!(&cards[i].target, Target::Playlist(id) if p.contains(id)));
+            arrive::item(ui, g, k, 16.0, |ui| card(ui, &cards[i], CARD, false, pin, acts));
         });
     };
     let rows = Rows::new(app, now);
@@ -5042,6 +5070,53 @@ fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, ac
     resp.on_hover_ui(|ui| {
         ui.add(egui::Label::new(egui::RichText::new(tr!("extra-theme-source", source = p.source.as_str())).font(theme::regular(12.0)).color(theme::text_dim())).extend());
     })
+}
+
+#[cfg(test)]
+mod library_grid_tests {
+    use super::*;
+
+    #[test]
+    fn only_visible_cards_are_built_without_changing_wrapping_or_end_position() {
+        for width in [150.0, 379.5, 380.0, 610.0] {
+            for len in [0, 1, 30] {
+                let measure = |virtualized: bool| {
+                    let ctx = egui::Context::default();
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 9000.0));
+                    let mut rects = Vec::new();
+                    let mut bottom = 0.0;
+                    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    ctx.run_ui(raw, |ui| {
+                        ui.set_clip_rect(Rect::from_min_max(pos2(0.0, 490.0), pos2(width, 800.0)));
+                        let mut item = |ui: &mut Ui, i| {
+                            let (rect, _) = ui.allocate_exact_size(vec2(CARD, widgets::card_height(CARD)), Sense::click());
+                            rects.push((i, rect));
+                        };
+                        if virtualized {
+                            library_grid(ui, len, item);
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
+                                for i in 0..len {
+                                    item(ui, i);
+                                }
+                            });
+                        }
+                        bottom = ui.cursor().top();
+                    }).textures_delta.clear();
+                    (rects, bottom)
+                };
+                let (old, old_bottom) = measure(false);
+                let (new, new_bottom) = measure(true);
+                assert_eq!(old_bottom, new_bottom, "width {width}, len {len}");
+                assert!(new.iter().all(|&(i, rect)| old[i] == (i, rect)), "width {width}, len {len}");
+                assert!(old.iter().filter(|(_, r)| r.top() < 800.0 && r.bottom() > 490.0).all(|item| new.contains(item)));
+                if len == 30 {
+                    assert!(new.len() < len / 2);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1697,11 +1697,9 @@ pub fn install_style(ctx: &egui::Context) {
         // egui fades a scrolled list's edges in its own panel colour, square: over the app's
         // own backgrounds that's a dark band, showing at the corners of a rounded row.
         s.spacing.scroll.fade.strength = 0.0;
-        // A page stops at its ends under a finger, as it does under the wheel and the
-        // touchpad, instead of pulling past them and springing back (#190). Not on macOS:
-        // there the trackpad's scrolling reaches egui untouched, and egui stretches it
-        // past the ends as macOS itself does. Macs have no touch screens.
-        s.spacing.scroll.kinetic.rubber_band = cfg!(target_os = "macos");
+        // Keep native trackpad momentum, but stop at either end instead of stretching
+        // the content past its bounds and springing back.
+        s.spacing.scroll.kinetic.rubber_band = false;
         if crate::preset::active().app.hide_scrollbars {
             let bar = &mut s.spacing.scroll;
             (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (0.0, 0.0, 0.0);
@@ -1819,7 +1817,6 @@ mod tests {
     }
 
     /// How far past the top a page goes while a finger pulls it down from there and holds.
-    #[cfg(not(target_os = "macos"))]
     fn pulled_past_top(styled: bool) -> f32 {
         use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
         let ctx = egui::Context::default();
@@ -1856,12 +1853,41 @@ mod tests {
         past
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_finger_doesnt_pull_a_page_past_its_top() {
         assert_eq!(pulled_past_top(true), 0.0);
         // egui's own default does, which is what the app turns off.
         assert!(pulled_past_top(false) > 10.0);
+    }
+
+    #[test]
+    fn trackpad_and_momentum_stop_at_both_ends() {
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase};
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, "", &[]);
+        install_style(&ctx);
+        let wheel = |phase, source, delta| Event::MouseWheel { unit: MouseWheelUnit::Point, delta, phase, modifiers: Modifiers::NONE, source };
+        let frame = |events, edge: Option<bool>| {
+            let raw = RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let mut scroll = egui::ScrollArea::both().auto_shrink(false);
+                if let Some(end) = edge {
+                    scroll = scroll.scroll_offset(egui::Vec2::splat(if end { 10_000.0 } else { 0.0 }));
+                }
+                let area = scroll.show(ui, |ui| ui.allocate_space(egui::Vec2::splat(3000.0)));
+                assert_eq!(area.state.overscroll(), egui::Vec2::ZERO);
+            }).textures_delta.clear();
+        };
+        for end in [false, true] {
+            let delta = egui::Vec2::splat(if end { -110.0 } else { 110.0 });
+            frame(vec![Event::PointerMoved(egui::pos2(400.0, 200.0))], Some(end));
+            for source in [MouseWheelSource::Trackpad, MouseWheelSource::Momentum] {
+                frame(vec![wheel(TouchPhase::Start, source, egui::Vec2::ZERO), wheel(TouchPhase::Move, source, delta)], None);
+                frame(vec![wheel(TouchPhase::Move, source, delta)], None);
+                frame(vec![wheel(TouchPhase::End, source, egui::Vec2::ZERO)], None);
+            }
+            frame(vec![], None);
+        }
     }
 
     #[cfg(target_os = "linux")]

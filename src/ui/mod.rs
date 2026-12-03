@@ -1945,7 +1945,13 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        pace::frame(ctx);
+        pace::frame(ctx, frame);
+        // On ProMotion, keep submitting while precise input is arriving, even if a
+        // refresh falls between two native events. Let vsync, not a 16 ms timer, pace it.
+        #[cfg(target_os = "macos")]
+        if ctx.input(|i| matches!(i.scroll_source(), Some(egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum)) && f64::from(i.time_since_last_scroll()) < wheel::PAUSE) {
+            ctx.request_repaint();
+        }
         // Before anything is timed this frame: toasts and the recognize window expire here.
         theme::set_anim_speed(ctx, self.anim_speed);
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
@@ -2524,7 +2530,10 @@ impl eframe::App for App {
             self.wheel.stop();
         }
         self.autoscroll.tell(ctx);
-        frame_pace(raw, std::mem::take(&mut self.full_rate_frame));
+        // egui may still have scroll deltas to apply on a frame without a wheel event.
+        // Measure from the incoming frame's clock, not the last pass (which may be old).
+        let scrolling = ctx.input(|i| raw.time.is_some_and(|now| now - i.time + f64::from(i.time_since_last_scroll()) < wheel::PAUSE));
+        frame_pace(raw, std::mem::take(&mut self.full_rate_frame) || scrolling);
     }
 
     /// egui's memory is ~200 KB of scroll offsets and text cursors, written every 30 s
