@@ -309,23 +309,40 @@ impl Recipe {
 /// A distinct playlist per period, not just a date filter on one playlist.
 fn requests_series(prompt: &str) -> bool {
     let words: Vec<_> = prompt.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let playlist = |w| matches!(w, "playlist" | "playlists");
     let period = |w: &str| WindowUnit::from_key(w).is_some() || matches!(w.trim_end_matches('s'), "season" | "quarter" | "decade" | "period" | "spring" | "summer" | "fall" | "autumn" | "winter");
-    let mentions_playlist = words.iter().any(|w| matches!(*w, "playlist" | "playlists"));
-    // People can ask for another named window without using the words “each” or “per”.
-    if mentions_playlist && named_windows(prompt).len() > 1
-        && words.windows(2).any(|pair| matches!(pair, ["new", "one" | "playlist"]))
+    let cadence = |w| matches!(w, "daily" | "weekly" | "monthly" | "quarterly" | "seasonal" | "yearly" | "annual");
+    let per_period = |tail: &[&str]| {
+        let tail = if tail.first() == Some(&"for") { &tail[1..] } else { tail };
+        matches!(tail.first(), Some(&("each" | "every" | "per")))
+            && tail[1..].iter().copied().find(|w| *w != "calendar" && w.parse::<u32>().is_err()).is_some_and(period)
+    };
+    // A qualified “one playlist per month” is a series; “one playlist of songs
+    // I liked each month” is not. An explicit rejection overrides either signal.
+    if words.contains(&"single")
+        || words.windows(2).any(|p| matches!(p[0], "not" | "no" | "without") && (matches!(p[1], "separate" | "multiple") || cadence(p[1])))
+        || words.windows(3).any(|p| matches!(p, ["not" | "never" | "t", "make" | "create" | "want", "separate" | "multiple"]))
     {
+        return false;
+    }
+    if words.iter().enumerate().any(|(i, w)| {
+        let tail = &words[i + 1..];
+        let prefix = &words[i.saturating_sub(3)..i];
+        let definite = prefix.last().is_some_and(|w| matches!(*w, "my" | "this" | "the" | "existing"));
+        let explicit_cadence = matches!(tail.first(), Some(&("for" | "per")))
+            || prefix.iter().any(|w| matches!(*w, "one" | "new" | "separate" | "make" | "create" | "generate"));
+        playlist(*w) && !definite && explicit_cadence && per_period(tail)
+    }) {
         return true;
     }
-    words.iter().enumerate().any(|(i, w)| {
-        let mut tail = words[i + 1..].iter().copied();
-        let unit = tail.find(|w| *w != "calendar" && w.parse::<u32>().is_err());
-        match *w {
-            "each" | "every" => unit.is_some_and(period),
-            "per" => unit.is_some_and(period) && (mentions_playlist || words[..i].last().is_some_and(|w| matches!(*w, "songs" | "tracks"))),
-            _ => false,
-        }
-    })
+    if words.windows(2).any(|p| (p[0] == "separate" && playlist(p[1])) || (cadence(p[0]) && p[1] == "playlists"))
+        || words.windows(3).any(|p| p[0] == "separate" && cadence(p[1]) && playlist(p[2]))
+    {
+        return !words.windows(2).any(|p| matches!(p, ["one" | "only", "playlist"]));
+    }
+    // Distinct named windows can ask for another playlist without saying “each”.
+    words.iter().any(|w| playlist(*w)) && named_windows(prompt).len() > 1
+        && words.windows(2).any(|pair| matches!(pair, ["new", "one" | "playlist"]))
 }
 
 /// The windows a description names, a word and a year ("winter 2026"), lowercase; not
@@ -422,7 +439,7 @@ top matchAll true; LikedDate InLastDays 3 months group 0; LikeLevel IsAnyOf love
 A series makes one playlist per repeating date window (per season, month, week, year), from now back to the earliest date, \
 and a new one as each window starts. Use it only when the listener asks for one playlist per period, else no series. Its startMonth is the month the first label's window starts in; \
 labels cycle over windows from there; nameTemplate uses {{label}} {{year}} {{month}} {{start}} {{end}}. Never compute windows' dates. \
-Example: \"one playlist of liked songs per season, winter being December to February\" is series field LikedDate, length 3, unit months, startMonth December, \
+Example: \"one playlist per season for liked songs, winter being December to February\" is series field LikedDate, length 3, unit months, startMonth December, \
 labels Winter, Spring, Summer, Autumn, nameTemplate \"{{label}} {{year}} · Liked\", and no rules. {{year}} is the year a window's middle falls in. \"One playlist of songs I liked this month\" has no series and uses a LikedDate InThis month rule.\n\
 Use the tools at most twice, only to check an artist or album name or the library's dates; never to work out windows. Keep the name short."
     )
@@ -655,6 +672,24 @@ mod tests {
     }
 
     #[test]
+    fn one_playlist_with_a_recurring_filter_is_not_a_series() {
+        let recipe = Recipe { series: Some(RecipeSeries::default()), ..Default::default() };
+        let lib = Library::default();
+        for prompt in [
+            "Make one playlist of songs I liked each month, not separate playlists",
+            "Make a single playlist of tracks I liked each month",
+            "Include tracks from each month in my playlist",
+            "Refresh my playlist every month",
+            "Refresh a playlist every month",
+            "Do not create separate playlists per month",
+            "Don't make separate monthly playlists",
+        ] {
+            assert!(recipe.grounded(prompt, &lib).series.is_none(), "{prompt}");
+        }
+        assert!(recipe.grounded("Make separate monthly playlists for my liked songs", &lib).series.is_some());
+    }
+
+    #[test]
     fn series_requires_an_explicit_period_and_invalid_group_links_are_rejected() {
         let mut recipe = Recipe {
             series: Some(RecipeSeries { field: "LikedDate".into(), unit: "months".into(), ..Default::default() }),
@@ -671,7 +706,7 @@ mod tests {
         assert!(recipe.grounded("make a playlist for every calendar month", &lib).series.is_some());
         assert!(recipe.grounded("a playlist for winter 2026 and a new one for spring 2026", &lib).series.is_some());
         recipe.rules[0].group = 2;
-        assert!(recipe.grounded("every month", &lib).build("sp-1", now).is_err());
+        assert!(recipe.grounded("a playlist for every month", &lib).build("sp-1", now).is_err());
         recipe.rules[0].group = 1;
         recipe.groups.push(RecipeGroup { parent: 1, ..Default::default() });
         assert!(recipe.build("sp-1", now).is_err());
