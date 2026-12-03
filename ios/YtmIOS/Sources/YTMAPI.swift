@@ -21,6 +21,50 @@ public struct YtmTrack: Hashable, Codable {
     public let album: String?
     public let durationSecs: UInt32?
     public let artURL: String?
+    /// Its entry's id in a playlist (`playlistSetVideoId`): the same song twice in one
+    /// playlist is two entries, and taking one out names it.
+    public let setVideoId: String?
+}
+
+/// One entry of a playlist.
+public struct PlaylistEntry: Codable, Hashable {
+    public let videoId: String
+    /// YouTube Music's id for this entry (`setVideoId`). Nil when it isn't known (a cache
+    /// from before it was kept, or an add YouTube Music didn't name), and then a removal
+    /// takes the song out wherever it is, as YouTube Music does.
+    public let setVideoId: String?
+
+    public init(videoId: String, setVideoId: String?) {
+        self.videoId = videoId
+        self.setVideoId = setVideoId
+    }
+
+    /// Whether taking `removed` out of its playlist takes this entry with it.
+    public func isTaken(by removed: PlaylistEntry) -> Bool {
+        if let set = removed.setVideoId { return setVideoId == set }
+        return videoId == removed.videoId
+    }
+}
+
+/// A change made to a playlist here.
+public enum PlaylistChange: Hashable {
+    case added(PlaylistEntry, atStart: Bool)
+    case removed(PlaylistEntry)
+}
+
+extension Array where Element == PlaylistEntry {
+    /// The list with `change` made, unless it has it already: a list YouTube Music read
+    /// after the change, or one it read before, ends the same.
+    public func applying(_ change: PlaylistChange) -> [PlaylistEntry] {
+        switch change {
+        case let .removed(entry):
+            return filter { !$0.isTaken(by: entry) }
+        case let .added(entry, atStart):
+            let listed = contains { e in entry.setVideoId.map { e.setVideoId == $0 } ?? (e.videoId == entry.videoId) }
+            if listed { return self }
+            return atStart ? [entry] + self : self + [entry]
+        }
+    }
 }
 
 public enum YTMError: LocalizedError {
@@ -32,11 +76,11 @@ public enum YTMError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .signedOut: return "YouTube Music doesn't recognise this sign-in. Sign out and sign in again."
-        case let .http(code): return "YouTube Music answered \(code)."
+        case .signedOut: return String(localized: "YouTube Music doesn't recognize this sign-in. Sign out and sign in again.")
+        case let .http(code): return String(localized: "YouTube Music answered \(code).")
         case let .unplayable(why): return why
-        case .noVisitor: return "Couldn't reach YouTube Music."
-        case .rejected: return "YouTube Music didn't make the change."
+        case .noVisitor: return String(localized: "Couldn't reach YouTube Music.")
+        case .rejected: return String(localized: "YouTube Music didn't make the change.")
         }
     }
 }
@@ -310,11 +354,13 @@ public final class YTMAPI: @unchecked Sendable {
     // MARK: - Library edits (`src/ytm.rs`: `set_like`, `add_videos`, `remove_videos`)
 
     /// A change the response says didn't happen.
-    private func edit(_ endpoint: String, _ body: [String: Any]) async throws {
+    @discardableResult
+    private func edit(_ endpoint: String, _ body: [String: Any]) async throws -> [String: Any] {
         let json = try await call(endpoint, body)
         if let status = json["status"] as? String, !status.contains("SUCCEEDED") {
             throw YTMError.rejected
         }
+        return json
     }
 
     /// Likes or un-likes a song for the signed-in account.
@@ -322,18 +368,33 @@ public final class YTMAPI: @unchecked Sendable {
         try await edit(like ? "like/like" : "like/removelike", ["target": ["videoId": videoId]])
     }
 
-    /// Adds a song to a playlist, unless it's there already.
-    public func addToPlaylist(_ playlistId: String, videoId: String) async throws {
-        try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
+    /// Adds a song to a playlist, unless it's there already. The new entry's
+    /// `setVideoId`, when the response names one.
+    public func addToPlaylist(_ playlistId: String, videoId: String) async throws -> String? {
+        let json = try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
             ["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId, "dedupeOption": "DEDUPE_OPTION_DROP_DUPLICATE"],
         ]])
+        return Self.addedSetVideoId(json, videoId: videoId)
     }
 
-    /// Takes a song out of a playlist, wherever it is in it.
-    public func removeFromPlaylist(_ playlistId: String, videoId: String) async throws {
-        try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
-            ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": videoId],
-        ]])
+    /// The entry an add made, from `playlistEditResults`.
+    static func addedSetVideoId(_ json: [String: Any], videoId: String) -> String? {
+        let results = (json["playlistEditResults"] as? [[String: Any]]) ?? []
+        return results.lazy.compactMap { r -> String? in
+            guard let added = r["playlistEditVideoAddedResultData"] as? [String: Any],
+                  (added["videoId"] as? String).map({ $0 == videoId }) ?? true
+            else { return nil }
+            return added["setVideoId"] as? String
+        }.first
+    }
+
+    /// Takes one entry out of a playlist, as the desktop app's `remove_videos` does; one
+    /// without its `setVideoId`, the song wherever it is.
+    public func removeFromPlaylist(_ playlistId: String, entry: PlaylistEntry) async throws {
+        let action: [String: Any] = entry.setVideoId.map {
+            ["action": "ACTION_REMOVE_VIDEO", "removedVideoId": entry.videoId, "setVideoId": $0]
+        } ?? ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": entry.videoId]
+        try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [action]])
     }
 
     /// The playlists saved in the library, Liked Music among them.
@@ -353,14 +414,15 @@ public final class YTMAPI: @unchecked Sendable {
         return parts.reduce(0) { $0 * 60 + $1 }
     }
 
-    /// The songs in a response, in order, once each.
+    /// The songs in a response, in order: each of a playlist's entries (a song can be in
+    /// one twice), other lists' songs once each.
     public static func tracks(in node: Any) -> [YtmTrack] {
         var out: [YtmTrack] = []
         var seen = Set<String>()
         func walk(_ obj: Any) {
             if let dict = obj as? [String: Any] {
                 if let item = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
-                    if let t = track(item), seen.insert(t.videoId).inserted { out.append(t) }
+                    if let t = track(item), seen.insert(t.setVideoId ?? t.videoId).inserted { out.append(t) }
                     return
                 }
                 for v in dict.values { walk(v) }
@@ -374,7 +436,8 @@ public final class YTMAPI: @unchecked Sendable {
 
     static func track(_ item: [String: Any]) -> YtmTrack? {
         let overlayId = ((((((item["overlay"] as? [String: Any])?["musicItemThumbnailOverlayRenderer"] as? [String: Any])?["content"] as? [String: Any])?["musicPlayButtonRenderer"] as? [String: Any])?["playNavigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any])?["videoId"] as? String
-        guard let videoId = ((item["playlistItemData"] as? [String: Any])?["videoId"] as? String) ?? overlayId, !videoId.isEmpty else { return nil }
+        let itemData = item["playlistItemData"] as? [String: Any]
+        guard let videoId = (itemData?["videoId"] as? String) ?? overlayId, !videoId.isEmpty else { return nil }
         let cols = (item["flexColumns"] as? [[String: Any]]) ?? []
         func col(_ i: Int) -> [[String: Any]] {
             guard i < cols.count else { return [] }
@@ -402,7 +465,8 @@ public final class YTMAPI: @unchecked Sendable {
             duration = secs(runsText((fixed["musicResponsiveListItemFixedColumnRenderer"] as? [String: Any])?["text"]))
         }
         let thumbs = ((((item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]) ?? []
-        return YtmTrack(videoId: videoId, title: title, artist: artist, album: album, durationSecs: duration, artURL: thumbs.last?["url"] as? String)
+        let setVideoId = (itemData?["playlistSetVideoId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return YtmTrack(videoId: videoId, title: title, artist: artist, album: album, durationSecs: duration, artURL: thumbs.last?["url"] as? String, setVideoId: setVideoId)
     }
 
     /// The playlists in a library page (Liked Music among them).

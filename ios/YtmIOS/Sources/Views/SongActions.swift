@@ -22,7 +22,7 @@ struct SongAction: Identifiable {
 enum SongActions {
     static func groups(
         for track: TrackInputDTO,
-        inPlaylist playlistId: String?,
+        from origin: PlaylistOrigin?,
         store: YtmCoreStore,
         client: YTMClient,
         player: DjAudioEngine
@@ -33,25 +33,27 @@ enum SongActions {
 
         var account: [SongAction] = []
         if online {
-            account.append(SongAction(id: "like", title: liked ? "Remove from Liked Music" : "Like", icon: liked ? "heart.slash" : "heart", kind: .run {
+            account.append(SongAction(id: "like", title: liked ? String(localized: "Remove from Liked Music") : String(localized: "Like"), icon: liked ? "heart.slash" : "heart", kind: .run {
                 Task { await client.setLiked(track, !liked, store: store) }
             }))
             let lists = client.editablePlaylists
             if !lists.isEmpty {
-                account.append(SongAction(id: "add", title: "Add to playlist", icon: "plus.circle", kind: .choose(lists.map { list in
+                account.append(SongAction(id: "add", title: String(localized: "Add to playlist"), icon: "plus.circle", kind: .choose(lists.map { list in
                     SongAction(id: "add-\(list.id)", title: list.title, icon: "music.note.list", kind: .run {
                         Task { await client.add(track, to: list, store: store) }
                     })
                 })))
             }
-            if let playlistId, client.isOwnPlaylist(playlistId) {
-                account.append(SongAction(id: "remove", title: "Remove from this playlist", icon: "minus.circle", role: .destructive, kind: .run {
-                    Task { await client.remove(track, from: playlistId) }
+            if let origin, client.isOwnPlaylist(origin.playlistId) {
+                account.append(SongAction(id: "remove", title: String(localized: "Remove from this playlist"), icon: "minus.circle", role: .destructive, kind: .run {
+                    Task {
+                        if await client.remove(origin) { player.forget(origin) }
+                    }
                 }))
             }
         }
         if !local, let link = URL(string: "https://music.youtube.com/watch?v=\(track.video_id)") {
-            account.append(SongAction(id: "share", title: "Share", icon: "square.and.arrow.up", kind: .share(link)))
+            account.append(SongAction(id: "share", title: String(localized: "Share"), icon: "square.and.arrow.up", kind: .share(link)))
         }
 
         /// The song as the queue holds it, saved to the library first when it isn't (a search result).
@@ -61,16 +63,16 @@ enum SongActions {
             return store.tracks.first { $0.video_id == track.video_id }
         }
         let queue = [
-            SongAction(id: "next", title: "Play next", icon: "text.insert", kind: .run {
+            SongAction(id: "next", title: String(localized: "Play next"), icon: "text.insert", kind: .run {
                 if let rec = record() {
                     player.playNext(rec)
-                    client.notice = "Plays next"
+                    client.notice = String(localized: "Plays next")
                 }
             }),
-            SongAction(id: "queue", title: "Add to queue", icon: "text.append", kind: .run {
+            SongAction(id: "queue", title: String(localized: "Add to queue"), icon: "text.append", kind: .run {
                 if let rec = record() {
                     player.addToQueue(rec)
-                    client.notice = "Added to queue"
+                    client.notice = String(localized: "Added to queue")
                 }
             }),
         ]
@@ -85,10 +87,11 @@ struct SongMenuItems: View {
     @EnvironmentObject private var player: DjAudioEngine
 
     let track: TrackInputDTO
-    var playlistId: String?
+    /// The playlist entry the song is shown or playing from.
+    var origin: PlaylistOrigin?
 
     var body: some View {
-        let groups = SongActions.groups(for: track, inPlaylist: playlistId, store: store, client: client, player: player)
+        let groups = SongActions.groups(for: track, from: origin, store: store, client: client, player: player)
         ForEach(groups.indices, id: \.self) { i in
             Section {
                 ForEach(groups[i]) { item($0) }
@@ -119,8 +122,8 @@ struct SongMenuItems: View {
 
 extension View {
     /// Long-press for the song menu.
-    func songContextMenu(_ track: TrackInputDTO, inPlaylist playlistId: String? = nil) -> some View {
-        contextMenu { SongMenuItems(track: track, playlistId: playlistId) }
+    func songContextMenu(_ track: TrackInputDTO, from origin: PlaylistOrigin? = nil) -> some View {
+        contextMenu { SongMenuItems(track: track, origin: origin) }
     }
 }
 
@@ -132,10 +135,11 @@ struct SongActionSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let track: TrackInputDTO
-    var playlistId: String?
+    /// The playlist entry the song is shown or playing from.
+    var origin: PlaylistOrigin?
 
     var body: some View {
-        let groups = SongActions.groups(for: track, inPlaylist: playlistId, store: store, client: client, player: player)
+        let groups = SongActions.groups(for: track, from: origin, store: store, client: client, player: player)
         NavigationStack {
             List {
                 Section {

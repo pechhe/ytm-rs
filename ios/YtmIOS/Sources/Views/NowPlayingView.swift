@@ -26,7 +26,7 @@ struct NowPlayingView: View {
                 content(track)
             } else {
                 VStack {
-                    topBar(context: "Now Playing")
+                    topBar(context: String(localized: "Now Playing"))
                     Spacer()
                     Text("Nothing playing").foregroundStyle(.secondary)
                     Spacer()
@@ -38,12 +38,16 @@ struct NowPlayingView: View {
         .foregroundStyle(.white)
         .offset(y: pull)
         .task(id: player.currentTrack?.art_url) {
-            let url = Artwork.url(player.currentTrack?.art_url, px: 600)
-            backdrop = await url.asyncFlatMap { await ArtworkLoader.shared.backdropColor($0) } ?? Self.defaultBackdrop
+            let art = player.currentTrack?.art_url
+            let color = await Artwork.url(art, px: 600).asyncFlatMap { await ArtworkLoader.shared.backdropColor($0) }
+            // A colour worked out after the song changed is the last song's.
+            guard !Task.isCancelled, player.currentTrack?.art_url == art else { return }
+            backdrop = color ?? Self.defaultBackdrop
         }
         .sheet(isPresented: $showMenu) {
-            if let track = player.currentTrack {
-                SongActionSheet(track: track.toInput())
+            if let item = player.currentItem {
+                // The same menu as the song's row: from its playlist, it can come out of it.
+                SongActionSheet(track: item.track.toInput(), origin: item.origin)
                     .presentationDetents([.height(440), .large])
             }
         }
@@ -95,25 +99,35 @@ struct NowPlayingView: View {
             }
     }
 
+    /// The cover takes what height the rest leaves it, as wide as the screen at most. A
+    /// taller screen's height to spare is shared out between the gaps, the cover's up to a
+    /// cap so it stays near the top, and the rest below it.
     private func content(_ track: TrackRecordDTO) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                topBar(context: player.contextName ?? track.album ?? "Now Playing")
+                topBar(context: player.contextName ?? track.album ?? String(localized: "Now Playing"))
+                gap(min: 8, max: 36)
                 cover(track)
             }
             .contentShape(Rectangle())
             .gesture(pullToClose)
+            .layoutPriority(1)
 
+            gap(min: 16, max: .infinity)
             titleRow(track)
+            gap(min: 14, max: 36)
             Scrubber()
-                .padding(.top, 14)
+            gap(min: 8, max: 32)
             transport
-                .padding(.top, 8)
+            gap(min: 6, max: 28)
             bottomRow
-                .padding(.top, 6)
                 .padding(.bottom, 8)
         }
         .padding(.horizontal, 24)
+    }
+
+    private func gap(min: CGFloat, max: CGFloat) -> some View {
+        Spacer(minLength: min).frame(maxHeight: max)
     }
 
     private func topBar(context: String) -> some View {
@@ -136,17 +150,15 @@ struct NowPlayingView: View {
         .frame(height: 44)
     }
 
-    /// The cover, as big a square as the screen leaves room for.
+    /// The cover, as big a square as the screen leaves room for: it's laid out before the
+    /// gaps, which then share what's left.
     private func cover(_ track: TrackRecordDTO) -> some View {
-        Color.clear
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay {
-                ArtworkImage(url: Artwork.url(track.art_url, px: 900), placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note")
-                    .aspectRatio(1, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
-            }
-            .padding(.vertical, 16)
+        ArtworkImage(url: Artwork.url(track.art_url, px: 900), placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note")
+            .aspectRatio(1, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+            .frame(maxWidth: .infinity)
+            .layoutPriority(1)
     }
 
     private func titleRow(_ track: TrackRecordDTO) -> some View {
@@ -329,7 +341,7 @@ struct DjSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let next = player.upcomingIndex.map { player.queue[$0] }
+        let next = player.upcomingIndex.map { player.queue[$0].track }
         VStack(alignment: .leading, spacing: 18) {
             HStack {
                 Label("DJ mixing", systemImage: "opticaldisc.fill")
@@ -357,12 +369,7 @@ struct DjSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     if let plan = player.activeTransitionPlan {
-                        Label(
-                            plan.beat_matched
-                                ? "Beat-matched · \(plan.transition_ms / 1000)s phrase\(plan.harmonic_match ? " · Harmonic" : "")"
-                                : "Smooth \(plan.transition_ms / 1000)s \(player.djPreset.shortLabel) transition",
-                            systemImage: plan.beat_matched ? "checkmark.seal.fill" : "waveform"
-                        )
+                        Label(Self.describe(plan, preset: player.djPreset), systemImage: plan.beat_matched ? "checkmark.seal.fill" : "waveform")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
@@ -396,6 +403,15 @@ struct DjSheet: View {
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
+    private static func describe(_ plan: DjTransitionPlanDTO, preset: DjPreset) -> String {
+        let secs = Int(plan.transition_ms / 1000)
+        switch (plan.beat_matched, plan.harmonic_match) {
+        case (true, true): return String(localized: "Beat-matched · \(secs)s phrase · Harmonic")
+        case (true, false): return String(localized: "Beat-matched · \(secs)s phrase")
+        default: return String(localized: "Smooth \(secs)s \(preset.shortLabel) transition")
+        }
+    }
+
     private func deck(_ track: TrackRecordDTO) -> some View {
         HStack(spacing: 10) {
             ArtworkView(url: track.art_url, placeholder: "music.note", size: 40)
@@ -420,19 +436,19 @@ struct QueueSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if let current = player.currentTrack {
+                if let current = player.currentItem {
                     Section("Now playing") {
-                        TrackRowView(track: current)
+                        TrackRowView(track: current.track)
                     }
                 }
                 let start = (player.currentIndex ?? -1) + 1
                 if start < player.queue.count {
                     Section("Next up") {
-                        ForEach(start..<player.queue.count, id: \.self) { i in
-                            TrackRowView(track: player.queue[i])
+                        ForEach(Array(player.queue.enumerated().dropFirst(start)), id: \.element.id) { i, item in
+                            TrackRowView(track: item.track)
                                 .contentShape(Rectangle())
                                 .onTapGesture { player.jump(to: i) }
-                                .songContextMenu(player.queue[i].toInput())
+                                .songContextMenu(item.track.toInput(), from: item.origin)
                         }
                     }
                 }

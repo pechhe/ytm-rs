@@ -34,29 +34,25 @@ struct RootTabView: View {
     @State private var showNowPlaying = false
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            TabView {
-                LibraryView()
-                    .tabItem { Label("Library", systemImage: "music.note.list") }
+        TabView {
+            LibraryView()
+                .miniPlayerSpace { showNowPlaying = true }
+                .tabItem { Label("Library", systemImage: "music.note.list") }
 
-                SmartPlaylistsView()
-                    .tabItem { Label("Smart", systemImage: "sparkles") }
+            SmartPlaylistsView()
+                .miniPlayerSpace { showNowPlaying = true }
+                .tabItem { Label("Smart", systemImage: "sparkles") }
 
-                SearchView()
-                    .tabItem { Label("Search", systemImage: "magnifyingglass") }
+            SearchView()
+                .miniPlayerSpace { showNowPlaying = true }
+                .tabItem { Label("Search", systemImage: "magnifyingglass") }
 
-                SettingsView()
-                    .tabItem { Label("Settings", systemImage: "gearshape") }
-            }
-            .tint(.pink)
-
-            if let track = player.currentTrack {
-                MiniPlayerBar(track: track)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 54)
-                    .onTapGesture { showNowPlaying = true }
-            }
+            SettingsView()
+                .miniPlayerSpace { showNowPlaying = true }
+                .tabItem { Label("Settings", systemImage: "gearshape") }
         }
+        .miniPlayerAccessory { showNowPlaying = true }
+        .tint(.pink)
         .songNotices()
         .fullScreenCover(isPresented: $showNowPlaying) {
             NowPlayingView()
@@ -69,13 +65,63 @@ struct RootTabView: View {
     }
 }
 
+/// Where the mini player goes: the tab bar's accessory from iOS 26.1, which the system
+/// places above the floating tab bar (and folds into it); before that, a bar in each tab's
+/// bottom safe area, above the tab bar, which the tab's list scrolls clear of.
+private struct MiniPlayerPlacement: ViewModifier {
+    @EnvironmentObject private var player: DjAudioEngine
+    let asAccessory: Bool
+    let open: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            if asAccessory {
+                content.tabViewBottomAccessory(isEnabled: player.currentTrack != nil) {
+                    if let track = player.currentTrack {
+                        MiniPlayerBar(track: track, chrome: false)
+                            .contentShape(Rectangle())
+                            .onTapGesture(perform: open)
+                    }
+                }
+            } else {
+                content
+            }
+        } else if asAccessory {
+            content
+        } else {
+            content.safeAreaInset(edge: .bottom, spacing: 0) {
+                if let track = player.currentTrack {
+                    MiniPlayerBar(track: track, chrome: true)
+                        .onTapGesture(perform: open)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                }
+            }
+        }
+    }
+}
+
+private extension View {
+    /// On a tab: room for the mini player where the tab bar has no accessory.
+    func miniPlayerSpace(open: @escaping () -> Void) -> some View {
+        modifier(MiniPlayerPlacement(asAccessory: false, open: open))
+    }
+
+    /// On the tab view: the mini player as its accessory, where there is one.
+    func miniPlayerAccessory(open: @escaping () -> Void) -> some View {
+        modifier(MiniPlayerPlacement(asAccessory: true, open: open))
+    }
+}
+
 struct MiniPlayerBar: View {
     @EnvironmentObject private var player: DjAudioEngine
     let track: TrackRecordDTO
+    /// Its own rounded material and shadow; in the tab bar's accessory, the system draws them.
+    var chrome = true
 
     var body: some View {
-        HStack(spacing: 12) {
-            ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: 42, corner: 8)
+        HStack(spacing: chrome ? 12 : 10) {
+            ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: chrome ? 42 : 32, corner: chrome ? 8 : 6)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
@@ -122,9 +168,14 @@ struct MiniPlayerBar: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+        .padding(.vertical, chrome ? 10 : 0)
+        .background {
+            if chrome {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+            }
+        }
     }
 }
 
@@ -155,19 +206,22 @@ enum Demo {
         }
         store.upsertTracks(Array(inputs.prefix(3)), liked: true)
         store.upsertTracks(Array(inputs.dropFirst(3)))
+        func entries(_ ids: [String], _ list: String) -> [PlaylistEntry] {
+            ids.enumerated().map { PlaylistEntry(videoId: $1, setVideoId: "\(list)-\($0)") }
+        }
         let ids = inputs.map(\.video_id)
+        let lateNight = entries(ids, "PLdemo1")
         client.showDemoPlaylists([
             YtmPlaylistSummary(id: "LM", title: "Liked Music", subtitle: "Auto playlist", artURL: nil),
             YtmPlaylistSummary(id: "PLdemo1", title: "Late Night Drives", subtitle: "Henry · 8 songs", artURL: inputs[0].art_url),
             YtmPlaylistSummary(id: "PLdemo2", title: "Warm-up", subtitle: "Henry · 5 songs", artURL: inputs[4].art_url),
-        ], trackIds: ["LM": Array(ids.prefix(3)), "PLdemo1": ids, "PLdemo2": Array(ids.suffix(5))])
+        ], entries: ["LM": entries(Array(ids.prefix(3)), "LM"), "PLdemo1": lateNight, "PLdemo2": entries(Array(ids.suffix(5)), "PLdemo2")])
         let byId = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
-        player.queue = ids.compactMap { byId[$0] }
-        player.currentIndex = min(max(0, UserDefaults.standard.integer(forKey: "YtmDemoTrack")), player.queue.count - 1)
-        player.contextName = "Late Night Drives"
-        player.durationSecs = Double(player.currentTrack?.duration_secs ?? 200)
-        player.positionSecs = 83
-        player.recomputeTransitionPlan()
+        // Playing from Late Night Drives, as a tap on one of its songs would.
+        let queue = lateNight.compactMap { entry in
+            byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: "PLdemo1", entry: entry)) }
+        }
+        player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"), context: "Late Night Drives")
     }
 }
 #endif

@@ -274,15 +274,18 @@ struct PlaylistDetailView: View {
     let playlistId: String
     let title: String
 
-    private var tracks: [TrackRecordDTO] {
+    /// Each entry, as the queue takes it: its song, and where in this playlist it is.
+    private var items: [QueueItem] {
         let byId = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
-        return (client.playlistTrackIds[playlistId] ?? []).compactMap { byId[$0] }
+        return (client.playlistEntries[playlistId] ?? []).compactMap { entry in
+            byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: playlistId, entry: entry)) }
+        }
     }
 
     var body: some View {
-        let tracks = self.tracks
+        let items = self.items
         List {
-            if tracks.isEmpty {
+            if items.isEmpty {
                 ContentUnavailableView(
                     "No Songs Yet",
                     systemImage: "music.note.list",
@@ -290,17 +293,17 @@ struct PlaylistDetailView: View {
                 )
             } else {
                 Section {
-                    ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
-                        TrackRowView(track: track)
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                        TrackRowView(track: item.track)
                             .contentShape(Rectangle())
-                            .onTapGesture { player.playList(tracks, startAt: idx, context: title) }
-                            .songContextMenu(track.toInput(), inPlaylist: playlistId)
+                            .onTapGesture { player.playList(items, startAt: idx, context: title) }
+                            .songContextMenu(item.track.toInput(), from: item.origin)
                     }
                 } header: {
                     HStack {
-                        Text("\(tracks.count) songs")
+                        Text("\(items.count) songs")
                         Spacer()
-                        Button("Shuffle") { player.playList(tracks.shuffled(), startAt: 0, context: title) }
+                        Button("Shuffle") { player.playList(items.shuffled(), startAt: 0, context: title) }
                             .font(.caption.weight(.semibold))
                     }
                 }

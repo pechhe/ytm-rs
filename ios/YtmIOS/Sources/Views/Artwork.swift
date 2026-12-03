@@ -32,10 +32,18 @@ final class ArtworkLoader {
 
     private let images = NSCache<NSURL, UIImage>()
     private var loading: [URL: Task<UIImage?, Never>] = [:]
-    private var colors: [URL: UIColor] = [:]
+    private let colors = NSCache<NSURL, UIColor>()
 
     init() {
-        images.countLimit = 400
+        // Decoded pixels, not downloads: a 900 px Now Playing cover is about 3 MB.
+        images.totalCostLimit = 80 * 1024 * 1024
+        colors.countLimit = 200
+    }
+
+    /// What a decoded image holds in memory.
+    private static func cost(_ image: UIImage) -> Int {
+        guard let cg = image.cgImage else { return 0 }
+        return cg.bytesPerRow * cg.height
     }
 
     func cached(_ url: URL) -> UIImage? {
@@ -55,16 +63,16 @@ final class ArtworkLoader {
         loading[url] = task
         let image = await task.value
         loading[url] = nil
-        if let image { images.setObject(image, forKey: url as NSURL) }
+        if let image { images.setObject(image, forKey: url as NSURL, cost: Self.cost(image)) }
         return image
     }
 
     /// The cover's main colour, toned for white text on top of it.
     func backdropColor(_ url: URL) async -> UIColor? {
-        if let hit = colors[url] { return hit }
+        if let hit = colors.object(forKey: url as NSURL) { return hit }
         guard let image = await image(url) else { return nil }
         let color = await Task.detached(priority: .userInitiated) { Self.dominantColor(image) }.value
-        colors[url] = color
+        colors.setObject(color, forKey: url as NSURL)
         return color
     }
 
@@ -132,12 +140,14 @@ struct ArtworkImage: View {
     let url: URL?
     var placeholder = "music.note"
 
-    @State private var image: UIImage?
+    /// The cover shown, with the address it came from: a load that finishes after the view
+    /// moved on to another cover (a recycled row, the next song) is never drawn.
+    @State private var loaded: (url: URL, image: UIImage)?
 
     var body: some View {
         ZStack {
-            if let image {
-                Image(uiImage: image).resizable().scaledToFill()
+            if let loaded, loaded.url == url {
+                Image(uiImage: loaded.image).resizable().scaledToFill()
             } else {
                 Rectangle().fill(Color.secondary.opacity(0.18))
                     .overlay(Image(systemName: placeholder).foregroundStyle(.pink))
@@ -145,15 +155,16 @@ struct ArtworkImage: View {
         }
         .task(id: url) {
             guard let url else {
-                image = nil
+                loaded = nil
                 return
             }
             if let hit = ArtworkLoader.shared.cached(url) {
-                image = hit
+                loaded = (url, hit)
                 return
             }
-            image = nil
-            image = await ArtworkLoader.shared.image(url)
+            let image = await ArtworkLoader.shared.image(url)
+            guard !Task.isCancelled, let image else { return }
+            loaded = (url, image)
         }
     }
 }

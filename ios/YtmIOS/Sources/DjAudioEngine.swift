@@ -16,9 +16,22 @@ public enum RepeatMode: CaseIterable {
     }
 }
 
+/// A song in the queue. Its own id tells the same song queued twice apart.
+public struct QueueItem: Identifiable {
+    public let id = UUID()
+    public let track: TrackRecordDTO
+    /// The playlist entry it was picked from, so its menu can take it out of there.
+    public fileprivate(set) var origin: PlaylistOrigin?
+
+    public init(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
+        self.track = track
+        self.origin = origin
+    }
+}
+
 @MainActor
 public final class DjAudioEngine: ObservableObject {
-    @Published public var queue: [TrackRecordDTO] = []
+    @Published public private(set) var queue: [QueueItem] = []
     @Published public var currentIndex: Int?
     @Published public var isPlaying: Bool = false
     @Published public var positionSecs: Double = 0
@@ -33,7 +46,7 @@ public final class DjAudioEngine: ObservableObject {
     /// Whether the songs after the current one play in a random order.
     @Published public private(set) var shuffleEnabled = false
     /// The queue in its own order while shuffled, to put back when shuffle goes off.
-    private var unshuffledQueue: [TrackRecordDTO]?
+    private var unshuffledQueue: [QueueItem]?
 
     private var activePlayer: AVPlayer?
     private var incomingPlayer: AVPlayer?
@@ -42,7 +55,11 @@ public final class DjAudioEngine: ObservableObject {
     /// The current song's cover, for the lock screen.
     private var lockScreenArt: (url: String, art: MPMediaItemArtwork)?
     private var lockScreenArtLoading: String?
-    private var crossfadeTriggeredForId: String?
+    /// Each start of a song gets its own: what its player reports comes from it only while
+    /// it's this. The same song twice in the queue is two plays.
+    private var playToken = 0
+    /// The play fading out into the next song.
+    private var fadingToken: Int?
 
     // Real-time Rust DJ filter DSP engine for local audio files & offline playback
     private let audioEngine = AVAudioEngine()
@@ -52,10 +69,12 @@ public final class DjAudioEngine: ObservableObject {
     private weak var store: YtmCoreStore?
     private weak var client: YTMClient?
 
-    public var currentTrack: TrackRecordDTO? {
-        guard let idx = currentIndex, idx >= 0, idx < queue.count else { return nil }
+    public var currentItem: QueueItem? {
+        guard let idx = currentIndex, queue.indices.contains(idx) else { return nil }
         return queue[idx]
     }
+
+    public var currentTrack: TrackRecordDTO? { currentItem?.track }
 
     public init() {
         configureAudioSession()
@@ -94,18 +113,23 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     public func playList(_ tracks: [TrackRecordDTO], startAt index: Int = 0, context: String? = nil) {
-        guard !tracks.isEmpty else { return }
-        let clamped = min(max(0, index), tracks.count - 1)
+        playList(tracks.map { QueueItem($0) }, startAt: index, context: context)
+    }
+
+    public func playList(_ items: [QueueItem], startAt index: Int = 0, context: String? = nil) {
+        guard !items.isEmpty else { return }
+        let clamped = min(max(0, index), items.count - 1)
         contextName = context
         if shuffleEnabled {
             // The chosen song first, the rest in a random order.
-            unshuffledQueue = tracks
-            var rest = tracks
+            unshuffledQueue = items
+            var rest = items
             let first = rest.remove(at: clamped)
             queue = [first] + rest.shuffled()
             currentIndex = 0
         } else {
-            queue = tracks
+            unshuffledQueue = nil
+            queue = items
             currentIndex = clamped
         }
         startCurrentTrack()
@@ -113,14 +137,15 @@ public final class DjAudioEngine: ObservableObject {
 
     /// Plays `track` right after the current song; with nothing playing, now.
     public func playNext(_ track: TrackRecordDTO) {
-        guard let idx = currentIndex, idx < queue.count else {
+        guard let current = currentItem, let idx = currentIndex else {
             playList([track], startAt: 0)
             return
         }
-        queue.insert(track, at: idx + 1)
+        let item = QueueItem(track)
+        queue.insert(item, at: idx + 1)
         if var original = unshuffledQueue {
-            let at = original.firstIndex { $0.video_id == queue[idx].video_id }.map { $0 + 1 } ?? original.count
-            original.insert(track, at: at)
+            let at = original.firstIndex { $0.id == current.id }.map { $0 + 1 } ?? original.count
+            original.insert(item, at: at)
             unshuffledQueue = original
         }
         recomputeTransitionPlan()
@@ -128,14 +153,41 @@ public final class DjAudioEngine: ObservableObject {
 
     /// Plays `track` after everything queued; with nothing playing, now.
     public func addToQueue(_ track: TrackRecordDTO) {
-        guard currentIndex != nil, !queue.isEmpty else {
+        guard currentItem != nil else {
             playList([track], startAt: 0)
             return
         }
-        queue.append(track)
-        unshuffledQueue?.append(track)
+        let item = QueueItem(track)
+        queue.append(item)
+        unshuffledQueue?.append(item)
         recomputeTransitionPlan()
     }
+
+    /// The entry `removed` names left its playlist: the songs queued from it no longer
+    /// offer to take it out.
+    public func forget(_ removed: PlaylistOrigin) {
+        func forget(_ items: inout [QueueItem]) {
+            for i in items.indices {
+                if let o = items[i].origin, o.playlistId == removed.playlistId, o.entry.isTaken(by: removed.entry) {
+                    items[i].origin = nil
+                }
+            }
+        }
+        forget(&queue)
+        if unshuffledQueue != nil { forget(&unshuffledQueue!) }
+    }
+
+    #if DEBUG
+    /// Screenshot runs: `items` queued with the one at `index` showing, nothing playing.
+    public func showDemoQueue(_ items: [QueueItem], at index: Int, context: String) {
+        queue = items
+        currentIndex = min(max(0, index), items.count - 1)
+        contextName = context
+        durationSecs = Double(currentTrack?.duration_secs ?? 200)
+        positionSecs = 83
+        recomputeTransitionPlan()
+    }
+    #endif
 
     /// Plays the queue's song at `index`, leaving the queue as it is.
     public func jump(to index: Int) {
@@ -160,9 +212,10 @@ public final class DjAudioEngine: ObservableObject {
             unshuffledQueue = queue
             queue = Array(queue[...idx]) + queue[(idx + 1)...].shuffled()
         } else if let original = unshuffledQueue {
-            let current = queue[idx]
+            // By the queue entry, not the song: it may be in the queue twice.
+            let current = queue[idx].id
             queue = original
-            currentIndex = original.firstIndex { $0.video_id == current.video_id } ?? 0
+            currentIndex = original.firstIndex { $0.id == current } ?? 0
             unshuffledQueue = nil
         }
         recomputeTransitionPlan()
@@ -215,10 +268,13 @@ public final class DjAudioEngine: ObservableObject {
         }
     }
 
-    /// The song played to its end: again when repeating it, else the next.
-    private func finished(trackId: String) {
-        guard currentTrack?.video_id == trackId, crossfadeTriggeredForId != trackId else { return }
+    /// Play `token` reached its end, or faded out: again when repeating it, else the
+    /// next. One the queue has moved on from by then is left alone.
+    private func playEnded(_ token: Int) {
+        guard token == playToken else { return }
         if repeatMode == .one {
+            fadingToken = nil
+            activePlayer?.volume = 1
             seek(to: 0)
             resume()
         } else {
@@ -242,8 +298,18 @@ public final class DjAudioEngine: ObservableObject {
         guard let store, let idx = currentIndex, idx + 2 < queue.count else { return }
         let prefix = Array(queue[0...idx])
         let upcoming = Array(queue[(idx + 1)...])
-        let ordered = store.orderForDjMix([queue[idx]] + upcoming).filter { $0.video_id != queue[idx].video_id }
-        queue = prefix + ordered
+        let ordered = store.orderForDjMix([queue[idx].track] + upcoming.map(\.track)).filter { $0.video_id != queue[idx].track.video_id }
+        // Back to the queue's own entries, in the new order; any the order left out go last.
+        var waiting = Dictionary(grouping: upcoming, by: \.track.video_id)
+        var reordered: [QueueItem] = []
+        for track in ordered {
+            if let item = waiting[track.video_id]?.first {
+                waiting[track.video_id]?.removeFirst()
+                reordered.append(item)
+            }
+        }
+        let placed = Set(reordered.map(\.id))
+        queue = prefix + reordered + upcoming.filter { !placed.contains($0.id) }
         recomputeTransitionPlan()
         statusBanner = "Queue reordered for harmonic DJ mixing"
     }
@@ -254,8 +320,8 @@ public final class DjAudioEngine: ObservableObject {
             return
         }
         activeTransitionPlan = store.planDjTransition(
-            outgoingId: queue[idx].video_id,
-            incomingId: queue[upcoming].video_id,
+            outgoingId: queue[idx].track.video_id,
+            incomingId: queue[upcoming].track.video_id,
             preset: djPreset,
             baseCrossfadeMs: djPreset == .quickCut ? 4_000 : 8_000
         )
@@ -289,7 +355,9 @@ public final class DjAudioEngine: ObservableObject {
 
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
-        crossfadeTriggeredForId = nil
+        playToken += 1
+        let token = playToken
+        fadingToken = nil
         statusBanner = nil
         store?.recordPlay(track.toInput())
         recomputeTransitionPlan()
@@ -312,7 +380,7 @@ public final class DjAudioEngine: ObservableObject {
             if track.bpm == nil {
                 analyzeLocalFile(url: fileURL, videoId: track.video_id)
             }
-            attachAndPlay(url: fileURL, track: track)
+            attachAndPlay(url: fileURL, token: token)
             return
         }
 
@@ -320,60 +388,66 @@ public final class DjAudioEngine: ObservableObject {
             guard let client else { return }
             do {
                 let streamURL = try await client.streamURL(videoId: track.video_id)
-                guard currentTrack?.video_id == track.video_id else { return }
+                guard token == playToken else { return }
                 statusBanner = nil
-                attachAndPlay(url: streamURL, track: track)
+                attachAndPlay(url: streamURL, token: token)
             } catch {
-                statusBanner = "Can't play \(track.title): \(error.localizedDescription)"
+                guard token == playToken else { return }
+                statusBanner = String(localized: "Can't play \(track.title): \(error.localizedDescription)")
                 isPlaying = false
             }
         }
     }
 
-    private func attachAndPlay(url: URL, track: TrackRecordDTO) {
+    private func attachAndPlay(url: URL, token: Int) {
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         activePlayer?.pause()
         activePlayer = player
         player.play()
         isPlaying = true
-        let trackId = track.video_id
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.finished(trackId: trackId) }
+            Task { @MainActor [weak self] in
+                // A fade out moves on by itself.
+                guard let self, self.fadingToken != token else { return }
+                self.playEnded(token)
+            }
         }
 
         // Apply per-deck Rust DJ filter DSP hook for transition fade curves when crossfading
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, token == self.playToken else { return }
                 self.positionSecs = time.seconds.isFinite ? time.seconds : 0
                 if let dur = player.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
                     self.durationSecs = dur
-                    self.checkDjTransition(remaining: dur - self.positionSecs, trackId: track.video_id)
+                    self.checkDjTransition(remaining: dur - self.positionSecs, token: token)
                 }
                 self.updateNowPlayingInfo()
             }
         }
     }
 
-    private func checkDjTransition(remaining: Double, trackId: String) {
+    private func checkDjTransition(remaining: Double, token: Int) {
         guard djMixEnabled,
-              crossfadeTriggeredForId != trackId,
+              fadingToken != token,
               repeatMode != .one,
               let idx = currentIndex, let upcoming = upcomingIndex, upcoming != idx
         else { return }
         let windowSecs = Double(activeTransitionPlan?.transition_ms ?? (djPreset == .quickCut ? 4000 : 8000)) / 1000.0
         if remaining > 0.2, remaining <= windowSecs {
-            crossfadeTriggeredForId = trackId
+            fadingToken = token
             // Run equal-power DJ transition fade into next track using planned phrase duration
             let steps = 20
             let stepDur = windowSecs / Double(steps)
             let outgoing = activePlayer
             let preset = djPreset
             let filter = deckAFilter
-            Task {
+            Task { [weak self] in
                 for s in 0..<steps {
+                    // Skipped, or another song chosen, mid-fade: that play has it now.
+                    guard let self, token == self.playToken else { return }
                     let p = Float(s) / Float(steps)
                     // Query Rust DjDeckFilter curve gain at progress p
                     var unit: Float = 1.0
@@ -381,7 +455,9 @@ public final class DjAudioEngine: ObservableObject {
                     outgoing?.volume = max(0, min(1, abs(unit)))
                     try? await Task.sleep(nanoseconds: UInt64(stepDur * 1_000_000_000))
                 }
-                self.next(manual: false)
+                // Repeat-one chosen during the fade replays the song.
+                guard let self, self.fadingToken == token else { return }
+                self.playEnded(token)
             }
         }
     }
