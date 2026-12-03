@@ -708,12 +708,12 @@ impl<'a> Ctx<'a> {
     /// The song's album's stars: by the album's id, else by its title and artist (songs
     /// indexed before album ids were kept).
     fn album_stars(&self, t: &TrackRecord) -> Option<u8> {
-        if let Some(s) = t.album_id.as_deref().and_then(|id| self.stars_by_id.get(id)) {
-            return Some(*s);
+        if let Some(id) = t.album_id.as_deref() {
+            return self.stars_by_id.get(id).copied();
         }
         let title = t.album.as_deref()?.trim().to_lowercase();
-        let artist = t.artist.to_lowercase();
-        self.stars_by_title.get(&title)?.iter().find(|(a, _)| a.is_empty() || artist.contains(a.as_str())).map(|(_, s)| *s)
+        let artist = t.artist.trim().to_lowercase();
+        self.stars_by_title.get(&title)?.iter().find(|(a, _)| a == &artist).map(|(_, s)| *s)
     }
 
     fn recent_plays(&self, t: &TrackRecord, since: i64) -> usize {
@@ -1297,19 +1297,22 @@ mod tests {
         by_id.album_id = Some("MPREb_1".into());
         let mut by_title = track("by-title");
         by_title.album = Some("Untrue".into());
-        by_title.artist = "Burial, Kode9".into();
+        by_title.artist = " BURIAL ".into();
+        let mut other_id = by_title.clone();
+        other_id.video_id = "other-id".into();
+        other_id.album_id = Some("MPREb_different".into());
         let mut other_artist = track("other-artist");
         other_artist.album = Some("Untrue".into());
-        other_artist.artist = "Someone".into();
+        other_artist.artist = "Burial, Kode9".into();
         let lib = Library {
-            tracks: vec![by_id, by_title, other_artist, track("no-album")],
+            tracks: vec![by_id, by_title, other_id, other_artist, track("no-album")],
             album_ratings: vec![rating("MPREb_1", "Low", "X", 5), rating("MPREb_2", "Untrue", "Burial", 4), rating("MPREb_3", "Meh", "Y", 2)],
             ..Default::default()
         };
         let p = |op, value: &str| playlist("t", true, vec![rule(RuleField::AlbumRating, op, value)]);
         assert_eq!(ids(&p(RuleOp::GreaterOrEqual, "4"), &lib, 0), ["by-id", "by-title"]);
         assert_eq!(ids(&p(RuleOp::Equals, "5"), &lib, 0), ["by-id"]);
-        assert_eq!(ids(&p(RuleOp::IsNotSet, ""), &lib, 0), ["no-album", "other-artist"]);
+        assert_eq!(ids(&p(RuleOp::IsNotSet, ""), &lib, 0), ["no-album", "other-artist", "other-id"]);
         let mut sorted = p(RuleOp::IsSet, "");
         sorted.sort_by = SortBy::AlbumRating;
         sorted.sort_desc = true;
