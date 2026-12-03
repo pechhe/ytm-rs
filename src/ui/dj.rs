@@ -258,7 +258,7 @@ impl App {
 
     /// Whether a skip now mixes: the next song is the one the transition's armed for.
     pub(super) fn dj_mixes_into(&self, next: &Track) -> bool {
-        self.dj_on() && self.dj.armed.as_ref().is_some_and(|(g, id, _)| *g == self.generation && *id == next.id)
+        self.dj_on() && self.audio.dj_armed_into(self.generation, &next.id)
     }
 
     /// The next song's asked for as playback `generation` after `out_gen`: the engine

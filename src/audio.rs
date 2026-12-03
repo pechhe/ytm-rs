@@ -174,7 +174,7 @@ pub struct AudioStatus {
     gapless: AtomicBool,
     /// Paused, or on the way there: songs fade to silence, and back up when it's cleared
     /// (see `Meter`).
-    hushed: AtomicBool,
+    hushed: Arc<AtomicBool>,
     /// How far that fade has turned the playing song down, 0..1 (f32 bits), for a decoder
     /// put in meanwhile (a seek's) to carry on from.
     faded: AtomicU32,
@@ -684,6 +684,10 @@ impl AudioHandle {
         *self.status.dj_armed.lock().unwrap() = armed;
     }
 
+    pub fn dj_armed_into(&self, out_gen: u64, in_id: &str) -> bool {
+        self.status.dj_armed.lock().unwrap().as_ref().is_some_and(|a| a.out_gen == out_gen && a.in_id == in_id)
+    }
+
     /// The next song's asked for, as playback `generation`, coming after `out_gen`: the
     /// transition armed goes into it if it's the one it was worked out for and the song
     /// playing is handed off to it (`handoff`), not cut. Before the handoff's sent.
@@ -855,6 +859,12 @@ impl DjPreroll {
             self.slot.clear();
             fading.remove(index)
         })
+    }
+
+    fn rearm_after_seek(&self, status: &AudioStatus) {
+        if status.dj_mix() {
+            *status.dj_armed.lock().unwrap() = Some(dj::Armed { in_gen: 0, ..self.armed.clone() });
+        }
     }
 }
 
@@ -1484,16 +1494,26 @@ fn dj_start(status: &AudioStatus, armed: Option<dj::Armed>, generation: u64, fad
     Some(DjStart::Mix { from, job: dj::DeckJob { link, incoming: true, factor } })
 }
 
-/// Whether the song waiting to be mixed into with `link` is heard: the transition began,
-/// or the song it was to mix out of is gone (it ended early, or was cut over).
-fn dj_heard(link: &Arc<dj::DjLink>, fading: &[Fading]) -> bool {
-    link.begun() || fading.iter().all(|f| f.dj.as_ref().is_none_or(|d| !Arc::ptr_eq(d, link)) || f.player.empty())
+/// If A ran out before the planned start, let B render. This does not commit it.
+fn release_lonely_dj_deck(link: &Arc<dj::DjLink>, fading: &[Fading]) {
+    if !link.begun() && fading.iter().all(|f| f.dj.as_ref().is_none_or(|d| !Arc::ptr_eq(d, link)) || f.player.empty()) {
+        link.begin();
+    }
+}
+
+/// An explicit play lifts a pause; an automatic preroll is still the same play.
+fn start_lifts_pause(preroll: bool, pause_at: &mut Option<Instant>, status: &AudioStatus) -> bool {
+    if preroll {
+        return false;
+    }
+    *pause_at = None;
+    status.hushed.swap(false, Ordering::Relaxed)
 }
 
 /// The clock of the song heard while the next one waits to be mixed into, if one does:
 /// the song mixing out, until its transition begins.
 fn mixing_out(fading: &[Fading]) -> Option<&Arc<AtomicU64>> {
-    fading.iter().find(|f| f.dj.as_ref().is_some_and(|l| !l.begun())).and_then(|f| f.song_ms.as_ref())
+    fading.iter().find(|f| f.dj.as_ref().is_some_and(|l| !l.heard())).and_then(|f| f.song_ms.as_ref())
 }
 
 /// Empties the player without waiting on the device. rodio's `clear` waits for the device
@@ -2037,7 +2057,49 @@ fn run(
             Some(_) => Duration::from_secs(3600),
         };
         let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
-        match rx.recv_timeout(timeout) {
+        let cmd = rx.recv_timeout(timeout);
+        let seeking = matches!(cmd, Ok(AudioCmd::Seek(_) | AudioCmd::SeekLive { .. }));
+        let cancel = match &cmd {
+            Ok(AudioCmd::CancelDjPreroll { generation }) => Some(*generation),
+            _ if seeking => Some(None),
+            _ => None,
+        };
+        if let Some(generation) = cancel
+            && let Some(mut old) = dj_preroll.as_ref().and_then(|p| p.cancel(generation, &status, &mut fading))
+        {
+            let p = dj_preroll.take().unwrap();
+            if seeking {
+                p.rearm_after_seek(&status);
+            }
+            dj_waiting = None;
+            *status.dj_handoff.lock().unwrap() = None;
+            let _ = status.wanted_gen.compare_exchange(p.armed.in_gen, p.armed.out_gen, Ordering::Relaxed, Ordering::Relaxed);
+            player = std::mem::replace(&mut old.player, Player::connect_new(&output.mixer));
+            if let Some(incoming) = std::mem::replace(&mut shared, old.shared.take())
+                && shared.as_ref().is_none_or(|s| !Arc::ptr_eq(s, &incoming))
+            {
+                incoming.cancel();
+            }
+            deck_slot = p.slot;
+            norm = old.norm.clone();
+            fade_out = old.out.clone();
+            song_ms = old.song_ms.take().expect("preroll's outgoing clock");
+            position_start = p.position_start;
+            length = p.length;
+            tail = p.tail;
+            seekable = p.seekable;
+            prepared_seek = p.prepared_seek;
+            current = p.armed.out_gen;
+            ending_sent = false;
+            prepare_sent = false;
+            quiet_from = None;
+            show_norm(&status, shared.as_deref());
+            status.set_position(song_pos(&song_ms).as_millis() as u64);
+            let _ = events.send(AudioEvent::MixCanceled { generation: p.armed.in_gen });
+            wake();
+        }
+        match cmd {
+            Ok(AudioCmd::CancelDjPreroll { .. }) => {}
             Ok(AudioCmd::Start { generation, mut decoder, shared: s, at }) => {
                 if generation != status.wanted_gen.load(Ordering::Relaxed) {
                     log::debug!("audio: dropping stale generation {generation}");
@@ -2055,15 +2117,15 @@ fn run(
                 }
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 clear(&mut player, &output);
-                // A song asked for while paused plays. What was fading out under the paused
-                // one goes, rather than come back up.
-                pause_at = None;
-                if std::mem::take(&mut held) {
-                    output.remote.as_ref().inspect(|a| a.resume());
-                }
-                rewind = None;
-                if dj_preroll.is_none() && status.hushed.swap(false, Ordering::Relaxed) {
+                let preroll = dj_preroll.as_ref().filter(|p| p.armed.in_gen == generation);
+                if start_lifts_pause(preroll.is_some(), &mut pause_at, &status) {
                     fading.clear();
+                }
+                if preroll.is_none() {
+                    if std::mem::take(&mut held) {
+                        output.remote.as_ref().inspect(|a| a.resume());
+                    }
+                    rewind = None;
                 }
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
@@ -2080,14 +2142,14 @@ fn run(
                 sleep_hush = false;
                 player.set_volume(bar_gain(&status, &output, f32::from_bits(status.volume.load(Ordering::Relaxed))) * sleep_vol);
                 // Fade in only over a song still playing, both over the same length.
-                fading.retain(|f| !f.player.empty());
+                fading.retain(|f| !f.player.empty() || preroll.is_some_and(|p| f.dj.as_ref().is_some_and(|l| Arc::ptr_eq(l, &p.link))));
                 // Crossfaded into from its start, a song's silence before its music is
                 // skipped, so the fade lands on the music. Only as far as its start is in
                 // memory (a prefetched song's is): this thread mustn't wait on the download.
                 // Mixed into from the song before: from its first downbeat, in step with it.
                 let (ch, rate) = (rodio::Source::channels(&decoder).get() as usize, rodio::Source::sample_rate(&decoder).get());
-                let dj = if at.is_zero() { dj_start(&status, dj_preroll.as_ref().map(|p| p.armed.clone()), generation, &mut fading, &mut decoder, s.head_in_memory(), s.feed, ch, rate) } else { None };
-                let (mix, cut) = match dj {
+                let dj = if at.is_zero() { dj_start(&status, preroll.map(|p| p.armed.clone()), generation, &mut fading, &mut decoder, s.head_in_memory(), s.feed, ch, rate) } else { None };
+                let (mut mix, cut) = match dj {
                     Some(DjStart::Mix { from, job }) => (Some((from, job)), None),
                     Some(DjStart::Cut(ms)) => (None, Some(ms)),
                     None => (None, None),
@@ -2099,6 +2161,16 @@ fn run(
                 } else {
                     Duration::ZERO
                 };
+                if mix.is_none() && let Some(pending) = preroll {
+                    let ms = cut.unwrap_or(DJ_FALLBACK_MS);
+                    for f in &mut fading {
+                        if f.dj.as_ref().is_some_and(|l| Arc::ptr_eq(l, &pending.link)) {
+                            f.waiting = None;
+                        }
+                    }
+                    pending.link.arm_cut(ms as f64 * status.speed() as f64);
+                    mix = Some((at + lead, dj::DeckJob { link: pending.link.clone(), incoming: true, factor: None }));
+                }
                 // Not mixed: what was handed off to mix into it fades out, and nothing waits
                 // on it. Mixing was meant, it cuts over, so no beats go on top of each other.
                 let crossfade = cut.unwrap_or_else(|| status.effective_crossfade_ms());
@@ -2163,7 +2235,7 @@ fn run(
                     status.stream_ms.store(s.duration_ms, Ordering::Relaxed);
                     status.started_gen.store(generation, Ordering::Release);
                 }
-                status.playing.store(true, Ordering::Relaxed);
+                status.playing.store(!status.hushed.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             Ok(AudioCmd::QueueNext { after, generation, tempo: next_tempo, song_ms: next_song_ms, shared: s, fallback_duration_ms }) => {
                 let prev_failed = (after == current
@@ -2259,6 +2331,7 @@ fn run(
                     output.flush();
                 }
                 song_ms = Arc::new(AtomicU64::new(0));
+                deck_slot = deck_slots.new_slot();
                 position_start = at;
                 let song = tempo(decoder, at, &song_ms, &deck_slot);
                 if casting {
@@ -2297,7 +2370,7 @@ fn run(
                 // meanwhile (the media controls' and the window's) doesn't put that off.
                 // With the fade off, it's over in a few ms.
                 status.hushed.store(true, Ordering::Relaxed);
-                if !player.is_paused() && pause_at.is_none() {
+                if pause_at.is_none() && (!player.is_paused() || fading.iter().any(|f| !f.player.is_paused())) {
                     let after = if status.instant_pause.load(Ordering::Relaxed) { INSTANT_PAUSE_AFTER } else { PAUSE_AFTER };
                     pause_at = Some(Instant::now() + after);
                 }
@@ -2307,7 +2380,7 @@ fn run(
             }
             Ok(AudioCmd::Resume) => {
                 log::debug!("audio: resume (generation {current})");
-                if current != 0 {
+                if current != 0 || dj_preroll.is_some() {
                     output.remote_retry = true;
                     // Headphones may have come back (or gone) while paused.
                     if !output.is_open() || output.default_changed() {
@@ -2337,13 +2410,11 @@ fn run(
                     wake();
                 }
             }
-            // One crossfade at a time: skipping again mid-fade cuts over (below) instead
-            // of piling a third song on.
             Ok(AudioCmd::DjHandoff { armed }) if status.wanted_gen.load(Ordering::Relaxed) != armed.in_gen => {}
-            Ok(AudioCmd::DjHandoff { armed }) if !status.dj_mix() => {
+            Ok(AudioCmd::DjHandoff { armed }) if !status.dj_mix() || armed.out_gen != current => {
                 let generation = armed.in_gen;
-                // The disc went off before this request reached the engine. Keep the
-                // outgoing player here, and discard the decoder being opened for B.
+                // A stale DJ request must not turn into an ordinary Start and report
+                // B heard before it renders. Keep the current player untouched.
                 if status.wanted_gen.compare_exchange(generation, current, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                     ending_sent = false;
                     prepare_sent = false;
@@ -2351,44 +2422,16 @@ fn run(
                     wake();
                 }
             }
-            Ok(AudioCmd::CancelDjPreroll { generation }) => {
-                if let Some(mut old) = dj_preroll.as_ref().and_then(|p| p.cancel(generation, &status, &mut fading)) {
-                    let p = dj_preroll.take().unwrap();
-                    dj_waiting = None;
-                    *status.dj_handoff.lock().unwrap() = None;
-                    let _ = status.wanted_gen.compare_exchange(p.armed.in_gen, p.armed.out_gen, Ordering::Relaxed, Ordering::Relaxed);
-                    player = std::mem::replace(&mut old.player, Player::connect_new(&output.mixer));
-                    if let Some(incoming) = std::mem::replace(&mut shared, old.shared.take())
-                        && shared.as_ref().is_none_or(|s| !Arc::ptr_eq(s, &incoming))
-                    {
-                        incoming.cancel();
-                    }
-                    deck_slot = p.slot;
-                    norm = old.norm.clone();
-                    fade_out = old.out.clone();
-                    song_ms = old.song_ms.take().expect("preroll's outgoing clock");
-                    position_start = p.position_start;
-                    length = p.length;
-                    tail = p.tail;
-                    seekable = p.seekable;
-                    prepared_seek = p.prepared_seek;
-                    current = p.armed.out_gen;
-                    ending_sent = false;
-                    prepare_sent = false;
-                    quiet_from = None;
-                    show_norm(&status, shared.as_deref());
-                    status.set_position(song_pos(&song_ms).as_millis() as u64);
-                    let _ = events.send(AudioEvent::MixCanceled { generation: p.armed.in_gen });
-                    wake();
-                }
-            }
             Ok(cmd @ (AudioCmd::Handoff | AudioCmd::DjHandoff { .. }))
-                if status.effective_crossfade_ms() > 0
-                    && current != 0
-                    && !player.is_paused()
-                    && !player.empty()
-                    && fading.iter().all(|f| f.player.empty()) =>
+                if matches!(cmd, AudioCmd::DjHandoff { .. })
+                    || (status.effective_crossfade_ms() > 0 && current != 0 && !player.is_paused() && !player.empty() && fading.iter().all(|f| f.player.empty())) =>
             {
+                // A skip during the previous overlap still has just one outgoing DJ
+                // deck: the currently heard one. Let older decks fade away quickly.
+                for f in &mut fading {
+                    f.waiting = None;
+                    f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
+                }
                 // Cancel any staged gapless track before handing the old player over to fade out.
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 // Keeps playing at full volume until the next song starts (see `Start`).
@@ -2405,7 +2448,7 @@ fn run(
                     _ => status.dj_handoff.lock().unwrap().clone(),
                 };
                 let link = armed.filter(|a| a.out_gen == current).map(|armed| {
-                    let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone());
+                    let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
                     let _ = deck_slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None });
                     if matches!(cmd, AudioCmd::DjHandoff { .. }) {
                         dj_preroll = Some(DjPreroll { armed, link: link.clone(), slot: deck_slot.clone(), length, tail: tail.clone(), position_start, seekable, prepared_seek: prepared_seek.clone() });
@@ -2499,17 +2542,13 @@ fn run(
                 if !output.casting() {
                     output.flush();
                 }
-                // Seeking ends a crossfade: the new song alone from here. A song waiting to
-                // be mixed into leaves its transition (see `DjDeck`), and is heard now.
+                // Seeking cuts an overlap short. The unheard automatic preroll, if
+                // any, was canceled above, so this seek targets the audible player.
                 for f in &fading {
                     f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
                 }
-                if let Some(link) = dj_waiting.take() {
-                    link.begin();
-                    dj_preroll = None;
-                    status.stream_ms.store(shared.as_ref().map_or(0, |s| s.duration_ms), Ordering::Relaxed);
-                    status.started_gen.store(current, Ordering::Release);
-                    let _ = events.send(AudioEvent::MixedIn { generation: current });
+                if dj_preroll.is_none() {
+                    dj_waiting = None;
                 }
                 // Paused long enough, the device was let go: a seek in place waits on it.
                 if !output.is_open() && output.open(tx.clone(), &status) {
@@ -2775,10 +2814,12 @@ fn run(
                 log::debug!("audio: crossfade done");
             }
         }
-        // The transition began, or the song being mixed out of went (it ended early, or
-        // was cut over) and the next one waits for it no longer: the next one's heard.
-        if let Some(link) = dj_waiting.as_ref().filter(|l| dj_heard(l, &fading)) {
-            link.begin();
+        if let Some(link) = &dj_waiting {
+            release_lonely_dj_deck(link, &fading);
+        }
+        // Only the device callback can commit B. A running out or starting its fade
+        // does not imply B has played anything (B may still be paused).
+        if dj_waiting.as_ref().is_some_and(|l| l.heard()) {
             dj_waiting = None;
             dj_preroll = None;
             status.stream_ms.store(shared.as_ref().map_or(0, |s| s.duration_ms), Ordering::Relaxed);
@@ -2835,6 +2876,9 @@ fn run(
             // Mixing into the next song: it's asked for a little before the transition.
             let armed = if status.dj_mix() { status.dj_armed_for(current) } else { None };
             if let Some(a) = &armed
+                && dj_preroll.is_none()
+                && fading.iter().all(|f| f.player.empty())
+                && !seek_busy.load(Ordering::Acquire)
                 && !ending_sent
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
@@ -2902,6 +2946,10 @@ fn run(
             // Paused just before the end, the song's over only once it's played again:
             // the next one mustn't start playing.
             if player.empty() && !status.hushed.load(Ordering::Relaxed) {
+                if dj_preroll.as_ref().is_some_and(|p| !p.link.heard()) {
+                    let _ = tx.send(AudioCmd::CancelDjPreroll { generation: Some(current) });
+                    continue;
+                }
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 // A failed download ends the decoder early: that's not the song ending.
                 let event = match shared.as_ref().and_then(|s| s.failure()) {
@@ -3498,7 +3546,7 @@ mod tests {
         let status = AudioStatus::default();
         status.dj_mix.store(true, Ordering::Relaxed);
         let start = |status: &AudioStatus, armed: dj::Armed, pos_ms: u64, in_memory: Duration| {
-            let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone());
+            let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
             *status.dj_handoff.lock().unwrap() = Some(armed);
             let mut fading = vec![mixing_out_at(&mixer, &link, pos_ms)];
             let mut decoder = std::iter::repeat_n(0.1f32, 48_000 * 2 * 10);
@@ -3549,7 +3597,7 @@ mod tests {
             assert!(matches!(rx.try_recv().unwrap(), AudioCmd::ClearNext));
             audio.status.wanted_gen.store(2, Ordering::Relaxed);
             let armed = dj_armed(2, 200_000.0);
-            let link = dj::DjLink::new(&armed.plan, audio.status.dj_live.clone(), audio.status.speed.clone());
+            let link = dj::DjLink::new(&armed.plan, audio.status.dj_live.clone(), audio.status.speed.clone(), audio.status.hushed.clone());
             let mut fading = vec![mixing_out_at(&mixer, &link, 58_000)];
             let pos = fading[0].song_ms.as_ref().unwrap().clone();
             let slot = dj::DeckSlot::default();
@@ -3557,56 +3605,109 @@ mod tests {
             let mut a = dj::DjDeck::new(sample(0.5), pos.clone(), slot.clone());
             let mut b = dj::DjDeck::new(sample(0.25), Arc::default(), dj::DeckSlot::default()).incoming(dj::DeckJob { link: link.clone(), incoming: true, factor: None });
             slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None }).unwrap();
-            link.arm(60_000.0, 16_000.0);
+            link.arm(60_000.0, 0.0);
             let preroll = DjPreroll { armed, link: link.clone(), slot, length: Some(Duration::from_secs(200)), tail: None, position_start: Duration::ZERO, seekable: false, prepared_seek: Prepared::default() };
             assert_eq!(a.next(), Some(0.5));
             assert_eq!(b.next(), Some(0.0));
+            // A has reached the mix point, but B's first frame still has zero gain.
+            pos.store(60_000, Ordering::Relaxed);
+            a.next();
+            assert_eq!(b.next(), Some(0.0));
+            assert!(link.begun());
+            assert!(!link.heard());
             if already_audible {
-                pos.store(60_000, Ordering::Relaxed);
-                a.next();
-                b.next();
-                assert!(link.begun());
+                assert!((0..100).any(|_| b.next().is_some_and(|sample| sample != 0.0)));
+                assert!(link.heard());
             }
             audio.set_dj_mix(false);
             let AudioCmd::CancelDjPreroll { generation } = rx.try_recv().unwrap() else { panic!("disc off must cancel preroll") };
             let restored = preroll.cancel(generation, &audio.status, &mut fading);
             if already_audible {
                 assert!(restored.is_none());
-                assert!(link.begun());
+                assert!(link.heard());
                 assert!(b.next().is_some());
             } else {
                 assert!(Arc::ptr_eq(restored.unwrap().song_ms.as_ref().unwrap(), &pos));
                 pos.store(60_000, Ordering::Relaxed);
                 assert_eq!(a.next(), Some(0.5));
                 assert_eq!(b.next(), None);
-                assert!(!link.begun());
+                assert!(!link.heard());
             }
         }
     }
 
     #[test]
-    fn the_song_mixed_into_is_heard_once_its_transition_begins() {
-        use std::num::NonZero;
-        let (mixer, _source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+    fn automatic_start_during_pause_fade_preserves_pause_even_if_a_ends() {
+        let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
         let status = AudioStatus::default();
         let armed = dj_armed(2, 200_000.0);
-        let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone());
-        let fading = vec![mixing_out_at(&mixer, &link, 58_000)];
-        // Waiting: the song mixing out is what's heard, and its clock is the one shown.
-        link.arm(60_000.0, 16_000.0);
-        assert!(!dj_heard(&link, &fading));
+        let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+        let mut fading = vec![mixing_out_at(&mixer, &link, 58_000)];
+        let deadline = Instant::now() + PAUSE_AFTER;
+        let mut pause_at = Some(deadline);
+        status.hushed.store(true, Ordering::Relaxed);
+        assert!(!start_lifts_pause(true, &mut pause_at, &status));
+        assert_eq!(pause_at, Some(deadline));
+        assert!(status.hushed.load(Ordering::Relaxed));
+        // Even a fallback Cut (A already ran out) is not heard just by starting.
+        link.arm_cut(120.0);
+        fading[0].player = Player::connect_new(&mixer);
+        release_lonely_dj_deck(&link, &fading);
+        assert!(link.begun());
+        let source = rodio::buffer::SamplesBuffer::new(rodio::nz!(1), rodio::nz!(48_000), vec![0.25; 1024]);
+        let mut b = dj::DjDeck::new(source, Arc::default(), dj::DeckSlot::default()).incoming(dj::DeckJob { link: link.clone(), incoming: true, factor: None });
+        assert!((0..2048).all(|_| b.next() == Some(0.0)));
+        assert!(!link.heard());
         assert_eq!(mixing_out(&fading).map(|ms| ms.load(Ordering::Relaxed)), Some(58_000));
-        // It begins: the next song's heard, and shown from then.
-        link.begin();
-        assert!(dj_heard(&link, &fading));
+        status.hushed.store(false, Ordering::Relaxed);
+        assert_eq!(b.next(), Some(0.0));
+        assert!(!link.heard());
+        assert!((0..1024).any(|_| b.next().is_some_and(|sample| sample != 0.0)));
+        assert!(link.heard());
         assert!(mixing_out(&fading).is_none());
-        // Or the song mixing out went before it could begin.
-        let other = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone());
-        let mut gone = vec![mixing_out_at(&mixer, &other, 58_000)];
-        assert!(!dj_heard(&other, &gone));
-        // (Played out: nothing left in its player.)
-        gone[0].player = Player::connect_new(&mixer);
-        assert!(dj_heard(&other, &gone));
+    }
+
+    #[test]
+    fn seeking_during_preroll_restores_a_and_rearms_a_late_mix() {
+        let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
+        let status = AudioStatus::default();
+        status.dj_mix.store(true, Ordering::Relaxed);
+        status.wanted_gen.store(2, Ordering::Relaxed);
+        let armed = dj_armed(2, 200_000.0);
+        let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+        let slot = dj::DeckSlot::default();
+        let mut fading = vec![mixing_out_at(&mixer, &link, 58_000)];
+        let preroll = DjPreroll { armed, link, slot, length: None, tail: None, position_start: Duration::ZERO, seekable: true, prepared_seek: Prepared::default() };
+        let a = preroll.cancel(None, &status, &mut fading).unwrap();
+        preroll.rearm_after_seek(&status);
+        let pos = a.song_ms.as_ref().unwrap();
+        pos.store(61_000, Ordering::Relaxed);
+        let mut next = status.dj_armed_for(1).unwrap();
+        assert_eq!(next.in_id, "b");
+        assert_eq!(next.in_gen, 0);
+        next.in_gen = 3;
+        let next_link = dj::DjLink::new(&next.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+        let mut fading = vec![mixing_out_at(&mixer, &next_link, pos.load(Ordering::Relaxed))];
+        let phrase = next.plan.phrase_start_after(61_150.0);
+        let mut decoder = std::iter::repeat_n(0.25, 96_000 * 4);
+        let Some(DjStart::Mix { job, .. }) = dj_start(&status, Some(next), 3, &mut fading, &mut decoder, Duration::from_secs(30), false, 2, 48_000) else {
+            panic!("there is room for the next phrase after the seek");
+        };
+        let silence = || rodio::source::Zero::new(rodio::nz!(1), rodio::nz!(48_000));
+        preroll.slot.set(dj::DeckJob { link: next_link.clone(), incoming: false, factor: None }).unwrap();
+        let mut a = dj::DjDeck::new(silence(), pos.clone(), preroll.slot.clone());
+        let mut b = dj::DjDeck::new(silence(), Arc::default(), dj::DeckSlot::default()).incoming(job);
+        a.next();
+        b.next();
+        assert!(!next_link.begun());
+        pos.store(phrase as u64, Ordering::Relaxed);
+        a.next();
+        assert!(next_link.begun());
+        assert!((0..48_000 * 16).any(|_| {
+            a.next();
+            b.next();
+            next_link.heard()
+        }));
     }
 
     #[test]

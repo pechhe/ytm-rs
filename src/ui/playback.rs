@@ -1156,15 +1156,12 @@ impl App {
         }
     }
 
-    /// The song heard to `at`. Before the next song mixed into is heard, that's the one
-    /// mixing out: the transition's called off, and it starts again there, as a new play
-    /// of the same song.
+    /// The engine seeks the audible deck, canceling any unheard incoming deck.
     pub(super) fn seek_heard(&mut self, at: Duration) {
-        if self.mixing_in.is_some() {
-            self.play_current_at(at, false);
-        } else {
-            self.audio.send(AudioCmd::Seek(at));
+        if let Some(m) = &mut self.mixing_in {
+            m.cancel_requested = true;
         }
+        self.audio.send(AudioCmd::Seek(at));
     }
 
     pub(super) fn toggle(&mut self) {

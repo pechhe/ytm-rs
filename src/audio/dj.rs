@@ -154,8 +154,12 @@ pub struct DjLink {
     len_ms: AtomicU64,
     /// The incoming deck is in the mixer, waiting.
     ready: AtomicBool,
-    /// Pending, begun, or canceled. Beginning and canceling race for the same state.
+    /// The DSP clock can start while B is still silent. Only B's first frame
+    /// at nonzero gain commits the handoff against cancellation.
+    begun: AtomicBool,
     state: AtomicU8,
+    cut: AtomicBool,
+    hushed: Arc<AtomicBool>,
     /// The incoming song's tempo factor while mixed.
     pub ratio: f64,
     ease_ms: f64,
@@ -169,16 +173,19 @@ pub struct DjLink {
 
 impl DjLink {
     const PENDING: u8 = 0;
-    const BEGUN: u8 = 1;
+    const HEARD: u8 = 1;
     const CANCELED: u8 = 2;
 
-    pub fn new(plan: &Plan, live: Arc<AtomicBool>, speed: Arc<tempo::Speed>) -> Arc<Self> {
+    pub fn new(plan: &Plan, live: Arc<AtomicBool>, speed: Arc<tempo::Speed>, hushed: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             spec: plan.spec,
             start_ms: AtomicU64::new(plan.mix_out_ms.to_bits()),
             len_ms: AtomicU64::new(plan.len_ms.to_bits()),
             ready: AtomicBool::new(false),
+            begun: AtomicBool::new(false),
             state: AtomicU8::new(Self::PENDING),
+            cut: AtomicBool::new(false),
+            hushed,
             ratio: plan.ratio,
             ease_ms: plan.out_beat_ms * 4.0 * EASE_BARS,
             live,
@@ -193,19 +200,50 @@ impl DjLink {
         self.ready.store(true, Ordering::Release);
     }
 
-    /// Begins now unless canceled first; once begun it can no longer be canceled.
-    pub fn begin(&self) -> bool {
-        match self.state.compare_exchange(Self::PENDING, Self::BEGUN, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                self.live.store(true, Ordering::Relaxed);
-                true
+    /// A short fade from the current position when a beat-aligned mix can't be had.
+    pub fn arm_cut(&self, len_ms: f64) {
+        self.cut.store(true, Ordering::Relaxed);
+        self.arm(0.0, len_ms);
+    }
+
+    /// Start the DSP clock, including when A runs out before the planned start.
+    pub fn begin(&self) {
+        if !self.begun.swap(true, Ordering::AcqRel) {
+            self.live.store(true, Ordering::Relaxed);
+            if self.canceled() {
+                self.over();
             }
-            Err(state) => state == Self::BEGUN,
         }
     }
 
+    fn render_incoming(&self) -> bool {
+        match self.state.compare_exchange(Self::PENDING, Self::HEARD, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            Err(state) => state == Self::HEARD,
+        }
+    }
+
+    pub fn heard(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::HEARD
+    }
+
     pub fn cancel(&self) -> bool {
-        self.state.compare_exchange(Self::PENDING, Self::CANCELED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        if self.state.compare_exchange(Self::PENDING, Self::CANCELED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        if self.begun() {
+            self.over();
+        }
+        true
+    }
+
+    fn params(&self, t: f32, incoming: bool) -> DeckParams {
+        if self.cut.load(Ordering::Relaxed) {
+            let t = t.clamp(0.0, 1.0);
+            DeckParams { gain: if incoming { t } else { 1.0 - t }, ..DeckParams::UNITY }
+        } else {
+            deck_params(&self.spec, t, incoming)
+        }
     }
 
     fn canceled(&self) -> bool {
@@ -218,7 +256,7 @@ impl DjLink {
     }
 
     pub fn begun(&self) -> bool {
-        self.state.load(Ordering::Acquire) == Self::BEGUN
+        self.begun.load(Ordering::Acquire)
     }
 
     fn start_ms(&self) -> f64 {
@@ -341,6 +379,7 @@ pub struct DjDeck<S> {
     run: Option<Run>,
     slot: DeckSlot,
     phase: usize,
+    frame: Frame,
     ch: usize,
     sr: u32,
 }
@@ -348,7 +387,7 @@ pub struct DjDeck<S> {
 impl<S: rodio::Source> DjDeck<S> {
     pub fn new(inner: S, song_ms: Arc<AtomicU64>, slot: DeckSlot) -> Self {
         let (ch, sr) = (inner.channels().get() as usize, inner.sample_rate().get());
-        Self { inner, song_ms, slot, run: None, phase: 0, ch, sr }
+        Self { inner, song_ms, slot, run: None, phase: 0, frame: Frame::Pass, ch, sr }
     }
 
     /// Comes in as `job` (the incoming song) says. Its part as the outgoing one, later,
@@ -359,13 +398,14 @@ impl<S: rodio::Source> DjDeck<S> {
     }
 
     /// The frames heard while the outgoing song's clock goes on `ms`.
-    fn frames(&self, ms: f64, speed: f32) -> u64 {
-        (ms.max(0.0) / speed.max(0.01) as f64 * self.sr as f64 / 1000.0).round() as u64
+    fn frames(rate: u32, ms: f64, speed: f32) -> u64 {
+        (ms.max(0.0) / speed.max(0.01) as f64 * rate as f64 / 1000.0).round() as u64
     }
 
     /// Moved somewhere else in the song (a seek): the transition it was playing its part
     /// in no longer lines up, so it plays on as it is, at its own tempo.
     fn leave_transition(&mut self) {
+        self.frame = Frame::Pass;
         if let Some(run) = self.run.take() {
             if let Some(f) = &run.job.factor {
                 f.store(1f32.to_bits(), Ordering::Relaxed);
@@ -389,37 +429,41 @@ impl<S: rodio::Source> DjDeck<S> {
             return Frame::Pass;
         }
         let pos = self.song_ms.load(Ordering::Relaxed) as f64;
-        let (len, ease) = {
-            let link = &self.run.as_ref().unwrap().job.link;
-            let speed = link.speed.get();
-            (self.frames(link.len_ms(), speed), self.frames(link.ease_ms, speed))
-        };
         let run = self.run.as_mut().unwrap();
         if run.done {
             return Frame::Pass;
         }
         let link = &run.job.link;
+        if link.canceled() {
+            if run.job.incoming {
+                return Frame::End;
+            }
+            self.run = None;
+            return Frame::Pass;
+        }
+        let waiting = if run.job.incoming { Frame::Wait } else { Frame::Pass };
+        if link.hushed.load(Ordering::Relaxed) && !link.heard() {
+            return waiting;
+        }
         if !run.begun {
-            if link.canceled() {
-                if run.job.incoming {
-                    return Frame::End;
-                }
-                self.run = None;
-                return Frame::Pass;
+            if !run.job.incoming && link.ready.load(Ordering::Acquire) && pos >= link.start_ms() {
+                link.begin();
             }
-            let go = if run.job.incoming { link.begun() } else { link.ready.load(Ordering::Acquire) && pos >= link.start_ms() && link.begin() };
-            if !go {
-                return if run.job.incoming { Frame::Wait } else { Frame::Pass };
+            if !link.begun() {
+                return waiting;
             }
-            (run.begun, run.len, run.ease) = (true, len.max(1), ease.max(1));
-            run.dsp.set(deck_params(&link.spec, 0.0, run.job.incoming), true);
+            let speed = link.speed.get();
+            run.begun = true;
+            run.len = Self::frames(self.sr, link.len_ms(), speed).max(1);
+            run.ease = Self::frames(self.sr, link.ease_ms, speed).max(1);
+            run.dsp.set(link.params(0.0, run.job.incoming), true);
         }
         if run.frames >= run.len && !run.job.incoming {
             return Frame::End;
         }
         if run.frames.is_multiple_of(dsp::BLOCK as u64) {
             let t = run.frames as f32 / run.len as f32;
-            run.dsp.set(deck_params(&link.spec, t, run.job.incoming), false);
+            run.dsp.set(link.params(t, run.job.incoming), false);
             if let Some(f) = &run.job.factor {
                 let after = run.frames.saturating_sub(run.len) as f64 / run.ease as f64;
                 let k = if run.frames < run.len { 0.0 } else { smooth(after) };
@@ -443,6 +487,7 @@ fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
+#[derive(Clone, Copy)]
 enum Frame {
     Pass,
     Wait,
@@ -457,6 +502,7 @@ impl<S> Drop for DjDeck<S> {
             && run.job.incoming
             && !run.done
             && run.job.link.begun()
+            && !run.job.link.canceled()
         {
             run.job.link.over();
         }
@@ -466,8 +512,10 @@ impl<S> Drop for DjDeck<S> {
 impl<S: rodio::Source> Iterator for DjDeck<S> {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
-        let state = if self.phase == 0 { self.frame() } else { self.run.as_ref().map_or(Frame::Pass, Run::state) };
-        let s = match state {
+        if self.phase == 0 {
+            self.frame = self.frame();
+        }
+        let s = match self.frame {
             Frame::Pass => self.inner.next()?,
             Frame::Wait => 0.0,
             Frame::End => return None,
@@ -475,6 +523,11 @@ impl<S: rodio::Source> Iterator for DjDeck<S> {
                 let x = self.inner.next()?;
                 let last = self.phase + 1 == self.ch;
                 let run = self.run.as_mut().unwrap();
+                // A planned start, a zero-gain frame, or an exhausted decoder
+                // cannot win the race with cancellation.
+                if run.job.incoming && run.dsp.gain() > 0.0 && !run.job.link.heard() && !run.job.link.render_incoming() {
+                    return None;
+                }
                 if last {
                     run.frames += 1;
                 }
@@ -489,17 +542,6 @@ impl<S: rodio::Source> Iterator for DjDeck<S> {
 impl Run {
     fn new(job: Arc<DeckJob>, sr: u32) -> Self {
         Self { job, dsp: DeckDsp::new(sr), begun: false, frames: 0, len: 0, ease: 0, done: false }
-    }
-
-    /// Mid-frame: as it was at the frame's start.
-    fn state(&self) -> Frame {
-        if self.done {
-            Frame::Pass
-        } else if !self.begun {
-            if self.job.incoming { Frame::Wait } else { Frame::Pass }
-        } else {
-            Frame::Mix
-        }
     }
 }
 
@@ -605,7 +647,7 @@ impl Decks {
         let listener = Arc::new(tempo::Speed::default());
         listener.set(speed);
         let live = Arc::new(AtomicBool::new(false));
-        let link = DjLink::new(plan, live.clone(), listener.clone());
+        let link = DjLink::new(plan, live.clone(), listener.clone(), Arc::default());
         // As the device's output has it (see `Bridge`): on while the songs are mixing.
         let limiter = super::limiter::Limiter::new(Arc::new(AtomicBool::new(false)), rate, channels);
         link.arm(plan.mix_out_ms, plan.len_ms);
@@ -988,7 +1030,7 @@ mod tests {
         let source = rodio::source::Zero::new(rodio::nz!(1), rodio::nz!(48_000));
         let mut deck = DjDeck::new(source, pos.clone(), slot.clone());
         let plan = flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0);
-        let link = DjLink::new(&plan, Arc::default(), Arc::default());
+        let link = DjLink::new(&plan, Arc::default(), Arc::default(), Arc::default());
         assert!(link.cancel());
         slot.set(DeckJob { link, incoming: false, factor: None }).unwrap();
         drop(slot);
@@ -1085,7 +1127,7 @@ mod tests {
         let mut deck = DjDeck::new(src, pos, slot.clone());
         deck.try_seek(Duration::from_millis(500)).unwrap();
         let p = flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0);
-        let link = DjLink::new(&p, Arc::default(), Arc::default());
+        let link = DjLink::new(&p, Arc::default(), Arc::default(), Arc::default());
         link.arm(p.mix_out_ms, p.len_ms);
         slot.set(DeckJob { link: link.clone(), incoming: false, factor: None }).unwrap();
         assert!(deck.next().is_some());

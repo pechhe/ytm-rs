@@ -176,6 +176,11 @@ impl DeckDsp {
         y
     }
 
+    /// The gain applied to the current frame, before advancing to the next one.
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
     /// Whether it leaves the sound exactly as it is.
     pub fn is_unity(&self) -> bool {
         self.gain == 1.0 && self.gain_step == 0.0 && self.bass >= 0.9999 && !self.lp.on && self.lp.wet == 0.0 && !self.hp.on && self.hp.wet == 0.0
