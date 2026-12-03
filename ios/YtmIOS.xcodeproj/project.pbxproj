@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000110000000000000001 /* SmartPlaylistDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000110000000000000001 /* SmartPlaylistDTO.swift */; };
 		A10000010000000000000001 /* YtmCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* YtmCoreBridge.swift */; };
 		A10000020000000000000001 /* YTMClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* YTMClient.swift */; };
 		A100000A0000000000000001 /* YTMAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* YTMAPI.swift */; };
@@ -24,6 +25,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A20000110000000000000001 /* SmartPlaylistDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/SmartPlaylistDTO.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* YtmIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = YtmIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000010000000000000001 /* YtmCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YtmCoreBridge.swift; sourceTree = "<group>"; };
 		A20000020000000000000001 /* YTMClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YTMClient.swift; sourceTree = "<group>"; };
@@ -69,6 +71,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000010000000000000001 /* YtmCoreBridge.swift */,
+				A20000110000000000000001 /* SmartPlaylistDTO.swift */,
 				A20000020000000000000001 /* YTMClient.swift */,
 				A200000A0000000000000001 /* YTMAPI.swift */,
 				A20000030000000000000001 /* DjAudioEngine.swift */,
@@ -149,6 +152,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000010000000000000001 /* YtmCoreBridge.swift in Sources */,
+				A10000110000000000000001 /* SmartPlaylistDTO.swift in Sources */,
 				A10000020000000000000001 /* YTMClient.swift in Sources */,
 				A100000A0000000000000001 /* YTMAPI.swift in Sources */,
 				A10000030000000000000001 /* DjAudioEngine.swift in Sources */,

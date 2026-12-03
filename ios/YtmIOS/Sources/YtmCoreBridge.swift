@@ -49,34 +49,6 @@ public struct TrackInputDTO: Codable, Hashable {
     public let is_upload: Bool
 }
 
-public struct SmartRuleDTO: Codable, Identifiable, Hashable {
-    public var id: String { "\(field)-\(op)-\(value)-\(value2)" }
-    public var field: String
-    public var op: String
-    public var value: String
-    public var value2: String
-
-    public init(field: String, op: String, value: String, value2: String = "") {
-        self.field = field
-        self.op = op
-        self.value = value
-        self.value2 = value2
-    }
-}
-
-public struct SmartPlaylistDTO: Codable, Identifiable, Hashable {
-    public var id: String
-    public var name: String
-    public var match_all: Bool
-    public var rules: [SmartRuleDTO]
-    public var sort_by: String
-    public var sort_desc: Bool
-    public var limit: Int?
-    public var ytm_mirror_playlist_id: String?
-    public var created_at: Int64
-    public var updated_at: Int64
-}
-
 public struct PlaylistFolderDTO: Codable, Identifiable, Hashable {
     public let id: String
     public let name: String

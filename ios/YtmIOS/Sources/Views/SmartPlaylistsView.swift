@@ -99,7 +99,7 @@ struct SmartPlaylistsView: View {
                             id: "smart-\(UUID().uuidString)",
                             name: "New Smart Playlist",
                             match_all: true,
-                            rules: [SmartRuleDTO(field: "LikedDate", op: "InLastDays", value: "30")],
+                            rules: [SmartRuleNodeDTO(SmartRuleDTO(field: "LikedDate", op: "InLastDays", value: "30"))],
                             sort_by: "LikedDate",
                             sort_desc: true,
                             limit: 100,
@@ -206,23 +206,31 @@ struct SmartPlaylistEditorSheet: View {
 
                 Section("Rules") {
                     ForEach(draft.rules.indices, id: \.self) { idx in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Picker("Field", selection: $draft.rules[idx].field) {
-                                ForEach(fields, id: \.self) { Text($0).tag($0) }
+                        if let rule = Binding($draft.rules[idx].rule) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Picker("Field", selection: rule.field) {
+                                    if !fields.contains(rule.wrappedValue.field) { Text(rule.wrappedValue.field).tag(rule.wrappedValue.field) }
+                                    ForEach(fields, id: \.self) { Text($0).tag($0) }
+                                }
+                                Picker("Operator", selection: rule.op) {
+                                    if !ops.contains(rule.wrappedValue.op) { Text(rule.wrappedValue.op).tag(rule.wrappedValue.op) }
+                                    ForEach(ops, id: \.self) { Text($0).tag($0) }
+                                }
+                                TextField("Value (e.g. 30, 2025-06-01, 120, 8A)", text: rule.value)
+                                if rule.wrappedValue.op == "Between" {
+                                    TextField("End value (e.g. 2025-08-31, 132)", text: rule.value2)
+                                }
                             }
-                            Picker("Operator", selection: $draft.rules[idx].op) {
-                                ForEach(ops, id: \.self) { Text($0).tag($0) }
-                            }
-                            TextField("Value (e.g. 30, 2025-06-01, 120, 8A)", text: $draft.rules[idx].value)
-                            if draft.rules[idx].op == "Between" {
-                                TextField("End value (e.g. 2025-08-31, 132)", text: $draft.rules[idx].value2)
-                            }
+                        } else if let group = draft.rules[idx].group {
+                            Label("Rule group (\(group.rules.count) items)", systemImage: "folder")
+                        } else {
+                            Label("Unsupported rule", systemImage: "questionmark.circle")
                         }
                     }
                     .onDelete { draft.rules.remove(atOffsets: $0) }
 
                     Button {
-                        draft.rules.append(SmartRuleDTO(field: "LikedDate", op: "InLastDays", value: "30"))
+                        draft.rules.append(SmartRuleNodeDTO(SmartRuleDTO(field: "LikedDate", op: "InLastDays", value: "30")))
                     } label: {
                         Label("Add Rule", systemImage: "plus.circle")
                     }
