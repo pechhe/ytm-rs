@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use chrono::DateTime;
@@ -488,13 +488,41 @@ impl LibraryDb {
     /// Clear both rating dates for confirmed unlikes, without adding unknown tracks.
     pub fn clear_likes(&self, video_ids: &[String]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        Self::clear_likes_in(conn.transaction()?, video_ids, None)
+    }
+
+    /// Try to persist a confirmed unlike without letting a writer extend the closing window.
+    pub fn clear_likes_before(&self, video_ids: &[String], deadline: Instant) -> Result<()> {
+        // SQLite's busy timeout can't bound waiting for our in-process mutex.
+        let mut conn = self.conn.try_lock().map_err(|e| anyhow::anyhow!("library connection unavailable: {e}"))?;
+        let previous_ms: u64 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        let previous = Duration::from_millis(previous_ms);
+        let remaining = deadline.checked_duration_since(Instant::now()).context("rating save deadline reached")?;
+        conn.busy_timeout(previous.min(remaining))?;
+        // Take WAL's write lock up front so SQLite doesn't wait for it partway through the batch.
+        let saved = (|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            Self::clear_likes_in(tx, video_ids, Some(deadline))
+        })();
+        let restored = conn.busy_timeout(previous);
+        saved?;
+        restored?;
+        Ok(())
+    }
+
+    fn clear_likes_in(tx: rusqlite::Transaction<'_>, video_ids: &[String], deadline: Option<Instant>) -> Result<()> {
+        let check_deadline = || {
+            anyhow::ensure!(!deadline.is_some_and(|deadline| Instant::now() >= deadline), "rating save deadline reached");
+            Ok(())
+        };
         {
             let mut clear = tx.prepare("UPDATE tracks SET liked_at = NULL, loved_at = NULL WHERE video_id = ?1")?;
             for id in video_ids {
+                check_deadline()?;
                 clear.execute(params![id])?;
             }
         }
+        check_deadline()?;
         tx.commit()?;
         Ok(())
     }

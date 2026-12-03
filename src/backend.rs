@@ -1819,6 +1819,7 @@ impl Backend {
             return Vec::new();
         }
         let wait = request_now_wait(&req);
+        let deadline = tokio::time::Instant::now() + wait;
         let targets = RatingTargets::of(&req);
         let turn = self.rating_turn(&req, epoch);
         let mut started = false;
@@ -1847,9 +1848,9 @@ impl Backend {
                             _ => Vec::new(),
                         };
                         if !ids.is_empty() {
-                            match db.clear_likes(&ids) {
+                            match db.clear_likes_before(&ids, deadline.into_std()) {
                                 Ok(()) => cleared = ids,
-                                Err(e) => log::warn!("{what}: saving song ratings before closing: {e:#}"),
+                                Err(e) => log::warn!("{what}: could not save confirmed unlikes before closing: {ids:?}: {e:#}"),
                             }
                         }
                     }
@@ -1859,7 +1860,7 @@ impl Backend {
                 self.handle(req, epoch, None).await;
             }
         };
-        if tokio::time::timeout(wait, run).await.is_err() {
+        if tokio::time::timeout_at(deadline, run).await.is_err() {
             if let Some(targets) = targets {
                 let status = if started { "not all confirmed" } else { "unsent" };
                 log::warn!("{what}: ratings {status} at the {wait:?} deadline: {:?}", targets.ids);
@@ -3911,6 +3912,52 @@ mod rating_write_tests {
         report_closing_rating_failures(response(vec!["refused".into(), "also-refused".into()]).as_ref(), |ids| warned.extend_from_slice(ids));
         assert_eq!(warned, ["refused", "also-refused"]);
         report_closing_rating_failures(response(Vec::new()).as_ref(), |_| panic!("successful batch must not warn"));
+    }
+
+    #[test]
+    fn closing_bounds_a_contended_sqlite_write_after_a_late_success() {
+        use crate::library_db::LibraryDbDesktopExt;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let answered = Arc::new(Mutex::new(None));
+        let api = ytmapi::Api::mocked({
+            let answered = answered.clone();
+            move |endpoint, body, _| {
+                assert_eq!(endpoint, "like/removelike");
+                assert_eq!(body["target"]["videoId"], "song");
+                *answered.lock().unwrap() = Some(Instant::now());
+                Ok(serde_json::json!({"status": "STATUS_SUCCEEDED"}))
+            }
+        });
+        api.switch_mock_account("channel");
+        let epoch = api.epoch();
+        let dir = std::env::temp_dir().join(format!("ytm-drain-sqlite-{}", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        let track = Track { id: "song".into(), ..Default::default() };
+        db.record_like_state(&track, true).unwrap();
+        let writer = rusqlite::Connection::open(dir.join("library.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let backend = Backend::mocked(api, dir.clone());
+        let earlier = reserve(&mut backend.rating_writes.lock().unwrap(), like("song", true), epoch);
+        let started = Instant::now();
+        let release = tokio::time::Instant::from_std(started + Duration::from_secs(9));
+        backend.rt.spawn(async move {
+            tokio::time::sleep_until(release).await;
+            drop(earlier.done);
+        });
+        let req = Req::RemoveRating { video_id: track.id, was_disliked: false };
+        let cleared = backend.settle_now(Some((req, Some(epoch))), &db);
+        let elapsed = started.elapsed();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(cleared.is_empty(), "the write was still contended at the deadline");
+        assert!(db.all_tracks().unwrap()[0].liked_at.is_some(), "an abandoned write must not change the rating");
+        drop(writer);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        let response_after = answered.lock().unwrap().expect("the unlike must be confirmed").duration_since(started);
+        assert!((Duration::from_secs(9)..RATING_DRAIN_WAIT).contains(&response_after), "reply arrived at {response_after:?}");
+        assert!(elapsed <= RATING_DRAIN_WAIT + Duration::from_millis(500), "closing took {elapsed:?}");
     }
 
     #[test]
