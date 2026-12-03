@@ -256,9 +256,14 @@ impl App {
         }
     }
 
-    /// Whether a skip now mixes: the next song is the one the transition's armed for.
-    pub(super) fn dj_mixes_into(&self, next: &Track) -> bool {
-        self.dj_on() && self.audio.dj_armed_into(self.generation, &next.id)
+    /// Take the matching armed plan, if there is one, without falling back to an
+    /// ordinary handoff after the UI has committed to prerolling.
+    pub(super) fn start_dj_handoff(&mut self, next: &Track, generation: u64) -> bool {
+        if !self.audio.start_dj_handoff(self.generation, &next.id, generation) {
+            return false;
+        }
+        self.dj.armed = None;
+        true
     }
 
     /// The next song's asked for as playback `generation` after `out_gen`: the engine
@@ -308,17 +313,25 @@ impl App {
     }
 }
 
-/// Each frame: mixing on or off in the engine, the songs it needs analysed, and the
-/// transition into the next song armed.
-pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
+/// Sync the switch before a load response can be treated as a genuine failure.
+pub(super) fn sync_mode(app: &mut App) -> bool {
     if let Some(Target::Playlist(id)) = app.queue_source.clone() {
         app.dj_playlist(&id);
     }
     let on = app.dj_on();
     if app.audio.status.dj_mix() != on {
+        if !on && let Some(mix) = &mut app.mixing_in {
+            mix.mark_cancel_requested();
+        }
         app.audio.set_dj_mix(on);
         app.dj.armed = None;
     }
+    on
+}
+
+/// Each frame: the songs mixing needs analyzed and the transition into the next armed.
+pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
+    let on = sync_mode(app);
     // A preview that's played out ends.
     if let Some(p) = &app.dj.preview
         && let Some((_, player)) = &p.playing

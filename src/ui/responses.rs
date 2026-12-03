@@ -15,7 +15,7 @@ use crate::ytm::{HomePage, Scope};
 use crate::remote::{Cmd, RepeatMode};
 
 use super::dialogs::DownloadConfirmation;
-use super::{Action, App, Dialog, HomeState, LibTab, Page, PlayingAs, Repeat, Sleep, SongCredits, dev_var};
+use super::{Action, App, Dialog, HomeState, LibTab, MixCancel, MixingIn, Page, PlayingAs, Repeat, Sleep, SongCredits, dev_var};
 
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
@@ -81,7 +81,9 @@ impl App {
                 AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
                 AudioEvent::MixedIn { generation } => self.mixed_in(generation),
                 AudioEvent::MixCanceled { generation } => {
-                    self.mixing_in.take_if(|m| m.generation == generation);
+                    if let Some((title, reason)) = MixingIn::finish_cancel(&mut self.mixing_in, generation, &mut self.queue) {
+                        self.toast(crate::tr!("status-skipped-track", title = title.as_str(), reason = reason.as_str()));
+                    }
                 }
                 AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
                 AudioEvent::Interrupted { .. } => {}
@@ -1072,12 +1074,14 @@ impl App {
     /// A song couldn't play: skip it, or stop when skipping can't help.
     fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
         self.sync_dj_preroll();
-        if self.mixing_in.as_ref().is_some_and(|m| m.generation == generation && m.cancel_requested) {
+        if let Some(mix) = self.mixing_in.as_mut().filter(|m| m.generation == generation) {
+            // The backend has already tried any song-version alternative. Do not
+            // offer the global backup stream for A, which is still what we show.
+            if let Some(cmd) = mix.request_cancel(MixCancel::LoadFailed(msg)) {
+                self.audio.send(cmd);
+            }
             return;
         }
-        // The song to be mixed into won't play: treat it as a failed queue entry
-        // unless the queue already canceled it.
-        self.mixed_in(generation);
         if generation == self.generation {
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {
                 return;

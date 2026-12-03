@@ -93,8 +93,7 @@ pub enum AudioEvent {
     PrepareNext { generation: u64 },
     /// The staged gapless track `generation` is now playing seamlessly after the previous one.
     GaplessAdvanced { generation: u64 },
-    /// Song `generation`, started under the one before to be mixed into from it, is now
-    /// heard: the transition began, or it couldn't be mixed and came straight in.
+    /// The incoming deck for `generation` rendered its first frame at nonzero gain.
     MixedIn { generation: u64 },
     /// The outgoing song kept playing; the incoming generation was never heard.
     MixCanceled { generation: u64 },
@@ -684,10 +683,6 @@ impl AudioHandle {
         *self.status.dj_armed.lock().unwrap() = armed;
     }
 
-    pub fn dj_armed_into(&self, out_gen: u64, in_id: &str) -> bool {
-        self.status.dj_armed.lock().unwrap().as_ref().is_some_and(|a| a.out_gen == out_gen && a.in_id == in_id)
-    }
-
     /// The next song's asked for, as playback `generation`, coming after `out_gen`: the
     /// transition armed goes into it if it's the one it was worked out for and the song
     /// playing is handed off to it (`handoff`), not cut. Before the handoff's sent.
@@ -696,9 +691,11 @@ impl AudioHandle {
         *self.status.dj_handoff.lock().unwrap() = armed.map(|a| dj::Armed { in_gen: generation, ..a });
     }
 
-    pub fn start_dj_handoff(&self, generation: u64) {
-        let armed = self.status.dj_handoff.lock().unwrap().take().filter(|a| a.in_gen == generation);
-        self.send(armed.map_or(AudioCmd::Handoff, |armed| AudioCmd::DjHandoff { armed }));
+    pub fn start_dj_handoff(&self, out_gen: u64, in_id: &str, in_gen: u64) -> bool {
+        let Some(armed) = self.status.dj_armed.lock().unwrap().take_if(|a| a.out_gen == out_gen && a.in_id == in_id) else { return false };
+        self.status.wanted_gen.store(in_gen, Ordering::Relaxed);
+        self.send(AudioCmd::DjHandoff { armed: dj::Armed { in_gen, ..armed } });
+        true
     }
 
     /// Whether consecutive songs chain sample-accurately without a pause between them.
@@ -2217,7 +2214,6 @@ fn run(
                         status.duration_ms.store(s.duration_ms, Ordering::Relaxed);
                     }
                     length = status.duration();
-                    let _ = events.send(AudioEvent::MixedIn { generation });
                 }
                 quiet_from = None;
                 tail = None;

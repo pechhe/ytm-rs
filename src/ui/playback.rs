@@ -611,22 +611,23 @@ impl App {
     /// Mixing into the next queue entry: it's asked for now, to start under the song
     /// playing, which hands off to it. Until it's heard (see `mixed_in`), the song playing
     /// is still the one shown, and the queue stays on it.
-    fn mix_into(&mut self, entry: super::queue::Entry) {
+    fn mix_into(&mut self, entry: super::queue::Entry) -> bool {
         let track = &entry.track;
-        self.clear_staged();
-        let out_gen = self.generation;
         let generation = self.alloc_generation();
-        self.audio.status.wanted_gen.store(generation, Ordering::Relaxed);
-        self.dj_incoming(out_gen, track, generation, true);
-        self.audio.start_dj_handoff(generation);
+        if !self.start_dj_handoff(track, generation) {
+            return false;
+        }
+        self.clear_staged();
         self.audio.send(AudioCmd::Warm);
         let song_of = self.song_of(track);
         self.backend.request(Req::Play { video_id: track.id.clone(), generation, at: Duration::ZERO, report: true, song_of, song: None });
-        self.mixing_in = Some(MixingIn { generation, entry, playing_as: None, cancel_requested: false });
+        self.mixing_in = Some(MixingIn { generation, entry, playing_as: None, cancel: None });
+        true
     }
 
-    /// A queue edit can still call off a mix whose incoming deck hasn't been heard.
+    /// The disc or a queue edit can still call off a mix that hasn't been heard.
     pub(super) fn sync_dj_preroll(&mut self) {
+        super::dj::sync_mode(self);
         if let Some(cmd) = self.mixing_in.as_mut().and_then(|m| m.cancel_if_replaced(&self.queue)) {
             self.audio.send(cmd);
         }
@@ -1094,9 +1095,12 @@ impl App {
             }
         }
         // Mixing, a skip mixes too (over a few bars) into the song it's worked out for.
-        if let Some(next) = self.queue.upcoming_entry().filter(|e| self.dj_mixes_into(&e.track)).cloned() {
+        if self.dj_on()
+            && let Some(next) = self.queue.upcoming_entry().cloned()
+            && self.mix_into(next)
+        {
             self.recoveries = 0;
-            return self.mix_into(next);
+            return;
         }
         if !self.queue.advance() {
             return;
@@ -1161,7 +1165,7 @@ impl App {
     /// The engine seeks the audible deck, canceling any unheard incoming deck.
     pub(super) fn seek_heard(&mut self, at: Duration) {
         if let Some(m) = &mut self.mixing_in {
-            m.cancel_requested = true;
+            m.mark_cancel_requested();
         }
         self.audio.send(AudioCmd::Seek(at));
     }

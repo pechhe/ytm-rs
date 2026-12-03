@@ -2891,18 +2891,46 @@ struct PlayingAs {
 struct MixingIn {
     generation: u64,
     entry: queue::Entry,
-    cancel_requested: bool,
+    cancel: Option<MixCancel>,
     /// What the backend said plays for it, once it has: its song version, or itself (None).
     playing_as: Option<Option<Track>>,
 }
 
+enum MixCancel {
+    Requested,
+    LoadFailed(String),
+}
+
 impl MixingIn {
-    fn cancel_if_replaced(&mut self, queue: &Queue) -> Option<AudioCmd> {
-        if self.cancel_requested || queue.upcoming_entry().is_some_and(|next| next.id == self.entry.id) {
+    fn mark_cancel_requested(&mut self) {
+        self.cancel.get_or_insert(MixCancel::Requested);
+    }
+
+    /// Record intent before asking the engine. A later PlayError must not turn a
+    /// user cancellation into a failure that removes a queue entry.
+    fn request_cancel(&mut self, reason: MixCancel) -> Option<AudioCmd> {
+        if self.cancel.is_some() {
             return None;
         }
-        self.cancel_requested = true;
+        self.cancel = Some(reason);
         Some(AudioCmd::CancelDjPreroll { generation: Some(self.generation) })
+    }
+
+    fn cancel_if_replaced(&mut self, queue: &Queue) -> Option<AudioCmd> {
+        if queue.upcoming_entry().is_some_and(|next| next.id == self.entry.id) {
+            return None;
+        }
+        self.request_cancel(MixCancel::Requested)
+    }
+
+    /// Only a confirmed cancellation can remove a failed entry: B may have been
+    /// heard while the request was in flight, in which case the engine adopts it.
+    fn finish_cancel(pending: &mut Option<Self>, generation: u64, queue: &mut Queue) -> Option<(String, String)> {
+        let mix = pending.take_if(|m| m.generation == generation)?;
+        let Some(MixCancel::LoadFailed(reason)) = mix.cancel else { return None };
+        let index = queue.entries.iter().position(|e| e.id == mix.entry.id)?;
+        queue.remove(index)?;
+        Some((mix.entry.track.title, reason))
     }
 }
 
