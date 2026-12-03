@@ -872,6 +872,7 @@ impl Transfer {
         let duplicates = picked.saturating_sub(ids.len());
         // Dev hook: YTM_TRANSFER_DRY=1 does everything but add the songs.
         let dry = std::env::var_os("YTM_TRANSFER_DRY").is_some();
+        let mut skipped_ratings = HashSet::new();
         let (playlists, already) = match &dest {
             _ if dry => (Vec::new(), 0),
             Dest::Playlist(title) => {
@@ -882,7 +883,11 @@ impl Transfer {
                     (self.create_playlists(api, title, &ids).await?, 0)
                 }
             }
-            Dest::Liked => (Vec::new(), self.like_all(api, ratings, &ids).await?),
+            Dest::Liked => {
+                let (already, skipped) = self.like_all(api, ratings, &ids).await?;
+                skipped_ratings = skipped;
+                (Vec::new(), already)
+            }
         };
 
         // ---- Persist rich Spotify metadata (liked_at, album, release_year, uri) into LibraryDb
@@ -894,24 +899,7 @@ impl Transfer {
                 .filter_map(|(sp, res)| res.track().map(|yt| (sp.clone(), yt.clone())))
                 .collect()
         });
-        for (sp, yt) in &pairs {
-            let liked_at = sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp);
-            let artist_str = if !yt.artist_line().is_empty() { yt.artist_line() } else { sp.artist_line() };
-            let album = sp.album.as_deref().or_else(|| yt.album.as_ref().map(|a| a.name.as_str()));
-            let art_url = yt.thumbs.last().map(|t| t.url.as_str()).or(sp.art.as_deref());
-            let _ = self.db.record_spotify_import(
-                &yt.id,
-                &yt.title,
-                &artist_str,
-                album,
-                yt.duration.or(sp.duration),
-                art_url,
-                liked_at,
-                sp.release_year,
-                sp.uri.as_deref(),
-                is_liked,
-            );
-        }
+        self.persist_spotify_metadata(&pairs, is_liked, &skipped_ratings);
 
         // ---- Persist imported Spotify folder hierarchy and assign created YTM playlists
         if !dry && !playlists.is_empty() {
@@ -1061,6 +1049,31 @@ impl Transfer {
         Ok(self.with_job(|j| j.created.clone()))
     }
 
+    fn persist_spotify_metadata(&self, pairs: &[(Track, YtTrack)], is_liked: bool, skipped_ratings: &HashSet<String>) {
+        for (sp, yt) in pairs {
+            let liked_at = if skipped_ratings.contains(&yt.id) {
+                None
+            } else {
+                sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp)
+            };
+            let artist_str = if !yt.artist_line().is_empty() { yt.artist_line() } else { sp.artist_line() };
+            let album = sp.album.as_deref().or_else(|| yt.album.as_ref().map(|a| a.name.as_str()));
+            let art_url = yt.thumbs.last().map(|t| t.url.as_str()).or(sp.art.as_deref());
+            let _ = self.db.record_spotify_import(
+                &yt.id,
+                &yt.title,
+                &artist_str,
+                album,
+                yt.duration.or(sp.duration),
+                art_url,
+                liked_at,
+                sp.release_year,
+                sp.uri.as_deref(),
+                is_liked,
+            );
+        }
+    }
+
     /// Don't overlap app batches while transferring likes, but let them run during a
     /// pause. Recheck the pause/account after waiting for the lock as well.
     async fn like_checkpoint(&self, turn: &mut Option<tokio::sync::MutexGuard<'static, ()>>) -> Result<()> {
@@ -1087,8 +1100,9 @@ impl Transfer {
 
     /// Like every song that isn't liked yet, oldest first, so Liked Music ends up in
     /// Spotify's order (newest at the top). Returns how many were liked before the
-    /// transfer. Resuming skips what's liked by then, this transfer's likes included.
-    async fn like_all(&self, api: &Api, ratings: &crate::backend::TransferRatings, ids: &[String]) -> Result<usize> {
+    /// transfer and the IDs skipped out of respect for user ratings. Resuming
+    /// skips what's liked by then, this transfer's likes included.
+    async fn like_all(&self, api: &Api, ratings: &crate::backend::TransferRatings, ids: &[String]) -> Result<(usize, HashSet<String>)> {
         let mut turn = None;
         self.like_checkpoint(&mut turn).await?;
         let read_liked = || async {
@@ -1153,7 +1167,7 @@ impl Transfer {
         }
         self.with_job(|j| j.redo = None);
         self.save();
-        Ok((ids.len() - todo.len() - gone).saturating_sub(earlier))
+        Ok(((ids.len() - todo.len() - gone).saturating_sub(earlier), skipped.into_iter().cloned().collect()))
     }
 
     /// Like one song; `count`: it adds to the transfer's liked songs (not when it's one
@@ -1467,6 +1481,7 @@ fn score(hit: &YtTrack, t: &Track) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library_db::LibraryDbDesktopExt;
     use crate::model::Link;
     use serde_json::{Value, json};
 
@@ -1535,7 +1550,7 @@ mod tests {
                 drop(batch);
             })
         }).await.expect("the batch and transfer must both finish");
-        assert_eq!(result.unwrap(), 0);
+        assert_eq!(result.unwrap(), (0, HashSet::new()));
         assert_eq!(transfer.with_job(|j| j.saving), (100, 100));
         assert_eq!(*listed.lock().unwrap(), ids.into_iter().collect());
         std::fs::remove_dir_all(&transfer.data_dir).unwrap();
@@ -1587,8 +1602,19 @@ mod tests {
         let (result, ()) = tokio::time::timeout(Duration::from_secs(8), transfer_and_unlike).await
             .expect("the pause must let ratings run");
         assert_eq!(*sent.lock().unwrap(), [("like/removelike".into(), "song".into()), ("like/like".into(), "new".into())]);
-        assert_eq!(result.unwrap(), 0);
+        let (already, skipped) = result.unwrap();
+        assert_eq!(already, 0);
         assert_eq!(transfer.with_job(|j| j.saving), (1, 1));
+
+        let yt = YtTrack { id: "song".into(), title: "Track".into(), ..Default::default() };
+        transfer.db.upsert_ytm_track(&yt, false, Some(true)).unwrap();
+        transfer.db.upsert_ytm_track(&yt, false, Some(false)).unwrap();
+        let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() };
+        transfer.persist_spotify_metadata(&[(sp, yt)], true, &skipped);
+        let tracks = transfer.db.all_tracks().unwrap();
+        assert_eq!(tracks[0].liked_at, None);
+        assert_eq!(crate::smart_playlist::LikeLevel::of(&tracks[0]), crate::smart_playlist::LikeLevel::NotLiked);
+        assert_eq!(tracks[0].release_year, Some(2023));
         std::fs::remove_dir_all(&transfer.data_dir).unwrap();
     }
 
@@ -1618,7 +1644,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(8), transfer.like_all(&api, &ratings, &ids)).await
             .expect("the transfer must finish without waiting for the unlike");
         assert_eq!(*sent.lock().unwrap(), [("like/removelike".into(), "song".into())]);
-        assert_eq!(result.unwrap(), 0);
+        assert_eq!(result.unwrap(), (0, HashSet::from(["song".into()])));
         assert_eq!(transfer.with_job(|j| j.saving), (0, 0));
         drop(unlike);
         std::fs::remove_dir_all(&transfer.data_dir).unwrap();
