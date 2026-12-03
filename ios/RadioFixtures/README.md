@@ -21,7 +21,7 @@ To check HLS networking against an in-process loopback server on macOS (no simul
 python3 ios/RadioFixtures/stream-probe.py
 ```
 
-The server supplies segments 100 and 101, then returns HTTP 503 for 102. The probe checks the exact buffered bytes after every retry and that the retry budget is exhausted.
+The server supplies segments 100 and 101, then returns HTTP 503 for 102. The probe checks the exact buffered bytes after every retry and that the retry budget is exhausted. It also verifies that the client closes oversized playlist and segment responses before EOF, both with and without a declared length.
 
 To recreate the fixtures (macOS with FFmpeg):
 

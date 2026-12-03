@@ -28,5 +28,19 @@ struct StreamProbe {
             precondition(audio == segment + segment, "Segments 100 and 101 must be buffered exactly once")
         }
         print("PASS: 503 retries preserved bytes and used the full retry budget")
+
+        for path in ["large-playlist.m3u8", "declared-playlist.m3u8", "large-segment.m3u8", "declared-segment.m3u8"] {
+            let ring = RadioRing()
+            var lastHLSSequence: UInt64?
+            do {
+                try await RadioStream.run(url: base.appendingPathComponent(path), into: ring, lastHLSSequence: &lastHLSSequence)
+                preconditionFailure("Expected an oversized response to be rejected: \(path)")
+            } catch RadioError.unsupported {
+                precondition(ring.span() == nil && lastHLSSequence == nil, "Oversized response made it into the ring")
+            } catch {
+                preconditionFailure("Expected a size rejection rather than a network error for \(path): \(error)")
+            }
+        }
+        print("PASS: HLS responses over the cap were rejected before appending")
     }
 }

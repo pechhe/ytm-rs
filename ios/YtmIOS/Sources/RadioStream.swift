@@ -121,6 +121,9 @@ final class RadioRing: @unchecked Sendable {
 // the lifetime of the stream. Use the delegate to pass received Data straight to Rust.
 enum RadioStream {
     static let agent = "PeachMusic (iOS radio)"
+    private static let playlistLimit = 1 << 20
+    // Match the shared core's FFI input limit for a complete segment.
+    private static let segmentLimit = 8 << 20
 
     static var config: URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
@@ -139,6 +142,24 @@ enum RadioStream {
         guard (200..<300).contains(response.statusCode) else { throw RadioError.badResponse(response.statusCode) }
         guard let url = response.url, supported(url) else { throw RadioError.unsupported }
         return response
+    }
+
+    private static func download(_ url: URL, client: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {
+        let (body, response) = try await client.bytes(from: url)
+        do {
+            let http = try checked(response)
+            guard http.expectedContentLength <= Int64(limit) else { throw RadioError.unsupported }
+            var data = Data()
+            for try await byte in body {
+                // Length can be absent or differ from the decoded response size.
+                guard data.count < limit else { throw RadioError.unsupported }
+                data.append(byte)
+            }
+            return (data, http)
+        } catch {
+            body.task.cancel()
+            throw error
+        }
     }
 
     struct Retry {
@@ -198,8 +219,8 @@ enum RadioStream {
         if ring.span() == nil { ring.hlsStarting() }
         while !Task.isCancelled {
             guard supported(url) else { throw RadioError.unsupported }
-            let (data, response) = try await client.data(from: url)
-            let base = try checked(response).url ?? url
+            let (data, response) = try await download(url, client: client, limit: playlistLimit)
+            let base = response.url ?? url
             let pl = base.absoluteString.withCString { b in
                 String(decoding: data, as: UTF8.self).withCString { radioJSON(Playlist.self, ytm_radio_playlist_json(b, $0)) }
             }
@@ -226,8 +247,7 @@ enum RadioStream {
                 for (offset, segment) in segments.enumerated().dropFirst(Int(min(from - first, UInt64(segments.count)))) {
                     try Task.checkCancellation()
                     guard supported(segment.url), (0.001...600).contains(segment.seconds) else { throw RadioError.unsupported }
-                    let (bytes, res) = try await client.data(from: segment.url)
-                    _ = try checked(res)
+                    let (bytes, _) = try await download(segment.url, client: client, limit: segmentLimit)
                     guard !bytes.isEmpty else { throw URLError(.zeroByteResource) }
                     try ring.push(bytes, at: arrival, segment: Int64((segment.seconds * 1_000).rounded()))
                     lastAppended = first + UInt64(offset)
@@ -286,6 +306,7 @@ enum RadioStream {
                 self.response = http
                 let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                 if type.contains("scpls") || type.contains("mpegurl") {
+                    guard http.expectedContentLength <= Int64(playlistLimit) else { throw RadioError.unsupported }
                     playlist = Data()
                 } else {
                     ring.startBody(contentType: type, interval: Int(http.value(forHTTPHeaderField: "icy-metaint") ?? "") ?? 0)
@@ -298,9 +319,10 @@ enum RadioStream {
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard failure == nil else { return }
             do {
                 if playlist != nil {
-                    guard (playlist?.count ?? 0) + data.count <= 1_048_576 else { throw RadioError.unsupported }
+                    guard data.count <= playlistLimit - (playlist?.count ?? 0) else { throw RadioError.unsupported }
                     playlist?.append(data)
                 } else {
                     try ring.push(data)
