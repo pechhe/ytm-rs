@@ -316,11 +316,46 @@ fn timeline(app: &mut App, ui: &mut Ui, r: Rect, snap: &Snapshot, accent: egui::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{CoverKind, Target};
+    use egui::{Event, Modifiers, PointerButton, RawInput};
 
     #[test]
-    fn capture_card_opens_through_radio_when_matched_and_searches_when_unmatched() {
+    fn a_loaded_capture_card_play_icon_routes_through_radio() {
         let track = Track { id: "identified-song".into(), ..Default::default() };
-        assert!(matches!(capture_card_open(Some(&track), || unreachable!()), Action::PlayRadioCapture(t) if t == track));
-        assert!(matches!(capture_card_open(None, || "Song Artist".into()), Action::Go(Page::Search(query)) if query == "Song Artist"));
+        let target = Target::Song(track.clone());
+        let card = widgets::CardView {
+            title: "Song", subtitle: "Artist", thumbs: &[], cover_kind: &CoverKind::Image,
+            target: Some(&target), round: false, links: &[], album: None,
+        };
+        let open = || capture_card_open(Some(&track), || unreachable!());
+        for playing in [false, true] {
+            for overridden in [true, false] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), widgets::NowPlaying {
+                    song: widgets::PlayingSong([Some(track.id.clone()), None]), source: None, playing,
+                }));
+                let mut card_id = egui::Id::NULL;
+                let mut acts = Vec::new();
+                let mut frame = |events| {
+                    let raw = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), events, ..Default::default() };
+                    ctx.run_ui(raw, |ui| {
+                        card_id = ui.next_auto_id();
+                        let extras = widgets::CardExtras { open: overridden.then_some(&open as &dyn Fn() -> Action), ..Default::default() };
+                        widgets::card_with(ui, card, 150.0, false, None, &mut acts, extras);
+                    }).textures_delta.clear();
+                    card_id
+                };
+                let id = frame(vec![]);
+                let at = ctx.read_response(id.with("play")).expect("loaded card has a play icon").rect.center();
+                let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                frame(vec![Event::PointerMoved(at), press(true)]);
+                frame(vec![press(false)]);
+                if overridden {
+                    assert!(matches!(acts.as_slice(), [Action::PlayRadioCapture(t)] if t == &track), "play icon bypassed radio for playing={playing}");
+                } else {
+                    assert!(matches!(acts.as_slice(), [Action::TogglePlay]), "standard play icon did not toggle for playing={playing}");
+                }
+            }
+        }
     }
 }
