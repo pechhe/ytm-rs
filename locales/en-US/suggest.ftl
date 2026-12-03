@@ -9,6 +9,7 @@ suggest-add-target = Add a playlist
 suggest-use-for = Sort liked songs into this
 suggest-stop-using = Stop sorting into this
 suggest-learning = Reading its songs…
+suggest-read-failed = Couldn't read its songs
 suggest-learned = { $count ->
     [one] Learned from 1 song
    *[other] Learned from { $count } songs

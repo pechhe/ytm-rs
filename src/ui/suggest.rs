@@ -22,6 +22,45 @@ use crate::ytm::Duplicates;
 const PROMPT_SECS: f64 = 8.0;
 /// A target's songs are read again at launch when last read longer ago than this.
 const RESYNC_SECS: i64 = 12 * 3600;
+/// A read of a target's songs that failed is tried again by itself this long after, once.
+const RETRY_SECS: f64 = 30.0;
+
+/// A read of a target's songs, from asking until all of them are here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Read {
+    /// Asked for. `retried`: the one retry by itself has been used.
+    Reading { retried: bool },
+    /// It ended, at `at`, without all of them.
+    Failed { at: f64, retried: bool },
+}
+
+impl Read {
+    const ASKED: Self = Self::Reading { retried: false };
+
+    /// The read ended without all the songs.
+    fn failed(self, now: f64) -> Self {
+        match self {
+            Self::Reading { retried } => Self::Failed { at: now, retried },
+            failed => failed,
+        }
+    }
+
+    /// How long until it's tried again by itself; `None` when it won't be.
+    fn retry_in(self, now: f64) -> Option<f64> {
+        match self {
+            Self::Failed { at, retried: false } => Some((at + RETRY_SECS - now).max(0.0)),
+            _ => None,
+        }
+    }
+
+    /// Asked for again: by itself (`auto`), or with Try again.
+    fn retry(self, auto: bool) -> Self {
+        match self {
+            Self::Failed { retried, .. } => Self::Reading { retried: retried || auto },
+            reading => reading,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Suggest {
@@ -38,8 +77,8 @@ pub struct Suggest {
     prompt: Option<Prompt>,
     /// Each target's songs as last kept from its loaded list, so an unchanged load isn't kept again.
     kept: HashMap<String, u64>,
-    /// Targets whose songs were asked for this run.
-    asked: HashSet<String>,
+    /// Reads of targets' songs asked for this run and not all here yet.
+    reads: HashMap<String, Read>,
     /// Descriptions as typed, kept once the box is left.
     typing: HashMap<String, String>,
     /// When loaded lists were last looked at for targets' songs.
@@ -168,10 +207,19 @@ impl App {
             return;
         }
         self.suggest.kept.remove(&id);
+        self.suggest.reads.remove(&id);
         self.suggest.reload(&self.library_db);
         if on && !self.lists.get(&id).is_some_and(|o| o.complete) {
-            self.suggest.asked.insert(id.clone());
+            self.suggest.reads.insert(id.clone(), Read::ASKED);
             self.load_list(&id, false, false);
+        }
+    }
+
+    /// Try again: ask for a target's songs whose read failed.
+    fn retry_read(&mut self, id: &str, auto: bool) {
+        if let Some(r) = self.suggest.reads.get_mut(id) {
+            *r = r.retry(auto);
+            self.load_list(id, false, false);
         }
     }
 
@@ -281,6 +329,7 @@ pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
     for (id, synced) in ids {
         match app.lists.get(&id).filter(|o| o.complete && !app.lists.loading(&id)) {
             Some(o) => {
+                app.suggest.reads.remove(&id);
                 let seen = fingerprint(&o.c.tracks);
                 if app.suggest.kept.get(&id) != Some(&seen) {
                     let songs: Vec<_> = o.c.tracks.iter().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
@@ -291,12 +340,23 @@ pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
                     app.suggest.kept.insert(id, seen);
                 }
             }
-            // Read again once a run, when it's been a while: never on a like.
-            None if app.logged_in && !app.suggest.asked.contains(&id) && synced.is_none_or(|at| crate::library_db::now_unix() - at > RESYNC_SECS) => {
-                app.suggest.asked.insert(id.clone());
-                app.load_list(&id, false, false);
-            }
-            None => {}
+            None => match app.suggest.reads.get(&id).copied() {
+                // Its load ended, and the list isn't here whole: it failed.
+                Some(r @ Read::Reading { .. }) if !app.lists.loading(&id) => {
+                    app.suggest.reads.insert(id, r.failed(now));
+                }
+                Some(r) => match r.retry_in(now) {
+                    Some(wait) if wait <= 0.0 => app.retry_read(&id, true),
+                    Some(wait) => ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait)),
+                    None => {}
+                },
+                // Read again once a run, when it's been a while: never on a like.
+                None if app.logged_in && synced.is_none_or(|at| crate::library_db::now_unix() - at > RESYNC_SECS) => {
+                    app.suggest.reads.insert(id.clone(), Read::ASKED);
+                    app.load_list(&id, false, false);
+                }
+                None => {}
+            },
         }
     }
     if changed {
@@ -480,6 +540,7 @@ fn targets(app: &mut App, ui: &mut Ui) {
         })
         .collect();
     let mut added = None;
+    let mut retry = None;
     let note = if app.suggest.targets.is_empty() { crate::tr!("suggest-targets-empty") } else { crate::tr!("suggest-targets-note") };
     settings_section(ui, crate::tr!("suggest-targets"), None, Some(note), |ui| {
         for (i, t) in app.suggest.targets.clone().iter().enumerate() {
@@ -488,7 +549,14 @@ fn targets(app: &mut App, ui: &mut Ui) {
             }
             ui.push_id(&t.playlist_id, |ui| {
                 let songs = app.suggest.profiles.iter().find(|p| p.playlist_id == t.playlist_id).map_or(0, |p| p.songs);
-                let desc = if t.synced_at.is_none() && songs == 0 { crate::tr!("suggest-learning").to_owned() } else { crate::tr!("suggest-learned", count = songs) };
+                let failed = matches!(app.suggest.reads.get(&t.playlist_id), Some(Read::Failed { .. }));
+                let desc = if failed {
+                    crate::tr!("suggest-read-failed").to_owned()
+                } else if t.synced_at.is_none() && songs == 0 {
+                    crate::tr!("suggest-learning").to_owned()
+                } else {
+                    crate::tr!("suggest-learned", count = songs)
+                };
                 setting_row_wide(ui, &t.title, Some(desc.as_str()), 360.0, |ui| {
                     // Right to left: the X at the end, the description before it.
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -513,6 +581,13 @@ fn targets(app: &mut App, ui: &mut Ui) {
                         egui::Shape::rect_filled(field, 10.0, theme::glass(0.08 + 0.03 * focus)),
                         egui::Shape::rect_stroke(field, 10.0, egui::Stroke::new(1.0, theme::glass(0.06 + 0.18 * focus)), egui::StrokeKind::Inside),
                     ]));
+                    if failed {
+                        // The text box was put 12 inside its field: past that, and a gap.
+                        ui.add_space(14.0);
+                        if pill(ui, crate::tr!("ui-try-again"), None, false).clicked() {
+                            retry = Some(t.playlist_id.clone());
+                        }
+                    }
                     if edit.lost_focus() && text.trim() != t.description {
                         if let Err(e) = app.library_db.set_sort_target_description(&t.playlist_id, text) {
                             log::warn!("describe {}: {e:#}", t.playlist_id);
@@ -550,6 +625,9 @@ fn targets(app: &mut App, ui: &mut Ui) {
     if let Some((id, title)) = added {
         app.set_sort_target(id, title, true);
     }
+    if let Some(id) = retry {
+        app.retry_read(&id, false);
+    }
     if older != app.suggest.include_older {
         if let Err(e) = app.library_db.set_sort_include_older(older) {
             log::warn!("include older likes: {e:#}");
@@ -571,6 +649,32 @@ mod tests {
         assert_eq!(reasons(&[Reason::Artist { name: "Mira Vale".into(), songs: 1 }]), "A song by Mira Vale");
         assert_eq!(reasons(&[Reason::Words { word: "slow".into() }]), "Fits “slow”");
         assert_eq!(reasons(&[]), "");
+    }
+
+    #[test]
+    fn a_failed_read_is_tried_again_by_itself_once_and_by_hand_any_time() {
+        let failed = Read::ASKED.failed(100.0);
+        assert_eq!(failed, Read::Failed { at: 100.0, retried: false });
+        // Reading, it isn't due; failed, it's due 30 s on.
+        assert_eq!(Read::ASKED.retry_in(100.0), None);
+        assert_eq!(failed.retry_in(110.0), Some(20.0));
+        assert_eq!(failed.retry_in(131.0), Some(0.0));
+        // Tried again by itself, it fails for good: no more by itself.
+        let again = failed.retry(true);
+        assert_eq!(again, Read::Reading { retried: true });
+        let given_up = again.failed(140.0);
+        assert_eq!(given_up.retry_in(1_000.0), None);
+        // Try again still asks; its failure stays given up.
+        assert_eq!(given_up.retry(false), Read::Reading { retried: true });
+        assert_eq!(given_up.retry(false).failed(200.0).retry_in(1_000.0), None);
+        // Try again before the retry by itself: that one's still to come if this fails.
+        let by_hand = failed.retry(false);
+        assert_eq!(by_hand, Read::ASKED);
+        assert_eq!(by_hand.failed(150.0).retry_in(150.0), Some(30.0));
+        // A failure counts once: failing again doesn't move its time, and retrying a read
+        // under way changes nothing.
+        assert_eq!(failed.failed(500.0), failed);
+        assert_eq!(Read::ASKED.retry(true), Read::ASKED);
     }
 
     #[test]
