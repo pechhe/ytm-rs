@@ -617,7 +617,7 @@ impl App {
         let generation = self.alloc_generation();
         self.audio.status.wanted_gen.store(generation, Ordering::Relaxed);
         self.dj_incoming(out_gen, &track, generation, true);
-        self.audio.send(AudioCmd::Handoff);
+        self.audio.start_dj_handoff(generation);
         self.audio.send(AudioCmd::Warm);
         let song_of = self.song_of(&track);
         self.backend.request(Req::Play { video_id: track.id.clone(), generation, at: Duration::ZERO, report: true, song_of, song: None });

@@ -4,8 +4,8 @@
 //! the other's. The engine and `render_mix` use the same decks, so a rendered mix is
 //! what's heard.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::tempo;
@@ -154,8 +154,8 @@ pub struct DjLink {
     len_ms: AtomicU64,
     /// The incoming deck is in the mixer, waiting.
     ready: AtomicBool,
-    /// The outgoing deck reached `start_ms`: both run from the same frame.
-    begun: AtomicBool,
+    /// Pending, begun, or canceled. Beginning and canceling race for the same state.
+    state: AtomicU8,
     /// The incoming song's tempo factor while mixed.
     pub ratio: f64,
     ease_ms: f64,
@@ -168,13 +168,17 @@ pub struct DjLink {
 }
 
 impl DjLink {
+    const PENDING: u8 = 0;
+    const BEGUN: u8 = 1;
+    const CANCELED: u8 = 2;
+
     pub fn new(plan: &Plan, live: Arc<AtomicBool>, speed: Arc<tempo::Speed>) -> Arc<Self> {
         Arc::new(Self {
             spec: plan.spec,
             start_ms: AtomicU64::new(plan.mix_out_ms.to_bits()),
             len_ms: AtomicU64::new(plan.len_ms.to_bits()),
             ready: AtomicBool::new(false),
-            begun: AtomicBool::new(false),
+            state: AtomicU8::new(Self::PENDING),
             ratio: plan.ratio,
             ease_ms: plan.out_beat_ms * 4.0 * EASE_BARS,
             live,
@@ -189,10 +193,23 @@ impl DjLink {
         self.ready.store(true, Ordering::Release);
     }
 
-    /// Begins now, whatever the outgoing deck is doing (it's gone).
-    pub fn begin(&self) {
-        self.live.store(true, Ordering::Relaxed);
-        self.begun.store(true, Ordering::Release);
+    /// Begins now unless canceled first; once begun it can no longer be canceled.
+    pub fn begin(&self) -> bool {
+        match self.state.compare_exchange(Self::PENDING, Self::BEGUN, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                self.live.store(true, Ordering::Relaxed);
+                true
+            }
+            Err(state) => state == Self::BEGUN,
+        }
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.state.compare_exchange(Self::PENDING, Self::CANCELED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn canceled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::CANCELED
     }
 
     /// The incoming song's done with it.
@@ -201,7 +218,7 @@ impl DjLink {
     }
 
     pub fn begun(&self) -> bool {
-        self.begun.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == Self::BEGUN
     }
 
     fn start_ms(&self) -> f64 {
@@ -228,8 +245,31 @@ pub struct DeckJob {
     pub factor: Option<Arc<AtomicU32>>,
 }
 
-/// Where a song's part in a transition is put: set once it has one.
-pub type DeckSlot = Arc<OnceLock<DeckJob>>;
+/// The audio thread hands a job to the deck without locking or allocating on the
+/// device callback. Once a job is taken or canceled, another can be handed over.
+#[derive(Clone)]
+pub struct DeckSlot(crossbeam_channel::Sender<DeckJob>, crossbeam_channel::Receiver<DeckJob>);
+
+impl Default for DeckSlot {
+    fn default() -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        Self(tx, rx)
+    }
+}
+
+impl DeckSlot {
+    pub fn set(&self, job: DeckJob) -> Result<(), DeckJob> {
+        self.0.try_send(job).map_err(|e| e.into_inner())
+    }
+
+    fn take(&self) -> Option<DeckJob> {
+        self.1.try_recv().ok()
+    }
+
+    pub fn clear(&self) {
+        let _ = self.take();
+    }
+}
 
 struct Run {
     job: DeckJob,
@@ -250,7 +290,6 @@ pub struct DjDeck<S> {
     /// The song's position (ms), as its `Tempo` counts it.
     song_ms: Arc<AtomicU64>,
     slot: DeckSlot,
-    took_slot: bool,
     run: Option<Run>,
     phase: usize,
     ch: usize,
@@ -260,7 +299,7 @@ pub struct DjDeck<S> {
 impl<S: rodio::Source> DjDeck<S> {
     pub fn new(inner: S, song_ms: Arc<AtomicU64>, slot: DeckSlot) -> Self {
         let (ch, sr) = (inner.channels().get() as usize, inner.sample_rate().get());
-        Self { inner, song_ms, slot, took_slot: false, run: None, phase: 0, ch, sr }
+        Self { inner, song_ms, slot, run: None, phase: 0, ch, sr }
     }
 
     /// Comes in as `job` (the incoming song) says. Its part as the outgoing one, later,
@@ -291,11 +330,8 @@ impl<S: rodio::Source> DjDeck<S> {
     /// At the start of a frame: whether it's waiting (silent), and whether it's over.
     fn frame(&mut self) -> Frame {
         // Mixing out takes over from the last mix in, if that's still easing.
-        if !self.took_slot
-            && let Some(job) = self.slot.get()
-        {
-            self.took_slot = true;
-            self.run = Some(Run::new(job.clone(), self.sr));
+        if let Some(job) = self.slot.take() {
+            self.run = Some(Run::new(job, self.sr));
         }
         if self.run.as_ref().is_some_and(|r| r.done) {
             self.run = None;
@@ -315,12 +351,16 @@ impl<S: rodio::Source> DjDeck<S> {
         }
         let link = &run.job.link;
         if !run.begun {
-            let go = if run.job.incoming { link.begun() } else { link.ready.load(Ordering::Acquire) && pos >= link.start_ms() };
+            if link.canceled() {
+                if run.job.incoming {
+                    return Frame::End;
+                }
+                self.run = None;
+                return Frame::Pass;
+            }
+            let go = if run.job.incoming { link.begun() } else { link.ready.load(Ordering::Acquire) && pos >= link.start_ms() && link.begin() };
             if !go {
                 return if run.job.incoming { Frame::Wait } else { Frame::Pass };
-            }
-            if !run.job.incoming {
-                link.begin();
             }
             (run.begun, run.len, run.ease) = (true, len.max(1), ease.max(1));
             run.dsp.set(deck_params(&link.spec, 0.0, run.job.incoming), true);
@@ -367,6 +407,7 @@ impl<S> Drop for DjDeck<S> {
         if let Some(run) = &self.run
             && run.job.incoming
             && !run.done
+            && run.job.link.begun()
         {
             run.job.link.over();
         }

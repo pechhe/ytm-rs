@@ -79,6 +79,9 @@ impl App {
                 AudioEvent::PrepareNext { generation } => self.stage_next(generation),
                 AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
                 AudioEvent::MixedIn { generation } => self.mixed_in(generation),
+                AudioEvent::MixCanceled { generation } => {
+                    self.mixing_in.take_if(|m| m.generation == generation);
+                }
                 AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
                 AudioEvent::Interrupted { .. } => {}
                 AudioEvent::Error(e) => self.toast(e),
