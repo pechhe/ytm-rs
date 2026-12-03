@@ -105,6 +105,14 @@ impl TransferRatings {
         self.writes.lock().unwrap().user_changed(self.baseline, id)
     }
 
+    /// Keep new rating reservations out until the local metadata write commits.
+    /// This takes the rating lock before SQLite; rating paths don't hold SQLite
+    /// while reserving a turn or publishing pending unlikes.
+    pub(crate) fn with_user_changed(&self, id: &str, write: impl FnOnce(bool)) {
+        let writes = self.writes.lock().unwrap();
+        write(writes.user_changed(self.baseline, id));
+    }
+
     pub(crate) fn try_like(&self, id: &str) -> Option<TransferLike> {
         self.writes.lock().unwrap().reserve_transfer_like(self.baseline, id)
     }
@@ -129,6 +137,12 @@ impl TransferRatings {
     pub(crate) fn mock_unlike(&self, id: &str) -> watch::Sender<Vec<String>> {
         let req = Req::UnlikeBoth { song: id.into(), video: "video".into() };
         self.writes.lock().unwrap().reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_mock_unlike(&self, id: &str) -> Option<watch::Sender<Vec<String>>> {
+        let req = Req::Like { video_id: id.into(), like: false };
+        Some(self.writes.try_lock().ok()?.reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done)
     }
 }
 

@@ -900,7 +900,11 @@ impl Transfer {
                 .filter_map(|(sp, res)| res.track().map(|yt| (sp.clone(), yt.clone())))
                 .collect()
         });
-        self.persist_spotify_metadata(&pairs, is_liked, ratings, &skipped_ratings);
+        self.persist_spotify_metadata(
+            &pairs, is_liked, ratings, &skipped_ratings,
+            #[cfg(test)]
+            || {},
+        );
 
         // ---- Persist imported Spotify folder hierarchy and assign created YTM playlists
         if !dry && !playlists.is_empty() {
@@ -1053,29 +1057,31 @@ impl Transfer {
     fn persist_spotify_metadata(
         &self, pairs: &[(Track, YtTrack)], is_liked: bool,
         ratings: &crate::backend::TransferRatings, skipped_ratings: &HashSet<String>,
+        #[cfg(test)] mut before_write: impl FnMut(),
     ) {
         for (sp, yt) in pairs {
-            // Even an ID that never needed a like may have been in a stale Liked Music read.
-            let liked_at = if skipped_ratings.contains(&yt.id) || ratings.user_changed(&yt.id) {
-                None
-            } else {
-                sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp)
-            };
+            let imported_at = sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp);
             let artist_str = if !yt.artist_line().is_empty() { yt.artist_line() } else { sp.artist_line() };
             let album = sp.album.as_deref().or_else(|| yt.album.as_ref().map(|a| a.name.as_str()));
             let art_url = yt.thumbs.last().map(|t| t.url.as_str()).or(sp.art.as_deref());
-            let _ = self.db.record_spotify_import(
-                &yt.id,
-                &yt.title,
-                &artist_str,
-                album,
-                yt.duration.or(sp.duration),
-                art_url,
-                liked_at,
-                sp.release_year,
-                sp.uri.as_deref(),
-                is_liked,
-            );
+            ratings.with_user_changed(&yt.id, |changed| {
+                // Even an ID that never needed a like may have been in a stale Liked Music read.
+                let liked_at = if changed || skipped_ratings.contains(&yt.id) { None } else { imported_at };
+                #[cfg(test)]
+                before_write();
+                let _ = self.db.record_spotify_import(
+                    &yt.id,
+                    &yt.title,
+                    &artist_str,
+                    album,
+                    yt.duration.or(sp.duration),
+                    art_url,
+                    liked_at,
+                    sp.release_year,
+                    sp.uri.as_deref(),
+                    is_liked,
+                );
+            });
         }
     }
 
@@ -1695,10 +1701,36 @@ mod tests {
         transfer.db.upsert_ytm_track(&yt, false, Some(true)).unwrap();
         transfer.db.upsert_ytm_track(&yt, false, Some(false)).unwrap();
         let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() };
-        transfer.persist_spotify_metadata(&[(sp, yt)], true, &ratings, &skipped);
+        transfer.persist_spotify_metadata(&[(sp, yt)], true, &ratings, &skipped, || {});
         let tracks = transfer.db.all_tracks().unwrap();
         assert_eq!(tracks[0].liked_at, None);
         assert_eq!(crate::smart_playlist::LikeLevel::of(&tracks[0]), crate::smart_playlist::LikeLevel::NotLiked);
+        assert_eq!(tracks[0].release_year, Some(2023));
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
+
+    #[test]
+    fn spotify_metadata_cannot_overwrite_an_unlike_committed_after_its_baseline_check() {
+        let transfer = test_transfer();
+        let ratings = crate::backend::TransferRatings::mocked(1);
+        let song = YtTrack { id: "song".into(), title: "Song".into(), ..Default::default() };
+        let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() };
+        transfer.db.upsert_ytm_track(&song, false, Some(true)).unwrap();
+        let commit_unlike = || transfer.db.record_like_state(&song, false).unwrap();
+        let mut committed = false;
+        transfer.persist_spotify_metadata(&[(sp, song.clone())], true, &ratings, &HashSet::new(), || {
+            // Try to queue and commit the unlike exactly after the check, just before SQLite.
+            if let Some(_turn) = ratings.try_mock_unlike(&song.id) {
+                commit_unlike();
+                committed = true;
+            }
+        });
+        if !committed {
+            let _turn = ratings.mock_unlike(&song.id);
+            commit_unlike();
+        }
+        let tracks = transfer.db.all_tracks().unwrap();
+        assert_eq!(tracks[0].liked_at, None, "Spotify metadata must not put the like back");
         assert_eq!(tracks[0].release_year, Some(2023));
         std::fs::remove_dir_all(&transfer.data_dir).unwrap();
     }
