@@ -749,6 +749,13 @@ fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32,
         return true;
     }
     let px = fetch_px(px);
+    // A smart playlist's: sparkles on the accent.
+    if thumbs.first().is_some_and(|t| t.url == super::smart_playlists::SMART_COVER) {
+        let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+        ui.painter().rect_filled(rect, radius, theme::with_alpha(accent, 0.28));
+        icon_at(ui, rect.center(), icon::SPARKLES, rect.width() * 0.42, theme::text());
+        return true;
+    }
     ui.painter().rect_filled(rect, radius, theme::glass_panel(0.07));
     let Some(t) = pick_thumb(thumbs, px.min(544)) else {
         icon_at(ui, rect.center(), icon::MUSIC, rect.width() * 0.3, theme::text_faint());
@@ -1029,7 +1036,9 @@ pub fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option<bool>,
             if menu_action(ui, None, crate::tr!("settings-open")) {
                 acts.push(Action::Open(t.clone()));
             }
-            if matches!(t, Target::Album(_) | Target::Playlist(_)) && menu_action(ui, Some(icon::DOWNLOAD), crate::tr!("settings-download")) {
+            // A smart playlist's songs are kept here: they're downloaded from its page's list.
+            let smart = matches!(t, Target::Playlist(id) if crate::smart_playlist::is_smart_id(id));
+            if matches!(t, Target::Album(_) | Target::Playlist(_)) && !smart && menu_action(ui, Some(icon::DOWNLOAD), crate::tr!("settings-download")) {
                 acts.push(Action::DownloadMany(Some(t.clone()), c.title.clone(), None));
             }
             // Its songs aren't known here: shown when they went in its own folder.
@@ -1754,15 +1763,15 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         tip_if_elided(ui, ar, &g, &album.name);
     }
     if let Some(rating) = rating {
+        // The heart goes not liked -> liked -> loved -> not liked, a click at a time.
+        let heart = super::ratings::Heart::of(rating == SongRating::Like, super::ratings::is_loved(ui, super::ratings::rating_id(t)));
         let label = match rating {
-            SongRating::Like => crate::tr!("ui-unlike"),
             SongRating::Dislike => crate::tr!("ui-remove-dislike"),
-            SongRating::Indifferent => crate::tr!("ui-like-song"),
+            SongRating::Like | SongRating::Indifferent => heart.name(),
         };
         let slot = Rect::from_center_size(pos2(text_right + rating_w / 2.0, cy), Vec2::splat(26.0));
         let button = named(ui.interact(slot, base.id.with(("rating", label)), Sense::click()), label)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let gesture = super::ratings::like_gesture(ui, &button, super::ratings::rating_id(t), rating == SongRating::Like, None);
         let highlighted = button.hovered() || button.has_focus();
         if rating != SongRating::Indifferent || hovered || button.has_focus() {
             if rating == SongRating::Dislike {
@@ -1770,6 +1779,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
                     ui.painter().circle_filled(slot.center(), 11.0, theme::shade(0.68));
                 }
                 super::vector::dislike(ui, slot.center(), 14.0, true, if highlighted { Color32::WHITE } else { dim });
+            } else if heart == super::ratings::Heart::Loved {
+                super::ratings::loved_heart(ui, slot.center(), 14.0, if highlighted { 1.0 } else { opacity });
             } else {
                 // The heart itself shows the pointer's on it: an empty one fills grey, as a
                 // ring of colour round it looked like part of the row (#505).
@@ -1777,20 +1788,15 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
                 let fill = if rating == SongRating::Like { ink } else { theme::text_dim() };
                 // The pointer only: keyboard focus has its ring, and a filled heart would read as liked.
                 let filled = if rating == SongRating::Like || button.hovered() { 1.0 } else { 0.0 };
-                super::ratings::unlike_heart(ui, slot.center(), 14.0, filled, ink, fill, gesture.progress);
+                super::ratings::unlike_heart(ui, slot.center(), 14.0, filled, ink, fill, 0.0);
             }
             focus_ring(ui, &button, slot, 13.0);
         }
-        if gesture.hint {
-            super::ratings::unlike_hint(ui, &button);
-        } else if rating != SongRating::Like {
-            button.clone().on_hover_text(label);
-        }
-        if gesture.activate {
+        let button = button.on_hover_text(label);
+        if button.clicked() {
             acts.push(match rating {
-                SongRating::Like => Action::RemoveLike(super::ratings::rated_track(t)),
                 SongRating::Dislike => Action::RemoveDislike(super::ratings::rating_id(t).to_owned()),
-                SongRating::Indifferent => Action::Like(super::ratings::rated_track(t), true),
+                SongRating::Like | SongRating::Indifferent => heart.next(super::ratings::rated_track(t)),
             });
         }
     }

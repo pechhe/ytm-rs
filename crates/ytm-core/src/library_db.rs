@@ -14,6 +14,7 @@ use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::series::{self, SmartSeries};
 use crate::smart_playlist::{self, SmartPlaylist};
 
 /// Rich locally-indexed track metadata persisted in SQLite.
@@ -29,6 +30,9 @@ pub struct TrackRecord {
     /// Unix timestamp (UTC seconds) when the song was liked (from Spotify import,
     /// Google Takeout, or live likes in the app).
     pub liked_at: Option<i64>,
+    /// When the song was loved (liked, and marked loved here); cleared with its like.
+    #[serde(default)]
+    pub loved_at: Option<i64>,
     pub first_seen_at: i64,
     pub play_count: u32,
     pub skip_count: u32,
@@ -64,6 +68,21 @@ pub struct SyncSnapshot {
     pub tracks: Vec<TrackRecord>,
     pub smart_playlists: Vec<SmartPlaylist>,
     pub folders: Vec<PlaylistFolder>,
+    #[serde(default)]
+    pub smart_series: Vec<SmartSeries>,
+    #[serde(default)]
+    pub album_ratings: Vec<AlbumRating>,
+}
+
+/// An album's star rating (1-5), by its browse id, with its title and artist for showing
+/// it without loading the album.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlbumRating {
+    pub browse_id: String,
+    pub title: String,
+    pub artist: String,
+    pub stars: u8,
+    pub rated_at: i64,
 }
 
 /// Cached DJ analysis metrics for a track.
@@ -243,8 +262,40 @@ impl LibraryDb {
                 name TEXT NOT NULL,
                 added_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS smart_series (
+                id TEXT PRIMARY KEY,
+                def_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS album_ratings (
+                browse_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                stars INTEGER NOT NULL,
+                rated_at INTEGER NOT NULL
+            );
+
+            -- Per playlist (a YouTube Music playlist id, or a smart playlist's): settings
+            -- kept here only. No row: the defaults.
+            CREATE TABLE IF NOT EXISTS playlist_settings (
+                playlist_id TEXT PRIMARY KEY,
+                like_on_add INTEGER NOT NULL DEFAULT 1
+            );
+
+            -- What a smart playlist's YouTube Music copy was last made to hold.
+            CREATE TABLE IF NOT EXISTS smart_mirror_state (
+                smart_id TEXT PRIMARY KEY,
+                synced_hash TEXT NOT NULL,
+                synced_at INTEGER NOT NULL
+            );
             ",
         )?;
+        let has_loved: bool = conn.prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'loved_at'")?.exists([])?;
+        if !has_loved {
+            conn.execute_batch("ALTER TABLE tracks ADD COLUMN loved_at INTEGER; CREATE INDEX IF NOT EXISTS idx_tracks_loved_at ON tracks(loved_at);")?;
+        }
 
         let db = Arc::new(Self { conn: Mutex::new(conn) });
         db.seed_default_smart_playlists()?;
@@ -290,7 +341,8 @@ impl LibraryDb {
                     WHEN ?11 = 1 THEN COALESCE(tracks.liked_at, excluded.liked_at)
                     WHEN ?11 = 0 THEN NULL
                     ELSE tracks.liked_at
-                END",
+                END,
+                loved_at = CASE WHEN ?11 = 0 THEN NULL ELSE tracks.loved_at END",
             params![
                 track.video_id,
                 track.title,
@@ -390,6 +442,35 @@ impl LibraryDb {
         self.upsert_track(track, Some(liked))
     }
 
+    /// Love a song (which likes it here too), or stop loving it (it stays liked).
+    pub fn set_loved(&self, track: &TrackInput, loved: bool) -> Result<()> {
+        if loved {
+            self.upsert_track(track, Some(true))?;
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tracks SET loved_at = CASE WHEN ?2 = 1 THEN COALESCE(loved_at, ?3) ELSE NULL END WHERE video_id = ?1",
+            params![track.video_id, loved as i32, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    /// Stop loving songs by id (their like went, wherever from).
+    pub fn clear_loved(&self, video_ids: &[String]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for id in video_ids {
+            conn.execute("UPDATE tracks SET loved_at = NULL WHERE video_id = ?1", params![id])?;
+        }
+        Ok(())
+    }
+
+    pub fn loved_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT video_id FROM tracks WHERE loved_at IS NOT NULL")?;
+        let ids = stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(ids)
+    }
+
     pub fn save_dj_analysis(&self, video_id: &str, analysis: &DjAnalysis) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -434,7 +515,7 @@ impl LibraryDb {
             "SELECT video_id, title, artist, album, duration_secs, art_url, is_upload,
                     liked_at, first_seen_at, play_count, skip_count, last_played_at,
                     release_year, bpm, musical_key, beat_offset_ms, outro_cue_ms,
-                    intro_cue_ms, source, spotify_uri
+                    intro_cue_ms, source, spotify_uri, loved_at
              FROM tracks",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -459,6 +540,7 @@ impl LibraryDb {
                 intro_cue_ms: r.get::<_, Option<f64>>(17)?.map(|v| v as f32),
                 source: r.get(18)?,
                 spotify_uri: r.get(19)?,
+                loved_at: r.get(20)?,
             })
         })?;
         let mut out = Vec::new();
@@ -550,12 +632,141 @@ impl LibraryDb {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn set_smart_playlist_mirror(&self, id: &str, ytm_playlist_id: &str) -> Result<()> {
+    /// The YouTube Music playlist a smart playlist is copied to (`None`: it has none, as
+    /// when that playlist was deleted). Its rules haven't changed: `updated_at` stays.
+    pub fn set_smart_playlist_mirror(&self, id: &str, ytm_playlist_id: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE smart_playlists SET ytm_mirror_playlist_id = ?2 WHERE id = ?1", params![id, ytm_playlist_id])?;
+        if ytm_playlist_id.is_none() {
+            conn.execute("DELETE FROM smart_mirror_state WHERE smart_id = ?1", params![id])?;
+        }
+        Ok(())
+    }
+
+    /// What the smart playlist's copy last held (a hash of its songs), if it was made to.
+    pub fn smart_mirror_hash(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT synced_hash FROM smart_mirror_state WHERE smart_id = ?1", params![id], |r| r.get(0)).optional().map_err(Into::into)
+    }
+
+    pub fn set_smart_mirror_hash(&self, id: &str, hash: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE smart_playlists SET ytm_mirror_playlist_id = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, ytm_playlist_id, now_unix()],
+            "INSERT OR REPLACE INTO smart_mirror_state (smart_id, synced_hash, synced_at) VALUES (?1, ?2, ?3)",
+            params![id, hash, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    // ---- Smart Playlist series ----
+
+    pub fn list_smart_series(&self) -> Result<Vec<SmartSeries>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT def_json FROM smart_series ORDER BY updated_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows.iter().filter_map(|j| serde_json::from_str(j).ok()).collect())
+    }
+
+    pub fn upsert_smart_series(&self, s: &SmartSeries) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO smart_series (id, def_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![s.id, serde_json::to_string(s)?, s.updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// The series and its playlists.
+    pub fn delete_smart_series(&self, id: &str) -> Result<()> {
+        let members: Vec<String> = self.list_smart_playlists()?.into_iter().filter(|p| series::series_of(&p.id) == Some(id)).map(|p| p.id).collect();
+        for m in members {
+            self.delete_smart_playlist(&m)?;
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM smart_series WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Give every series the playlists it should have by `now`: windows that have started
+    /// since are added. `edited`: that series changed, so its playlists are made again
+    /// (keeping their copies) and windows it no longer has go. Returns the ids of the
+    /// playlists added or changed, and of those removed.
+    pub fn update_series(&self, now: i64, edited: Option<&str>) -> Result<(Vec<String>, Vec<SmartPlaylist>)> {
+        let all = self.list_series_inputs()?;
+        let (series_list, existing, tracks) = all;
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        for s in &series_list {
+            let up = series::update(s, &existing, &tracks, now, edited == Some(s.id.as_str()));
+            for p in up.add.iter().chain(&up.replace) {
+                self.upsert_smart_playlist(p)?;
+                changed.push(p.id.clone());
+            }
+            for id in &up.remove {
+                if let Some(p) = existing.iter().find(|p| &p.id == id) {
+                    removed.push(p.clone());
+                }
+                self.delete_smart_playlist(id)?;
+            }
+        }
+        Ok((changed, removed))
+    }
+
+    fn list_series_inputs(&self) -> Result<(Vec<SmartSeries>, Vec<SmartPlaylist>, Vec<TrackRecord>)> {
+        Ok((self.list_smart_series()?, self.list_smart_playlists()?, self.all_tracks()?))
+    }
+
+    // ---- Album ratings ----
+
+    /// Rate an album 1-5 stars, or clear its rating (`stars` 0).
+    pub fn set_album_rating(&self, browse_id: &str, title: &str, artist: &str, stars: u8) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if stars == 0 {
+            conn.execute("DELETE FROM album_ratings WHERE browse_id = ?1", params![browse_id])?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO album_ratings (browse_id, title, artist, stars, rated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![browse_id, title, artist, stars.min(5), now_unix()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn album_ratings(&self) -> Result<Vec<AlbumRating>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT browse_id, title, artist, stars, rated_at FROM album_ratings ORDER BY rated_at DESC")?;
+        let rows = stmt
+            .query_map([], |r| Ok(AlbumRating { browse_id: r.get(0)?, title: r.get(1)?, artist: r.get(2)?, stars: r.get::<_, i64>(3)?.clamp(0, 5) as u8, rated_at: r.get(4)? }))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // ---- Playlist settings ----
+
+    /// Whether adding songs to the playlist likes them too (on unless turned off).
+    pub fn like_on_add(&self, playlist_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT like_on_add FROM playlist_settings WHERE playlist_id = ?1", params![playlist_id], |r| r.get::<_, i32>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .is_none_or(|v| v != 0)
+    }
+
+    /// The playlists adding to which doesn't like the songs.
+    pub fn like_on_add_off(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT playlist_id FROM playlist_settings WHERE like_on_add = 0")?;
+        let ids = stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn set_like_on_add(&self, playlist_id: &str, on: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO playlist_settings (playlist_id, like_on_add) VALUES (?1, ?2)
+             ON CONFLICT(playlist_id) DO UPDATE SET like_on_add = excluded.like_on_add",
+            params![playlist_id, on as i32],
         )?;
         Ok(())
     }
@@ -903,6 +1114,8 @@ impl LibraryDb {
             tracks: self.all_tracks()?,
             smart_playlists: self.list_smart_playlists()?,
             folders: self.list_folders()?,
+            smart_series: self.list_smart_series()?,
+            album_ratings: self.album_ratings()?,
         })
     }
 
@@ -918,8 +1131,8 @@ impl LibraryDb {
                         video_id, title, artist, album, duration_secs, art_url,
                         is_upload, liked_at, first_seen_at, play_count, skip_count,
                         last_played_at, release_year, bpm, musical_key, beat_offset_ms,
-                        outro_cue_ms, intro_cue_ms, source, spotify_uri
-                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
                     ON CONFLICT(video_id) DO UPDATE SET
                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                         artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
@@ -945,7 +1158,12 @@ impl LibraryDb {
                         beat_offset_ms = COALESCE(tracks.beat_offset_ms, excluded.beat_offset_ms),
                         outro_cue_ms = COALESCE(tracks.outro_cue_ms, excluded.outro_cue_ms),
                         intro_cue_ms = COALESCE(tracks.intro_cue_ms, excluded.intro_cue_ms),
-                        spotify_uri = COALESCE(tracks.spotify_uri, excluded.spotify_uri)",
+                        spotify_uri = COALESCE(tracks.spotify_uri, excluded.spotify_uri),
+                        loved_at = CASE
+                            WHEN tracks.loved_at IS NOT NULL AND excluded.loved_at IS NOT NULL
+                                THEN MIN(tracks.loved_at, excluded.loved_at)
+                            ELSE COALESCE(tracks.loved_at, excluded.loved_at)
+                        END",
                     params![
                         t.video_id,
                         t.title,
@@ -967,6 +1185,7 @@ impl LibraryDb {
                         t.intro_cue_ms.map(|v| v as f64),
                         t.source,
                         t.spotify_uri,
+                        t.loved_at,
                     ],
                 )?;
                 merged += 1;
@@ -983,6 +1202,22 @@ impl LibraryDb {
             self.upsert_folder(&f.id, &f.name, f.parent_id.as_deref(), f.source_uri.as_deref())?;
             for pid in &f.playlist_ids {
                 self.assign_playlist_to_folder(&f.id, pid)?;
+            }
+        }
+        let existing_series = self.list_smart_series().unwrap_or_default();
+        for s in &snap.smart_series {
+            if existing_series.iter().find(|e| e.id == s.id).is_none_or(|e| s.updated_at >= e.updated_at) {
+                self.upsert_smart_series(s)?;
+            }
+        }
+        let existing_ratings = self.album_ratings().unwrap_or_default();
+        for r in &snap.album_ratings {
+            if existing_ratings.iter().find(|e| e.browse_id == r.browse_id).is_none_or(|e| r.rated_at >= e.rated_at) {
+                let conn = self.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO album_ratings (browse_id, title, artist, stars, rated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![r.browse_id, r.title, r.artist, r.stars.clamp(1, 5), r.rated_at],
+                )?;
             }
         }
         Ok(merged)
@@ -1055,6 +1290,63 @@ mod tests {
         let folders = db.list_folders().unwrap();
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0].playlist_ids, vec!["PL123"]);
+    }
+
+    #[test]
+    fn loved_album_ratings_and_series_travel_in_the_sync_snapshot() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let t = TrackInput { video_id: "v1".into(), title: "Song".into(), artist: "A".into(), ..Default::default() };
+        db.set_loved(&t, true).unwrap();
+        let rec = &db.all_tracks().unwrap()[0];
+        assert!(rec.liked_at.is_some() && rec.loved_at.is_some());
+        assert!(db.loved_ids().unwrap().contains("v1"));
+        // Unliking takes the love too.
+        db.record_like_input(&t, false).unwrap();
+        assert!(db.all_tracks().unwrap()[0].loved_at.is_none());
+        db.set_loved(&t, true).unwrap();
+
+        db.set_album_rating("MPREb_1", "Album", "A", 4).unwrap();
+        db.set_album_rating("MPREb_2", "Other", "B", 2).unwrap();
+        db.set_album_rating("MPREb_2", "Other", "B", 0).unwrap();
+        assert_eq!(db.album_ratings().unwrap().iter().map(|r| (r.browse_id.as_str(), r.stars)).collect::<Vec<_>>(), [("MPREb_1", 4)]);
+
+        assert!(db.like_on_add("PLx"));
+        db.set_like_on_add("PLx", false).unwrap();
+        assert!(!db.like_on_add("PLx"));
+        assert!(db.like_on_add_off().unwrap().contains("PLx"));
+
+        let series = crate::series::SmartSeries {
+            id: "series-1".into(),
+            name: "By month".into(),
+            field: smart_playlist::RuleField::LikedDate,
+            length: 1,
+            unit: crate::series::WindowUnit::Months,
+            anchor: "2026-01-01".into(),
+            labels: Vec::new(),
+            name_template: "{month} {year}".into(),
+            year_rule: Default::default(),
+            match_all: true,
+            rules: Vec::new(),
+            sort_by: smart_playlist::SortBy::LikedDate,
+            sort_desc: true,
+            limit: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        db.upsert_smart_series(&series).unwrap();
+        let (changed, _) = db.update_series(now_unix(), None).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(db.update_series(now_unix(), None).unwrap().0.len(), 0);
+
+        let snap: SyncSnapshot = serde_json::from_str(&serde_json::to_string(&db.export_sync_snapshot().unwrap()).unwrap()).unwrap();
+        let other = LibraryDb::open_in_memory().unwrap();
+        other.merge_sync_snapshot(&snap).unwrap();
+        assert!(other.loved_ids().unwrap().contains("v1"));
+        assert_eq!(other.album_ratings().unwrap().len(), 1);
+        assert_eq!(other.list_smart_series().unwrap(), [series]);
+        // An older snapshot (without the new parts) still reads.
+        let old: SyncSnapshot = serde_json::from_str(r#"{"version":1,"exported_at":0,"tracks":[],"smart_playlists":[],"folders":[]}"#).unwrap();
+        assert!(old.album_ratings.is_empty());
     }
 
     #[test]

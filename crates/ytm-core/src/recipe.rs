@@ -1,0 +1,506 @@
+//! Describing a smart playlist in plain words: what the on-device language model is told,
+//! the library questions it can ask while it works (its tools), and the recipe it answers
+//! with, turned into a smart playlist or a series here.
+//!
+//! The model only chooses: fields, operators, values and, for a series, the window. Every
+//! date calculation is done by the rule engine and [`crate::series`], since the model
+//! is unreliable at date arithmetic.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::library_db::TrackRecord;
+use crate::series::{SmartSeries, WindowUnit, YearRule};
+use crate::smart_playlist::{LikeLevel, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, evaluate};
+
+/// What the model answers with (its generated structure, as JSON).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Recipe {
+    pub name: String,
+    pub match_all: bool,
+    pub rules: Vec<RecipeRule>,
+    pub sort_by: String,
+    pub sort_descending: bool,
+    /// 0: no limit.
+    pub limit: i64,
+    pub series: Option<RecipeSeries>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecipeRule {
+    pub field: String,
+    pub op: String,
+    pub value: String,
+    pub value2: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecipeSeries {
+    pub group_name: String,
+    pub field: String,
+    pub length: i64,
+    pub unit: String,
+    /// The month (its name, or 1-12) the first label's window starts in: windows of
+    /// months or years start on its 1st. The model names a month far more reliably than
+    /// it works out a date.
+    pub start_month: String,
+    /// A date a window starts on, when no month is given (or windows of days and weeks).
+    pub anchor: String,
+    pub labels: Vec<String>,
+    pub name_template: String,
+    pub year_rule: String,
+}
+
+/// A recipe made into what the app keeps: a smart playlist, or a series of them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Built {
+    Playlist(SmartPlaylist),
+    Series(SmartSeries),
+}
+
+fn parse_enum<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(s.trim().to_owned())).ok()
+}
+
+impl RecipeRule {
+    /// The rule, if it names a field and an operator that field takes. Values are kept
+    /// as written, except a like level's, which is cleaned to the keys the engine reads.
+    pub fn to_rule(&self) -> Option<Rule> {
+        let field: RuleField = parse_enum(&self.field)?;
+        let op: RuleOp = parse_enum(&self.op)?;
+        if !field.allowed_ops().contains(&op) {
+            return None;
+        }
+        let value = match field {
+            RuleField::LikeLevel => {
+                let words: Vec<String> = self.value.split(',').map(|p| p.trim().to_lowercase().replace([' ', '-'], "_")).collect();
+                let levels = LikeLevel::set(&words.join(","));
+                if levels.is_empty() {
+                    return None;
+                }
+                LikeLevel::value(&levels)
+            }
+            _ => self.value.trim().to_owned(),
+        };
+        Some(Rule { field, op, value, value2: self.value2.trim().to_owned() })
+    }
+}
+
+impl Recipe {
+    /// The recipe without rules the model made up or got wrong: values that don't read
+    /// for their operator, a series' own date field (its window stands for it), and
+    /// text to look for that's neither in the description nor anywhere in the library.
+    pub fn grounded(&self, prompt: &str, tracks: &[TrackRecord]) -> Recipe {
+        let prompt = prompt.to_lowercase();
+        let series_field = self.series.as_ref().and_then(|s| parse_enum::<RuleField>(&s.field)).filter(|f| f.is_date()).unwrap_or(RuleField::LikedDate);
+        let rules = self
+            .rules
+            .iter()
+            .filter(|r| {
+                let Some(rule) = r.to_rule() else { return false };
+                if self.series.is_some() && rule.field == series_field {
+                    return false;
+                }
+                if !value_reads(&rule) {
+                    return false;
+                }
+                match rule.field {
+                    RuleField::Artist | RuleField::Album | RuleField::Title => {
+                        let term = rule.value.to_lowercase();
+                        let text = |t: &TrackRecord| match rule.field {
+                            RuleField::Artist => t.artist.to_lowercase(),
+                            RuleField::Album => t.album.as_deref().unwrap_or("").to_lowercase(),
+                            _ => t.title.to_lowercase(),
+                        };
+                        !term.is_empty() && (prompt.contains(&term) || tracks.iter().any(|t| text(t).contains(&term)))
+                    }
+                    _ => true,
+                }
+            })
+            .cloned()
+            .collect();
+        Recipe { rules, ..self.clone() }
+    }
+
+    /// What's wrong with the recipe, if it can't be used as it stands: a series whose
+    /// windows (a year's worth, at least a label cycle) don't all have names of their own,
+    /// say its labels left out of its names, or none named as the description names one
+    /// ("winter 2026"). Worth asking the model again.
+    pub fn problem(&self, prompt: &str, now: i64) -> Option<String> {
+        let s = match self.build("check", now) {
+            Err(e) => return Some(e),
+            Ok(Built::Playlist(_)) => return None,
+            Ok(Built::Series(s)) => s,
+        };
+        let per_year = match s.unit {
+            WindowUnit::Days => 365,
+            WindowUnit::Weeks => 52,
+            WindowUnit::Months => 12,
+            WindowUnit::Years => 1,
+        } / s.length.max(1) as usize;
+        let n = per_year.max(s.labels.len()).clamp(2, 60) as i64;
+        let names: Vec<String> = (-n + 1..=0).filter_map(|i| s.window(i)).map(|w| s.window_name(&w)).collect();
+        let distinct: std::collections::HashSet<&String> = names.iter().collect();
+        if distinct.len() < names.len() {
+            return Some(format!("windows share names: {names:?}"));
+        }
+        let all: Vec<String> = (-600..=24).filter_map(|i| s.window(i)).map(|w| s.window_name(&w).to_lowercase()).collect();
+        named_windows(prompt).into_iter().find(|n| !all.iter().any(|name| name.contains(n.as_str()))).map(|n| format!("no window is named {n:?}"))
+    }
+
+    /// Make the recipe into a smart playlist or a series, `id` being the new one's.
+    pub fn build(&self, id: &str, now: i64) -> Result<Built, String> {
+        let rules: Vec<Rule> = self.rules.iter().filter_map(RecipeRule::to_rule).collect();
+        let sort_by: SortBy = parse_enum(&self.sort_by).unwrap_or(SortBy::LikedDate);
+        let limit = (self.limit > 0).then_some(self.limit as usize);
+        let name = self.name.trim();
+        let Some(s) = &self.series else {
+            if rules.is_empty() && !self.rules.is_empty() {
+                return Err("none of the rules could be used".into());
+            }
+            return Ok(Built::Playlist(SmartPlaylist {
+                id: id.to_owned(),
+                name: if name.is_empty() { "Smart playlist".to_owned() } else { name.to_owned() },
+                match_all: self.match_all || rules.len() <= 1,
+                rules,
+                sort_by,
+                sort_desc: self.sort_descending,
+                limit,
+                ytm_mirror_playlist_id: None,
+                created_at: now,
+                updated_at: now,
+            }));
+        };
+        let field = parse_enum::<RuleField>(&s.field).filter(|f| f.is_date()).unwrap_or(RuleField::LikedDate);
+        let unit = WindowUnit::from_key(&s.unit).ok_or_else(|| format!("unknown window unit {:?}", s.unit))?;
+        let anchor = anchor(s, unit, now).ok_or_else(|| format!("the anchor {:?} isn't a date", s.anchor))?;
+        let template = if s.name_template.trim().is_empty() {
+            if s.labels.is_empty() { "{start}".to_owned() } else { "{label} {year}".to_owned() }
+        } else {
+            s.name_template.trim().to_owned()
+        };
+        let group = s.group_name.trim();
+        Ok(Built::Series(SmartSeries {
+            id: id.to_owned(),
+            name: if group.is_empty() { name.to_owned() } else { group.to_owned() },
+            field,
+            length: s.length.clamp(1, 1000) as u32,
+            unit,
+            anchor: anchor.format("%Y-%m-%d").to_string(),
+            labels: s.labels.iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect(),
+            name_template: template,
+            year_rule: YearRule::from_key(&s.year_rule).unwrap_or_default(),
+            match_all: true,
+            // The window replaces any range the model put on the same field.
+            rules: rules.into_iter().filter(|r| !(r.field == field && matches!(r.op, RuleOp::Between | RuleOp::After | RuleOp::Before))).collect(),
+            sort_by,
+            sort_desc: self.sort_descending,
+            limit,
+            created_at: now,
+            updated_at: now,
+        }))
+    }
+}
+
+/// The windows a description names, a word and a year ("winter 2026"), lowercase; not
+/// "from 2025" and the like, which only say when.
+fn named_windows(prompt: &str) -> Vec<String> {
+    const NOT_NAMES: [&str; 16] = ["from", "since", "in", "of", "until", "till", "to", "before", "after", "during", "year", "and", "or", "the", "for", "back"];
+    let words: Vec<String> = prompt.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    words
+        .windows(2)
+        .filter(|p| p[0].len() >= 3 && p[0].chars().all(char::is_alphabetic) && !NOT_NAMES.contains(&p[0].as_str()))
+        .filter(|p| p[1].len() == 4 && p[1].parse::<u32>().is_ok_and(|y| (1900..=2200).contains(&y)))
+        .map(|p| format!("{} {}", p[0], p[1]))
+        .collect()
+}
+
+/// Where a series' windows start: the 1st of its start month (the last one by `now`) for
+/// windows of months or years; else its anchor date; else today (this week's Monday).
+fn anchor(s: &RecipeSeries, unit: WindowUnit, now: i64) -> Option<NaiveDate> {
+    use chrono::Datelike;
+    let today = chrono::DateTime::from_timestamp(now, 0)?.date_naive();
+    let month = month_number(&s.start_month);
+    match (unit, month) {
+        (WindowUnit::Months | WindowUnit::Years, Some(m)) => {
+            let this_year = NaiveDate::from_ymd_opt(today.year(), m, 1)?;
+            if this_year <= today { Some(this_year) } else { NaiveDate::from_ymd_opt(today.year() - 1, m, 1) }
+        }
+        _ if !s.anchor.trim().is_empty() => NaiveDate::parse_from_str(s.anchor.trim(), "%Y-%m-%d").ok(),
+        (WindowUnit::Weeks, _) => Some(today - chrono::Duration::days(i64::from(today.weekday().num_days_from_monday()))),
+        (WindowUnit::Days, _) => Some(today),
+        (WindowUnit::Months, None) => today.with_day(1),
+        (WindowUnit::Years, None) => NaiveDate::from_ymd_opt(today.year(), 1, 1),
+    }
+}
+
+/// A month's number from its English name (or its first three letters) or 1-12.
+fn month_number(s: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    let s = s.trim().to_lowercase();
+    if let Ok(n) = s.parse::<u32>() {
+        return (1..=12).contains(&n).then_some(n);
+    }
+    (s.len() >= 3).then(|| MONTHS.iter().position(|m| m.starts_with(&s)).map(|i| i as u32 + 1)).flatten()
+}
+
+/// Whether a rule's values read as its operator needs them (days, dates, numbers).
+fn value_reads(rule: &Rule) -> bool {
+    use crate::smart_playlist::{parse_date_end, parse_date_start};
+    let number = |v: &str| v.trim().parse::<f64>().is_ok();
+    match rule.op {
+        RuleOp::InLastDays | RuleOp::NotInLastDays => rule.value.trim().parse::<i64>().is_ok(),
+        RuleOp::After if rule.field.is_date() => parse_date_start(&rule.value).is_some(),
+        RuleOp::Before if rule.field.is_date() => parse_date_end(&rule.value).is_some(),
+        RuleOp::Between if rule.field.is_date() => parse_date_start(&rule.value).is_some() && parse_date_end(&rule.value2).is_some(),
+        RuleOp::Between => number(&rule.value) && number(&rule.value2),
+        RuleOp::GreaterOrEqual | RuleOp::LessOrEqual => number(&rule.value),
+        RuleOp::Equals if !matches!(rule.field, RuleField::Artist | RuleField::Album | RuleField::Title | RuleField::MusicalKey) => number(&rule.value),
+        _ => true,
+    }
+}
+
+/// What the model is told before the listener's words: what it may use and how. Kept
+/// short: the model's whole context (this, the schemas, tool answers) is 4096 tokens.
+pub fn instructions(now: i64) -> String {
+    let today = date(now);
+    format!(
+        "Turn the listener's description into a smart playlist recipe for their music library. Today is {today}.\n\
+Rule operators by field: LikedDate, LovedDate, LastPlayed take InLastDays or NotInLastDays (value: days), Between (value, value2: YYYY-MM-DD), After, Before, IsSet, IsNotSet. \
+PlayCount, SkipCount, ReleaseYear, Bpm, DurationSecs take GreaterOrEqual, LessOrEqual, Equals, Between. Artist, Album, Title take Contains, NotContains, Equals. \
+LikeLevel takes IsAnyOf, value a comma list of not_liked, liked, loved (liked songs: \"liked,loved\"). MusicalKey takes Equals or HarmonicCompatible. IsUpload takes IsTrue or IsFalse.\n\
+A series makes one playlist per repeating date window (per season, month, week, year), from now back to the earliest date, \
+and a new one as each window starts. Use it only for one playlist per period. Its startMonth is the month the first label's window starts in; \
+labels cycle over windows from there; nameTemplate uses {{label}} {{year}} {{month}} {{start}} {{end}}. Never compute windows' dates. \
+Example: \"liked songs per season, winter being December to February\" is series field LikedDate, length 3, unit months, startMonth December, \
+labels Winter, Spring, Summer, Autumn, nameTemplate \"{{label}} {{year}} · Liked\", and no rules. {{year}} is the year a window's middle falls in.\n\
+Use the tools at most twice, only to check an artist or album name or the library's dates; never to work out windows. Keep the name short."
+    )
+}
+
+/// The library in a line, for the model when it may no longer ask: totals, and the
+/// span of each date field.
+pub fn library_facts(tracks: &[TrackRecord], now: i64) -> String {
+    let mut facts = vec![answer_tool("libraryTotals", "{}", tracks, now)];
+    for field in ["LikedDate", "LovedDate", "LastPlayed"] {
+        facts.push(answer_tool("dateRange", &json!({ "field": field }).to_string(), tracks, now));
+    }
+    facts.join(" ")
+}
+
+/// The library questions the model can ask (its tools), answered from `tracks`.
+pub fn answer_tool(name: &str, args: &str, tracks: &[TrackRecord], now: i64) -> String {
+    let args: serde_json::Value = serde_json::from_str(args).unwrap_or(json!({}));
+    let out = match name {
+        "countSongs" => {
+            let rules: Vec<RecipeRule> = serde_json::from_value(args["rules"].clone()).unwrap_or_default();
+            let usable: Vec<Rule> = rules.iter().filter_map(RecipeRule::to_rule).collect();
+            let sp = SmartPlaylist {
+                id: String::new(),
+                name: String::new(),
+                match_all: args["matchAll"].as_bool().unwrap_or(true),
+                rules: usable.clone(),
+                sort_by: SortBy::LikedDate,
+                sort_desc: true,
+                limit: None,
+                ytm_mirror_playlist_id: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let hits = evaluate(&sp, tracks, now);
+            let examples: Vec<String> = hits.iter().take(3).map(|t| format!("{} - {}", t.title, t.artist)).collect();
+            json!({ "count": hits.len(), "rulesIgnored": rules.len() - usable.len(), "examples": examples })
+        }
+        "topMatches" => {
+            let kind = args["kind"].as_str().unwrap_or("artist");
+            let term = args["term"].as_str().unwrap_or("").trim().to_lowercase();
+            let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+            for t in tracks {
+                let key = match kind {
+                    "album" => t.album.clone().unwrap_or_default(),
+                    _ => t.artist.clone(),
+                };
+                if key.is_empty() || !key.to_lowercase().contains(&term) {
+                    continue;
+                }
+                let e = counts.entry(key).or_default();
+                e.0 += 1;
+                e.1 += usize::from(t.liked_at.is_some());
+            }
+            let mut top: Vec<_> = counts.into_iter().collect();
+            top.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(b.1.0.cmp(&a.1.0)).then(a.0.cmp(&b.0)));
+            let rows: Vec<_> = top.into_iter().take(5).map(|(name, (songs, liked))| json!({ "name": name, "songs": songs, "liked": liked })).collect();
+            // There's no genre in the library: say so rather than answer nothing.
+            if kind == "genre" { json!({ "error": "the library has no genres; try artists or albums" }) } else { json!({ "matches": rows }) }
+        }
+        "dateRange" => {
+            let field = parse_enum::<RuleField>(args["field"].as_str().unwrap_or("LikedDate")).filter(|f| f.is_date()).unwrap_or(RuleField::LikedDate);
+            let dates: Vec<i64> = tracks.iter().filter_map(|t| field.timestamp(t)).collect();
+            match (dates.iter().min(), dates.iter().max()) {
+                (Some(a), Some(b)) => json!({ "field": format!("{field:?}"), "earliest": date(*a), "latest": date(*b), "songs": dates.len() }),
+                _ => json!({ "field": format!("{field:?}"), "songs": 0 }),
+            }
+        }
+        "libraryTotals" => json!({
+            "today": date(now),
+            "songs": tracks.len(),
+            "liked": tracks.iter().filter(|t| t.liked_at.is_some()).count(),
+            "loved": tracks.iter().filter(|t| t.loved_at.is_some()).count(),
+            "played": tracks.iter().filter(|t| t.play_count > 0).count(),
+            "uploads": tracks.iter().filter(|t| t.is_upload).count(),
+        }),
+        other => json!({ "error": format!("no tool called {other}") }),
+    };
+    out.to_string()
+}
+
+fn date(ts: i64) -> String {
+    DateTime::<Utc>::from_timestamp(ts, 0).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::smart_playlist::parse_date_start;
+
+    fn track(id: &str, artist: &str, liked: Option<&str>) -> TrackRecord {
+        TrackRecord {
+            video_id: id.into(),
+            title: id.into(),
+            artist: artist.into(),
+            album: Some("Album".into()),
+            duration_secs: None,
+            art_url: None,
+            is_upload: false,
+            liked_at: liked.and_then(parse_date_start),
+            loved_at: None,
+            first_seen_at: 0,
+            play_count: 0,
+            skip_count: 0,
+            last_played_at: None,
+            release_year: None,
+            bpm: None,
+            musical_key: None,
+            beat_offset_ms: None,
+            outro_cue_ms: None,
+            intro_cue_ms: None,
+            source: "ytm".into(),
+            spotify_uri: None,
+        }
+    }
+
+    #[test]
+    fn a_seasons_recipe_becomes_a_series() {
+        let json = r#"{"name":"Seasons","matchAll":true,"rules":[{"field":"LikedDate","op":"Between","value":"2025-12-01","value2":"2026-02-28"},{"field":"LikeLevel","op":"IsAnyOf","value":"liked, loved","value2":""}],
+            "sortBy":"LikedDate","sortDescending":true,"limit":0,
+            "series":{"groupName":"Liked by season","field":"LikedDate","length":3,"unit":"months","anchor":"2025-12-01","labels":["Winter","Spring","Summer","Autumn"],"nameTemplate":"{label} {year} · Liked","yearRule":"midpoint"}}"#;
+        let r: Recipe = serde_json::from_str(json).unwrap();
+        let now = parse_date_start("2026-02-10").unwrap();
+        let Ok(Built::Series(s)) = r.build("series-1", now) else { panic!() };
+        assert_eq!((s.length, s.unit, s.anchor.as_str(), s.name.as_str()), (3, WindowUnit::Months, "2025-12-01", "Liked by season"));
+        // The model's own window is dropped; the like level stays.
+        assert_eq!(s.rules, [Rule { field: RuleField::LikeLevel, op: RuleOp::IsAnyOf, value: "liked,loved".into(), value2: String::new() }]);
+        let tracks = vec![track("a", "X", Some("2025-04-01"))];
+        let names: Vec<String> = s.expand(&tracks, now).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["Winter 2026 · Liked", "Autumn 2025 · Liked", "Summer 2025 · Liked", "Spring 2025 · Liked"]);
+    }
+
+    #[test]
+    fn a_start_month_anchors_windows_on_its_last_first() {
+        let series = |month: &str, unit: &str, length: i64| Recipe {
+            series: Some(RecipeSeries { start_month: month.into(), unit: unit.into(), length, labels: vec!["Winter".into(), "Spring".into(), "Summer".into(), "Autumn".into()], ..Default::default() }),
+            ..Default::default()
+        };
+        let anchor = |r: Recipe, today: &str| match r.build("s", parse_date_start(today).unwrap()) {
+            Ok(Built::Series(s)) => s.anchor,
+            other => panic!("{other:?}"),
+        };
+        // Winter from December: this December once it's come, else last year's.
+        assert_eq!(anchor(series("December", "months", 3), "2026-02-10"), "2025-12-01");
+        assert_eq!(anchor(series("December", "months", 3), "2026-12-03"), "2026-12-01");
+        assert_eq!(anchor(series("dec", "months", 3), "2026-12-01"), "2026-12-01");
+        // Weeks start on this week's Monday whatever month is named.
+        assert_eq!(anchor(series("December", "weeks", 1), "2026-12-03"), "2026-11-30");
+        // A name the model made up, with no date either: this month.
+        assert_eq!(anchor(series("Winterish", "months", 1), "2026-12-03"), "2026-12-01");
+    }
+
+    #[test]
+    fn a_series_whose_windows_share_names_is_a_problem() {
+        let now = parse_date_start("2026-02-10").unwrap();
+        let seasons = |labels: Vec<String>| Recipe {
+            series: Some(RecipeSeries { start_month: "December".into(), unit: "months".into(), length: 3, labels, name_template: "{label} {year} · Liked".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let prompt = "liked songs for winter 2026, and a new one when spring 2026 comes, from 2025 on";
+        let labelled = seasons(vec!["Winter".into(), "Spring".into(), "Summer".into(), "Autumn".into()]);
+        assert_eq!(labelled.problem(prompt, now), None);
+        // No labels: four windows a year named by the year alone.
+        assert!(seasons(Vec::new()).problem("", now).unwrap().contains("share names"));
+        // Named by month: distinct, but none is "winter 2026".
+        let mut by_month = seasons(Vec::new());
+        by_month.series.as_mut().unwrap().name_template = "{month} {year}".into();
+        assert_eq!(by_month.problem("", now), None);
+        assert!(by_month.problem(prompt, now).unwrap().contains("winter 2026"));
+        assert_eq!(Recipe::default().problem(prompt, now), None);
+    }
+
+    #[test]
+    fn a_plain_recipe_keeps_usable_rules_only() {
+        let r = Recipe {
+            name: "Recent".into(),
+            match_all: true,
+            rules: vec![
+                RecipeRule { field: "LikedDate".into(), op: "InLastDays".into(), value: "90".into(), value2: String::new() },
+                RecipeRule { field: "Genre".into(), op: "Contains".into(), value: "jazz".into(), value2: String::new() },
+                RecipeRule { field: "Artist".into(), op: "InLastDays".into(), value: "3".into(), value2: String::new() },
+            ],
+            sort_by: "Nope".into(),
+            ..Default::default()
+        };
+        let Ok(Built::Playlist(p)) = r.build("sp-1", 0) else { panic!() };
+        assert_eq!(p.rules.len(), 1);
+        assert_eq!(p.sort_by, SortBy::LikedDate);
+        assert_eq!(p.limit, None);
+    }
+
+    #[test]
+    fn made_up_and_unreadable_rules_are_dropped() {
+        let tracks = vec![track("a", "Burial", Some("2025-03-02"))];
+        let rule = |field: &str, op: &str, value: &str| RecipeRule { field: field.into(), op: op.into(), value: value.into(), value2: String::new() };
+        let r = Recipe {
+            rules: vec![
+                rule("LikedDate", "InLastDays", "2026-02-10"),
+                rule("Artist", "Contains", "Taylor Swift"),
+                rule("Artist", "Contains", "burial"),
+                rule("Album", "Contains", "night drive"),
+                rule("PlayCount", "GreaterOrEqual", "3"),
+            ],
+            ..Default::default()
+        };
+        let kept: Vec<String> = r.grounded("songs for a night drive", &tracks).rules.into_iter().map(|r| r.value).collect();
+        assert_eq!(kept, ["burial", "night drive", "3"]);
+        let series = Recipe { series: Some(RecipeSeries { field: "LikedDate".into(), ..Default::default() }), rules: vec![rule("LikedDate", "InLastDays", "30")], ..Default::default() };
+        assert!(series.grounded("", &tracks).rules.is_empty());
+    }
+
+    #[test]
+    fn tools_answer_from_the_library() {
+        let now = parse_date_start("2026-02-10").unwrap();
+        let tracks = vec![track("a", "Burial", Some("2025-03-02")), track("b", "Burial", Some("2026-01-05")), track("c", "Four Tet", None)];
+        let v: serde_json::Value = serde_json::from_str(&answer_tool("dateRange", "{}", &tracks, now)).unwrap();
+        assert_eq!((v["earliest"].as_str(), v["latest"].as_str()), (Some("2025-03-02"), Some("2026-01-05")));
+        let v: serde_json::Value = serde_json::from_str(&answer_tool("countSongs", r#"{"matchAll":true,"rules":[{"field":"Artist","op":"Contains","value":"burial","value2":""}]}"#, &tracks, now)).unwrap();
+        assert_eq!(v["count"], 2);
+        let v: serde_json::Value = serde_json::from_str(&answer_tool("topMatches", r#"{"kind":"artist","term":""}"#, &tracks, now)).unwrap();
+        assert_eq!(v["matches"][0]["name"], "Burial");
+        let v: serde_json::Value = serde_json::from_str(&answer_tool("libraryTotals", "{}", &tracks, now)).unwrap();
+        assert_eq!((v["songs"].as_u64(), v["liked"].as_u64(), v["today"].as_str()), (Some(3), Some(2), Some("2026-02-10")));
+    }
+}

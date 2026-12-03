@@ -10,7 +10,7 @@ use crate::ytm::Duplicates;
 use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start, Taken};
 use super::pages::thousands;
 use super::queue::QueueFill;
-use super::{App, Dialog};
+use super::{Action, App, Dialog};
 
 impl App {
     /// What the queue was started from, while the song playing is one of it: what kind
@@ -72,6 +72,7 @@ impl App {
     /// YouTube Music goes on listing it without them. With [`Duplicates::Ask`], YouTube
     /// Music adds none if it has some already, and the listener is asked (issue #339).
     pub(super) fn add_to_playlist(&mut self, playlist_id: String, tracks: &[Track], duplicates: Duplicates) {
+        self.like_added(&playlist_id, tracks);
         self.lists.added(&playlist_id, tracks);
         self.sync_card_count(&playlist_id);
         // Kept downloaded: they're downloaded at once, as liked songs are. Turned on and not
@@ -82,6 +83,17 @@ impl App {
             self.download_kept(&playlist_id, tracks);
         }
         self.backend.request(Req::AddToPlaylist { playlist_id, tracks: tracks.to_vec(), duplicates });
+    }
+
+    /// Songs added to a playlist are liked too, unless its "Adding songs likes them" is off.
+    pub(super) fn like_added(&mut self, playlist_id: &str, tracks: &[Track]) {
+        if playlist_id == LIKED_MUSIC || self.like_on_add_off.contains(playlist_id) {
+            return;
+        }
+        let unliked: Vec<Track> = tracks.iter().filter(|t| !self.liked.contains(&t.id)).cloned().collect();
+        if !unliked.is_empty() {
+            self.apply(Action::LikeMany(unliked, true));
+        }
     }
 
     /// A song unticked in the Add to playlist dialog: out of playlist `id` at once, and
@@ -145,10 +157,12 @@ impl App {
     /// The listener's playlists songs can be added to, pinned ones first, that `query` matches.
     pub(super) fn playlists_to_add_to(&self, query: &str) -> Vec<Card> {
         let cards = self.library.as_ref().map_or(&[][..], |l| &l.playlists[..]);
+        let mirrors = self.smart_ui.mirrors();
         pinned_first(&self.pinned, cards, 0..cards.len())
             .into_iter()
             .map(|i| &cards[i])
-            .filter(|c| matches!(&c.target, Target::Playlist(id) if id.starts_with("PL")))
+            // A smart playlist's copy follows its rules: songs aren't added to it by hand.
+            .filter(|c| matches!(&c.target, Target::Playlist(id) if id.starts_with("PL") && !mirrors.contains(id.as_str())))
             .filter(|c| query.trim().is_empty() || super::find::has_words(&c.title, query))
             .cloned()
             .collect()
@@ -204,6 +218,18 @@ impl App {
             } else {
                 self.liked.remove(&t.id);
             }
+        }
+        // Not liked is not loved either.
+        let unloved: Vec<String> = tracks.iter().filter(|t| !like && self.loved.contains(&t.id)).map(|t| t.id.clone()).collect();
+        if !unloved.is_empty() {
+            if let Err(e) = self.library_db.clear_loved(&unloved) {
+                log::warn!("unlove: {e:#}");
+            }
+            let loved = std::sync::Arc::make_mut(&mut self.loved);
+            for id in &unloved {
+                loved.remove(id);
+            }
+            self.smart_ui.mark_dirty();
         }
         self.lists.set_liked(tracks, like);
         // The rows moved: picks are by row number.

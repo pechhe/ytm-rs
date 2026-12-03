@@ -598,7 +598,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
         _ => crate::tr!("nav-listen-together").to_owned(),
     };
-    nav(ui, icon::SPARKLES, crate::tr!("smart-title"), Page::SmartPlaylists, p == Page::SmartPlaylists, &mut go_to);
     nav(ui, icon::RADIO, crate::tr!("radio-title"), Page::Radio, p == Page::Radio, &mut go_to);
     nav(ui, icon::UPLOAD, crate::tr!("uploader-nav"), Page::Uploader, p == Page::Uploader, &mut go_to);
     nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
@@ -718,6 +717,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
                 return;
             };
+            // Smart playlists with the others, standing for their copies on YouTube Music.
+            let merged = app.smart_ui.with_smart(playlists);
+            let playlists = &merged;
             // Native Playlist Folders (imported from Spotify or user-created).
             let folders = app.folders_cache.clone();
             let mut toggle_folder: Option<String> = None;
@@ -744,18 +746,60 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     }
                 }
             }
+            // A series' playlists go under a heading of its own (its name, how many), after
+            // the folders' (`folders.len()` on).
+            let mut series_heads: Vec<(String, String, usize)> = Vec::new();
             for &pi in &ordered_indices {
                 let in_folder = matches!(&playlists[pi].target, Target::Playlist(id) if assigned_ids.contains(id.as_str()));
-                if !in_folder {
+                if in_folder {
+                    continue;
+                }
+                let series = match &playlists[pi].target {
+                    Target::Playlist(id) => crate::smart_playlist::is_smart_id(id).then(|| ytm_core::series::series_of(id)).flatten(),
+                    _ => None,
+                };
+                let Some(sid) = series else {
                     display_rows.push((None, Some(pi), 0.0));
+                    continue;
+                };
+                if !series_heads.iter().any(|(id, ..)| id == sid) {
+                    let count = playlists.iter().filter(|c| matches!(&c.target, Target::Playlist(id) if ytm_core::series::series_of(id) == Some(sid))).count();
+                    let name = app.smart_ui.series_name(sid).unwrap_or(sid).to_owned();
+                    series_heads.push((sid.to_owned(), name, count));
+                    display_rows.push((Some(folders.len() + series_heads.len() - 1), None, 0.0));
+                }
+                if app.smart_ui.open_series.contains(sid) {
+                    display_rows.push((None, Some(pi), 14.0));
                 }
             }
+            let mut toggle_series: Option<String> = None;
 
             // A song dragged out of a list goes into the playlist it's let go on: your own
             // playlists (the ones "Add to playlist" offers) and Liked Music.
             row_drag::scroll_targets(ui, &app.row_drag);
             let mut dropped = None;
             for (folder_idx, playlist_idx, indent) in display_rows {
+                if let Some((sid, name, count)) = folder_idx.and_then(|fi| fi.checked_sub(folders.len())).and_then(|si| series_heads.get(si)) {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let resp = named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let h = theme::anim_bool(ui.ctx(), resp.id.with("sh"), resp.hovered(), 0.12);
+                    ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
+                    let open = app.smart_ui.open_series.contains(sid);
+                    let chev = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+                    icon_at(ui, pos2(rect.left() + icon_x - 8.0, rect.center().y), chev, 12.0, theme::with_alpha(theme::text_faint(), a.max(0.4)));
+                    icon_at(ui, pos2(rect.left() + icon_x + 8.0, rect.center().y), icon::SPARKLES, 16.0, theme::with_alpha(accent, a.max(0.6)));
+                    if a > 0.0 {
+                        let label = format!("{name} ({count})");
+                        text_at(ui, pos2(rect.left() + icon_x + 24.0, rect.center().y - 8.0), &label, theme::semibold(13.0), theme::with_alpha(theme::text(), a), (full_w - 64.0).max(40.0));
+                    }
+                    if resp.clicked() {
+                        toggle_series = Some(sid.clone());
+                    }
+                    continue;
+                }
                 if let Some(fi) = folder_idx {
                     let f = &folders[fi];
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
@@ -800,7 +844,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     resp = resp.on_hover_text(&c.title);
                 }
                 let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-                let selected = matches!(&c.target, Target::Playlist(id) if app.page == Page::Playlist(id.clone()));
+                let selected = matches!(&c.target, Target::Playlist(id) if app.page == Page::Playlist(id.clone()) || app.page == Page::Smart(id.clone()));
                 let pinned = matches!(&c.target, Target::Playlist(id) if app.pinned.contains(id));
                 ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h + if selected { 0.08 } else { 0.0 }));
                 if matches!(over, Some(row_drag::Over::Held)) {
@@ -871,6 +915,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     ui.data_mut(|d| d.insert_temp(first, c.target.clone()));
                     app.actions.push(Action::Open(c.target.clone()));
                 }
+            }
+            if let Some(sid) = toggle_series
+                && !app.smart_ui.open_series.remove(&sid)
+            {
+                app.smart_ui.open_series.insert(sid);
             }
             if let Some(fid) = toggle_folder {
                 let _ = app.library_db.toggle_folder_collapsed(&fid);
@@ -2320,11 +2369,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             widgets::context_popup(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| widgets::song_menu(ui, t, None, liked, None, &mut app.actions));
         }
         let lresp = ui.interact(lr, ui.scope_id().with(("like", &t.id, app.generation)), Sense::click());
-        let like_name = if liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like") };
-        let lresp = named(lresp, like_name).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let gesture = super::ratings::like_gesture(ui, &lresp, (), liked, None);
-        // Named on hover like the bar's other buttons, but not over "hold to remove".
-        let lresp = if gesture.hint { lresp } else { lresp.on_hover_text(like_name) };
+        let like_name = super::ratings::Heart::of(liked, app.heard_loved()).name();
+        let lresp = named(lresp, like_name).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(like_name);
         let lh = theme::anim_bool(ui.ctx(), lresp.id.with("h"), lresp.hovered(), 0.15);
         let pop = theme::anim_bool(ui.ctx(), ("liked", &t.id), liked, 0.3);
         ui.painter().circle_filled(lpos, 18.0, theme::glass(0.1 * lh));
@@ -2335,13 +2381,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let like_a = theme::anim_bool(ui.ctx(), lresp.id.with("show"), show_like, 0.15);
         let idle = theme::lerp_color(theme::text_dim(), theme::text(), lh);
         let outline = theme::with_alpha(theme::lerp_color(idle, theme::RED, pop), like_a);
-        if like_a > 0.0 {
-            super::ratings::unlike_heart(ui, lpos, size, pop, outline, theme::with_alpha(theme::RED, like_a), gesture.progress);
-        }
-        if gesture.hint {
-            super::ratings::unlike_hint(ui, &lresp);
-        }
-        if gesture.activate && let Some(action) = app.heard_like_action(!liked) {
+        if let Some(action) = super::ratings::player_heart(app, ui, &lresp, lpos, size, pop, outline, like_a) {
             app.actions.push(action);
         }
         if show_dislike {

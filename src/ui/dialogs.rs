@@ -248,16 +248,36 @@ impl App {
                         ui.add_space(18.0);
                         done |= done_button(ui);
                     }
-                    Dialog::NewPlaylist { title, tracks } => {
+                    Dialog::NewPlaylist { title, tracks, smart } => {
+                        // Normal or smart: a smart one can't be given songs, so it's offered without them.
+                        if tracks.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if ui.add_enabled_ui(self.logged_in, |ui| widgets::chip(ui, crate::tr!("dialog-playlist-normal"), !*smart)).inner.clicked() {
+                                    *smart = false;
+                                }
+                                if widgets::chip(ui, crate::tr!("dialog-playlist-smart"), *smart).clicked() {
+                                    *smart = true;
+                                }
+                            });
+                            ui.add_space(14.0);
+                        }
                         let name = text_field(ui, crate::tr!("dialog-name"), title, false, crate::tr!("dialog-my-playlist"));
                         if ui.memory(|m| m.focused().is_none()) { name.request_focus(); }
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new(crate::tr!("dialog-private-desc")).font(theme::regular(12.5)).color(theme::text_faint()));
+                        let desc = if *smart { crate::tr!("dialog-smart-desc") } else { crate::tr!("dialog-private-desc") };
+                        ui.label(egui::RichText::new(desc).font(theme::regular(12.5)).color(theme::text_faint()));
                         ui.add_space(24.0);
                         let enter = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let (ok, _, cancel) = dialog_buttons(ui, crate::tr!("ui-create"), None, !title.trim().is_empty(), accent);
                         if (ok || enter) && !title.trim().is_empty() {
-                            self.backend.request(Req::CreatePlaylist { title: title.trim().to_owned(), video_ids: tracks.iter().map(|t| t.id.clone()).collect() });
+                            if *smart {
+                                super::smart_playlists::create(self, title);
+                            } else {
+                                // A new playlist's "Adding songs likes them" is on.
+                                self.like_added("", tracks);
+                                self.backend.request(Req::CreatePlaylist { title: title.trim().to_owned(), video_ids: tracks.iter().map(|t| t.id.clone()).collect() });
+                            }
                             done = true;
                         }
                         done |= cancel;

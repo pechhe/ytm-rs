@@ -1,17 +1,8 @@
-smart-title = Smart Playlists
-smart-subtitle = { $count } locally indexed songs with dates, play counts, uploads, and DJ metadata
-smart-new = New Smart Playlist
 smart-default-name = My Smart Playlist
 smart-matched-count = { $count } songs
-smart-delete = Delete
 smart-edit-rules = Edit rules
-smart-sync-ytm = Save to YouTube Music
-smart-sync-started = Creating YouTube Music playlist "{ $name }"…
 smart-dj-order = DJ Mix order
 smart-no-matches = No locally indexed songs match these rules yet. Play songs, visit Liked Music, or import from Spotify / Google Takeout to populate metadata.
-smart-liked-on = Liked { $date }
-smart-plays = { $count } plays
-smart-upload-badge = Upload
 smart-takeout-title = Backfill historical dates (Google Takeout)
 smart-takeout-likes = Liked videos CSV
 smart-takeout-likes-desc = Import YouTube Takeout "Liked videos.csv" to backfill exact historical liked dates.
@@ -27,6 +18,52 @@ smart-match-any = Match any rule
 smart-add-rule = + Add rule
 smart-sort-by = Sort by:
 smart-save = Save
+smart-card-subtitle = Smart playlist • { $count ->
+    [one] 1 song
+   *[other] { $count } songs
+}
+smart-gone = This smart playlist was deleted.
+smart-kind = Smart playlist
+smart-in-series = Part of { $name }
+smart-copied = Copied to YouTube Music
+smart-copying = Copying to YouTube Music…
+smart-local = Kept on this Mac
+smart-delete-series = Delete series
+smart-ai-platform = Describing a playlist needs macOS 26 or later.
+smart-ai-device = Describing a playlist needs a Mac that supports Apple Intelligence.
+smart-ai-off = Turn on Apple Intelligence in System Settings to describe a playlist.
+smart-ai-downloading = Apple Intelligence is still downloading. Try again in a while.
+smart-ai-other = Apple Intelligence isn't available right now.
+smart-ai-failed = Couldn't turn that into rules. Try saying it another way, or set the rules below.
+smart-describe = Describe it
+smart-describe-hint = Like "songs I liked each season, named Winter 2026 and so on"
+smart-describing = Working it out…
+smart-describe-go = Make rules
+smart-series = One playlist per period
+smart-series-desc = Makes a playlist for each stretch of time, from now back to your first song, and adds the next when it starts.
+smart-series-makes = Makes { $count ->
+    [one] 1 playlist
+   *[other] { $count } playlists
+}: { $names }
+smart-series-by = By
+smart-series-every = every
+smart-series-from = starting
+smart-series-labels = Labels in turn
+smart-series-labels-hint = Winter, Spring, Summer, Fall
+smart-series-names = Named
+smart-series-year = Year from
+smart-unit-days = days
+smart-unit-weeks = weeks
+smart-unit-months = months
+smart-unit-years = years
+smart-year-midpoint = Middle of the period
+smart-year-start = Start of the period
+smart-year-end = End of the period
+smart-level-liked-or-loved = Liked or loved
+smart-level-or = or
+smart-level-not-liked = Not liked
+smart-level-liked = Liked
+smart-level-loved = Loved
 
 uploader-nav = Uploader
 uploader-title = Upload to Library

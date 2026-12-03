@@ -58,7 +58,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Library(tab) => library(app, ui, *tab, now),
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
-            Page::SmartPlaylists => super::smart_playlists::page(app, ui, now),
+            Page::Smart(id) => super::smart_playlists::page(app, ui, id, now),
             Page::Uploader => super::uploader_ui::page(app, ui),
             Page::Radio => super::radio::page(app, ui),
             Page::Jam => super::jam::page(app, ui),
@@ -1299,6 +1299,14 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                                 acts.push(Action::SaveCollection(save_id, !saved));
                             }
                     }
+                    // Rated here, on this computer: 1-5 stars, the one it has again clears it.
+                    if is_album {
+                        let stars = app.album_stars.get(id).copied().unwrap_or(0);
+                        if let Some(n) = album_stars(ui, stars) {
+                            let artist = c.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                            acts.push(Action::RateAlbum { id: id.to_owned(), title: c.title.clone(), artist, stars: if n == stars { 0 } else { n } });
+                        }
+                    }
                     if let Some((.., true)) = run {
                         // Cancelled: the songs on their way finish first.
                         pill(ui, crate::tr!("ui-stopping"), None, false);
@@ -1315,6 +1323,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     }
                     // Only your own playlists can be edited or deleted (mixes and others' playlists can't).
                     let own = app.logged_in && !auto && !is_album && c.owned;
+                    // Songs added to it from here are liked too, unless this is off.
                     let more = widgets::more_pill(ui, crate::tr!("ui-more-options"));
                     widgets::menu_popup(&more).show(|ui| {
                         widgets::menu_body(ui, 190.0);
@@ -1353,6 +1362,18 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             if !beside {
                 ui.add_space(10.0);
                 find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, false);
+            }
+            // Songs added to your own playlist from here are liked too, unless this is off.
+            if app.logged_in && !matches!(id, "LM" | "SE") && !is_album && c.owned {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut on = !app.like_on_add_off.contains(id);
+                    if toggle(ui, &mut on, tr!("playlist-like-on-add")).changed() {
+                        acts.push(Action::LikeOnAdd(id.to_owned(), on));
+                    }
+                    ui.label(RichText::new(tr!("playlist-like-on-add")).font(theme::regular(13.5)).color(theme::text_dim()));
+                });
             }
         });
     });
@@ -1791,8 +1812,13 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 return;
             }
             let Some(lib) = &app.library else { return };
+            // Smart playlists with the others, standing for their copies.
+            let with_smart;
             let cards = match tab {
-                LibTab::Playlists => &lib.playlists,
+                LibTab::Playlists => {
+                    with_smart = app.smart_ui.with_smart(&lib.playlists);
+                    &with_smart
+                }
                 LibTab::Albums => &lib.albums,
                 LibTab::Artists => &lib.artists,
                 LibTab::Podcasts => &lib.podcasts,
@@ -1813,6 +1839,49 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             grid(ui, cards, &order, pinned, &mut app.actions);
         }
     }
+}
+
+/// An album's star rating, as five stars the height of a pill: the pointer on one lights
+/// it and those before it. Returns the star clicked (1-5).
+fn album_stars(ui: &mut Ui, stars: u8) -> Option<u8> {
+    const STEP: f32 = 26.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(STEP * 5.0 + 8.0, 38.0), Sense::hover());
+    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    let mut hovered = None;
+    let mut clicked = None;
+    let mut resps = Vec::new();
+    for i in 1..=5u8 {
+        let center = pos2(rect.left() + 4.0 + STEP * (f32::from(i) - 0.5), rect.center().y);
+        let name = if i == stars { tr!("album-rating-clear").to_owned() } else { tr!("album-rate", stars = i) };
+        let resp = widgets::named(ui.interact(Rect::from_center_size(center, Vec2::splat(STEP)), ui.scope_id().with(("album-star", i)), Sense::click()), &name)
+            .on_hover_text(&name)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            hovered = Some(i);
+        }
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+        resps.push((center, resp));
+    }
+    for (i, (center, resp)) in (1..=5u8).zip(resps) {
+        let lit = hovered.map_or(i <= stars, |h| i <= h);
+        let points = super::ratings::star_points(center, 9.5, 5, 0.45);
+        if lit {
+            let ink = if hovered.is_some() && i > stars { theme::with_alpha(accent, 0.6) } else { accent };
+            ui.painter().add(super::ratings::star_mesh(center, 9.5, 5, 0.45, ink));
+        } else {
+            ui.painter().add(egui::Shape::closed_line(points, egui::Stroke::new(1.4, theme::text_dim())));
+        }
+        widgets::focus_ring(ui, &resp, Rect::from_center_size(center, Vec2::splat(STEP - 2.0)), 6.0);
+    }
+    clicked
+}
+
+/// A smart playlist's songs, listed as any playlist's are.
+pub(super) fn song_list(app: &mut App, ui: &mut Ui, tracks: &[Track], now: f64) {
+    let rows = Rows::new(app, now);
+    list(ui, &rows, &app.liked, tracks, true, |_, _| None, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
 }
 
 // ------------------------------------------------------------------ settings
@@ -2313,6 +2382,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         }
         SettingsTab::Advanced => {
             settings_advanced(app, ui);
+            super::smart_playlists::settings(app, ui);
             settings_section(ui, tr!("settings-network"), None, None, |ui| network(app, ui));
             // Last, as most apps keep it.
             settings_storage(app, ui);

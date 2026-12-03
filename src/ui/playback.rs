@@ -630,6 +630,7 @@ impl App {
                     art_url: None,
                     is_upload: false,
                     liked_at: None,
+                    loved_at: None,
                     first_seen_at: 0,
                     play_count: 0,
                     skip_count: 0,

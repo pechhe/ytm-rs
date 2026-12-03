@@ -3,6 +3,7 @@
 // First: its tr! is used everywhere after.
 #[macro_use]
 mod i18n;
+mod ai;
 mod appicon;
 mod autostart;
 mod fullscreen;

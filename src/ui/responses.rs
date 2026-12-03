@@ -371,6 +371,8 @@ impl App {
                 // One deleted here, waiting on its Undo, stays out.
                 l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
                 self.library = Some(l);
+                // A sync: series gain the windows that have started, and copies are checked.
+                self.smart_ui.synced();
                 for id in edited {
                     self.sync_card_count(&id);
                 }
@@ -666,6 +668,7 @@ impl App {
                 });
                 self.go(Page::Playlist(id));
             }
+            Resp::SmartMirrored { smart_id, hash, mirror } => super::smart_playlists::mirrored(self, smart_id, hash, mirror, now),
             Resp::PlaylistChanged { id, change } => self.on_playlist_changed(id, change),
             Resp::Subscribed { channel_id, on, ok } => {
                 // As it now stands, over a reload fetched before the change.
