@@ -10,10 +10,12 @@ use crate::model::{Card, Target, Track};
 use super::lists::{LIKED_MUSIC, Taken, Unliked};
 use super::{App, LibTab, Page, queue};
 
+type Loves = Vec<(String, (Option<i64>, i64))>;
+
 pub enum Undo {
     Queue(queue::Saved),
     /// The exact uploads being unrated, their prior liked state and rows, and the request.
-    Unlike { targets: Vec<String>, liked: Vec<String>, was: Unliked, send: Box<Req> },
+    Unlike { targets: Vec<String>, liked: Vec<String>, loves: Loves, was: Unliked, send: Box<Req> },
     /// Rows taken out of a playlist.
     Removal { id: String, rows: Vec<Taken> },
     /// A playlist deleted, and its card with its place in the library.
@@ -93,13 +95,16 @@ impl App {
             return;
         }
         let liked = tracks.iter().filter(|t| self.liked.contains(&t.id)).map(|t| t.id.clone()).collect();
+        let loves = tracks.iter().filter(|t| self.loved.contains(&t.id)).filter_map(|t| {
+            self.library_db.love_dates(&t.id).inspect_err(|e| log::warn!("save love for undo: {e:#}")).ok().flatten().map(|dates| (t.id.clone(), dates))
+        }).collect();
         let was = self.lists.unliking(&tracks);
         self.set_liked(&tracks, false);
         let msg = match send {
             Req::LikeMany { .. } => tr!("likes-removed", count = tracks.len()),
             _ => crate::tr!("status-removed-liked").to_owned(),
         };
-        self.toast_undo(msg, Undo::Unlike { targets, liked, was, send: Box::new(send) });
+        self.toast_undo(msg, Undo::Unlike { targets, liked, loves, was, send: Box::new(send) });
     }
 
     fn confirm_unliked(&mut self, targets: &[String]) {
@@ -210,9 +215,19 @@ impl App {
                     self.prefetch_next();
                 }
             }
-            Undo::Unlike { liked, was, .. } => {
+            Undo::Unlike { liked, loves, was, .. } => {
                 self.toast = None;
                 self.liked.extend(liked);
+                if !loves.is_empty() {
+                    let loved = std::sync::Arc::make_mut(&mut self.loved);
+                    for (id, dates) in loves {
+                        match self.library_db.restore_love_dates(&id, dates) {
+                            Ok(()) => { loved.insert(id); }
+                            Err(e) => log::warn!("restore love: {e:#}"),
+                        }
+                    }
+                    self.smart_ui.mark_dirty();
+                }
                 self.lists.unlike_undone(was);
                 self.after_put_back(LIKED_MUSIC);
             }

@@ -92,8 +92,9 @@ pub enum Page {
     Settings,
     /// Transfer from Spotify.
     Transfer,
-    /// Apple Music-style Smart Playlists.
-    SmartPlaylists,
+    /// A smart playlist (kept here, listed with the others), by its id.
+    Smart(String),
+    SmartSeries(String),
     /// Seamless Upload Manager & watched inbox.
     Uploader,
     /// Live radio, with rewind and song capture.
@@ -294,7 +295,13 @@ pub enum Action {
     LikeMany(Vec<Track>, bool),
     Dislike(Track),
     RemoveLike(Track),
+    /// Love a liked song (the heart's second click): marked here, and liked if it isn't.
+    Love(Track),
     RemoveDislike(String),
+    /// A playlist's "Adding songs likes them" switch.
+    LikeOnAdd(String, bool),
+    /// Rate an album 1-5 stars (0 clears it): its browse id, title and artist.
+    RateAlbum { id: String, title: String, artist: String, stars: u8 },
     Share(Target),
     /// Keep a playlist at the top of the sidebar and Library › Playlists (true), or not.
     Pin(String, bool),
@@ -351,10 +358,12 @@ enum NewCover {
 enum Dialog {
     /// `query` narrows the list down to the playlists whose names have its words.
     PickPlaylist { tracks: Vec<Track>, query: String, ticks: dialogs::Ticks },
-    NewPlaylist { title: String, tracks: Vec<Track> },
+    /// `smart`: a smart playlist (kept here, by its rules), offered when no songs come with it.
+    NewPlaylist { title: String, tracks: Vec<Track>, smart: bool },
     /// `thumbs`: its cover now; `cover`: what Save does to it.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover> },
     ConfirmDelete { id: String, title: String },
+    ConfirmDeleteMirrorDuplicates { epoch: u64, smart: String, copies: Vec<crate::smart_mirror::ExtraCopy> },
     /// Deleting an uploaded song (`Track::upload`), asked about first.
     ConfirmDeleteUpload { entity: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
@@ -893,6 +902,12 @@ pub struct App {
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
+    /// Songs loved (the heart's second click): liked, and marked here.
+    pub(super) loved: Arc<HashSet<String>>,
+    /// Albums' star ratings (1-5), by browse id.
+    pub(super) album_stars: HashMap<String, u8>,
+    /// Playlists adding to which doesn't like the songs (it does, unless turned off).
+    pub(super) like_on_add_off: HashSet<String>,
     /// Live radio: the station playing, its buffer and song capture.
     pub(super) radio: Arc<crate::radio::Radio>,
     pub(super) radio_ui: radio::RadioUi,
@@ -1411,8 +1426,11 @@ impl App {
             record_angle: 0.0,
             logged_in,
             signing_in: Default::default(),
+            loved: Arc::new(library_db.loved_ids().unwrap_or_default()),
+            album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
+            like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
+            smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
             library_db,
-            smart_ui: Default::default(),
             radio,
             radio_ui: Default::default(),
             uploader_ui,
@@ -1485,6 +1503,7 @@ impl App {
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),
             Ok(p) if p.starts_with("playlist:") => app.go(Page::Playlist(p[9..].to_owned())),
+            Ok(p) if p.starts_with("smart:") => app.go(Page::Smart(p[6..].to_owned())),
             Ok(p) if p.starts_with("search:") => app.go(Page::Search(p[7..].to_owned())),
             _ => {}
         }
@@ -1521,6 +1540,13 @@ impl App {
             _ => {}
         }
         app.jam.name = get("jam_name").unwrap_or_default();
+        // Dev hook: YTM_FAKE_PLAYLISTS=<file of playlist cards, JSON> lays out as signed in
+        // with those playlists, for screenshots; nothing is asked of YouTube Music for them.
+        if let Some(cards) = dev_var("YTM_FAKE_PLAYLISTS").and_then(|p| std::fs::read(p).ok()).and_then(|j| serde_json::from_slice::<Vec<Card>>(&j).ok()) {
+            app.logged_in = true;
+            app.library = Some(crate::backend::Library { playlists: cards, albums: Vec::new(), podcasts: Vec::new(), artists: Vec::new(), playlists_failed: false, albums_failed: false, artists_failed: false });
+            app.liked = app.library_db.all_tracks().unwrap_or_default().into_iter().filter(|t| t.liked_at.is_some()).map(|t| t.video_id).collect();
+        }
         // Last launch's name, picture and playlists, so they show at once; the account
         // menu and the library replace them when they arrive.
         if app.logged_in
@@ -2011,6 +2037,8 @@ impl eframe::App for App {
         }
         uploader_ui::poll_inbox(self, now);
         radio::logic(self);
+        self.publish_loved(ctx);
+        smart_playlists::logic(self, ctx, now);
         if now - self.folders_refresh_at > 4.0 {
             self.folders_cache = self.library_db.list_folders().unwrap_or_default();
             self.folders_refresh_at = now;

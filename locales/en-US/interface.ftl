@@ -43,6 +43,13 @@ ui-like = Like
 ui-like-song = Like song
 ui-dislike-song = Dislike song
 ui-unlike = Remove like
+ui-love = Love
+playlist-like-on-add = Adding songs likes them
+album-rating-clear = Clear rating
+album-rate = { $stars ->
+    [one] Rate 1 star
+   *[other] Rate { $stars } stars
+}
 ui-remove-dislike = Remove dislike
 ui-undo = Undo
 ui-undo-shortcut = Undo (Ctrl+Z)

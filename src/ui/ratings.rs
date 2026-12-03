@@ -255,6 +255,116 @@ pub(super) fn unlike_hint(ui: &Ui, response: &Response) {
     ctx.move_to_top(layer);
 }
 
+/// How much a song's liked: its heart goes not liked -> liked -> loved -> not liked, a
+/// click at a time. Loved is a YouTube Music like and a mark kept here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Heart {
+    None,
+    Liked,
+    Loved,
+}
+
+impl Heart {
+    pub fn of(liked: bool, loved: bool) -> Self {
+        match (liked, loved) {
+            (false, _) => Self::None,
+            (true, false) => Self::Liked,
+            (true, true) => Self::Loved,
+        }
+    }
+
+    /// What a click on it does, said as its name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => crate::tr!("ui-like"),
+            Self::Liked => crate::tr!("ui-love"),
+            Self::Loved => crate::tr!("ui-unlike"),
+        }
+    }
+
+    /// A click on a song's heart: like it, love it, or take both away.
+    pub fn next(self, track: Track) -> Action {
+        match self {
+            Self::None => Action::Like(track, true),
+            Self::Liked => Action::Love(track),
+            Self::Loved => Action::RemoveLike(track),
+        }
+    }
+}
+
+/// Whether a song's loved, for widgets that only have the `Ui`: `App::publish_loved`
+/// leaves the loved songs where this finds them.
+pub(super) fn is_loved(ui: &Ui, id: &str) -> bool {
+    ui.data(|d| d.get_temp::<std::sync::Arc<HashSet<String>>>(loved_id())).is_some_and(|l| l.contains(id))
+}
+
+fn loved_id() -> Id {
+    Id::unique("loved-songs")
+}
+
+/// A loved song's heart: filled in like red, with a sparkle on its shoulder.
+pub(super) fn loved_heart(ui: &Ui, center: egui::Pos2, size: f32, alpha: f32) {
+    let ink = theme::with_alpha(theme::RED, alpha);
+    widgets::heart(ui, center, size, 1.0, ink, ink);
+    let at = center + vec2(size * 0.5, -size * 0.42);
+    sparkle(ui, at, size * 0.36, theme::with_alpha(theme::bg(), alpha));
+    sparkle(ui, at, size * 0.26, ink);
+}
+
+/// A four-pointed star, `r` from its centre to a point.
+pub(super) fn sparkle(ui: &Ui, center: egui::Pos2, r: f32, color: Color32) {
+    ui.painter().add(star_mesh(center, r, 4, 0.34, color));
+}
+
+/// A star of `points` points, `r` from its centre to each and `inner` of that between
+/// them, filled: a fan from its centre, which sees all of it.
+pub(super) fn star_mesh(center: egui::Pos2, r: f32, points: usize, inner: f32, color: Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    for (i, p) in star_points(center, r, points, inner).into_iter().enumerate() {
+        mesh.colored_vertex(p, color);
+        if i > 0 {
+            mesh.add_triangle(0, i as u32, i as u32 + 1);
+        }
+    }
+    mesh.add_triangle(0, (points * 2) as u32, 1);
+    mesh
+}
+
+/// A star's outline, point first, from the top.
+pub(super) fn star_points(center: egui::Pos2, r: f32, points: usize, inner: f32) -> Vec<egui::Pos2> {
+    let step = std::f32::consts::PI / points as f32;
+    (0..points * 2)
+        .map(|i| {
+            let a = i as f32 * step - std::f32::consts::FRAC_PI_2;
+            let d = if i % 2 == 0 { r } else { r * inner };
+            center + vec2(a.cos(), a.sin()) * d
+        })
+        .collect()
+}
+
+/// The player's heart (bar, mini player, its card): `heart` drawn at `center`, and the
+/// action a click on `resp` takes for what's heard.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn player_heart(app: &App, ui: &Ui, resp: &Response, center: egui::Pos2, size: f32, pop: f32, outline: Color32, alpha: f32) -> Option<Action> {
+    let heart = Heart::of(app.heard_liked(), app.heard_loved());
+    if alpha > 0.0 {
+        if heart == Heart::Loved {
+            loved_heart(ui, center, size, alpha);
+        } else {
+            unlike_heart(ui, center, size, pop, outline, theme::with_alpha(theme::RED, alpha), 0.0);
+        }
+    }
+    if !resp.clicked() {
+        return None;
+    }
+    match heart {
+        Heart::None => app.heard_like_action(true),
+        Heart::Liked => app.playing_track().cloned().map(Action::Love),
+        Heart::Loved => app.heard_like_action(false),
+    }
+}
+
 pub(super) fn unlike_heart(ui: &Ui, center: egui::Pos2, size: f32, fill: f32, outline: Color32, color: Color32, progress: f32) {
     let gray = theme::with_alpha(theme::text_dim(), f32::from(outline.a()) / 255.0);
     widgets::heart(ui, center, size, fill * (1.0 - progress), theme::lerp_color(outline, gray, progress), theme::lerp_color(color, gray, progress));
@@ -448,6 +558,16 @@ pub(super) fn player_button(app: &mut App, ui: &Ui, rect: Rect, track: &Track, s
 }
 
 impl App {
+    /// What's heard is loved (a song version standing in for a music video, or the video).
+    pub(super) fn heard_loved(&self) -> bool {
+        [self.playing_as(), self.current()].into_iter().flatten().any(|t| self.loved.contains(&t.id))
+    }
+
+    /// Leave the loved songs where widgets find them ([`is_loved`]).
+    pub(super) fn publish_loved(&self, ctx: &Context) {
+        ctx.data_mut(|d| d.insert_temp(loved_id(), self.loved.clone()));
+    }
+
     // Run during painting, so a logic-only tick cannot consume the visible
     // tracks before the next frame has a chance to report them again.
     pub(super) fn sync_ratings(&mut self, ctx: &Context, now: f64) {
@@ -703,7 +823,8 @@ mod tests {
             let (_, _, _, played, acts) = frame(vec![click(false)]);
             match (rating, icons) {
                 (Some(Indifferent), true) => assert!(matches!(&acts[..], [Action::Like(t, true)] if t.id == "video" && t.stands_for.is_none())),
-                (Some(Like), true) => assert!(matches!(&acts[..], [Action::RemoveLike(t)] if t.id == "video" && t.stands_for.is_none())),
+                // A liked song's heart loves it next (a loved one's then takes the like away).
+                (Some(Like), true) => assert!(matches!(&acts[..], [Action::Love(t)] if t.id == "video" && t.stands_for.is_none())),
                 (Some(Dislike), true) => assert!(matches!(&acts[..], [Action::RemoveDislike(id)] if id == "video")),
                 _ => assert!(acts.is_empty()),
             }

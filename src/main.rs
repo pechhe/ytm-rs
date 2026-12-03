@@ -3,6 +3,7 @@
 // First: its tr! is used everywhere after.
 #[macro_use]
 mod i18n;
+mod ai;
 mod appicon;
 mod autostart;
 mod fullscreen;
@@ -32,6 +33,7 @@ mod jsc;
 mod lastfm;
 mod library_db;
 mod scrobble_store;
+mod smart_mirror;
 mod smart_playlist;
 #[cfg(test)]
 mod scrobble_tests;

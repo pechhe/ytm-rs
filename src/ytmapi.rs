@@ -336,6 +336,21 @@ impl Api {
         self.call_as(endpoint, body, &account).await
     }
 
+    /// Pin the account and channel of a multi-step edit, never falling back to a visitor
+    /// or picking up a different account between the ownership check and the write.
+    pub async fn call_at(&self, epoch: u64, endpoint: &str, body: Value, own: bool) -> anyhow::Result<Value> {
+        let session = {
+            let slot = self.account.read().unwrap();
+            anyhow::ensure!(self.epoch() == epoch, "account changed");
+            slot.clone().ok_or_else(|| anyhow::anyhow!("signed out"))?
+        };
+        if own {
+            self.call_as(endpoint, body, &session.on_channel(None)).await
+        } else {
+            self.call_as(endpoint, body, &session).await
+        }
+    }
+
     /// Like `call_signed_in`, as the Google account's own channel whichever channel the
     /// app acts as.
     pub async fn call_as_google_account(&self, endpoint: &str, body: Value) -> anyhow::Result<Value> {

@@ -4,7 +4,7 @@
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
 use super::Action;
-use crate::model::{Card, Link, Target, Thumb, Track, pick_thumb, sized};
+use crate::model::{Card, CoverKind, Link, Target, Thumb, Track, pick_thumb, sized};
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
 
@@ -775,6 +775,45 @@ fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32,
     shown
 }
 
+pub(super) fn paint_card_cover(ui: &Ui, rect: Rect, card: &Card, radius: f32, zoom: f32) {
+    paint_cover_kind(ui, rect, &card.cover_kind, &card.thumbs, radius, zoom);
+}
+
+pub(super) fn paint_cover_kind(ui: &Ui, rect: Rect, kind: &CoverKind, thumbs: &[Thumb], radius: f32, zoom: f32) {
+    if !ui.is_rect_visible(rect) { return; }
+    match kind {
+        CoverKind::Image => paint_cover(ui, rect, thumbs, radius, zoom),
+        CoverKind::Mosaic(urls) => smart_mosaic(ui, rect, CornerRadius::from(radius), urls),
+    }
+}
+
+fn smart_mosaic(ui: &Ui, rect: Rect, corners: CornerRadius, arts: &[String]) {
+    if arts.is_empty() {
+        let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+        ui.painter().rect_filled(rect, corners, theme::with_alpha(accent, 0.28));
+        icon_at(ui, rect.center(), icon::SPARKLES, rect.size().min_elem() * 0.42, theme::text());
+        return;
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let paint_cell = |tile: Rect, corners, url: &String| {
+        let thumb = Thumb { url: url.clone(), width: 0, height: 0 };
+        paint_cover_corners(ui, tile, &[thumb], corners, (tile.width() * ppp) as u32);
+    };
+    if let [a, b, c, d, ..] = arts {
+        let mid = rect.center();
+        paint_cell(Rect::from_min_max(rect.min, mid), CornerRadius { nw: corners.nw, ..CornerRadius::ZERO }, a);
+        paint_cell(Rect::from_min_max(pos2(mid.x, rect.top()), pos2(rect.right(), mid.y)), CornerRadius { ne: corners.ne, ..CornerRadius::ZERO }, b);
+        paint_cell(Rect::from_min_max(pos2(rect.left(), mid.y), pos2(mid.x, rect.bottom())), CornerRadius { sw: corners.sw, ..CornerRadius::ZERO }, c);
+        paint_cell(Rect::from_min_max(mid, rect.max), CornerRadius { se: corners.se, ..CornerRadius::ZERO }, d);
+    } else {
+        paint_cell(rect, corners, &arts[0]);
+    }
+    let size = (rect.size().min_elem() * 0.24).min(24.0);
+    let at = rect.right_top() + vec2(-size * 0.8, size * 0.8);
+    ui.painter().circle_filled(at, size * 0.62, theme::shade(0.8));
+    icon_at(ui, at, icon::SPARKLES, size, Color32::WHITE);
+}
+
 /// `url` over what's painted at `rect`, once it has loaded: nothing meanwhile, nor if it
 /// fails, so what's under it shows.
 pub fn paint_when_ready(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect) {
@@ -882,7 +921,7 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     if look.card_stroke > 0.0 {
         ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(look.card_stroke)), egui::StrokeKind::Inside);
     }
-    paint_cover(ui, img, &c.thumbs, radius, 1.0 + cl.image_zoom * h * theme::hover_k());
+    paint_card_cover(ui, img, c, radius, 1.0 + cl.image_zoom * h * theme::hover_k());
     if h > 0.0 && !c.round {
         ui.painter().rect_filled(img, radius, theme::shade(cl.image_dim * h));
     }
@@ -897,7 +936,8 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     let active = active_state(ui, &c.target);
     let h = if active.is_some() { 1.0 } else { h };
     let mut play_hit = false;
-    if h > 0.01 {
+    let series = matches!(c.target, Target::SmartSeries(_));
+    if h > 0.01 && !series {
         let center = if cl.play_center { img.center() } else { img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h)) };
         let prect = Rect::from_center_size(center, Vec2::splat(cl.play_px.max(32.0)));
         let p = ui.interact(prect, resp.id.with("play"), Sense::click());
@@ -937,12 +977,17 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     linked_text(ui, pos2(rect.left() + mark_w, sub_y), &c.subtitle, &c.links, theme::regular(13.0), theme::with_alpha(theme::text_dim(), cl.subtitle_alpha), width - 36.0 - mark_w, acts);
     // On the subtitle line, whose width leaves room for it, so a two-line title never sits under it.
     let more_rect = Rect::from_center_size(pos2(rect.right() - 16.0, sub_y + 8.0), Vec2::splat(30.0));
-    let more = more_button(ui, more_rect, resp.id.with("more"), crate::tr!("ui-options"));
-    let behavior = if matches!(c.target, Target::Song(_)) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
-    menu_popup(&more).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
-    // Right-click anywhere on the card opens the same menu, even on the play button,
-    // a linked name or ⋮, which take the click themselves.
-    right_click_menu(&resp).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+    let more_clicked = if series {
+        false
+    } else {
+        let more = more_button(ui, more_rect, resp.id.with("more"), crate::tr!("ui-options"));
+        let behavior = if matches!(c.target, Target::Song(_)) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
+        menu_popup(&more).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+        // Right-click anywhere on the card opens the same menu, even on the play button,
+        // a linked name or ⋮, which take the click themselves.
+        right_click_menu(&resp).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+        more.clicked()
+    };
 
     if play_hit {
         match &c.target {
@@ -950,7 +995,7 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
             Target::Song(t) => acts.push(Action::Open(Target::Song(t.clone()))),
             t => acts.push(Action::PlayCollection(t.clone(), false)),
         }
-    } else if resp.clicked() && !more.clicked() {
+    } else if resp.clicked() && !more_clicked {
         acts.push(Action::Open(c.target.clone()));
     }
 }
@@ -1033,7 +1078,9 @@ pub fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option<bool>,
             if menu_action(ui, None, crate::tr!("settings-open")) {
                 acts.push(Action::Open(t.clone()));
             }
-            if matches!(t, Target::Album(_) | Target::Playlist(_)) && menu_action(ui, Some(icon::DOWNLOAD), crate::tr!("settings-download")) {
+            // A smart playlist's songs are kept here: they're downloaded from its page's list.
+            let smart = matches!(t, Target::Playlist(id) if crate::smart_playlist::is_smart_id(id));
+            if matches!(t, Target::Album(_) | Target::Playlist(_)) && !smart && menu_action(ui, Some(icon::DOWNLOAD), crate::tr!("settings-download")) {
                 acts.push(Action::DownloadMany(Some(t.clone()), c.title.clone(), None));
             }
             // Its songs aren't known here: shown when they went in its own folder.
@@ -1758,15 +1805,15 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         tip_if_elided(ui, ar, &g, &album.name);
     }
     if let Some(rating) = rating {
+        // The heart goes not liked -> liked -> loved -> not liked, a click at a time.
+        let heart = super::ratings::Heart::of(rating == SongRating::Like, super::ratings::is_loved(ui, super::ratings::rating_id(t)));
         let label = match rating {
-            SongRating::Like => crate::tr!("ui-unlike"),
             SongRating::Dislike => crate::tr!("ui-remove-dislike"),
-            SongRating::Indifferent => crate::tr!("ui-like-song"),
+            SongRating::Like | SongRating::Indifferent => heart.name(),
         };
         let slot = Rect::from_center_size(pos2(text_right + rating_w / 2.0, cy), Vec2::splat(26.0));
         let button = named(ui.interact(slot, base.id.with(("rating", label)), Sense::click()), label)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let gesture = super::ratings::like_gesture(ui, &button, super::ratings::rating_id(t), rating == SongRating::Like, None);
         let highlighted = button.hovered() || button.has_focus();
         if rating != SongRating::Indifferent || hovered || button.has_focus() {
             if rating == SongRating::Dislike {
@@ -1774,6 +1821,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
                     ui.painter().circle_filled(slot.center(), 11.0, theme::shade(0.68));
                 }
                 super::vector::dislike(ui, slot.center(), 14.0, true, if highlighted { Color32::WHITE } else { dim });
+            } else if heart == super::ratings::Heart::Loved {
+                super::ratings::loved_heart(ui, slot.center(), 14.0, if highlighted { 1.0 } else { opacity });
             } else {
                 // The heart itself shows the pointer's on it: an empty one fills grey, as a
                 // ring of colour round it looked like part of the row (#505).
@@ -1781,20 +1830,15 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
                 let fill = if rating == SongRating::Like { ink } else { theme::text_dim() };
                 // The pointer only: keyboard focus has its ring, and a filled heart would read as liked.
                 let filled = if rating == SongRating::Like || button.hovered() { 1.0 } else { 0.0 };
-                super::ratings::unlike_heart(ui, slot.center(), 14.0, filled, ink, fill, gesture.progress);
+                super::ratings::unlike_heart(ui, slot.center(), 14.0, filled, ink, fill, 0.0);
             }
             focus_ring(ui, &button, slot, 13.0);
         }
-        if gesture.hint {
-            super::ratings::unlike_hint(ui, &button);
-        } else if rating != SongRating::Like {
-            button.clone().on_hover_text(label);
-        }
-        if gesture.activate {
+        let button = button.on_hover_text(label);
+        if button.clicked() {
             acts.push(match rating {
-                SongRating::Like => Action::RemoveLike(super::ratings::rated_track(t)),
                 SongRating::Dislike => Action::RemoveDislike(super::ratings::rating_id(t).to_owned()),
-                SongRating::Indifferent => Action::Like(super::ratings::rated_track(t), true),
+                SongRating::Like | SongRating::Indifferent => heart.next(super::ratings::rated_track(t)),
             });
         }
     }

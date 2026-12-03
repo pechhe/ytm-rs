@@ -371,6 +371,8 @@ impl App {
                 // One deleted here, waiting on its Undo, stays out.
                 l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
                 self.library = Some(l);
+                // A sync: series gain the windows that have started, and copies are checked.
+                self.smart_ui.synced();
                 for id in edited {
                     self.sync_card_count(&id);
                 }
@@ -658,13 +660,23 @@ impl App {
                 self.on_liked_many(video_ids, failed, like);
                 self.other_half_unliked(others);
             }
-            Resp::PlaylistCreated { id, songs } => {
+            Resp::PlaylistCreated { id, added, add_error } => {
                 self.request_library();
+                let songs = added.len();
+                self.like_added(&id, &added);
                 self.toast(match songs {
                     0 => crate::tr!("status-playlist-created").to_owned(),
                     n => crate::tr!("status-new-playlist-tracks", count = n),
                 });
                 self.go(Page::Playlist(id));
+                if let Some(error) = add_error { self.on_error(error); }
+            }
+            Resp::SmartMirrors { epoch, view } => super::smart_playlists::mirrored(self, epoch, view),
+            Resp::SmartMirrorDuplicatesDeleted { epoch, error } => {
+                self.smart_ui.mark_dirty();
+                if let Some(error) = error.filter(|_| self.backend.api().epoch() == epoch) {
+                    self.toast(error);
+                }
             }
             Resp::PlaylistChanged { id, change } => self.on_playlist_changed(id, change),
             Resp::Subscribed { channel_id, on, ok } => {
@@ -703,7 +715,8 @@ impl App {
                 }
                 self.toast(error);
             }
-            Resp::AddedToPlaylist { id, video_ids, error: None } => {
+            Resp::AddedToPlaylist { id, video_ids, added, error: None } => {
+                self.like_added(&id, &added);
                 self.lists.edits.confirm_add(&id, &video_ids);
                 self.on_playlist_changed(id, PlaylistChange::Added);
             }
@@ -715,7 +728,7 @@ impl App {
                     ticks.answered(ids);
                 }
             }
-            Resp::AddedToPlaylist { id, video_ids, error: Some(e) } => {
+            Resp::AddedToPlaylist { id, video_ids, error: Some(e), .. } => {
                 // Ticked in the Add to playlist dialog: not after all.
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && tracks.iter().any(|t| video_ids.contains(&t.id))

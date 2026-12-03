@@ -172,7 +172,6 @@ fn entries(app: &App) -> Vec<Entry> {
         }
     }
     add(Group::Pages, Command::Go(Page::Jam), crate::tr!("nav-listen-together"), "", icon::USERS);
-    add(Group::Pages, Command::Go(Page::SmartPlaylists), crate::tr!("smart-title"), "", icon::SPARKLES);
     add(Group::Pages, Command::Go(Page::Radio), crate::tr!("radio-title"), "", icon::RADIO);
     add(Group::Pages, Command::Go(Page::Uploader), crate::tr!("uploader-title"), "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Transfer), crate::tr!("transfer-title"), "", icon::UPLOAD);
@@ -186,7 +185,7 @@ fn entries(app: &App) -> Vec<Entry> {
     }
     let cards = app.library.as_ref().map(|l| l.playlists.as_slice()).or(app.sidebar_cache.as_deref()).unwrap_or_default();
     // Pinned first, as in the sidebar.
-    let lists: Vec<_> = super::collections::pinned_first(&app.pinned, cards, 0..cards.len()).into_iter().map(|i| &cards[i]).filter(|c| !matches!(c.target, Target::Song(_))).collect();
+    let lists: Vec<_> = super::collections::pinned_first(&app.pinned, cards, 0..cards.len()).into_iter().map(|i| &cards[i]).filter(|c| !matches!(c.target, Target::Song(_)) && !app.smart_ui.is_mirror(&c.target)).collect();
     for c in &lists {
         add(Group::Playlists, Command::Open(c.target.clone()), &c.title, "", icon::LIST_MUSIC);
     }
