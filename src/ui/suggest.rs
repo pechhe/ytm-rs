@@ -251,10 +251,18 @@ fn track_of(l: &Liked) -> Track {
     t
 }
 
-fn fingerprint(tracks: &[Track]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    tracks.iter().for_each(|t| t.id.hash(&mut h));
-    h.finish()
+fn keep_membership(db: &crate::library_db::LibraryDb, kept: &mut HashMap<String, u64>, list: &super::lists::Opened) -> anyhow::Result<bool> {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    list.confirmed_tracks().for_each(|t| t.id.hash(&mut hash));
+    let seen = hash.finish();
+    let id = &list.c.id;
+    if kept.get(id) == Some(&seen) {
+        return Ok(false);
+    }
+    let songs: Vec<_> = list.confirmed_tracks().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
+    db.set_sort_target_songs(id, &songs)?;
+    kept.insert(id.clone(), seen);
+    Ok(true)
 }
 
 impl App {
@@ -382,14 +390,9 @@ pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
         match app.lists.get(&id).filter(|o| o.complete && !app.lists.loading(&id)) {
             Some(o) => {
                 app.suggest.reads.remove(&id);
-                let seen = fingerprint(&o.c.tracks);
-                if app.suggest.kept.get(&id) != Some(&seen) {
-                    let songs: Vec<_> = o.c.tracks.iter().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
-                    match app.library_db.set_sort_target_songs(&id, &songs) {
-                        Ok(()) => changed = true,
-                        Err(e) => log::warn!("sorting target {id}: {e:#}"),
-                    }
-                    app.suggest.kept.insert(id, seen);
+                match keep_membership(&app.library_db, &mut app.suggest.kept, o) {
+                    Ok(saved) => changed |= saved,
+                    Err(e) => log::warn!("sorting target {id}: {e:#}"),
                 }
             }
             None => match app.suggest.reads.get(&id).copied() {
@@ -737,6 +740,47 @@ mod tests {
         let prompt = Prompt { track: Track::default(), suggestions: vec![], shown: 0.5, generation: 1 };
         assert_eq!(prompt.expires_at(None), Some(8.5));
         assert_eq!(prompt.expires_at(Some(1.0)), Some(2.2));
+    }
+
+    #[test]
+    fn an_unconfirmed_add_is_still_to_sort_after_db_replay() {
+        use crate::backend::Collection;
+        use super::super::lists::Lists;
+
+        let dir = std::env::temp_dir().join(format!("ytm-sort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let track = Track { id: "v".into(), title: "Song".into(), ..Default::default() };
+        let id = "PL1";
+        let mut lists = Lists::default();
+        let start = lists.load(id, false, false).unwrap();
+        let empty = Collection {
+            id: id.into(), is_album: false, save_id: None, mix: None, title: id.into(), subtitle: String::new(),
+            artists: vec![], description: None, thumbs: vec![], tracks: vec![], set_ids: vec![], count: Some(0), owned: true, sorts: vec![],
+        };
+        lists.arrived(start.load, empty, false, &[]).unwrap();
+        let mut kept = HashMap::new();
+        {
+            let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+            db.set_sort_target(id, "Late Night", true).unwrap();
+            db.record_sort_like(&track_input(&track, false), None, crate::library_db::now_unix()).unwrap();
+            lists.added(id, std::slice::from_ref(&track));
+            assert_eq!(lists.get(id).unwrap().c.tracks.len(), 1);
+            keep_membership(&db, &mut kept, lists.get(id).unwrap()).unwrap();
+        }
+        {
+            let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+            let mut state = Suggest::new(&db);
+            state.update_rows(&db, 0.0);
+            assert_eq!(state.rows.as_ref().unwrap()[0].track.id, "v");
+            lists.confirm_add(id, &["v".to_owned()], &[track]);
+            keep_membership(&db, &mut kept, lists.get(id).unwrap()).unwrap();
+        }
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        let mut state = Suggest::new(&db);
+        state.update_rows(&db, 0.0);
+        assert!(state.rows.as_ref().unwrap().is_empty());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -718,7 +718,7 @@ impl App {
             Resp::AddedToPlaylist { id, video_ids, added, error: None } => {
                 self.like_added(&id, &added);
                 self.sorted_into(&id, &added);
-                self.lists.edits.confirm_add(&id, &video_ids);
+                self.lists.confirm_add(&id, &video_ids, &added);
                 self.on_playlist_changed(id, PlaylistChange::Added);
             }
             Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
