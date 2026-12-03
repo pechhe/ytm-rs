@@ -12,7 +12,7 @@ public struct YtmPlaylistSummary: Identifiable, Hashable, Codable {
 }
 
 public enum KeychainCookieStore {
-    private static let service = "com.ytmrs.ios.auth"
+    private static let service = "com.henrypetch.ytmrs.auth"
     private static let account = "ytm_cookies"
 
     public static func save(_ cookieHeader: String) {

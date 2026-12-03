@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build YtmCore.xcframework (Rust staticlib for iOS device + iOS Simulator).
 set -eu
+export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
