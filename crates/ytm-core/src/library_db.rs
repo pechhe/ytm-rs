@@ -156,11 +156,7 @@ pub struct TakeoutImportStats {
 
 pub struct SmartMirror {
     pub smart_id: String,
-    pub marker: String,
-    pub playlist_id: Option<String>,
-    pub attempted_at: Option<i64>,
-    pub misses: i64,
-    pub delete_id: Option<String>,
+    pub playlist_id: String,
     pub pending_delete: bool,
 }
 
@@ -295,16 +291,14 @@ impl LibraryDb {
                 like_on_add INTEGER NOT NULL DEFAULT 1
             );
 
-            -- What a smart playlist's YouTube Music copy was last made to hold.
+            -- Bindings to copies created on YouTube Music. The obsolete marker column
+            -- is retained so databases from before the nonce ledger can be migrated.
             CREATE TABLE IF NOT EXISTS local_smart_mirrors (
                 account TEXT NOT NULL,
                 channel TEXT NOT NULL,
                 smart_id TEXT NOT NULL,
                 marker TEXT NOT NULL,
                 playlist_id TEXT,
-                attempted_at INTEGER,
-                misses INTEGER NOT NULL DEFAULT 0,
-                delete_id TEXT,
                 PRIMARY KEY(account, channel, smart_id)
             );
             CREATE TABLE IF NOT EXISTS local_smart_mirror_ids (
@@ -316,13 +310,22 @@ impl LibraryDb {
                 marker TEXT,
                 PRIMARY KEY(account, channel, playlist_id)
             );
+            CREATE TABLE IF NOT EXISTS local_smart_mirror_nonces (
+                account TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                marker TEXT NOT NULL,
+                smart_id TEXT NOT NULL,
+                PRIMARY KEY(account, channel, marker)
+            );
+            INSERT OR IGNORE INTO local_smart_mirror_nonces (account, channel, marker, smart_id)
+                SELECT account, channel, marker, smart_id FROM local_smart_mirrors WHERE marker LIKE 'ytm-rs smart mirror: %';
+            INSERT OR IGNORE INTO local_smart_mirror_nonces (account, channel, marker, smart_id)
+                SELECT account, channel, marker, duplicate_of FROM local_smart_mirror_ids
+                WHERE duplicate_of IS NOT NULL AND marker LIKE 'ytm-rs smart mirror: %';
             INSERT OR IGNORE INTO local_smart_mirror_ids (account, channel, playlist_id)
                 SELECT account, channel, playlist_id FROM local_smart_mirrors WHERE playlist_id IS NOT NULL;
             ",
         )?;
-        if !conn.prepare("SELECT 1 FROM pragma_table_info('local_smart_mirrors') WHERE name = 'delete_id'")?.exists([])? {
-            conn.execute("ALTER TABLE local_smart_mirrors ADD COLUMN delete_id TEXT", [])?;
-        }
         let has_loved: bool = conn.prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'loved_at'")?.exists([])?;
         if !has_loved {
             conn.execute_batch("ALTER TABLE tracks ADD COLUMN loved_at INTEGER; CREATE INDEX IF NOT EXISTS idx_tracks_loved_at ON tracks(loved_at);")?;
@@ -667,8 +670,6 @@ impl LibraryDb {
                 sp.updated_at,
             ],
         )?;
-        // A restored playlist doesn't carry permission from an earlier delete click.
-        conn.execute("UPDATE local_smart_mirrors SET delete_id = NULL WHERE smart_id = ?1 AND delete_id IS NOT NULL", [&sp.id])?;
         Ok(())
     }
 
@@ -678,51 +679,30 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// Only this UI delete path authorizes deleting a bound copy without a receipt.
-    /// Capture the exact binding in the same transaction as the local deletion.
-    pub fn delete_smart_with_mirror(&self, id: &str, series: bool, scope: Option<&(String, String)>) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        if let Some((account, channel)) = scope {
-            tx.execute("UPDATE local_smart_mirrors SET delete_id = playlist_id
-                WHERE account = ?1 AND channel = ?2 AND smart_id IN (
-                    SELECT id FROM smart_playlists WHERE (NOT ?4 AND id = ?3)
-                    OR (?4 AND substr(id, 1, length(?3) + 1) = ?3 || '@')
-                )", params![account, channel, id, series])?;
-        }
-        if series {
-            tx.execute("DELETE FROM smart_playlists WHERE substr(id, 1, length(?1) + 1) = ?1 || '@'", params![id])?;
-            tx.execute("DELETE FROM smart_series WHERE id = ?1", params![id])?;
-        } else {
-            tx.execute("DELETE FROM smart_playlists WHERE id = ?1", params![id])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Local-only provenance, scoped to the verified account and channel. A row without
-    /// its smart playlist is a pending deletion, not a binding to forget on sign-out.
+    /// Only create receipts can back a binding. Legacy marker-based bindings are
+    /// still hidden, but never returned here as targets of automated writes.
     pub fn smart_mirrors(&self, scope: &(String, String)) -> Result<Vec<SmartMirror>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT smart_id, marker, playlist_id, attempted_at, misses, delete_id,
+        let mut stmt = conn.prepare("SELECT smart_id, m.playlist_id,
             NOT EXISTS (SELECT 1 FROM smart_playlists WHERE id = smart_id)
-            FROM local_smart_mirrors WHERE account = ?1 AND channel = ?2")?;
+            FROM local_smart_mirrors AS m JOIN local_smart_mirror_ids AS r USING(account, channel, playlist_id)
+            WHERE m.account = ?1 AND m.channel = ?2 AND r.created")?;
         let rows = stmt.query_map(params![scope.0, scope.1], |r| Ok(SmartMirror {
-            smart_id: r.get(0)?, marker: r.get(1)?, playlist_id: r.get(2)?, attempted_at: r.get(3)?, misses: r.get(4)?,
-            delete_id: r.get(5)?, pending_delete: r.get(6)?,
+            smart_id: r.get(0)?, playlist_id: r.get(1)?, pending_delete: r.get(2)?,
         }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn save_smart_mirror(&self, scope: &(String, String), mirror: &SmartMirror) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO local_smart_mirrors (account, channel, smart_id, marker, playlist_id, attempted_at, misses)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(account, channel, smart_id) DO UPDATE SET marker = excluded.marker,
-             playlist_id = excluded.playlist_id, attempted_at = excluded.attempted_at, misses = excluded.misses",
-            params![scope.0, scope.1, mirror.smart_id, mirror.marker, mirror.playlist_id, mirror.attempted_at, mirror.misses],
-        )?;
+    pub fn record_mirror_nonce(&self, scope: &(String, String), smart: &str, marker: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("INSERT INTO local_smart_mirror_nonces (account, channel, smart_id, marker)
+            VALUES (?1, ?2, ?3, ?4)", params![scope.0, scope.1, smart, marker])?;
         Ok(())
+    }
+
+    pub fn mirror_nonces(&self, scope: &(String, String)) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT marker FROM local_smart_mirror_nonces WHERE account = ?1 AND channel = ?2")?;
+        Ok(stmt.query_map(params![scope.0, scope.1], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn forget_smart_mirror(&self, scope: &(String, String), smart_id: &str) -> Result<()> {
@@ -730,17 +710,17 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// This ledger is local-only. Only a successful create response sets `created`.
-    pub fn record_mirror_create(&self, scope: &(String, String), id: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute("INSERT INTO local_smart_mirror_ids (account, channel, playlist_id, created)
+    /// Call only on a successful create response. Commit the receipt and binding together.
+    pub fn record_mirror_create(&self, scope: &(String, String), smart: &str, id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT INTO local_smart_mirror_ids (account, channel, playlist_id, created)
             VALUES (?1, ?2, ?3, 1) ON CONFLICT(account, channel, playlist_id) DO UPDATE SET created = 1", params![scope.0, scope.1, id])?;
+        tx.execute("INSERT INTO local_smart_mirrors (account, channel, smart_id, marker, playlist_id)
+            VALUES (?1, ?2, ?3, '', ?4) ON CONFLICT(account, channel, smart_id) DO UPDATE SET playlist_id = excluded.playlist_id",
+            params![scope.0, scope.1, smart, id])?;
+        tx.commit()?;
         Ok(())
-    }
-
-    pub fn created_mirror_ids(&self, scope: &(String, String)) -> Result<HashSet<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT playlist_id FROM local_smart_mirror_ids WHERE account = ?1 AND channel = ?2 AND created")?;
-        Ok(stmt.query_map(params![scope.0, scope.1], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn is_known_mirror(&self, id: &str) -> Result<bool> {
@@ -756,31 +736,23 @@ impl LibraryDb {
         Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn record_mirror_copies(&self, scope: &(String, String), mirror: &SmartMirror, copies: &[String], complete: bool) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        if complete {
-            tx.execute("UPDATE local_smart_mirror_ids SET duplicate_of = NULL, marker = NULL
-                WHERE account = ?1 AND channel = ?2 AND duplicate_of = ?3 AND marker = ?4",
-                params![scope.0, scope.1, mirror.smart_id, mirror.marker])?;
-        }
-        for id in copies.iter().chain(&mirror.playlist_id) {
-            let extra = (Some(id) != mirror.playlist_id.as_ref()).then_some(&mirror.smart_id);
-            tx.execute("INSERT INTO local_smart_mirror_ids (account, channel, playlist_id, duplicate_of, marker) VALUES (?1, ?2, ?3, ?4, ?5)
-                ON CONFLICT(account, channel, playlist_id) DO UPDATE SET duplicate_of = excluded.duplicate_of, marker = excluded.marker",
-                params![scope.0, scope.1, id, extra, extra.map(|_| &mirror.marker)])?;
-        }
-        tx.commit()?;
+    pub fn record_mirror_copy(&self, scope: &(String, String), id: &str, marker: &str, owned: bool) -> Result<()> {
+        self.conn.lock().unwrap().execute("INSERT INTO local_smart_mirror_ids (account, channel, playlist_id, duplicate_of, marker)
+            SELECT account, channel, ?3, CASE WHEN ?5 THEN smart_id END, marker
+            FROM local_smart_mirror_nonces WHERE account = ?1 AND channel = ?2 AND marker = ?4
+            ON CONFLICT(account, channel, playlist_id) DO UPDATE SET duplicate_of = excluded.duplicate_of, marker = excluded.marker",
+            params![scope.0, scope.1, id, marker, owned])?;
         Ok(())
     }
 
-    /// Active bindings aren't candidates, even if a scan once listed them as extra.
+    /// Receipt-backed bindings aren't candidates, even if a scan saw their marker.
     pub fn mirror_duplicates(&self, scope: &(String, String)) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT duplicate_of, playlist_id, marker FROM local_smart_mirror_ids AS d
-            WHERE account = ?1 AND channel = ?2 AND duplicate_of IS NOT NULL AND NOT EXISTS (
+        let mut stmt = conn.prepare("SELECT n.smart_id, d.playlist_id, d.marker FROM local_smart_mirror_ids AS d
+            JOIN local_smart_mirror_nonces AS n USING(account, channel, marker)
+            WHERE d.account = ?1 AND d.channel = ?2 AND d.duplicate_of IS NOT NULL AND NOT (d.created AND EXISTS (
                 SELECT 1 FROM local_smart_mirrors AS m WHERE m.account = d.account AND m.channel = d.channel AND m.playlist_id = d.playlist_id
-            ) ORDER BY playlist_id")?;
+            )) ORDER BY d.playlist_id")?;
         Ok(stmt.query_map(params![scope.0, scope.1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -830,7 +802,12 @@ impl LibraryDb {
 
     /// The series and its playlists.
     pub fn delete_smart_series(&self, id: &str) -> Result<()> {
-        self.delete_smart_with_mirror(id, true, None)
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM smart_playlists WHERE substr(id, 1, length(?1) + 1) = ?1 || '@'", [id])?;
+        tx.execute("DELETE FROM smart_series WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Give every series the playlists it should have by `now`: windows that have started
@@ -1533,19 +1510,18 @@ mod tests {
         let db = LibraryDb::open_in_memory().unwrap();
         let scope = ("account".to_owned(), "channel".to_owned());
         let mut p = db.list_smart_playlists().unwrap().remove(0);
-        let m = SmartMirror { smart_id: p.id.clone(), marker: "local marker".into(), playlist_id: Some("PLours".into()), attempted_at: Some(4), misses: 0, delete_id: None, pending_delete: false };
-        db.save_smart_mirror(&scope, &m).unwrap();
+        db.record_mirror_create(&scope, &p.id, "PLours").unwrap();
         p.ytm_mirror_playlist_id = Some("PLnotOurs".into());
         p.updated_at += 100;
         db.merge_sync_snapshot(&SyncSnapshot { smart_playlists: vec![p.clone()], ..Default::default() }).unwrap();
         assert!(db.list_smart_playlists().unwrap().iter().all(|p| p.ytm_mirror_playlist_id.is_none()));
-        assert_eq!(db.smart_mirrors(&scope).unwrap()[0].playlist_id.as_deref(), Some("PLours"));
+        assert_eq!(db.smart_mirrors(&scope).unwrap()[0].playlist_id, "PLours");
         assert!(db.smart_mirrors(&(scope.0.clone(), "other channel".into())).unwrap().is_empty());
         assert!(db.smart_mirrors(&("other account".into(), scope.1.clone())).unwrap().is_empty());
         db.delete_smart_playlist(&p.id).unwrap();
         let rows = db.smart_mirrors(&scope).unwrap();
         assert!(rows[0].pending_delete);
-        assert_eq!(rows[0].playlist_id.as_deref(), Some("PLours"));
+        assert_eq!(rows[0].playlist_id, "PLours");
         db.forget_smart_mirror(&scope, &p.id).unwrap();
         assert!(db.smart_mirrors(&scope).unwrap().is_empty());
     }

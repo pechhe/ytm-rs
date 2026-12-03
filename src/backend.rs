@@ -1763,7 +1763,7 @@ impl Backend {
                     Resp::PlaylistCreated { id, added, add_error }
                 }
                 Req::SyncSmartMirrors { db, epoch } => {
-                    let view = self.smart_mirrors.lock().await.run(api, &db, epoch).await
+                    let view = crate::smart_mirror::update(&self.smart_mirrors, api, &db, epoch).await
                         .inspect_err(|e| log::warn!("smart mirror sync: {e:#}")).ok();
                     Resp::SmartMirrors { epoch, view }
                 }
@@ -1804,8 +1804,8 @@ impl Backend {
                     }
                 },
                 Req::AddToPlaylist { playlist_id, tracks, duplicates, db } => {
-                    // Serialize the last check with mirror discovery and creation, including when
-                    // the UI is still processing the mirror view.
+                    // Serialize the last check with mirror creation even if the UI is stale.
+                    // The discovery scan does not hold this lock.
                     let _mirror_sync = self.smart_mirrors.lock().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     if !crate::smart_mirror::can_add_manually(&db, &playlist_id) {

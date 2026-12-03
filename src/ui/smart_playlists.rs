@@ -176,7 +176,6 @@ pub fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
         s.mirroring = false;
         s.mirror_view.bound.clear();
         s.mirror_view.duplicates.clear();
-        s.mirror_view.scope = None;
         s.mirror_view.more = false;
     }
     let due = s.dirty || s.loaded_at.is_none_or(|t| now - t > RELOAD_EVERY);
@@ -242,9 +241,10 @@ pub fn create(app: &mut App, name: &str) {
 
 /// Take a smart playlist away, with its copy; a series' window takes its whole series.
 fn delete(app: &mut App, id: &str) {
-    let scope = app.smart_ui.mirror_view.scope.as_ref().filter(|_| app.smart_ui.mirror_epoch == Some(app.backend.api().epoch()));
-    let series = series::series_of(id);
-    let result = app.library_db.delete_smart_with_mirror(series.unwrap_or(id), series.is_some(), scope);
+    let result = match series::series_of(id) {
+        Some(series) => app.library_db.delete_smart_series(series),
+        None => app.library_db.delete_smart_playlist(id),
+    };
     if let Err(e) = result {
         log::warn!("delete smart playlist {id}: {e:#}");
         return;

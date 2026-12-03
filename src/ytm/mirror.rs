@@ -76,8 +76,8 @@ impl MirrorRemote for Remote<'_> {
         }
         let two = &v["contents"]["twoColumnBrowseResultsRenderer"];
         if header(two).is_none() {
-            // Browse also represents a deleted/private playlist as a generic error alert.
-            // It is not evidence of absence unless the signed-in library agrees.
+            // A generic error alert can mean private or temporarily unreadable.
+            // Treat only an explicit not-found response as proof of absence.
             if arr(&v["alerts"]).iter().any(|a| a["alertRenderer"]["type"] == "ERROR") {
                 return Ok(Inspection::Unavailable);
             }
@@ -130,8 +130,7 @@ impl MirrorRemote for Remote<'_> {
     }
 }
 
-// Read IDs directly: an absent title, thumbnail, or localized card type should not
-// make the library assert the playlist isn't there.
+// Read IDs directly: marker discovery doesn't depend on localized card metadata.
 fn library_ids(items: &[Value]) -> impl Iterator<Item = String> {
     items.iter().filter_map(|item| {
         let nav = &item["musicTwoRowItemRenderer"]["navigationEndpoint"];

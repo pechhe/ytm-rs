@@ -357,7 +357,11 @@ async fn apply_post_actions(
     liked_at: Option<i64>,
 ) -> Result<()> {
     if let Some(pid) = dest_playlist_id.filter(|s| !s.is_empty()) {
-        ytm::add_videos(api, pid, std::slice::from_ref(&track.id), ytm::Duplicates::Skip).await?;
+        if crate::smart_mirror::can_add_manually(db, pid) {
+            ytm::add_videos(api, pid, std::slice::from_ref(&track.id), ytm::Duplicates::Skip).await?;
+        } else {
+            log::warn!("skipping post-upload add to protected playlist {pid}");
+        }
     }
     if like_after {
         ytm::set_like(api, &track.id, true).await?;
@@ -399,6 +403,30 @@ mod tests {
         }];
         assert!(find_existing_upload(&uploads, "midnight city live", "m83").is_some());
         assert!(find_existing_upload(&uploads, "Other Song", "M83").is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_upload_skips_protected_destination_without_failing() {
+        let dir = std::env::temp_dir().join(format!("ytm-upload-{}-scratch", uuid::Uuid::new_v4()));
+        let db = LibraryDb::open(&dir).unwrap();
+        let scope = ("account".into(), "channel".into());
+        let smart = db.list_smart_playlists().unwrap().remove(0).id;
+        let api = Arc::new(Api::new(&dir));
+        let track = Track { id: "upl123".into(), title: "Uploaded".into(), ..Default::default() };
+        let marker = "ytm-rs smart mirror: a262774c-c7a4-43ab-a44b-2859d02835b2";
+        db.record_mirror_create(&scope, &smart, "PLmirror").unwrap();
+        db.record_mirror_nonce(&scope, &smart, marker).unwrap();
+        db.record_mirror_copy(&scope, "PLextra", marker, true).unwrap();
+
+        // A signed-out add fails locally, so successful placement here means
+        // it skipped the add and still indexed the upload.
+        assert!(apply_post_actions(&api, &db, &track, Some("PLordinary"), false, None).await.is_err());
+        for id in ["PLmirror", "PLextra"] {
+            apply_post_actions(&api, &db, &track, Some(id), false, None).await.unwrap();
+        }
+        assert!(db.all_tracks().unwrap().iter().any(|t| t.video_id == track.id));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
