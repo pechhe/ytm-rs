@@ -700,8 +700,13 @@ mod tests {
             h.like(audio, Some("video"));
             assert_eq!(h.heart(&["audio", "video"]), Heart::Liked);
             h.assert_loved(&[]);
-            assert_eq!(h.sent.iter().filter(|r| matches!(r, Req::Like { like: true, .. })).count(), usize::from(!notices));
-            assert_eq!(h.sent.iter().filter(|r| matches!(r, Req::UnlikeBoth { .. })).count(), usize::from(!notices));
+            match (notices, h.sent.as_slice()) {
+                (true, []) => {}
+                (false, [Req::UnlikeBoth { song, video }, Req::Like { video_id, like: true }]) => {
+                    assert_eq!((song.as_str(), video.as_str(), video_id.as_str()), ("audio", "video", "audio"));
+                }
+                _ => panic!("unexpected request sequence ({} requests, unlike notices: {notices})", h.sent.len()),
+            }
             assert!(h.undo.is_none());
         }
     }
