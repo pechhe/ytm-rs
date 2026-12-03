@@ -1622,6 +1622,22 @@ mod tests {
     }
 
     #[test]
+    fn explicit_remixers_match_exactly_in_both_directions() {
+        let alex_titles = ["Song (Alex Remix)", "Song - Remix by Alex", "Song (Remixed by Alex)", "Song Remixed by Alex"];
+        for alex in alex_titles {
+            let source = track_of(alex, &["Artist", "Alex"], 212);
+            for same in alex_titles {
+                assert!(matches(&hit(same, "Artist"), &source), "{alex} vs {same}");
+                assert!(matches(&hit(same, "Artist, Alex"), &track_of(alex, &["Artist"], 212)), "{same} vs {alex}");
+            }
+            for other in ["Song", "Song (Remixed by Sam)", "Song (Remix by Alex Jr.)"] {
+                assert!(!matches(&hit(other, "Artist"), &source), "{alex} vs {other}");
+                assert!(!matches(&hit(alex, "Artist"), &track_of(other, &["Artist"], 212)), "{other} vs {alex}");
+            }
+        }
+    }
+
+    #[test]
     fn normalization_preserves_non_latin_marks() {
         assert_ne!(norm("カラス"), norm("ガラス"));
         assert_ne!(recording::exact_title("カラス"), recording::exact_title("ガラス"));

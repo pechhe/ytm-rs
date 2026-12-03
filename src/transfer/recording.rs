@@ -147,11 +147,13 @@ fn has_variant(words: &[&str]) -> bool {
 }
 
 fn starts_variant(words: &[&str]) -> bool {
-    VARIANTS.iter().any(|v| {
-        let mut words = words.iter();
-        v.split([' ', '-'])
-            .all(|marker| words.next() == Some(&marker))
-    }) || matches!(words, ["take", n, ..] if part_number(n).is_some())
+    remix_by(words).is_some()
+        || VARIANTS.iter().any(|v| {
+            let mut words = words.iter();
+            v.split([' ', '-'])
+                .all(|marker| words.next() == Some(&marker))
+        })
+        || matches!(words, ["take", n, ..] if part_number(n).is_some())
         || part(words).is_some()
 }
 
@@ -169,7 +171,17 @@ fn part(words: &[&str]) -> Option<(u32, String)> {
     }
 }
 
+fn remix_by<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    match words {
+        ["remix" | "remixed", "by", name @ ..] if !name.is_empty() => Some(name),
+        _ => None,
+    }
+}
+
 fn version_key(words: &[&str]) -> String {
+    if let Some(name) = remix_by(words) {
+        return format!("{}remix", norm(&name.join(" ")));
+    }
     part(words).map_or_else(
         || norm(&words.join(" ")),
         |(n, subtitle)| format!("part{n}:{subtitle}"),
@@ -239,11 +251,18 @@ impl Title {
                 let suffix = unqualified[at..].trim();
                 let lower = suffix.to_lowercase();
                 let words = words(&lower);
-                starts_variant(&words).then_some((at, version_key(&words)))
+                starts_variant(&words).then(|| {
+                    (
+                        at,
+                        version_key(&words),
+                        remix_by(&words).map(|name| norm(&name.join(" "))),
+                    )
+                })
             });
-        if let Some((at, version)) = tail {
+        if let Some((at, version, remixer)) = tail {
             // Keep the preceding title, so two unlabelled remix names do not collapse.
             out.versions.insert(version);
+            out.guests.extend(remixer);
             out.base.truncate(at);
             out.bare_version = true;
         }
@@ -271,7 +290,9 @@ impl Title {
             strip_remaster(&mut words);
             if !words.is_empty() {
                 self.versions.insert(version_key(&words));
-                if let Some(i) = words
+                if let Some(name) = remix_by(&words) {
+                    self.guests.insert(norm(&name.join(" ")));
+                } else if let Some(i) = words
                     .iter()
                     .position(|w| matches!(*w, "remix" | "edit" | "mix"))
                     .filter(|&i| i > 0)
