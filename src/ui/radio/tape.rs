@@ -117,6 +117,18 @@ fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     }
 }
 
+fn pin_card(cover: Rect, inner: Rect) -> Rect {
+    let w = inner.width().clamp(0.0, 250.0);
+    let left = (cover.center().x - w / 2.0).clamp(inner.left(), inner.right() - w);
+    Rect::from_min_size(pos2(left, cover.top() - 62.0), vec2(w, 52.0))
+}
+
+fn over_pin_card(pointer: egui::Pos2, cover: Rect, card: Rect) -> bool {
+    // Bridge the gap without swallowing adjacent covers beside this pin.
+    card.contains(pointer) || cover.expand(4.0).contains(pointer)
+        || ((card.bottom()..=cover.top()).contains(&pointer.y) && cover.union(card).x_range().contains(pointer.x))
+}
+
 /// The tape: three hours to live, what's held of them, the songs on it and where playback is.
 fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let Some((from, live)) = snap.span else {
@@ -186,6 +198,9 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let mut lanes: [f32; 2] = [f32::MIN, f32::MIN];
     let mut acts = Vec::new();
     let mut tip = None;
+    let mut held_tip = None;
+    let hover_id = ui.scope_id().with("tape-hover-pin");
+    let last_hover = ui.ctx().data(|d| d.get_temp::<String>(hover_id));
     let mut shown: Vec<&RadioCapture> = tape_captures(app, snap).collect();
     if shown.is_empty() {
         let g = widgets::galley(ui, crate::tr!("radio-tape-empty"), theme::regular(14.0), theme::text_dim(), pins.width());
@@ -198,8 +213,12 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         lanes[lane] = x;
         let top = pins.bottom() - size - 18.0 - lane as f32 * (size + 26.0);
         let cover = Rect::from_min_size(pos2(x - size / 2.0, top), vec2(size, size));
-        let near = hover.is_some_and(|h| cover.expand(4.0).contains(h));
+        let card = pin_card(cover, inner);
         let is_result = result == Some(c.id.as_str());
+        let retained = last_hover.as_deref() == Some(&c.id) || (last_hover.is_none() && is_result);
+        let over_cover = hover.is_some_and(|p| cover.expand(4.0).contains(p));
+        let over_card = retained && hover.is_some_and(|p| over_pin_card(p, cover, card));
+        let near = over_cover || over_card;
         p.line_segment([pos2(x, cover.bottom()), pos2(x, band.top() + 6.0)], egui::Stroke::new(1.5, if near || is_result { theme::text() } else { theme::glass(0.3) }));
         p.circle_filled(pos2(x, band.top() + 6.0), 3.0, if near || is_result { theme::text() } else { theme::glass(0.5) });
         let track = track_of(c);
@@ -220,26 +239,35 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
                 acts.push(Act::GoBack(back));
             }
         }
-        // The hovered one, else the one just found.
-        if near || (is_result && tip.is_none()) {
-            tip = Some((cover, c.clone()));
+        // The open card owns its gap and controls, even if they overlap another pin.
+        if over_card {
+            held_tip = Some((card, c));
+        } else if over_cover || (is_result && tip.is_none()) {
+            tip = Some((card, c, over_cover));
         }
     }
+    let tip = held_tip.map(|(card, c)| (card, c, true)).or(tip);
+    ui.ctx().data_mut(|d| {
+        if let Some((_, c, true)) = tip {
+            if last_hover.as_deref() != Some(c.id.as_str()) {
+                d.insert_temp(hover_id, c.id.clone());
+            }
+        } else if last_hover.is_some() {
+            d.remove::<String>(hover_id);
+        }
+    });
     // Playback: a line through everything, its time on top.
     p.line_segment([pos2(px, band.top() - 4.0), pos2(px, band.bottom() + 4.0)], egui::Stroke::new(2.0, theme::text()));
     let label = if snap.asking { crate::tr!("radio-listening").to_owned() } else { clock(pos) };
     bubble(ui, pos2(px.clamp(inner.left() + 40.0, inner.right() - 40.0), band.center().y + 13.0), &label, theme::text(), theme::on_text());
     // The song hovered (or just found), named beside its pin, to play or keep.
-    if let Some((cover, c)) = tip {
-        // Above its pin, clear of the others.
-        let w = 250.0;
-        let left = (cover.center().x - w / 2.0).clamp(inner.left(), inner.right() - w);
-        let card = Rect::from_min_size(pos2(left, cover.top() - 62.0), vec2(w, 52.0));
+    if let Some((card, c, _)) = tip {
+        let w = card.width();
         p.rect_filled(card, 10.0, theme::menu_fill_solid());
         widgets::text_at(ui, pos2(card.left() + 14.0, card.top() + 8.0), &c.title, theme::semibold(13.5), theme::text(), w - 64.0);
         widgets::text_at(ui, pos2(card.left() + 14.0, card.top() + 28.0), &format!("{}  ·  {}", c.artist, clock(c.heard_at_ms)), theme::regular(12.0), theme::text_dim(), w - 64.0);
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(card.right() - 48.0, card.top()), card.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        match track_of(&c) {
+        match track_of(c) {
             Some(t) => {
                 if widgets::icon_button(&mut b, icon::PLAY, 16.0, crate::tr!("radio-play-song"), false).clicked() {
                     acts.push(Act::Play(t));
@@ -274,4 +302,25 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
             ui.label(RichText::new(held).font(theme::regular(12.5)).color(theme::text_dim()));
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_card_hover_includes_the_walk_to_play() {
+        let inner = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 300.0));
+        for x in [inner.left(), inner.center().x, inner.right()] {
+            let cover = Rect::from_center_size(pos2(x, 130.0), vec2(46.0, 46.0));
+            let card = pin_card(cover, inner);
+            let play = card.right_center() - vec2(24.0, 0.0);
+            assert!(over_pin_card(cover.center(), cover, card));
+            assert!(over_pin_card(card.center_bottom().lerp(cover.center_top(), 0.5), cover, card));
+            assert!(over_pin_card(play, cover, card));
+            assert!(!over_pin_card(pos2(play.x, card.top() - 1.0), cover, card));
+            let neighbor = cover.center() + vec2(if x == inner.right() { -54.0 } else { 54.0 }, 0.0);
+            assert!(!over_pin_card(neighbor, cover, card));
+        }
+    }
 }
