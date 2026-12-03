@@ -22,6 +22,7 @@
 		A100000E0000000000000001 /* RadioMocks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000E0000000000000001 /* RadioMocks.swift */; };
 		A100000C0000000000000001 /* SongActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000C0000000000000001 /* SongActions.swift */; };
 		A100000D0000000000000001 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A200000D0000000000000001 /* Localizable.xcstrings */; };
+		A100000E0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A200000E0000000000000001 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -42,6 +43,7 @@
 		A200000E0000000000000001 /* RadioMocks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioMocks.swift; sourceTree = "<group>"; };
 		A200000C0000000000000001 /* SongActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SongActions.swift; sourceTree = "<group>"; };
 		A200000D0000000000000001 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = YtmIOS/Localizable.xcstrings; sourceTree = "<group>"; };
+		A200000E0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = YtmIOS/Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -61,6 +63,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A100000D0000000000000001 /* Localizable.xcstrings in Resources */,
+				A100000E0000000000000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -84,6 +87,7 @@
 				A200000E0000000000000001 /* RadioMocks.swift */,
 				A200000B0000000000000001 /* Artwork.swift */,
 				A200000D0000000000000001 /* Localizable.xcstrings */,
+				A200000E0000000000000001 /* Assets.xcassets */,
 				A20000100000000000000001 /* YtmCore.xcframework */,
 				A20000110000000000000001 /* Info.plist */,
 				A40000020000000000000001 /* Products */,
@@ -197,6 +201,7 @@
 		A90000030000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 34GXVCJRQ2;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -214,6 +219,7 @@
 		A90000040000000000000001 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 34GXVCJRQ2;
 				GENERATE_INFOPLIST_FILE = NO;

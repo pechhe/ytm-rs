@@ -7,7 +7,7 @@ struct YtmIOSApp: App {
     @StateObject private var player = DjAudioEngine()
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("Peach Music") {
             RootTabView()
                 .environmentObject(store)
                 .environmentObject(client)

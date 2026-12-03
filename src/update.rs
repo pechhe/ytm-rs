@@ -951,6 +951,8 @@ fn replace_bundle(new: &Path, app: &Path, relaunch: bool) -> bool {
     true
 }
 
+const MAC_APP_BUNDLES: [&str; 2] = ["Peach Music.app", "ytm-rs.app"];
+
 /// macOS: the app from a downloaded installer disk image, copied out into `dir`.
 fn open_dmg(dmg: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     let _ = std::fs::remove_dir_all(dir);
@@ -958,9 +960,10 @@ fn open_dmg(dmg: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&mnt)?;
     let attached = std::process::Command::new("hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-quiet", "-mountpoint"]).arg(&mnt).arg(dmg).status()?;
     anyhow::ensure!(attached.success(), "couldn't open {}", dmg.display());
-    let copied = std::process::Command::new("ditto").arg(mnt.join("ytm-rs.app")).arg(dir.join("ytm-rs.app")).status();
+    let bundle = MAC_APP_BUNDLES.into_iter().find(|name| mnt.join(name).is_dir()).unwrap_or(MAC_APP_BUNDLES[0]);
+    let copied = std::process::Command::new("ditto").arg(mnt.join(bundle)).arg(dir.join(bundle)).status();
     let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mnt).status();
-    let exe = dir.join("ytm-rs.app/Contents/MacOS/ytm-rs");
+    let exe = dir.join(bundle).join("Contents/MacOS/ytm-rs");
     anyhow::ensure!(copied.is_ok_and(|s| s.success()) && exe.exists(), "couldn't copy the app out of {}", dmg.display());
     Ok(exe)
 }
@@ -991,7 +994,10 @@ fn unzip_exe(zip: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     #[cfg(not(windows))]
     let exe = std::fs::read_dir(dir)?
         .flatten()
-        .flat_map(|e| [e.path().join("ytm-rs"), e.path().join("ytm-rs.app/Contents/MacOS/ytm-rs")])
+        .flat_map(|e| {
+            let path = e.path();
+            std::iter::once(path.join("ytm-rs")).chain(MAC_APP_BUNDLES.map(|name| path.join(name).join("Contents/MacOS/ytm-rs")))
+        })
         .find(|p| p.is_file())
         .unwrap_or_else(|| dir.join("ytm-rs"));
     anyhow::ensure!(status.success() && exe.exists(), "couldn't unpack {}", zip.display());
@@ -1081,6 +1087,25 @@ mod tests {
     use reqwest::{StatusCode, header::HeaderMap};
     use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_portable_update_accepts_both_mac_bundle_names() {
+        let dir = std::env::temp_dir().join(format!("ytm-update-{}", uuid::Uuid::new_v4()));
+        for (i, name) in ["Peach Music.app", "ytm-rs.app"].into_iter().enumerate() {
+            let package = format!("portable-{i}");
+            let relative = std::path::Path::new(&package).join(name).join("Contents/MacOS/ytm-rs");
+            let binary = dir.join(&relative);
+            std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            std::fs::write(&binary, b"portable binary").unwrap();
+            let archive = dir.join(format!("{package}.zip"));
+            let status = std::process::Command::new("/usr/bin/zip").args(["-q", "-r"]).arg(&archive).arg(&package).current_dir(&dir).status().unwrap();
+            assert!(status.success());
+            let out = dir.join("unpacked");
+            assert_eq!(super::unzip_exe(&archive, &out).unwrap(), out.join(relative));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_rate_limit_ends_when_github_says() {

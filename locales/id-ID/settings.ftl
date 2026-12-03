@@ -162,7 +162,7 @@ settings-0-db = 0 dB
 ## Playback speed
 
 settings-playback-speed = Kecepatan putar
-settings-playback-speed-desc = Putar lagu lebih cepat atau lebih lambat, juga dapat diakses dari tombol di bilah pemutar. Lirik tetap sinkron. Kembali ke 1× setiap kali ytm-rs dijalankan.
+settings-playback-speed-desc = Putar lagu lebih cepat atau lebih lambat, juga dapat diakses dari tombol di bilah pemutar. Lirik tetap sinkron. Kembali ke 1× setiap kali Peach Music dijalankan.
 settings-speed = Kecepatan
 settings-keep-pitch = Jaga nada
 settings-keep-pitch-desc = Lebih cepat atau lebih lambat tanpa bunyinya jadi lebih tinggi atau lebih rendah. Kalau dimatiin, nadanya ikut berubah sama kecepatan, kayak piringan hitam.
@@ -324,7 +324,7 @@ settings-preview = Pratinjau
 settings-preview-desc = Tampilannya di taskbar dan di tray.
 settings-app-icon-named = Ikon aplikasi: { $name }
 
-# The app icons' names. "YT Music" and "Fluent" stay as they are.
+# The app icons' names. "YouTube Music" and "Fluent" stay as they are.
 settings-app-icon-classic = Klasik
 settings-app-icon-smile-ring = Cincin senyum
 settings-app-icon-rust-gear = Roda gigi Rust
@@ -339,7 +339,7 @@ settings-app-icon-warp = Warp
 settings-stream-deck = Stream Deck
 settings-stream-deck-desc = Izinkan plugin Stream Deck di komputer ini untuk mengontrol pemutaran.
 settings-lastfm-connected = Lagu yang kamu putar di-scrobble ke profil { $name }.
-settings-lastfm-allow = Izinkan ytm-rs di halaman Last.fm yang kebuka di browsermu.
+settings-lastfm-allow = Izinkan Peach Music di halaman Last.fm yang kebuka di browsermu.
 # After "Last.fm: ", when signing in wasn't allowed on that page in time.
 settings-lastfm-not-allowed = izin Last.fm melewati batas waktu
 settings-lastfm-desc = Scrobble lagu yang kamu putar ke profil Last.fm kamu.
@@ -392,7 +392,7 @@ settings-song-notifications-unavailable = Memerlukan aplikasi yang sudah terpasa
 settings-song-notifications = Notifikasi lagu
 settings-close-to-tray-restart-desc = Di Wayland, jendela hanya dapat disembunyikan di tray dan ditampilkan kembali setelah aplikasi dimulai ulang. Hingga saat itu, tombol × hanya akan meminimalkannya.
 settings-title-bar = Bilah judul
-settings-title-bar-desc = Menentukan dekorasi bilah judul dan tombol jendela. Opsi Otomatis akan menggunakan dekorasi bawaan ytm-rs jika lingkungan desktop tidak menyediakannya (misalnya GNOME di Wayland).
+settings-title-bar-desc = Menentukan dekorasi bilah judul dan tombol jendela. Opsi Otomatis akan menggunakan dekorasi bawaan Peach Music jika lingkungan desktop tidak menyediakannya (misalnya GNOME di Wayland).
 settings-title-bar-restart-desc = Bilah judul berubah mulai dari peluncuran berikutnya.
 settings-collapse-sidebar = Ciutkan bilah samping
 settings-collapse-sidebar-desc = Hanya menampilkan ikon pada bilah samping, cocok untuk layar sempit. Tombol menu di bagian atas juga dapat digunakan.
@@ -446,11 +446,11 @@ settings-proxy = Proxy
 settings-proxy-use-system = Pakai pengaturan Windows
 settings-proxy-use-system-system = Pakai pengaturan sistem
 settings-proxy-off = Tanpa proxy
-settings-proxy-desc = Kirim semua yang diambil ytm-rs lewat proxy: lagu, lirik, proses masuk, dan Mendengarkan bersama.
+settings-proxy-desc = Kirim semua yang diambil Peach Music lewat proxy: lagu, lirik, proses masuk, dan Mendengarkan bersama.
 settings-proxy-windows-uses = Windows dikonfigurasi untuk menggunakan { $proxy }.
-settings-proxy-windows-none = Windows tidak dikonfigurasi menggunakan proxy, sehingga ytm-rs terhubung langsung.
+settings-proxy-windows-none = Windows tidak dikonfigurasi menggunakan proxy, sehingga Peach Music terhubung langsung.
 settings-proxy-environment-sets = Environment mengatur { $proxy }.
-settings-proxy-environment-none = HTTPS_PROXY atau ALL_PROXY tidak disetel, sehingga ytm-rs terhubung langsung.
+settings-proxy-environment-none = HTTPS_PROXY atau ALL_PROXY tidak disetel, sehingga Peach Music terhubung langsung.
 settings-windows-proxy = Proxy Windows
 settings-system-proxy = Proxy sistem
 settings-proxy-address = Alamat proxy
@@ -527,7 +527,7 @@ settings-updates-dev-build = Pembaruan hanya berfungsi pada aplikasi yang terpas
 settings-checking-for-updates = Lagi ngecek pembaruan…
 settings-up-to-date = Anda sudah menggunakan versi terbaru ({ $version }).
 settings-update-downloading = Mengunduh { $version }… { $percent }%
-settings-update-ready = Versi { $version } sudah siap. Akan dipasang saat Anda menutup ytm-rs.
+settings-update-ready = Versi { $version } sudah siap. Akan dipasang saat Anda menutup Peach Music.
 settings-update-available = Versi { $version } telah dirilis. { $step }
 settings-update-failed = Gagal memeriksa pembaruan: { $error }
 settings-update-rate-limited = GitHub sedang membatasi pemeriksaan pembaruan dari jaringan Anda. Coba lagi dalam { $minutes } menit.
@@ -543,7 +543,7 @@ settings-restart-to-update = Mulai ulang untuk memperbarui
 settings-download = Unduh
 settings-check-now = Periksa sekarang
 settings-another-copy = Salinan lain
-settings-another-copy-desc = ytm-rs juga terpasang melalui { $kind }. Untuk menghapus salinan tersebut, jalankan { $cmd }
+settings-another-copy-desc = Peach Music juga terpasang melalui { $kind }. Untuk menghapus salinan tersebut, jalankan { $cmd }
 # { $kind } above, for the copy from the .deb or from the Arch package (install.sh stays as it is).
 settings-another-copy-deb = paket .deb
 settings-another-copy-arch = paket Arch
