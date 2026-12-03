@@ -737,12 +737,7 @@ impl App {
                 }
             }
             Resp::AddedToPlaylist { id, video_ids, attempt, error: Some(e), .. } => {
-                // Ticked in the Add to playlist dialog: not after all.
-                if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
-                    && tracks.iter().any(|t| video_ids.contains(&t.id))
-                {
-                    ticks.on.remove(&id);
-                }
+                settle_picker_add_failure(&mut self.dialog, &id, &video_ids, attempt);
                 // Shown as added: out again, and a reload makes sure of the rest.
                 self.lists.add_failed(&id, &video_ids);
                 self.sync_card_count(&id);
@@ -1215,6 +1210,36 @@ impl App {
         }
         self.toast(e);
     }
+}
+
+fn settle_picker_add_failure(dialog: &mut Option<Dialog>, id: &str, video_ids: &[String], attempt: Option<u64>) {
+    // Suggestions never set picker ticks, so their replies don't roll them back.
+    if attempt.is_none()
+        && let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = dialog
+        && tracks.iter().any(|t| video_ids.contains(&t.id))
+    {
+        ticks.on.remove(id);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_suggestion_playlist_add_failure_keeps_the_newer_picker_tick() {
+    use super::dialogs::{Membership, Ticks};
+
+    let id = "PLA";
+    let video_ids = ["v".to_owned()];
+    let suggestion_attempt = 1;
+    let mut ticks = Ticks::new(Membership::Known);
+    ticks.on.insert(id.to_owned()); // The listener ticks A while the suggestion is pending.
+    let track = Track { id: video_ids[0].clone(), ..Default::default() };
+    let mut dialog = Some(Dialog::PickPlaylist { tracks: vec![track], query: String::new(), ticks });
+
+    settle_picker_add_failure(&mut dialog, id, &video_ids, Some(suggestion_attempt));
+    assert!(matches!(&dialog, Some(Dialog::PickPlaylist { ticks, .. }) if ticks.on.contains(id)));
+
+    settle_picker_add_failure(&mut dialog, id, &video_ids, None);
+    assert!(matches!(&dialog, Some(Dialog::PickPlaylist { ticks, .. }) if !ticks.on.contains(id)));
 }
 
 /// Unplayable songs skipped in a row before playback stops.
