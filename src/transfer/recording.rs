@@ -90,13 +90,13 @@ pub(super) fn same_recording(hit: &YtTrack, track: &Track) -> bool {
             return false;
         }
     }
-    if !byline.is_empty() {
-        // The main artist can be a spelling variant, group or in another script.
-        // Leave that comparison to the artist matcher, not the guest matcher.
-        let primary = byline.iter().position(|name| *name == main).unwrap_or(0);
-        let primary_name = byline.remove(primary);
-        result.guests.extend(byline);
-        result.guests.remove(&primary_name);
+    // A single main artist can have a spelling variant or another script.
+    // For a compound act, don't discard an unknown credit as a presumed alias.
+    let alias = (act.len() <= 1 && !byline.is_empty() && !byline.contains(&main))
+        .then(|| byline.remove(0));
+    result.guests.extend(byline);
+    if let Some(alias) = alias {
+        result.guests.remove(&alias);
     }
     result.guests.remove(&main);
     result

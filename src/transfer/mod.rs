@@ -1719,6 +1719,21 @@ mod tests {
     }
 
     #[test]
+    fn compound_act_cannot_hide_an_unknown_first_credit() {
+        let title = "The Tracks of My Tears";
+        let source = track_of(title, &["Smokey Robinson & The Miracles"], 175);
+        let member = timed(hit(title, "The Miracles"), "member", 175);
+        assert!(matches(&member, &source));
+
+        let mut extra = member;
+        extra.artists.insert(0, Link { name: "Marvin Gaye".into(), id: None });
+        assert!(!matches(&extra, &source));
+        extra.artists.reverse();
+        assert!(!matches(&extra, &source));
+        assert!(!matches(&timed(hit(title, "Marvin Gaye, The Miracles"), "combined", 175), &source));
+    }
+
+    #[test]
     fn review_pins_the_album_video_and_keeps_distinct_ids() {
         let t = track_of("Cheap Hotel", &["FKA twigs"], 212);
         let album = YtTrack { video: true, ..timed(hit("Cheap Hotel", "FKA twigs"), "album", 212) };
