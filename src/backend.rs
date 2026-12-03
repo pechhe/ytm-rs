@@ -112,6 +112,12 @@ async fn drain_rating_writes(pending: Vec<(HashSet<String>, watch::Receiver<()>)
     ids
 }
 
+fn report_closing_rating_failures(response: Option<Resp>, warn: impl FnOnce(&[String])) {
+    if let Some(Resp::LikedMany { failed, .. }) = response && !failed.is_empty() {
+        warn(&failed);
+    }
+}
+
 impl RatingWrites {
     fn pending(&self) -> Vec<(HashSet<String>, watch::Receiver<()>)> {
         self.active.iter().filter(|(_, done)| done.has_changed().is_ok())
@@ -1650,7 +1656,10 @@ impl Backend {
                 wait_for_rating_writes(turn.waits).await;
                 if self.api.epoch() == epoch {
                     started = true;
-                    self.handle(req, Some(turn.stamp)).await;
+                    let response = self.handle(req, Some(turn.stamp)).await;
+                    report_closing_rating_failures(response, |failed| {
+                        log::warn!("{what}: failed to save ratings before closing: {failed:?}");
+                    });
                 } else if let Some(targets) = &targets {
                     log::warn!("{what}: account changed before sending ratings for {:?}", targets.ids);
                 }
@@ -3656,6 +3665,17 @@ mod rating_write_tests {
             assert!(wait > request_now_wait(&like("song", true)));
             assert!(wait <= std::time::Duration::from_secs(10));
         }
+    }
+
+    #[test]
+    fn closing_batch_reports_just_the_failed_ids_even_before_the_deadline() {
+        let response = |failed: Vec<String>| Some(Resp::LikedMany {
+            video_ids: vec!["saved".into()], failed, like: false, others: Vec::new(),
+        });
+        let mut warned = Vec::new();
+        report_closing_rating_failures(response(vec!["refused".into(), "also-refused".into()]), |ids| warned.extend_from_slice(ids));
+        assert_eq!(warned, ["refused", "also-refused"]);
+        report_closing_rating_failures(response(Vec::new()), |_| panic!("successful batch must not warn"));
     }
 
     #[tokio::test(start_paused = true)]
