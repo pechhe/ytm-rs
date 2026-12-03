@@ -322,6 +322,29 @@ mod tests {
     use crate::model::{CoverKind, Target};
     use egui::{Event, Modifiers, PointerButton, RawInput};
 
+    fn click_card(ctx: &egui::Context, card: widgets::CardView<'_>, click_icon: bool, open: Option<&dyn Fn(Option<bool>) -> Action>) -> Vec<Action> {
+        let mut card_id = egui::Id::NULL;
+        let mut acts = Vec::new();
+        let mut frame = |events| {
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                card_id = ui.next_auto_id();
+                let active = card.target.and_then(|t| widgets::active_state(ui, t));
+                let on_open = open.map(|open| move || open(active));
+                let extras = widgets::CardExtras { open: on_open.as_ref().map(|f| f as &dyn Fn() -> Action), ..Default::default() };
+                widgets::card_with(ui, card, 150.0, false, None, &mut acts, extras);
+            }).textures_delta.clear();
+            card_id
+        };
+        let id = frame(vec![]);
+        let id = if click_icon { id.with("play") } else { id };
+        let at = ctx.read_response(id).expect("click target").rect.center();
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![Event::PointerMoved(at), press(true)]);
+        frame(vec![press(false)]);
+        acts
+    }
+
     #[test]
     fn loaded_capture_card_icon_starts_through_radio_but_pauses_in_place() {
         let track = Track { id: "identified-song".into(), ..Default::default() };
@@ -341,29 +364,24 @@ mod tests {
             ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), widgets::NowPlaying {
                 song: widgets::PlayingSong([Some(track.id.clone()), None]), source: None, playing,
             }));
-            let mut card_id = egui::Id::NULL;
-            let mut acts = Vec::new();
-            let mut frame = |events| {
-                let raw = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), events, ..Default::default() };
-                ctx.run_ui(raw, |ui| {
-                    card_id = ui.next_auto_id();
-                    let active = widgets::active_state(ui, &target);
-                    let open = || capture_card_open(Some(&track), active, station_playing, || unreachable!());
-                    let extras = widgets::CardExtras { open: overridden.then_some(&open as &dyn Fn() -> Action), ..Default::default() };
-                    widgets::card_with(ui, card, 150.0, false, None, &mut acts, extras);
-                }).textures_delta.clear();
-                card_id
-            };
-            let id = frame(vec![]);
-            let at = ctx.read_response(id.with("play")).expect("loaded card has a play icon").rect.center();
-            let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            frame(vec![Event::PointerMoved(at), press(true)]);
-            frame(vec![press(false)]);
+            let open = |active| capture_card_open(Some(&track), active, station_playing, || unreachable!());
+            let acts = click_card(&ctx, card, true, overridden.then_some(&open as &dyn Fn(Option<bool>) -> Action));
             if station_playing {
                 assert!(matches!(acts.as_slice(), [Action::PlayRadioCapture(t)] if t == &track), "play icon bypassed radio");
             } else {
                 assert!(matches!(acts.as_slice(), [Action::TogglePlay]), "icon must toggle without restarting: playing={playing}, overridden={overridden}");
             }
         }
+    }
+
+    #[test]
+    fn clicking_an_unmatched_capture_card_opens_search() {
+        let card = widgets::CardView {
+            title: "Song", subtitle: "Artist", thumbs: &[], cover_kind: &CoverKind::Image,
+            target: None, round: false, links: &[], album: None,
+        };
+        let open = |active| capture_card_open(None, active, false, || format!("{} {}", card.title, card.subtitle));
+        let acts = click_card(&egui::Context::default(), card, false, Some(&open));
+        assert!(matches!(acts.as_slice(), [Action::Go(Page::Search(query))] if query == "Song Artist"));
     }
 }
