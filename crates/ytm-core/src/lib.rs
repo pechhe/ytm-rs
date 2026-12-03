@@ -7,6 +7,8 @@
 pub mod dj;
 pub mod ffi;
 pub mod library_db;
+pub mod radio;
 pub mod recipe;
 pub mod series;
 pub mod smart_playlist;
+pub mod suggest;

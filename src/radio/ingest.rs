@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 
-use super::buffer::{Codec, Timeshift};
+use ytm_core::radio::{Codec, FrameClock, Icy, Timeshift, best_variant, codec_of, playlist};
+
 use super::{Health, Live};
 
 const USER_AGENT: &str = concat!("ytm-rs/", env!("CARGO_PKG_VERSION"));
@@ -54,82 +55,6 @@ fn is_hls(url: &str) -> bool {
     url.split(['?', '#']).next().is_some_and(|p| p.ends_with(".m3u8"))
 }
 
-fn codec_of(content_type: &str, first: &[u8]) -> Option<Codec> {
-    let ct = content_type.to_ascii_lowercase();
-    if ct.contains("mpeg") && !ct.contains("mpegurl") || ct.contains("mp3") {
-        return Some(Codec::Mp3);
-    }
-    if ct.contains("aac") || ct.contains("mp4a") {
-        return Some(Codec::Adts);
-    }
-    // Unlabeled: by its first frame.
-    match first {
-        [0xFF, b, ..] if b & 0xF6 == 0xF0 => Some(Codec::Adts),
-        [0xFF, b, ..] if b & 0xE0 == 0xE0 => Some(Codec::Mp3),
-        [b'I', b'D', b'3', ..] => Some(Codec::Mp3),
-        _ => None,
-    }
-}
-
-/// The text after `StreamTitle='`, up to `';`.
-fn stream_title(meta: &[u8]) -> Option<String> {
-    let s = String::from_utf8_lossy(meta);
-    let rest = s.split_once("StreamTitle='")?.1;
-    let title = rest.split_once("';").map_or(rest, |(t, _)| t).trim_end_matches(['\0', '\'']).trim();
-    (!title.is_empty()).then(|| title.to_owned())
-}
-
-/// Splits an Icecast body into audio and its interleaved metadata (`icy-metaint`).
-#[derive(Default)]
-struct Icy {
-    every: usize,
-    /// Audio bytes until the next metadata block.
-    left: usize,
-    /// The metadata block being read: its length and what's come of it.
-    meta: Option<(usize, Vec<u8>)>,
-}
-
-impl Icy {
-    fn new(every: usize) -> Self {
-        Self { every, left: every, meta: None }
-    }
-
-    /// The audio in `data`, and the latest title from it.
-    fn split(&mut self, mut data: &[u8], audio: &mut BytesMut) -> Option<String> {
-        if self.every == 0 {
-            audio.extend_from_slice(data);
-            return None;
-        }
-        let mut title = None;
-        while !data.is_empty() {
-            if let Some((len, got)) = &mut self.meta {
-                let n = (*len - got.len()).min(data.len());
-                got.extend_from_slice(&data[..n]);
-                data = &data[n..];
-                if got.len() == *len {
-                    title = stream_title(got).or(title);
-                    self.meta = None;
-                    self.left = self.every;
-                }
-            } else if self.left == 0 {
-                let len = data[0] as usize * 16;
-                data = &data[1..];
-                if len == 0 {
-                    self.left = self.every;
-                } else {
-                    self.meta = Some((len, Vec::with_capacity(len)));
-                }
-            } else {
-                let n = self.left.min(data.len());
-                audio.extend_from_slice(&data[..n]);
-                data = &data[n..];
-                self.left -= n;
-            }
-        }
-        title
-    }
-}
-
 async fn icecast(http: &reqwest::Client, url: &str, buffer: &Timeshift, live: &Mutex<Live>, stop: &AtomicBool, wake: &impl Fn()) -> anyhow::Result<()> {
     let mut res = http
         .get(url)
@@ -166,7 +91,7 @@ async fn icecast(http: &reqwest::Client, url: &str, buffer: &Timeshift, live: &M
     let mut icy = Icy::new(every);
     let mut pending = BytesMut::new();
     let mut codec = buffer.codec();
-    let mut clock = codec.map(super::decode::FrameClock::new);
+    let mut clock = codec.map(FrameClock::new);
     // Without frames to count (an unexpected kind of stream): by its stated bitrate.
     let kbps: i64 = header("icy-br").and_then(|v| v.split(',').next()?.trim().parse().ok()).filter(|b| *b > 0).unwrap_or(128);
     {
@@ -192,7 +117,7 @@ async fn icecast(http: &reqwest::Client, url: &str, buffer: &Timeshift, live: &M
             let c = codec_of(&content_type, &pending).ok_or_else(|| anyhow::anyhow!("{UNSUPPORTED} ({content_type})"))?;
             buffer.set_codec(c);
             codec = Some(c);
-            clock = Some(super::decode::FrameClock::new(c));
+            clock = Some(FrameClock::new(c));
         }
         if pending.len() >= CHUNK {
             let chunk = pending.split().freeze();
@@ -208,55 +133,6 @@ async fn icecast(http: &reqwest::Client, url: &str, buffer: &Timeshift, live: &M
         }
     }
     Ok(())
-}
-
-/// A live media playlist: its first segment's number, target duration and segments.
-struct Playlist {
-    first: u64,
-    target: f64,
-    segments: Vec<(f64, reqwest::Url)>,
-}
-
-fn playlist(base: &reqwest::Url, text: &str) -> anyhow::Result<Playlist> {
-    let mut first = 0;
-    let mut target = 6.0;
-    let mut segments = Vec::new();
-    let mut pending = None;
-    for line in text.lines().map(str::trim) {
-        if let Some(v) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
-            first = v.trim().parse()?;
-        } else if let Some(v) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
-            target = v.trim().parse()?;
-        } else if let Some(v) = line.strip_prefix("#EXTINF:") {
-            pending = Some(v.split(',').next().unwrap_or_default().trim().parse::<f64>()?);
-        } else if line.starts_with("#EXT-X-MAP") {
-            anyhow::bail!("{UNSUPPORTED} (fragmented MP4 HLS)");
-        } else if !line.is_empty()
-            && !line.starts_with('#')
-            && let Some(d) = pending.take()
-        {
-            segments.push((d, base.join(line)?));
-        }
-    }
-    Ok(Playlist { first, target, segments })
-}
-
-/// The best-sounding variant of a master playlist; `None` if it's a media playlist.
-fn best_variant(base: &reqwest::Url, text: &str) -> Option<reqwest::Url> {
-    let mut best: Option<(u64, reqwest::Url)> = None;
-    let mut lines = text.lines().map(str::trim);
-    while let Some(line) = lines.next() {
-        if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-            let bw = attrs.split(',').find_map(|a| a.strip_prefix("BANDWIDTH=")).and_then(|v| v.parse().ok()).unwrap_or(0);
-            let Some(uri) = lines.next() else { break };
-            if let Ok(u) = base.join(uri)
-                && best.as_ref().is_none_or(|(b, _)| bw > *b)
-            {
-                best = Some((bw, u));
-            }
-        }
-    }
-    best.map(|(_, u)| u)
 }
 
 async fn get_bytes(http: &reqwest::Client, url: reqwest::Url) -> anyhow::Result<Bytes> {
@@ -310,27 +186,6 @@ async fn hls(http: &reqwest::Client, url: &str, buffer: &Timeshift, live: &Mutex
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn separates_icy_metadata_from_audio() {
-        let mut icy = Icy::new(4);
-        let meta = b"StreamTitle='Artist - Song';";
-        let blocks = meta.len().div_ceil(16);
-        let mut body = b"abcd".to_vec();
-        body.push(blocks as u8);
-        let mut padded = meta.to_vec();
-        padded.resize(blocks * 16, 0);
-        body.extend(padded);
-        body.extend(b"efgh\0ijkl");
-        let mut audio = BytesMut::new();
-        // In awkward pieces, as the network hands them over.
-        let mut title = None;
-        for piece in body.chunks(3) {
-            title = icy.split(piece, &mut audio).or(title);
-        }
-        assert_eq!(&audio[..], b"abcdefghijkl");
-        assert_eq!(title.as_deref(), Some("Artist - Song"));
-    }
 
     #[test]
     fn reads_live_playlists() {

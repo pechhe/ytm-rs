@@ -4,7 +4,6 @@
 //! microphone, nor the sound card), and keeps each song with the moment it was on, to go
 //! back to while the buffer still holds it.
 
-mod buffer;
 mod decode;
 mod ingest;
 mod output;
@@ -14,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buffer::Timeshift;
 pub use stations::Station;
+use ytm_core::radio::Timeshift;
 
 use crate::library_db::{LibraryDb, RadioCapture};
 use crate::recognize::Problem;

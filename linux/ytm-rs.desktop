@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=YT Music
+Name=Peach Music
 GenericName=Music Player
 Comment=Native YouTube Music client
 Exec=ytm-rs %u

@@ -50,7 +50,7 @@ mod tests {
 
 impl App {
     pub(super) fn heard_like_action(&self, like: bool) -> Option<Action> {
-        Some(Action::LikeHeard { like, video_id: self.playing_id()?.to_owned(), generation: self.generation, epoch: self.rating_epoch })
+        Some(Action::LikeHeard { like, video_id: self.playing_id()?.to_owned(), generation: self.generation, epoch: self.account_epoch })
     }
 
     fn request_unlike(&mut self, unlike: Unlike, epoch: u64) {
@@ -317,6 +317,7 @@ impl App {
             }
             Action::RemoveLike(track, epoch) => self.request_unlike(Unlike::Rating(track), epoch),
             Action::Love(track, epoch) => self.love_track(track, epoch),
+            Action::SortTarget(id, title, on) => self.set_sort_target(id, title, on),
             Action::LikeOnAdd(id, on) => {
                 if let Err(e) = self.library_db.set_like_on_add(&id, on) {
                     log::warn!("playlist {id}: {e:#}");

@@ -517,7 +517,7 @@ pub(super) fn player_heart(app: &App, ui: &Ui, resp: &Response, center: egui::Po
     }
     match heart {
         Heart::None => app.heard_like_action(true),
-        Heart::Liked => app.playing_track().cloned().map(|track| Action::Love(track, app.rating_epoch)),
+        Heart::Liked => app.playing_track().cloned().map(|track| Action::Love(track, app.account_epoch)),
         Heart::Loved => app.heard_like_action(false),
     }
 }
@@ -710,7 +710,7 @@ pub(super) fn player_button(app: &mut App, ui: &Ui, rect: Rect, track: &Track, s
     super::vector::dislike(ui, rect.center(), size, disliked, theme::with_alpha(color, a));
     widgets::focus_ring(ui, &resp, rect, rect.width() / 2.0);
     if resp.clicked() {
-        let epoch = app.rating_epoch;
+        let epoch = app.account_epoch;
         app.actions.push(if disliked { Action::RemoveDislike(track.id.clone(), epoch) } else { Action::Dislike(track.clone(), epoch) });
     }
 }

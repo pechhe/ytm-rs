@@ -17,6 +17,7 @@ use cocoa::{
     base::{id, nil, NO, YES},
     foundation::{NSInteger, NSString, NSUInteger},
 };
+#[cfg(target_os = "macos")]
 use core_graphics::geometry::CGSize;
 
 use dispatch::{Queue, QueuePriority};
@@ -134,16 +135,20 @@ unsafe fn set_playback_metadata(metadata: MediaMetadata) {
     if let Some(cover_url) = metadata.cover_url {
         let cover_url = cover_url.to_owned();
         Queue::global(QueuePriority::Default).exec_async(move || {
-            load_and_set_playback_artwork(cover_url, prev_counter + 1);
+            load_and_set_playback_artwork(&cover_url, prev_counter + 1);
         });
     }
     let _: () = msg_send!(media_center, setNowPlayingInfo: now_playing);
 }
 
-unsafe fn load_and_set_playback_artwork(url: String, for_counter: usize) {
-    let (image, size) = load_image_from_url(&url);
-    let artwork = mp_artwork(image, size);
-    if GLOBAL_METADATA_COUNTER.load(Ordering::SeqCst) == for_counter {
+unsafe fn load_and_set_playback_artwork(url: &str, for_counter: usize) {
+    let image = load_image_from_url(url);
+    // A failed load must leave the rest of the now-playing information intact.
+    if image == nil {
+        return;
+    }
+    let artwork = mp_artwork(image);
+    if artwork != nil && GLOBAL_METADATA_COUNTER.load(Ordering::SeqCst) == for_counter {
         set_playback_artwork(artwork);
     }
 }
@@ -291,14 +296,11 @@ unsafe fn ns_number(value: f64) -> id {
     number
 }
 
-unsafe fn ns_url(value: &str) -> id {
-    let url: id = msg_send!(class!(NSURL), URLWithString: ns_string(value));
-    url
-}
-
 #[cfg(target_os = "ios")]
-unsafe fn load_image_from_url(url: &str) -> (id, CGSize) {
-    let image_data = fs::read(&url).unwrap();
+unsafe fn load_image_from_url(url: &str) -> id {
+    let Ok(image_data) = fs::read(url) else {
+        return nil;
+    };
     let base64_data = base64::encode(image_data);
     let base64_ns_string = ns_string(&base64_data);
 
@@ -306,37 +308,73 @@ unsafe fn load_image_from_url(url: &str) -> (id, CGSize) {
     let ns_data: id = msg_send!(ns_data, initWithBase64EncodedString: base64_ns_string
                                           options: 0);
     if ns_data == nil {
-        return (nil, CGSize::new(0.0, 0.0));
+        return nil;
     }
-    let image: id = msg_send!(class!(UIImage), imageWithData: ns_data);
-    if image == nil {
-        return (nil, CGSize::new(0.0, 0.0));
-    }
-    let size: CGSize = msg_send!(image, size);
-    (image, size)
+    msg_send!(class!(UIImage), imageWithData: ns_data)
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn load_image_from_url(url: &str) -> (id, CGSize) {
-    let url = ns_url(url);
+unsafe fn load_image_from_url(url: &str) -> id {
+    let url: id = msg_send!(class!(NSURL), URLWithString: ns_string(url));
+    if url == nil {
+        return nil;
+    }
     let image: id = msg_send!(class!(NSImage), alloc);
-    let image: id = msg_send!(image, initWithContentsOfURL: url);
-    let size: CGSize = msg_send!(image, size);
-    (image, CGSize::new(size.width, size.height))
+    msg_send!(image, initWithContentsOfURL: url)
 }
 
 #[cfg(target_os = "ios")]
-unsafe fn mp_artwork(image: id, bounds: CGSize) -> id {
+unsafe fn mp_artwork(image: id) -> id {
     let artwork: id = msg_send!(class!(MPMediaItemArtwork), alloc);
     let artwork: id = msg_send!(artwork, initWithImage: image);
     artwork
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn mp_artwork(image: id, bounds: CGSize) -> id {
+unsafe fn mp_artwork(image: id) -> id {
+    let bounds: CGSize = msg_send!(image, size);
     let handler = ConcreteBlock::new(move |_size: CGSize| -> id { image }).copy();
     let artwork: id = msg_send!(class!(MPMediaItemArtwork), alloc);
     let artwork: id = msg_send!(artwork, initWithBoundsSize: bounds
                                          requestHandler: handler);
     artwork
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_covers_leave_now_playing_metadata_intact() {
+        let not_an_image = concat!("file://", env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let missing = format!("{not_an_image}/missing.png");
+        objc::rc::autoreleasepool(|| unsafe {
+            let mut controls = MediaControls;
+            for cover_url in [missing.as_str(), not_an_image] {
+                controls
+                    .set_metadata(MediaMetadata {
+                        title: Some("Track without artwork"),
+                        cover_url: Some(cover_url),
+                        ..MediaMetadata::default()
+                    })
+                    .unwrap();
+
+                // Exercise the worker synchronously as well, so the test cannot finish
+                // before the asynchronous load has had a chance to run.
+                load_and_set_playback_artwork(
+                    cover_url,
+                    GLOBAL_METADATA_COUNTER.load(Ordering::SeqCst),
+                );
+
+                let center: id = msg_send!(class!(MPNowPlayingInfoCenter), defaultCenter);
+                let info: id = msg_send!(center, nowPlayingInfo);
+                let title: id = msg_send!(info, objectForKey: MPMediaItemPropertyTitle);
+                let title_matches: cocoa::base::BOOL =
+                    msg_send!(title, isEqualToString: ns_string("Track without artwork"));
+                assert_eq!(title_matches, YES);
+                let artwork: id = msg_send!(info, objectForKey: MPMediaItemPropertyArtwork);
+                assert_eq!(artwork, nil);
+            }
+        });
+    }
 }

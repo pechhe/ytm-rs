@@ -79,6 +79,14 @@ pub struct Opened {
     /// All of it came. A load that failed partway keeps what came, which isn't the whole
     /// playlist: "the end" of it isn't the playlist's.
     pub complete: bool,
+    /// Rows we inserted but neither a read nor a write has confirmed.
+    unconfirmed_adds: HashSet<String>,
+}
+
+impl Opened {
+    pub fn confirmed_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.c.tracks.iter().filter(|t| !self.unconfirmed_adds.contains(&t.id))
+    }
 }
 
 /// Songs of a playlist dragged to new places, not answered yet. A load now could answer
@@ -263,16 +271,18 @@ impl Lists {
         }
         let sent = c.tracks.len();
         self.edits.correct_collection(&mut c);
-        if !more {
-            self.edits.complete_load(&mut c);
-        }
+        let unconfirmed_adds = if more {
+            HashSet::new()
+        } else {
+            self.edits.complete_load(&mut c).into_iter().filter(|t| !self.edits.add_confirmed(&c.id, &t.id)).map(|t| t.id).collect()
+        };
         let id = c.id.clone();
         log::debug!("list {id}: load {load} in, {sent} songs sent, {} after local edits, more={more}", c.tracks.len());
         let at = Some(Instant::now());
         let complete = !more;
         match self.opened.iter_mut().find(|o| o.c.id == id) {
-            Some(o) => *o = Opened { c, load, at, complete },
-            None => self.opened.insert(0, Opened { c, load, at, complete }),
+            Some(o) => *o = Opened { c, load, at, complete, unconfirmed_adds },
+            None => self.opened.insert(0, Opened { c, load, at, complete, unconfirmed_adds }),
         }
         self.trim(keep);
         if more {
@@ -303,7 +313,9 @@ impl Lists {
                 o.complete = !more;
                 if !more {
                     // They go to a queue filling from this load too.
-                    tracks.extend(edits.complete_load(&mut o.c));
+                    let inserted = edits.complete_load(&mut o.c);
+                    o.unconfirmed_adds.extend(inserted.iter().filter(|t| !edits.add_confirmed(id, &t.id)).map(|t| t.id.clone()));
+                    tracks.extend(inserted);
                 }
                 log::debug!("list {id}: load {load} page, {sent} sent, {} added, {} total, more={more}", tracks.len(), o.c.tracks.len());
                 true
@@ -435,17 +447,29 @@ impl Lists {
     pub fn added(&mut self, playlist: &str, tracks: &[Track]) {
         self.edits.add(playlist, tracks);
         if let Some(o) = self.opened.iter_mut().find(|o| o.c.id == playlist && o.complete) {
-            self.edits.complete(&mut o.c);
+            let inserted = self.edits.complete(&mut o.c);
+            o.unconfirmed_adds.extend(inserted.into_iter().filter(|t| !self.edits.add_confirmed(playlist, &t.id)).map(|t| t.id));
         }
+    }
+
+    pub fn confirm_add(&mut self, playlist: &str, video_ids: &[String], added: &[Track]) {
+        let confirmed: Vec<String> = added.iter().map(|t| t.id.clone()).collect();
+        self.edits.confirm_add(playlist, &confirmed);
+        if let Some(o) = self.opened.iter_mut().find(|o| o.c.id == playlist) {
+            o.unconfirmed_adds.retain(|id| !confirmed.contains(id));
+        }
+        let skipped: Vec<_> = video_ids.iter().filter(|id| !confirmed.contains(id)).cloned().collect();
+        self.add_failed(playlist, &skipped);
     }
 
     /// Songs shown as added that YouTube Music didn't take: out of the kept copy too.
     pub fn add_failed(&mut self, playlist: &str, video_ids: &[String]) {
         let gone = self.edits.add_failed(playlist, video_ids);
         if let Some(o) = self.opened.iter_mut().find(|o| o.c.id == playlist) {
-            // Its rows that YouTube Music didn't list (no setVideoId).
-            let rows: Vec<usize> = (0..o.c.tracks.len()).filter(|&i| !o.c.set_ids.get(i).is_some_and(Option::is_some) && gone.contains(&o.c.tracks[i].id)).collect();
+            // Don't remove a preexisting entry just because it has no setVideoId.
+            let rows: Vec<usize> = o.c.tracks.iter().enumerate().filter(|(_, t)| o.unconfirmed_adds.contains(&t.id) && gone.contains(&t.id)).map(|(i, _)| i).collect();
             o.c.remove_rows(&rows);
+            o.unconfirmed_adds.retain(|id| !gone.contains(id));
         }
     }
 
@@ -577,8 +601,12 @@ impl RecentEdits {
         }
     }
 
+    fn add_confirmed(&self, playlist: &str, id: &str) -> bool {
+        self.adds.get(playlist).is_some_and(|adds| adds.iter().any(|(t, age, _)| t.id == id && age.confirmed.is_some()))
+    }
+
     /// YouTube Music took these songs into the playlist.
-    pub fn confirm_add(&mut self, playlist: &str, video_ids: &[String]) {
+    fn confirm_add(&mut self, playlist: &str, video_ids: &[String]) {
         for (t, age, unanswered) in self.adds.get_mut(playlist).into_iter().flatten() {
             if video_ids.contains(&t.id) {
                 age.confirmed.get_or_insert_with(Instant::now);

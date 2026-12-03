@@ -224,7 +224,7 @@ fn search_rows(v: &Value) -> Vec<Value> {
     search_page_rows(v).0
 }
 
-fn track_page(v: &Value) -> SearchPage {
+pub(crate) fn track_page(v: &Value) -> SearchPage {
     let (rows, continuation) = search_page_rows(v);
     SearchPage { tracks: rows.iter().filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"])).collect(), continuation }
 }
@@ -254,7 +254,7 @@ pub async fn search_songs(api: &Api, query: &str, auth: bool) -> anyhow::Result<
 /// by "ザ・ウィークエンド" wouldn't.
 pub async fn search_songs_in_english(api: &Api, query: &str, auth: bool) -> anyhow::Result<Vec<Track>> {
     let v = api.call_in_english("search", json!({ "query": query, "params": Filter::Songs.params() }), auth).await?;
-    Ok(search_rows(&v).iter().filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"])).collect())
+    Ok(track_page(&v).tracks)
 }
 
 /// Videos for a search: music videos and plain uploads, which song results leave out.
@@ -283,6 +283,15 @@ pub async fn search_episodes(api: &Api, query: &str, auth: bool) -> anyhow::Resu
 
 pub async fn search_cards(api: &Api, query: &str, filter: Filter, auth: bool) -> anyhow::Result<Vec<Card>> {
     Ok(search_as(api, query, filter, auth).await?.iter().filter_map(|i| list_card(&i["musicResponsiveListItemRenderer"])).collect())
+}
+
+pub async fn search_albums_in_english(api: &Api, query: &str) -> anyhow::Result<Vec<Card>> {
+    let v = api.call_in_english("search", json!({ "query": query, "params": Filter::Albums.params() }), false).await?;
+    Ok(parse_album_search(&v))
+}
+
+pub(crate) fn parse_album_search(v: &Value) -> Vec<Card> {
+    search_rows(v).iter().filter_map(|i| list_card(&i["musicResponsiveListItemRenderer"])).collect()
 }
 
 /// Where a search looks, as the tabs over music.youtube.com's results do: all of YouTube
@@ -417,12 +426,22 @@ pub async fn album(api: &Api, id: &str) -> anyhow::Result<Collection> {
     if uploaded(id) {
         return upload_album(api, id).await;
     }
-    let v = api.call("browse", json!({ "browseId": id }), false).await?;
+    catalog_album(api, id, false).await
+}
+
+/// Open a catalog album for title matching, with the same language as transfer searches.
+pub async fn album_in_english(api: &Api, id: &str) -> anyhow::Result<Collection> {
+    catalog_album(api, id, true).await
+}
+
+async fn catalog_album(api: &Api, id: &str, english: bool) -> anyhow::Result<Collection> {
+    let body = json!({ "browseId": id });
+    let v = if english { api.call_in_english("browse", body, false).await? } else { api.call("browse", body, false).await? };
     let (mut a, videos) = parse_album(&v, id).ok_or_else(|| anyhow::anyhow!("YouTube Music returned an empty album"))?;
     if !videos.is_empty() {
         // The song list it's matched against is in English whatever Settings › Song info
         // says ("Starboy" for "スターボーイ"): so are the titles it's matched by.
-        let english = if api.locale().hl == crate::locale::ENGLISH.hl {
+        let english = if english || api.locale().hl == crate::locale::ENGLISH.hl {
             None
         } else {
             let v = api.call_in_english("browse", json!({ "browseId": id }), false).await;
@@ -714,20 +733,24 @@ fn words(s: &str) -> String {
 /// `english`: the album's titles in English, row for row, when the page came in another language.
 async fn songs_for_videos(a: &mut Collection, videos: &[usize], english: Option<&[String]>) {
     let Some(list) = a.save_id.clone().filter(|l| l.starts_with("OLAK")) else { return };
-    let songs = match crate::innertube::album_queue(&crate::proxy::http(), &list).await {
-        Ok(q) => album_songs(&q),
+    let swapped = match crate::innertube::album_queue(&crate::proxy::http(), &list).await {
+        Ok(q) => restore_album_songs(a, videos, &q, english),
         Err(e) => {
             log::debug!("album {}: Android VR song list failed: {e:#}", a.id);
             None
         }
     };
-    // All or nothing on the count: a row the page leaves out would shift every pair after it.
-    let Some(songs) = songs.filter(|s| s.len() == a.tracks.len()) else {
+    let Some(swapped) = swapped else {
         log::info!("album {}: no song list that lines up with its {} rows; playing as listed", a.id, a.tracks.len());
         return;
     };
-    let swapped = swap_songs(a, videos, &songs, english);
     log::info!("album {}: {swapped} of {} music videos swapped for the songs", a.id, videos.len());
+}
+
+pub(crate) fn restore_album_songs(a: &mut Collection, videos: &[usize], queue: &Value, english: Option<&[String]>) -> Option<usize> {
+    // All or nothing on the count: a row the page leaves out would shift every pair after it.
+    let songs = album_songs(queue).filter(|s| s.len() == a.tracks.len())?;
+    Some(swap_songs(a, videos, &songs, english))
 }
 
 /// A song of an album, as the Android VR client lists it.
@@ -797,7 +820,7 @@ fn without_guests(s: &str) -> &str {
 }
 
 /// The album, and which of its rows are music videos rather than songs.
-fn parse_album(v: &Value, id: &str) -> Option<(Collection, Vec<usize>)> {
+pub(crate) fn parse_album(v: &Value, id: &str) -> Option<(Collection, Vec<usize>)> {
     let two = &v["contents"]["twoColumnBrowseResultsRenderer"];
     let h = header(two)?;
     let title = text(&h["title"])?;
@@ -2156,6 +2179,17 @@ pub enum Duplicates {
     Add,
 }
 
+#[derive(Debug)]
+pub(crate) struct UnconfirmedPlaylistAdd;
+
+impl std::fmt::Display for UnconfirmedPlaylistAdd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("playlist add response had neither a success status nor a receipt")
+    }
+}
+
+impl std::error::Error for UnconfirmedPlaylistAdd {}
+
 /// Add songs to a playlist in one request: `Ok(false)` when [`Duplicates::Ask`] found
 /// some there already, and none went in.
 pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<bool> {
@@ -2168,7 +2202,7 @@ pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[Str
     add_videos_confirmed_at(api, api.epoch(), playlist_id, video_ids, duplicates).await
 }
 
-pub(crate) async fn add_videos_confirmed_at(api: &Api, epoch: u64, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
+pub async fn add_videos_confirmed_at(api: &Api, epoch: u64, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
     // DEDUPE_OPTION_SKIP skips the check, not the songs: it's the one that adds twice.
     let option = match duplicates {
         Duplicates::Ask => "DEDUPE_OPTION_CHECK",
@@ -2184,12 +2218,19 @@ fn confirmed_adds(value: &Value, duplicates: Duplicates) -> anyhow::Result<Optio
     if duplicates == Duplicates::Ask && asks_about_duplicates(value) {
         return Ok(None);
     }
-    anyhow::ensure!(!value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")), "YouTube Music rejected the change");
+    let status = value.get("status");
+    let succeeded = matches!(status.and_then(Value::as_str), Some("STATUS_SUCCEEDED" | "SUCCEEDED"));
+    anyhow::ensure!((succeeded || status.is_none()) && value["error"].is_null(), "YouTube Music rejected the change");
+    let mut has_receipt = false;
     let ids = arr(&value["playlistEditResults"]).iter().filter_map(|result| {
         let entry = &result["playlistEditVideoAddedResultData"];
         entry["setVideoId"].as_str().filter(|id| !id.is_empty())?;
+        has_receipt = true;
         entry["videoId"].as_str().map(str::to_owned)
     }).collect();
+    // Skip can succeed without a new entry when the song was already there. Without
+    // a success status or a receipt, an empty result tells us nothing about membership.
+    anyhow::ensure!(succeeded || has_receipt, UnconfirmedPlaylistAdd);
     Ok(Some(ids))
 }
 
@@ -2208,6 +2249,29 @@ fn only_confirmed_new_entries_can_trigger_likes() {
     assert!(confirmed_adds(&refused, Duplicates::Ask).unwrap().is_none());
     assert!(confirmed_adds(&refused, Duplicates::Add).is_err());
     assert!(confirmed_adds(&json!({"status": "STATUS_SUCCEEDED"}), Duplicates::Skip).unwrap().unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn playlist_add_requires_an_acknowledgement() {
+    let receipt = json!({"playlistEditVideoAddedResultData": {"setVideoId": "new-entry", "videoId": "new-song"}});
+    for unconfirmed in [
+        json!({"responseContext": {}}),
+        json!({"playlistEditResults": [{"playlistEditVideoAddedResultData": {"videoId": "new-song"}}]}),
+    ] {
+        let error = confirmed_adds(&unconfirmed, Duplicates::Skip).unwrap_err();
+        assert!(error.is::<UnconfirmedPlaylistAdd>(), "{error:#}");
+    }
+    for rejected in [
+        json!({"error": {"code": 403}}),
+        json!({"status": "STATUS_FAILED", "playlistEditResults": [receipt.clone()]}),
+        json!({"status": "STATUS_NOT_SUCCEEDED"}),
+    ] {
+        let error = confirmed_adds(&rejected, Duplicates::Skip).unwrap_err();
+        assert!(!error.is::<UnconfirmedPlaylistAdd>(), "{rejected}");
+    }
+    let accepted = json!({"playlistEditResults": [receipt]});
+    assert_eq!(confirmed_adds(&accepted, Duplicates::Skip).unwrap().unwrap(), HashSet::from(["new-song".to_owned()]));
 }
 
 /// The account's playlists that have the song, as youtube.com's "Save to playlist" ticks

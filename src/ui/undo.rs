@@ -232,7 +232,7 @@ impl App {
         let before = self.pending_unlikes().len();
         let backend = self.backend.clone();
         match self.like_state().like(tracks, paired, many, |req| backend.request_at(req, epoch)) {
-            Ok((tracks, changed)) => self.after_liking(before, &tracks, changed),
+            Ok((tracks, changed)) => self.after_liking(before, &tracks, changed, !many),
             Err(e) => self.rating_db_error(e),
         }
     }
@@ -245,12 +245,12 @@ impl App {
         let before = self.pending_unlikes().len();
         let backend = self.backend.clone();
         match self.like_state().love(track, |req| backend.request_at(req, epoch)) {
-            Ok(track) => self.after_liking(before, track.as_slice(), true),
+            Ok(track) => self.after_liking(before, track.as_slice(), true, true),
             Err(e) => self.rating_db_error(e),
         }
     }
 
-    fn after_liking(&mut self, before: usize, tracks: &[Track], loves_changed: bool) {
+    fn after_liking(&mut self, before: usize, tracks: &[Track], loves_changed: bool, offer_single: bool) {
         if before != self.pending_unlikes().len() {
             self.sync_pending_unlikes();
             match (&self.undo, &mut self.toast) {
@@ -267,6 +267,10 @@ impl App {
         }
         if !tracks.is_empty() {
             self.download_kept(LIKED_MUSIC, tracks);
+            self.note_likes(tracks);
+            if offer_single && let [track] = tracks {
+                self.offer_targets(track);
+            }
         }
         if tracks.len() > 10 {
             self.toast(crate::tr!("status-liking", count = tracks.len()));
@@ -284,7 +288,7 @@ impl App {
     fn sync_pending_unlikes(&self) {
         let epoch = match &self.undo {
             Some(Undo::Unlike(pending)) => pending.epoch,
-            _ => self.rating_epoch,
+            _ => self.account_epoch,
         };
         self.backend.set_pending_unlikes(epoch, self.pending_unlikes());
     }
@@ -354,6 +358,7 @@ impl App {
             Err(e) => return self.rating_db_error(e),
         };
         self.after_unliking(changed);
+        self.suggest.unoffer(|id| ids.contains(id));
         self.rating(|id| ids.contains(id));
         match write {
             UnlikeWrite::AfterNotice(pending) => self.toast_undo(pending.notice(), Undo::Unlike(pending)),
@@ -367,6 +372,7 @@ impl App {
     pub(super) fn set_unliked(&mut self, tracks: &[Track]) -> anyhow::Result<()> {
         let changed = self.like_state().unlike(tracks)?;
         self.after_unliking(changed);
+        self.suggest.unoffer(|id| tracks.iter().any(|t| t.id == id));
         Ok(())
     }
 
@@ -555,6 +561,18 @@ mod tests {
         undo: Option<Undo>,
         sent: Vec<Req>,
         dir: std::path::PathBuf,
+    }
+
+    #[test]
+    fn only_new_likes_feed_single_song_offers() {
+        let mut hearts = Hearts::new();
+        let song = Track { id: "song".into(), title: "Song".into(), ..Default::default() };
+        let newly_liked = |hearts: &mut Hearts| hearts.state().like(vec![song.clone()], None, false, |_| {}).unwrap().0;
+        assert_eq!(newly_liked(&mut hearts), vec![song.clone()]);
+        assert!(newly_liked(&mut hearts).is_empty(), "a second like must not re-offer");
+        assert!(hearts.state().love(song.clone(), |_| {}).unwrap().is_none(), "loving a liked song must not re-offer");
+        hearts.state().unlike(std::slice::from_ref(&song)).unwrap();
+        assert_eq!(newly_liked(&mut hearts), vec![song]);
     }
 
     #[test]

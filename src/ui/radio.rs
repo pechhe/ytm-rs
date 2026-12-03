@@ -350,7 +350,7 @@ fn captures(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         match &track {
             Some(t) => {
                 if widgets::icon_button(&mut row, icon::HEART, 15.0, crate::tr!("radio-like"), false).clicked() {
-                    like = Some((Action::Like(t.clone(), true, app.rating_epoch), t.id.clone()));
+                    like = Some((Action::Like(t.clone(), true, app.account_epoch), t.id.clone()));
                 }
                 if pill(&mut row, crate::tr!("radio-play-song"), Some(icon::PLAY), false).clicked() {
                     play = Some(t.clone());

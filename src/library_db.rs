@@ -19,6 +19,7 @@ pub fn track_input(track: &Track, is_upload: bool) -> TrackInput {
         duration_secs: track.duration,
         art_url: crate::model::pick(&track.thumbs, 226).map(str::to_owned),
         is_upload,
+        album_id: track.album.as_ref().and_then(|a| a.id.clone()),
     }
 }
 

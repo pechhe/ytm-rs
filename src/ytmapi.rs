@@ -139,6 +139,12 @@ impl Api {
         self.account.read().unwrap().clone()
     }
 
+    /// The session and its epoch from the same read of the account slot.
+    pub fn account_snapshot(&self) -> (u64, Option<Arc<Session>>) {
+        let slot = self.account.read().unwrap();
+        (self.epoch(), slot.clone())
+    }
+
     /// Which sign-in and channel requests go as: changes with each sign-in, sign-out
     /// and channel switch, so an answer asked for before one can be told apart.
     pub fn epoch(&self) -> u64 {
@@ -342,10 +348,11 @@ impl Api {
     /// POST `body` to `/youtubei/v1/<endpoint>`. `auth`: as the signed-in account, when
     /// there is one; otherwise anonymously as the visitor.
     pub async fn call(&self, endpoint: &str, body: Value, auth: bool) -> anyhow::Result<Value> {
-        let account = if auth { self.account() } else { None };
-        match self.call_once(endpoint, &body, account.as_deref(), false).await {
-            Err(e) if account.is_none() && is_retryable(&e) => self.retry_anonymous(endpoint, &body, e).await,
-            Err(e) if account.is_some() && is_refused(&e) => self.retry_signed_in(endpoint, &body, account.as_deref(), e).await,
+        if let Some(account) = auth.then(|| self.account()).flatten() {
+            return self.call_as(endpoint, body, &account).await;
+        }
+        match self.call_once(endpoint, &body, None, false, &|| Ok(())).await {
+            Err(e) if is_retryable(&e) => self.retry_anonymous(endpoint, &body, e).await,
             r => r,
         }
     }
@@ -365,16 +372,27 @@ impl Api {
     /// Pin the account and channel of a multi-step edit, never falling back to a visitor
     /// or picking up a different account between the ownership check and the write.
     pub async fn call_at(&self, epoch: u64, endpoint: &str, body: Value, own: bool) -> anyhow::Result<Value> {
-        let session = {
-            let slot = self.account.read().unwrap();
+        self.call_at_checked(epoch, endpoint, body, own, &|| Ok(())).await
+    }
+
+    /// Check a caller's write preconditions again at dispatch, including on retries.
+    pub(crate) async fn call_at_checked(&self, epoch: u64, endpoint: &str, body: Value, own: bool, check: &(dyn Fn() -> anyhow::Result<()> + Sync)) -> anyhow::Result<Value> {
+        let session = self.account_at(epoch)?;
+        let own_session = own.then(|| session.on_channel(None));
+        let session = own_session.as_ref().unwrap_or(&session);
+        let check = || {
+            check()?;
+            let _slot = self.account.read().unwrap();
             anyhow::ensure!(self.epoch() == epoch, "account changed");
-            slot.clone().ok_or_else(|| anyhow::anyhow!("signed out"))?
+            Ok(())
         };
-        if own {
-            self.call_as(endpoint, body, &session.on_channel(None)).await
-        } else {
-            self.call_as(endpoint, body, &session).await
-        }
+        Self::retry_signed_in(endpoint, || self.call_once(endpoint, &body, Some(session), false, &check)).await
+    }
+
+    fn account_at(&self, epoch: u64) -> anyhow::Result<Arc<Session>> {
+        let (current, session) = self.account_snapshot();
+        anyhow::ensure!(current == epoch, "account changed");
+        session.ok_or_else(|| anyhow::anyhow!("signed out"))
     }
 
     /// Like `call_signed_in`, as the Google account's own channel whichever channel the
@@ -385,10 +403,7 @@ impl Api {
     }
 
     async fn call_as(&self, endpoint: &str, body: Value, account: &Session) -> anyhow::Result<Value> {
-        match self.call_once(endpoint, &body, Some(account), false).await {
-            Err(e) if is_refused(&e) => self.retry_signed_in(endpoint, &body, Some(account), e).await,
-            r => r,
-        }
+        Self::retry_signed_in(endpoint, || self.call_once(endpoint, &body, Some(account), false, &|| Ok(()))).await
     }
 
     /// Act as another of the signed-in account's channels from now on (`None`: its own),
@@ -417,7 +432,7 @@ impl Api {
             let fresh = stale || i == 2;
             log::debug!("{endpoint}: {last:#}; trying again{}", if fresh { " with a fresh visitor ID" } else { "" });
             tokio::time::sleep(Duration::from_millis(wait + crate::unix_ms() % 300)).await;
-            match self.call_once(endpoint, body, None, fresh).await {
+            match self.call_once(endpoint, body, None, fresh, &|| Ok(())).await {
                 Err(e) if is_retryable(&e) => last = e,
                 r => return r,
             }
@@ -429,12 +444,15 @@ impl Api {
     /// later. A refused request changed nothing, so it's safe to send again: up to three
     /// more times, 0.7, 2 and 4 s apart (a little jitter so parallel ones don't line up),
     /// as yt-dlp retries; longer only if they're all being refused (`refused`).
-    async fn retry_signed_in(&self, endpoint: &str, body: &Value, account: Option<&Session>, e: anyhow::Error) -> anyhow::Result<Value> {
-        let mut last = e;
+    pub(crate) async fn retry_signed_in<T, F: Future<Output = anyhow::Result<T>>>(endpoint: &str, mut attempt: impl FnMut() -> F) -> anyhow::Result<T> {
+        let mut last = match attempt().await {
+            Err(e) if is_refused(&e) => e,
+            result => return result,
+        };
         for wait in [700, 2_000, 4_000] {
             log::debug!("{endpoint}: {last:#}; trying again");
             tokio::time::sleep(Duration::from_millis(wait + crate::unix_ms() % 300)).await;
-            match self.call_once(endpoint, body, account, false).await {
+            match attempt().await {
                 Err(e) if is_refused(&e) => last = e,
                 r => return r,
             }
@@ -442,9 +460,10 @@ impl Api {
         Err(last)
     }
 
-    async fn call_once(&self, endpoint: &str, body: &Value, account: Option<&Session>, fresh: bool) -> anyhow::Result<Value> {
+    async fn call_once(&self, endpoint: &str, body: &Value, account: Option<&Session>, fresh: bool, check: &(dyn Fn() -> anyhow::Result<()> + Sync)) -> anyhow::Result<Value> {
         #[cfg(test)]
         if let Some(call) = &self.mock_call {
+            check()?;
             return call(endpoint, body, account);
         }
         let mut web = self.web(fresh).await;
@@ -503,7 +522,10 @@ impl Api {
             Some(a) => a.sign(req, ORIGIN)?,
             None => req.header("Cookie", CONSENT),
         };
-        let resp = req.json(&payload).send().await?;
+        let req = req.json(&payload);
+        // Backoff, visitor refresh and the shared signed-in pause can all suspend.
+        check()?;
+        let resp = req.send().await?;
         if let Some(a) = account {
             self.keep(a, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         }
@@ -751,6 +773,24 @@ fn utc_offset_minutes() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_queued_playlist_add_cannot_pick_up_another_accounts_session() {
+        let dir = std::env::temp_dir().join(format!("ytm-add-{}", uuid::Uuid::new_v4()));
+        let api = Api::new(&dir);
+        let set_account = |name: &str| {
+            let mut slot = api.account.write().unwrap();
+            *slot = Some(Arc::new(Session::new(name.to_owned(), 0, None)));
+            api.epoch.fetch_add(1, Relaxed) + 1
+        };
+        let a = set_account("fake A");
+        assert_eq!(api.account_at(a).unwrap().cookie, "fake A");
+        let pending = crate::ytm::add_videos_confirmed_at(&api, a, "PL1", &[], crate::ytm::Duplicates::Skip);
+        let b = set_account("fake B");
+        assert_eq!(api.account_at(b).unwrap().cookie, "fake B");
+        // It stops at credential selection, before touching the network.
+        assert_eq!(pending.await.unwrap_err().to_string(), "account changed");
+    }
 
     #[test]
     fn session_refusals() {

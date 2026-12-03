@@ -47,6 +47,7 @@ pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as ti
 pub use titlebar::set_view as set_titlebar_view;
 mod radio;
 mod smart_playlists;
+mod suggest;
 mod transfer;
 mod uploader_ui;
 mod recognize;
@@ -119,13 +120,15 @@ pub enum LibTab {
     Podcasts,
     History,
     Uploads,
+    /// Liked songs in none of the playlists picked to sort them into, with suggestions.
+    ToSort,
     /// Songs saved on this computer: played from their files, so offline and signed out too.
     Downloads,
 }
 
 impl LibTab {
-    pub(super) const ALL: [Self; 9] = [
-        Self::Playlists, Self::Saved, Self::Songs, Self::Albums, Self::Artists,
+    pub(super) const ALL: [Self; 10] = [
+        Self::Playlists, Self::Saved, Self::Songs, Self::ToSort, Self::Albums, Self::Artists,
         Self::Podcasts, Self::History, Self::Uploads, Self::Downloads,
     ];
 
@@ -139,6 +142,7 @@ impl LibTab {
             Self::Podcasts => crate::tr!("nav-podcasts"),
             Self::History => crate::tr!("nav-history"),
             Self::Uploads => crate::tr!("nav-uploads"),
+            Self::ToSort => crate::tr!("suggest-to-sort"),
             Self::Downloads => crate::tr!("settings-downloads"),
         }
     }
@@ -302,6 +306,8 @@ pub enum Action {
     RemoveDislike(String, u64),
     /// A playlist's "Adding songs likes them" switch.
     LikeOnAdd(String, bool),
+    /// Sort liked songs into the playlist (id, title), or stop.
+    SortTarget(String, String, bool),
     /// Rate an album 1-5 stars (0 clears it): its browse id, title and artist.
     RateAlbum { id: String, title: String, artist: String, stars: u8 },
     Share(Target),
@@ -915,11 +921,13 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
-    /// Account and channel whose ratings the UI is currently showing.
-    rating_epoch: u64,
+    /// Account and channel whose playlists and ratings the UI currently shows.
+    account_epoch: u64,
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
+    /// Playlists to sort liked songs into, and what's suggested for them.
+    pub(super) suggest: suggest::Suggest,
     /// Songs loved (the heart's second click): liked, and marked here.
     pub(super) loved: ratings::Loved,
     /// Albums' star ratings (1-5), by browse id.
@@ -1073,7 +1081,7 @@ impl App {
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let remote_enabled = get("remote_enabled").is_some_and(|v| v == "1");
         let app_icon = crate::appicon::load(backend.data_dir());
-        let offline_playlist_scope = backend.playlist_cache_scope();
+        let (account_epoch, offline_playlist_scope) = backend.playlist_account();
         let offline_playlists = offline_playlists::Snapshots::load(backend.data_dir(), offline_playlist_scope.as_ref());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
         let disable_rtss = crate::rtss::load(backend.data_dir());
@@ -1090,8 +1098,7 @@ impl App {
             get("download_opus_only").is_some_and(|v| v == "1"),
         );
         crate::lastfm::init(backend.data_dir());
-        let logged_in = backend.is_logged_in();
-        let rating_epoch = backend.api().epoch();
+        let logged_in = offline_playlist_scope.is_some();
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
@@ -1119,6 +1126,7 @@ impl App {
         }
         let library_db = crate::library_db::LibraryDb::open(backend.data_dir())
             .expect("opening local library.db");
+        let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
         let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());
         let dj_mix = get("dj_mix").is_some_and(|v| v == "1");
@@ -1304,7 +1312,7 @@ impl App {
             disable_rtss,
             app_icon,
             tray: None,
-            window_title: "YT Music".to_owned(),
+            window_title: crate::APP_NAME.to_owned(),
             song_notifications: get("song_notifications").is_some_and(|v| v == "1"),
             notifier: None,
             notified: None,
@@ -1444,12 +1452,13 @@ impl App {
             lyric_clock: Default::default(),
             record_angle: 0.0,
             logged_in,
-            rating_epoch,
+            account_epoch,
             signing_in: Default::default(),
             loved: ratings::Loved::load(&library_db),
             album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
             like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
             smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
+            suggest,
             library_db,
             radio,
             radio_ui: Default::default(),
@@ -1515,6 +1524,7 @@ impl App {
             Ok("liked") => app.go(Page::Library(LibTab::Songs)),
             Ok("history") => app.go(Page::Library(LibTab::History)),
             Ok("downloads") => app.go(Page::Library(LibTab::Downloads)),
+            Ok("tosort") => app.go(Page::Library(LibTab::ToSort)),
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
@@ -1775,7 +1785,7 @@ impl App {
             Page::Library(LibTab::Uploads) => self.uploads.is_some(),
             Page::Library(LibTab::Songs) => self.opened(LIKED_MUSIC).is_some(),
             Page::Library(LibTab::Saved) => self.opened(LIBRARY_SONGS).is_some(),
-            Page::Library(LibTab::Downloads) => true,
+            Page::Library(LibTab::Downloads | LibTab::ToSort) => true,
             Page::Library(_) => self.library.is_some(),
             _ => false,
         };
@@ -2059,6 +2069,7 @@ impl eframe::App for App {
         radio::logic(self);
         self.publish_loved(ctx);
         smart_playlists::logic(self, ctx, now);
+        suggest::logic(self, ctx, now);
         if now - self.folders_refresh_at > 4.0 {
             self.folders_cache = self.library_db.list_folders().unwrap_or_default();
             self.folders_refresh_at = now;
@@ -2206,7 +2217,7 @@ impl eframe::App for App {
         if self.fullscreen && !(self.np_open && self.current().is_some()) && dev_var("YTM_FAKE_FULLSCREEN").is_none() {
             self.set_fullscreen(&ctx, false);
         }
-        self.rating_settings.share_unlike_settings(&ctx, self.rating_epoch);
+        self.rating_settings.share_unlike_settings(&ctx, self.account_epoch);
         crate::shader::set_glass_on(self.glass_on);
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
@@ -2529,6 +2540,7 @@ impl eframe::App for App {
         shell::suggestions(self, &ctx);
         recognize::inline(self, &ctx);
         shell::toast(self, &ctx, now);
+        suggest::prompt(self, &ctx, now);
 
         // Full screen may have come or gone this frame, and the buttons go with it.
         titlebar::set_fullscreen(&ctx, self.fullscreen);

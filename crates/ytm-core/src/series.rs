@@ -11,7 +11,7 @@ use chrono::{Datelike, Days, Local, Months, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::library_db::TrackRecord;
-use crate::smart_playlist::{Rule, RuleField, RuleOp, SmartPlaylist, SortBy};
+use crate::smart_playlist::{Group, Node, Output, Rule, RuleField, RuleOp, SmartPlaylist, SortBy};
 
 /// The most windows a series fills in, however far back its dates go (daily windows
 /// over many years would otherwise make thousands of playlists).
@@ -106,15 +106,17 @@ pub struct SmartSeries {
     pub name_template: String,
     #[serde(default)]
     pub year_rule: YearRule,
-    /// Rules every window's playlist has besides its window.
+    /// Rules every window's playlist has besides its window: a group, ANDed with it.
     #[serde(default)]
     pub match_all: bool,
     #[serde(default)]
-    pub rules: Vec<Rule>,
+    pub rules: Vec<Node>,
     pub sort_by: SortBy,
     pub sort_desc: bool,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub output: Output,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -223,23 +225,19 @@ impl SmartSeries {
         format!("{}@{}", self.id, w.start.format("%Y-%m-%d"))
     }
 
-    /// The smart playlist for window `w`: the series' rules and the window on its field.
+    /// The smart playlist for window `w`: the window on its field, and the group of the
+    /// series' rules (so "any" applies within the window, not instead of it).
     pub fn playlist(&self, w: &Window, now: i64) -> SmartPlaylist {
-        let mut rules = vec![Rule {
-            field: self.field,
-            op: RuleOp::Between,
-            value: w.start.format("%Y-%m-%d").to_string(),
-            value2: w.end.format("%Y-%m-%d").to_string(),
-        }];
-        rules.extend(self.rules.iter().cloned());
+        let window = Rule::new(self.field, RuleOp::Between, w.start.format("%Y-%m-%d").to_string(), w.end.format("%Y-%m-%d").to_string());
         SmartPlaylist {
             id: self.member_id(w),
             name: self.window_name(w),
-            match_all: self.match_all,
-            rules,
+            match_all: true,
+            rules: vec![Node::Rule(window), Node::Group(Group { match_all: self.match_all, negate: false, rules: self.rules.clone() })],
             sort_by: self.sort_by,
             sort_desc: self.sort_desc,
             limit: self.limit,
+            output: self.output.clone(),
             ytm_mirror_playlist_id: None,
             created_at: now,
             updated_at: now,
@@ -283,7 +281,7 @@ pub fn update(series: &SmartSeries, existing: &[SmartPlaylist], tracks: &[TrackR
     for p in want {
         match mine.iter().find(|m| m.id == p.id) {
             None => out.add.push(p),
-            Some(m) if p.name != m.name || p.rules != m.rules || p.match_all != m.match_all || p.sort_by != m.sort_by || p.sort_desc != m.sort_desc || p.limit != m.limit => {
+            Some(m) if p.name != m.name || p.rules != m.rules || p.match_all != m.match_all || p.sort_by != m.sort_by || p.sort_desc != m.sort_desc || p.limit != m.limit || p.output != m.output => {
                 out.replace.push(SmartPlaylist { ytm_mirror_playlist_id: m.ytm_mirror_playlist_id.clone(), created_at: m.created_at, ..p })
             }
             Some(_) => {}
@@ -304,7 +302,7 @@ pub fn local_date(ts: i64) -> Option<NaiveDate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::smart_playlist::evaluate;
+    use crate::smart_playlist::{Library, evaluate};
     #[cfg(unix)]
     use crate::smart_playlist::parse_date_start;
 
@@ -324,6 +322,7 @@ mod tests {
             sort_by: SortBy::LikedDate,
             sort_desc: true,
             limit: None,
+            output: Output::default(),
             created_at: 0,
             updated_at: 0,
         }
@@ -360,6 +359,8 @@ mod tests {
             intro_cue_ms: None,
             source: "ytm".into(),
             spotify_uri: None,
+            first_played_at: None,
+            album_id: None,
         }
     }
 
@@ -420,9 +421,9 @@ mod tests {
         assert_eq!(names, ["Winter 2026 · Liked", "Autumn 2025 · Liked", "Summer 2025 · Liked", "Spring 2025 · Liked"]);
         // Each one's songs are the ones liked in its window.
         let all = s.expand(&tracks, ts("2026-02-10")).unwrap();
-        let winter: Vec<String> = evaluate(&all[0], &tracks, ts("2026-02-10")).into_iter().map(|t| t.video_id).collect();
+        let winter: Vec<String> = evaluate(&all[0], &Library::of_tracks(tracks.to_vec()), ts("2026-02-10")).into_iter().map(|t| t.video_id).collect();
         assert_eq!(winter, ["b", "c"]);
-        assert!(evaluate(&all[1], &tracks, ts("2026-02-10")).is_empty());
+        assert!(evaluate(&all[1], &Library::of_tracks(tracks.to_vec()), ts("2026-02-10")).is_empty());
         // Nothing liked yet: just the current window.
         assert_eq!(s.expand(&[], ts("2026-02-10")).unwrap().len(), 1);
     }
@@ -439,7 +440,7 @@ mod tests {
         assert_eq!(spring.add.len(), 1);
         assert_eq!(spring.add[0].name, "Spring 2026 · Liked");
         assert_eq!(spring.add[0].id, "series-x@2026-03-01");
-        assert_eq!(spring.add[0].rules[0], Rule { field: RuleField::LikedDate, op: RuleOp::Between, value: "2026-03-01".into(), value2: "2026-05-31".into() });
+        assert_eq!(spring.add[0].rules[0], Node::Rule(Rule::new(RuleField::LikedDate, RuleOp::Between, "2026-03-01", "2026-05-31")));
         assert!(spring.replace.is_empty() && spring.remove.is_empty());
     }
 
@@ -496,15 +497,15 @@ mod tests {
     #[test]
     fn match_any_applies_inside_the_window_not_instead_of_it() {
         let mut s = seasons();
-        s.rules = ["a", "b"].map(|value| Rule { field: RuleField::Title, op: RuleOp::Equals, value: value.into(), value2: String::new() }).to_vec();
+        s.rules = ["a", "b"].map(|value| Node::Rule(Rule::new(RuleField::Title, RuleOp::Equals, value, ""))).to_vec();
         let now = ts("2026-01-01");
         let w = s.window_at(d("2026-01-01")).unwrap();
         let tracks = [track("a", "2025-12-15"), track("b", "2025-11-15"), track("c", "2025-12-15")];
         s.match_all = false;
-        let picks = evaluate(&s.playlist(&w, now), &tracks, now);
+        let picks = evaluate(&s.playlist(&w, now), &Library::of_tracks(tracks.to_vec()), now);
         assert_eq!(picks.iter().map(|t| t.video_id.as_str()).collect::<Vec<_>>(), ["a"]);
         s.match_all = true;
-        assert!(evaluate(&s.playlist(&w, now), &tracks, now).is_empty());
+        assert!(evaluate(&s.playlist(&w, now), &Library::of_tracks(tracks.to_vec()), now).is_empty());
     }
 
     #[cfg(unix)]
@@ -533,7 +534,7 @@ mod tests {
                 t.liked_at = Some(liked);
                 t
             });
-            let picks = evaluate(&s.playlist(&w, last), &tracks, last);
+            let picks = evaluate(&s.playlist(&w, last), &Library::of_tracks(tracks.to_vec()), last);
             assert_eq!(picks.iter().map(|t| t.video_id.as_str()).collect::<Vec<_>>(), ["last", "first"]);
         }
     }
