@@ -283,6 +283,23 @@ impl Queue {
         entry.map(|e| &e.track)
     }
 
+    /// The incoming deck was heard before a queue edit could cancel it. Keep the
+    /// queue's remaining order but ensure the current row is what's actually playing.
+    pub(super) fn heard_mix(&mut self, track: &Track) {
+        if self.upcoming().is_some_and(|next| next.id == track.id) {
+            self.advance();
+        }
+        if self.current().is_some_and(|current| current.id == track.id) {
+            return;
+        }
+        if let Some(current) = self.index.and_then(|i| self.entries.get_mut(i)) {
+            *current = track.clone().into();
+        } else {
+            self.entries.insert(0, track.clone().into());
+            self.index = Some(0);
+        }
+    }
+
     /// A song started: it no longer waits for a playlist's next songs.
     pub fn started(&mut self) {
         if let Some(fill) = &mut self.fill {
@@ -740,6 +757,30 @@ mod tests {
         q.toggle_shuffle();
         assert_eq!(q.entries.iter().filter(|e| e.track.id == "p9").count(), 1, "{:?}", ids(&q));
         assert_eq!(q.entries.len(), 10);
+    }
+
+    #[test]
+    fn clearing_the_queue_during_preroll_keeps_the_audible_song_current() {
+        use super::super::MixingIn;
+        use crate::audio::AudioCmd;
+
+        let mut q = Queue::new(Repeat::Off);
+        q.replace(vec![track("a"), track("b"), track("c")], 0, None);
+        let mut preroll = MixingIn { generation: 2, track: track("b"), cancel_requested: false, playing_as: None };
+        assert!(preroll.cancel_if_replaced(&q).is_none());
+        q.clear().unwrap();
+        assert!(matches!(preroll.cancel_if_replaced(&q), Some(AudioCmd::CancelDjPreroll { generation: Some(2) })));
+        assert!(preroll.cancel_if_replaced(&q).is_none());
+        // If the engine canceled before B was heard, there is no MixedIn to adopt.
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
+        assert!(q.upcoming().is_none());
+
+        // If B became audible just before cancellation, MixedIn must show B instead
+        // without restoring any of the cleared queue.
+        q.heard_mix(&preroll.track);
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("b"));
+        assert_eq!(ids(&q), ["b"]);
+        assert!(q.upcoming().is_none());
     }
 
     #[test]

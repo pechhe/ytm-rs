@@ -30,6 +30,7 @@ impl App {
         while let Ok(r) = self.ch.resp_rx.try_recv() {
             self.on_resp(r, now);
         }
+        self.sync_dj_preroll();
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
                 AudioEvent::Finished { generation } if generation == self.generation && self.jam.guest() => {}
@@ -1070,8 +1071,12 @@ impl App {
 
     /// A song couldn't play: skip it, or stop when skipping can't help.
     fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
-        // The song to be mixed into won't play: it's the one playing (and failing) now,
-        // so it's skipped or stopped on as any other.
+        self.sync_dj_preroll();
+        if self.mixing_in.as_ref().is_some_and(|m| m.generation == generation && m.cancel_requested) {
+            return;
+        }
+        // The song to be mixed into won't play: treat it as a failed queue entry
+        // unless the queue already canceled it.
         self.mixed_in(generation);
         if generation == self.generation {
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {

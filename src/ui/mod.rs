@@ -63,7 +63,7 @@ use crossbeam_channel::Receiver;
 use egui::{Color32, Ui};
 use souvlaki::MediaControlEvent;
 
-use crate::audio::{AudioEvent, AudioHandle};
+use crate::audio::{AudioCmd, AudioEvent, AudioHandle};
 use crate::backend::{ArtistPage, Backend, Explore, Library, Req, Resp, SearchResults};
 use crate::link::Link;
 use crate::lyrics::LyricsSet;
@@ -2061,6 +2061,7 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);
         }
+        self.sync_dj_preroll();
         jam::tick(self);
         self.poll_offline_play();
         self.seek_wheel_rest(ctx, now);
@@ -2890,8 +2891,19 @@ struct PlayingAs {
 struct MixingIn {
     generation: u64,
     track: Track,
+    cancel_requested: bool,
     /// What the backend said plays for it, once it has: its song version, or itself (None).
     playing_as: Option<Option<Track>>,
+}
+
+impl MixingIn {
+    fn cancel_if_replaced(&mut self, queue: &Queue) -> Option<AudioCmd> {
+        if self.cancel_requested || queue.upcoming().is_some_and(|next| next.id == self.track.id) {
+            return None;
+        }
+        self.cancel_requested = true;
+        Some(AudioCmd::CancelDjPreroll { generation: Some(self.generation) })
+    }
 }
 
 /// The next track staged into the audio engine for gapless handoff behind `after`.

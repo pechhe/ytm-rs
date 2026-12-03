@@ -621,7 +621,14 @@ impl App {
         self.audio.send(AudioCmd::Warm);
         let song_of = self.song_of(&track);
         self.backend.request(Req::Play { video_id: track.id.clone(), generation, at: Duration::ZERO, report: true, song_of, song: None });
-        self.mixing_in = Some(MixingIn { generation, track, playing_as: None });
+        self.mixing_in = Some(MixingIn { generation, track, playing_as: None, cancel_requested: false });
+    }
+
+    /// A queue edit can still call off a mix whose incoming deck hasn't been heard.
+    pub(super) fn sync_dj_preroll(&mut self) {
+        if let Some(cmd) = self.mixing_in.as_mut().and_then(|m| m.cancel_if_replaced(&self.queue)) {
+            self.audio.send(cmd);
+        }
     }
 
     /// The song mixed into as `generation` is heard: it's the one playing now.
@@ -629,12 +636,7 @@ impl App {
         let Some(m) = self.mixing_in.take_if(|m| m.generation == generation) else { return };
         self.note_where_left();
         self.left_from = None;
-        // On to it in the queue, wherever it's gone meanwhile.
-        if self.queue.upcoming().is_some_and(|t| t.id == m.track.id) {
-            self.queue.advance();
-        } else if let Some(i) = self.queue.entries.iter().position(|e| e.track.id == m.track.id) {
-            self.queue.index = Some(i);
-        }
+        self.queue.heard_mix(&m.track);
         self.queue.started();
         self.resume_at = None;
         self.resume_counts = false;
