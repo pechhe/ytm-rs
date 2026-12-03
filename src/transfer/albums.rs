@@ -107,9 +107,9 @@ fn album_tracks(albums: &[Collection], (artist, name, want_year): &AlbumKey, tra
             continue;
         }
         let mut hits: Vec<_> = album.tracks.iter().filter_map(|hit| {
-            let seconds = gap(hit, track).filter(|&g| g <= 3)?;
+            gap(hit, track).filter(|&g| g <= 3)?;
             (exact_title(&hit.title) == title && hit.artists.iter().any(|a| norm(&a.name) == *artist) && same_recording(hit, track))
-                .then_some(((at_position(hit), !hit.has_video(), 3 - seconds), hit))
+                .then_some(((at_position(hit), !hit.has_video()), hit))
         }).collect();
         if let Some(best) = hits.iter().map(|&(rank, _)| rank).max() {
             hits.retain(|&(rank, _)| rank == best);
@@ -233,6 +233,20 @@ mod tests {
         assert!(album_tracks(std::slice::from_ref(&album), &key, &track)[0].has_video());
         track.duration = Some(206);
         assert!(album_tracks(&[album], &key, &track).is_empty());
+    }
+
+    #[test]
+    fn duration_alone_does_not_break_an_album_tie() {
+        let key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"), None);
+        let mut track = afterglow_tracks().remove(4);
+        track.track_nr = None;
+        assert_eq!(track.duration, Some(212));
+        let mut album = album_fixture("MPREb_SbChNsf7tlk");
+        assert_eq!(album.tracks[4].duration, Some(213));
+        album.tracks.push(YtTrack { id: "exact-duration".into(), duration: track.duration, ..album.tracks[4].clone() });
+        let rows = album_tracks(&[album], &key, &track);
+        assert_eq!(rows.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["1FlambHOszQ", "exact-duration"]);
+        assert!(rank_candidates(rows, vec![], vec![], &track).automatic_pick(&track).is_none());
     }
 
     #[test]
