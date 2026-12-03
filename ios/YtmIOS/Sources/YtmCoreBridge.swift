@@ -122,13 +122,35 @@ public enum DjPreset: UInt8, CaseIterable, Identifiable, Codable {
     }
 }
 
-public struct DjTransitionPlanDTO: Codable, Hashable {
+/// How a transition is set (ytm-core's `TransitionSpec`): its preset and lanes.
+public struct DjTransitionSpecDTO: Codable, Hashable {
     public let preset: String
-    public let transition_ms: UInt32
-    public let incoming_tempo_ratio: Float
-    public let phase_nudge_ms: UInt32
-    public let beat_matched: Bool
-    public let harmonic_match: Bool
+    public let bars: UInt8
+    public let volume: String
+    public let eq: String
+    public let filter: String
+    public let beatmatch: Bool
+}
+
+/// Where and how a transition happens (ytm-core's `Plan`), times in ms.
+public struct DjTransitionPlanDTO: Codable, Hashable {
+    public let spec: DjTransitionSpecDTO
+    /// Where on the outgoing song it starts, and how long it runs on it.
+    public let mix_out_ms: Double
+    public let len_ms: Double
+    /// Where the incoming song comes in from.
+    public let mix_in_ms: Double
+    public let out_beat_ms: Double
+    public let out_anchor_ms: Double
+    public let in_beat_ms: Double
+    public let in_anchor_ms: Double
+    /// How fast the incoming song plays while they're mixed (1 without beatmatching).
+    public let ratio: Double
+
+    /// How long it lasts.
+    public var transition_ms: UInt32 { UInt32(max(0, len_ms.rounded())) }
+    /// The incoming song's tempo is matched to the outgoing one's.
+    public var beat_matched: Bool { ratio != 1 }
 }
 
 public struct TakeoutImportStatsDTO: Codable {

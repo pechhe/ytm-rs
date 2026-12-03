@@ -469,4 +469,39 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// The fields the iOS app's `DjTransitionPlanDTO` (YtmCoreBridge.swift) reads.
+    #[test]
+    fn a_planned_transitions_json_has_what_the_ios_app_reads() {
+        let tmp = std::env::temp_dir().join(format!("ytm-core-ffi-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // A minute of kicks at 120 BPM, for each song.
+        let sr = 22_050;
+        let kicks: Vec<f32> = (0..sr * 60).map(|i| if i % (sr / 2) < 400 { (i as f32 * 0.02).sin() * 0.8 } else { 0.0 }).collect();
+        let analysis = dj::analyze(&kicks, sr as u32);
+        unsafe {
+            let dir_c = CString::new(tmp.to_str().unwrap()).unwrap();
+            let handle = ytm_core_open(dir_c.as_ptr());
+            assert!(!handle.is_null());
+            for id in ["outA", "inB"] {
+                (*handle).db.save_track_analysis(id, &analysis).unwrap();
+            }
+            let (a, b) = (CString::new("outA").unwrap(), CString::new("inB").unwrap());
+            let ptr = ytm_core_dj_plan_json(handle, a.as_ptr(), b.as_ptr(), 0, 8_000);
+            assert!(!ptr.is_null());
+            let json: serde_json::Value = serde_json::from_str(CStr::from_ptr(ptr).to_str().unwrap()).unwrap();
+            ytm_core_free_string(ptr);
+            ytm_core_close(handle);
+            for key in ["mix_out_ms", "len_ms", "mix_in_ms", "out_beat_ms", "out_anchor_ms", "in_beat_ms", "in_anchor_ms", "ratio"] {
+                assert!(json[key].is_number(), "{key}: {json}");
+            }
+            let spec = &json["spec"];
+            for key in ["preset", "volume", "eq", "filter"] {
+                assert!(spec[key].is_string(), "spec.{key}: {json}");
+            }
+            assert!(spec["bars"].is_u64() && spec["beatmatch"].is_boolean(), "{json}");
+            assert_eq!(spec["preset"], "Blend");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
