@@ -826,7 +826,7 @@ pub enum Resp {
     LikedMany { video_ids: Vec<String>, failed: Vec<String>, like: bool, others: Vec<String> },
     /// A subscribe or unsubscribe went through (`ok`), or didn't.
     Subscribed { channel_id: String, on: bool, ok: bool },
-    PlaylistCreated { id: String, added: Vec<Track>, add_error: Option<String> },
+    PlaylistCreated { id: String, added: Vec<Track>, add_error: Option<String>, epoch: u64 },
     /// A smart playlist's copy is in step (its id), or couldn't be made so.
     SmartMirrors { epoch: u64, view: Option<crate::smart_mirror::View> },
     SmartMirrorDuplicatesDeleted { epoch: u64, error: Option<String> },
@@ -836,9 +836,9 @@ pub enum Resp {
     RemoveFailed { id: String, video_ids: Vec<String>, error: String },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
-    AddedToPlaylist { id: String, video_ids: Vec<String>, added: Vec<Track>, error: Option<String> },
+    AddedToPlaylist { id: String, video_ids: Vec<String>, added: Vec<Track>, error: Option<String>, epoch: u64 },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
-    AlreadyInPlaylist { id: String, tracks: Vec<Track> },
+    AlreadyInPlaylist { id: String, tracks: Vec<Track>, epoch: u64 },
     /// The playlists that have the song (`None`: YouTube Music didn't say).
     PlaylistsWith { video_id: String, ids: Option<HashSet<String>> },
     /// YouTube Music answered a song dragged to a new place.
@@ -868,6 +868,19 @@ pub enum Resp {
 }
 
 impl Resp {
+    /// The channel can change after the backend queues an answer but before the UI
+    /// acts on it (auto-liking a confirmed add or offering to retry duplicates).
+    pub(crate) fn for_playlist_add_epoch(self, current: u64) -> Option<Self> {
+        match &self {
+            Self::PlaylistCreated { epoch, .. } | Self::AddedToPlaylist { epoch, .. } | Self::AlreadyInPlaylist { epoch, .. }
+                if *epoch != current => {
+                    log::warn!("account or channel changed before applying playlist add response");
+                    None
+                }
+            _ => Some(self),
+        }
+    }
+
     /// An answer that belongs to the signed-in account and channel it was asked as.
     fn is_account_scoped(&self) -> bool {
         matches!(
@@ -1635,7 +1648,7 @@ impl Backend {
             if stamp.is_some() && this.stale_rating(&req, epoch) {
                 return None;
             }
-            let r = this.handle(req, stamp).await;
+            let r = this.handle(req, epoch, stamp).await;
             if let (Some(stamp), Some(response)) = (stamp, &r) {
                 this.rating_writes.lock().unwrap().remember_counterparts(stamp, response);
             }
@@ -1805,7 +1818,7 @@ impl Backend {
                 wait_for_rating_writes(turn.waits).await;
                 if !self.stale_rating(&req, epoch) {
                     started = true;
-                    let response = self.handle(req, Some(turn.stamp)).await;
+                    let response = self.handle(req, epoch, Some(turn.stamp)).await;
                     if let Some(response) = &response {
                         self.rating_writes.lock().unwrap().remember_counterparts(turn.stamp, response);
                     }
@@ -1815,7 +1828,7 @@ impl Backend {
                 }
                 drop(turn.done);
             } else {
-                self.handle(req, None).await;
+                self.handle(req, epoch, None).await;
             }
         };
         if tokio::time::timeout(wait, run).await.is_err() {
@@ -1828,7 +1841,7 @@ impl Backend {
         }
     }
 
-    async fn handle(&self, req: Req, stamp: Option<RatingStamp>) -> Option<Resp> {
+    async fn handle(&self, req: Req, epoch: u64, stamp: Option<RatingStamp>) -> Option<Resp> {
         let api = &*self.api;
         let rating_epoch = || stamp.expect("rating writes must be reserved").epoch;
         // Personalised pages ask as the account when signed in, like music.youtube.com.
@@ -2117,7 +2130,6 @@ impl Backend {
                     Resp::RatingRemoved { video_id, was_disliked, ok: result.is_ok() }
                 }
                 Req::CreatePlaylist { title, tracks } => {
-                    let epoch = api.epoch();
                     let id = ytm::create_playlist(api, &title, None).await?;
                     let mut added = Vec::new();
                     let mut add_error = None;
@@ -2129,7 +2141,7 @@ impl Backend {
                             Err(e) => add_error = Some(crate::tr!("backend-error", operation = crate::tr!("ui-add-playlist"), error = e.to_string())),
                         }
                     }
-                    Resp::PlaylistCreated { id, added, add_error }
+                    Resp::PlaylistCreated { id, added, add_error, epoch }
                 }
                 Req::SyncSmartMirrors { db, epoch } => {
                     let view = crate::smart_mirror::update(&self.smart_mirrors, api, &db, epoch).await
@@ -2179,17 +2191,17 @@ impl Backend {
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     if !crate::smart_mirror::can_add_manually(&db, &playlist_id) {
                         return Ok(Some(Resp::AddedToPlaylist {
-                            id: playlist_id, video_ids, added: Vec::new(),
+                            id: playlist_id, video_ids, added: Vec::new(), epoch,
                             error: Some(crate::tr!("smart-add-blocked").to_owned()),
                         }));
                     }
                     // A failure says which songs too, so they stop showing in the playlist.
                     match ytm::add_videos_confirmed(api, &playlist_id, &video_ids, duplicates).await {
-                        Ok(Some(ids)) => Resp::AddedToPlaylist { id: playlist_id, video_ids, added: confirmed_tracks(tracks, ids), error: None },
-                        Ok(None) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
+                        Ok(Some(ids)) => Resp::AddedToPlaylist { id: playlist_id, video_ids, added: confirmed_tracks(tracks, ids), error: None, epoch },
+                        Ok(None) => Resp::AlreadyInPlaylist { id: playlist_id, tracks, epoch },
                         Err(e) => {
                             log::warn!("{what} failed: {e:#}");
-                            Resp::AddedToPlaylist { id: playlist_id, video_ids, added: Vec::new(), error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
+                            Resp::AddedToPlaylist { id: playlist_id, video_ids, added: Vec::new(), error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())), epoch }
                         }
                     }
                 }
@@ -3805,6 +3817,50 @@ mod rating_write_tests {
 
     fn reserve(writes: &mut RatingWrites, req: Req, epoch: u64) -> RatingTurn {
         writes.reserve(RatingTargets::of(&req).unwrap(), epoch)
+    }
+
+    #[test]
+    fn queued_playlist_add_answers_expire_on_channel_switch() {
+        let api = ytmapi::Api::mocked(|endpoint, _, _| Ok(match endpoint {
+            "playlist/create" => serde_json::json!({"status": "STATUS_SUCCEEDED", "playlistId": "PLnew"}),
+            "browse/edit_playlist" => serde_json::json!({"status": "STATUS_SUCCEEDED", "playlistEditResults": [
+                {"playlistEditVideoAddedResultData": {"setVideoId": "entry", "videoId": "song"}}
+            ]}),
+            _ => panic!("unexpected request: {endpoint}"),
+        }));
+        let dir = std::env::temp_dir().join(format!("ytm-playlist-add-{}", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let backend = Backend::with_api(rt, api, dir.clone(), tx, AudioHandle::disconnected(), Arc::new({
+            let changed = changed.clone();
+            move || changed.notify_one()
+        }));
+        let track = Track { id: "song".into(), ..Default::default() };
+        for req in [
+            Req::AddToPlaylist { playlist_id: "PLold".into(), tracks: vec![track.clone()], duplicates: ytm::Duplicates::Ask, db },
+            Req::CreatePlaylist { title: "New playlist".into(), tracks: vec![track] },
+        ] {
+            backend.api.switch_mock_account("old");
+            let asked = backend.api.epoch();
+            backend.request(req);
+            // The backend has accepted and enqueued the response; the UI has not read it.
+            backend.rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(1), changed.notified()).await.unwrap();
+            });
+            let answer = rx.try_recv().unwrap().for_playlist_add_epoch(asked).expect("still current before the switch");
+            match &answer {
+                Resp::PlaylistCreated { epoch, added, .. } | Resp::AddedToPlaylist { epoch, added, .. } => {
+                    assert_eq!(*epoch, asked);
+                    assert_eq!(added[0].id, "song");
+                }
+                _ => panic!("expected a confirmed playlist addition"),
+            }
+            backend.api.switch_mock_account("new");
+            assert!(answer.for_playlist_add_epoch(backend.api.epoch()).is_none(), "the UI must drop the old answer before auto-liking");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

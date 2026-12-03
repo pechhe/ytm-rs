@@ -89,13 +89,13 @@ impl App {
     }
 
     /// Songs added to a playlist are liked too, unless its "Adding songs likes them" is off.
-    pub(super) fn like_added(&mut self, playlist_id: &str, tracks: &[Track]) {
+    pub(super) fn like_added(&mut self, playlist_id: &str, tracks: &[Track], epoch: u64) {
         if playlist_id == LIKED_MUSIC || self.like_on_add_off.contains(playlist_id) {
             return;
         }
         let unliked: Vec<Track> = tracks.iter().filter(|t| !self.liked.contains(&t.id)).cloned().collect();
         if !unliked.is_empty() {
-            self.apply(Action::LikeMany(unliked, true, self.rating_epoch));
+            self.apply(Action::LikeMany(unliked, true, epoch));
         }
     }
 

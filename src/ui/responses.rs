@@ -225,6 +225,7 @@ impl App {
     }
 
     fn on_resp(&mut self, r: Resp, now: f64) {
+        let Some(r) = r.for_playlist_add_epoch(self.backend.api().epoch()) else { return };
         let r = if let Resp::RatingWrite { stamp, response } = r {
             let Some(current) = self.backend.current_rating_response(stamp, *response) else { return };
             current
@@ -673,10 +674,10 @@ impl App {
                 }
                 self.other_half_unliked(others);
             }
-            Resp::PlaylistCreated { id, added, add_error } => {
+            Resp::PlaylistCreated { id, added, add_error, epoch } => {
                 self.request_library();
                 let songs = added.len();
-                self.like_added(&id, &added);
+                self.like_added(&id, &added, epoch);
                 self.toast(match songs {
                     0 => crate::tr!("status-playlist-created").to_owned(),
                     n => crate::tr!("status-new-playlist-tracks", count = n),
@@ -728,12 +729,12 @@ impl App {
                 }
                 self.toast(error);
             }
-            Resp::AddedToPlaylist { id, video_ids, added, error: None } => {
-                self.like_added(&id, &added);
+            Resp::AddedToPlaylist { id, video_ids, added, error: None, epoch } => {
+                self.like_added(&id, &added, epoch);
                 self.lists.edits.confirm_add(&id, &video_ids);
                 self.on_playlist_changed(id, PlaylistChange::Added);
             }
-            Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
+            Resp::AlreadyInPlaylist { id, tracks, .. } => self.already_in_playlist(id, tracks),
             Resp::PlaylistsWith { video_id, ids } => {
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && matches!(&tracks[..], [t] if t.id == video_id)
