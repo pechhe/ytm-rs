@@ -19,7 +19,9 @@ use serde_json::json;
 
 use crate::library_db::TrackRecord;
 use crate::series::{SmartSeries, WindowUnit, YearRule};
-use crate::smart_playlist::{ANY_PLAYLIST, Group, Library, LikeLevel, Node, Output, Refresh, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, Source, Span, evaluate};
+use crate::smart_playlist::{ANY_PLAYLIST, Evaluator, Group, Library, LikeLevel, Node, Output, Refresh, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, Source, Span};
+#[cfg(test)]
+use crate::smart_playlist::evaluate;
 
 /// What the model answers with (its generated structure, as JSON).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -307,12 +309,13 @@ impl Recipe {
 /// A distinct playlist per period, not just a date filter on one playlist.
 fn requests_series(prompt: &str) -> bool {
     let words: Vec<_> = prompt.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let period = |w: &str| WindowUnit::from_key(w).is_some() || matches!(w, "season" | "quarter" | "decade" | "period" | "spring" | "summer" | "fall" | "autumn" | "winter");
+    let period = |w: &str| WindowUnit::from_key(w).is_some() || matches!(w.trim_end_matches('s'), "season" | "quarter" | "decade" | "period" | "spring" | "summer" | "fall" | "autumn" | "winter");
     words.iter().enumerate().any(|(i, w)| {
-        let tail = &words[i + 1..];
+        let mut tail = words[i + 1..].iter().copied();
+        let unit = tail.find(|w| *w != "calendar" && w.parse::<u32>().is_err());
         match *w {
-            "each" | "every" => tail.first().is_some_and(|w| period(w)) || tail.first().is_some_and(|w| *w == "calendar" || w.parse::<u32>().is_ok()) && tail.get(1).is_some_and(|w| period(w)),
-            "per" => tail.first().is_some_and(|w| period(w)) && words[..i].iter().any(|w| matches!(*w, "playlist" | "playlists" | "one")),
+            "each" | "every" => unit.is_some_and(period),
+            "per" => unit.is_some_and(period) && words[..i].iter().any(|w| matches!(*w, "playlist" | "playlists" | "one")),
             _ => false,
         }
     })
@@ -449,9 +452,13 @@ pub fn answer_tool(name: &str, args: &str, lib: &Library, now: i64) -> String {
                 created_at: now,
                 updated_at: now,
             };
-            let hits = evaluate(&sp, lib, now);
-            let examples: Vec<String> = hits.iter().take(3).map(|t| format!("{} - {}", t.title, t.artist)).collect();
-            json!({ "count": hits.len(), "rulesIgnored": rules.len() - usable.len(), "examples": examples })
+            match Evaluator::new(lib, now).playlist(&sp) {
+                Ok(hits) => {
+                    let examples: Vec<String> = hits.iter().take(3).map(|t| format!("{} - {}", t.title, t.artist)).collect();
+                    json!({ "count": hits.len(), "rulesIgnored": rules.len() - usable.len(), "examples": examples })
+                }
+                Err(error) => json!({ "count": 0, "examples": [], "error": error.to_string() }),
+            }
         }
         "topMatches" if args["kind"] == "playlist" => {
             let term = args["term"].as_str().unwrap_or("").trim().to_lowercase();
@@ -653,6 +660,8 @@ mod tests {
         let Built::Playlist(playlist) = grounded.build("sp-1", now).unwrap() else { panic!("not a playlist") };
         assert!(matches!(&playlist.rules[..], [Node::Rule(rule)] if rule.op == RuleOp::InThis));
         assert!(recipe.grounded("songs I liked: a playlist for each month", &lib).series.is_some());
+        assert!(recipe.grounded("create one playlist per 3 months", &lib).series.is_some());
+        assert!(recipe.grounded("make a playlist for every calendar month", &lib).series.is_some());
         recipe.rules[0].group = 2;
         assert!(recipe.grounded("every month", &lib).build("sp-1", now).is_err());
         recipe.rules[0].group = 1;
