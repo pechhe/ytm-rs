@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::{SAVED_PLAYLISTS, arr, confirm_playlist_deleted, grid_continuation_items, grid_next, header, parse_playlist, playlist_continuation};
 use crate::backend::Collection;
+use crate::smart_mirror::MirrorRemote;
 use crate::ytmapi::{Api, ApiError, logged_out};
 
 pub(crate) struct Remote<'a> {
@@ -44,7 +45,10 @@ impl Remote<'_> {
         Ok((selected_account(&v).context("no verified Google account identity")?.to_owned(), session.channel().unwrap_or_default().to_owned()))
     }
 
-    pub async fn playlist_ids(&self) -> anyhow::Result<Vec<String>> {
+}
+
+impl MirrorRemote for Remote<'_> {
+    async fn playlist_ids(&self) -> anyhow::Result<Vec<String>> {
         let v = self.call("browse", json!({"continuation": SAVED_PLAYLISTS})).await?;
         let sections = v["continuationContents"]["sectionListContinuation"]["contents"].as_array().context("missing playlist library")?;
         let grid = sections.iter().find_map(|s| s.get("gridRenderer")).context("missing playlist library grid")?;
@@ -61,7 +65,7 @@ impl Remote<'_> {
         Ok(ids)
     }
 
-    pub async fn inspect(&self, id: &str) -> anyhow::Result<Inspection> {
+    async fn inspect(&self, id: &str) -> anyhow::Result<Inspection> {
         let v = match self.call("browse", json!({"browseId": format!("VL{id}")})).await {
             Ok(v) => v,
             Err(e) if e.downcast_ref::<ApiError>().is_some_and(|e| matches!(e.status, 404 | 410)) => return Ok(Inspection::Missing),
@@ -83,7 +87,7 @@ impl Remote<'_> {
         Ok(Inspection::Found(Box::new(playlist), token))
     }
 
-    pub async fn entries(&self, playlist: Collection, mut token: Option<String>) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    async fn entries(&self, playlist: Collection, mut token: Option<String>) -> anyhow::Result<Vec<(String, Option<String>)>> {
         let mut rows: Vec<_> = playlist.tracks.into_iter().map(|t| t.id).zip(playlist.set_ids).collect();
         let mut seen = HashSet::new();
         while let Some(t) = token {
@@ -99,12 +103,12 @@ impl Remote<'_> {
         Ok(rows)
     }
 
-    pub async fn create(&self, title: &str, marker: &str) -> anyhow::Result<String> {
+    async fn create(&self, title: &str, marker: &str) -> anyhow::Result<String> {
         let v = self.call("playlist/create", json!({"title": title, "description": marker, "privacyStatus": "PRIVATE"})).await?;
         v["playlistId"].as_str().filter(|p| p.starts_with("PL")).map(str::to_owned).context("mirror create not confirmed")
     }
 
-    pub async fn edit(&self, id: &str, description: &str, new_title: Option<&str>, gone: &[(String, String)], new: &[String]) -> anyhow::Result<()> {
+    async fn edit(&self, id: &str, description: &str, new_title: Option<&str>, gone: &[(String, String)], new: &[String]) -> anyhow::Result<()> {
         let mut actions: Vec<Value> = gone.iter().map(|(video, set)| json!({
             "action": "ACTION_REMOVE_VIDEO", "removedVideoId": video, "setVideoId": set,
         })).collect();
@@ -120,7 +124,7 @@ impl Remote<'_> {
         Ok(())
     }
 
-    pub async fn delete(&self, id: &str) -> anyhow::Result<()> {
+    async fn delete(&self, id: &str) -> anyhow::Result<()> {
         let response = self.call("playlist/delete", json!({"playlistId": id})).await?;
         confirm_playlist_deleted(&response, id)
     }

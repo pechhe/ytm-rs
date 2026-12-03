@@ -362,6 +362,7 @@ enum Dialog {
     /// `thumbs`: its cover now; `cover`: what Save does to it.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover> },
     ConfirmDelete { id: String, title: String },
+    ConfirmDeleteMirrorDuplicates { epoch: u64, smart: String, ids: Vec<String> },
     /// Deleting an uploaded song (`Track::upload`), asked about first.
     ConfirmDeleteUpload { entity: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
@@ -1427,8 +1428,8 @@ impl App {
             loved: Arc::new(library_db.loved_ids().unwrap_or_default()),
             album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
             like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
+            smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
             library_db,
-            smart_ui: Default::default(),
             radio,
             radio_ui: Default::default(),
             uploader_ui,

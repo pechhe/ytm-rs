@@ -672,6 +672,12 @@ impl App {
                 if let Some(error) = add_error { self.on_error(error); }
             }
             Resp::SmartMirrors { epoch, view } => super::smart_playlists::mirrored(self, epoch, view),
+            Resp::SmartMirrorDuplicatesDeleted { epoch, error } => {
+                self.smart_ui.mark_dirty();
+                if let Some(error) = error.filter(|_| self.backend.api().epoch() == epoch) {
+                    self.toast(error);
+                }
+            }
             Resp::PlaylistChanged { id, change } => self.on_playlist_changed(id, change),
             Resp::Subscribed { channel_id, on, ok } => {
                 // As it now stands, over a reload fetched before the change.

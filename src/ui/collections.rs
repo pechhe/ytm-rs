@@ -72,6 +72,10 @@ impl App {
     /// YouTube Music goes on listing it without them. With [`Duplicates::Ask`], YouTube
     /// Music adds none if it has some already, and the listener is asked (issue #339).
     pub(super) fn add_to_playlist(&mut self, playlist_id: String, tracks: &[Track], duplicates: Duplicates) {
+        if !crate::smart_mirror::can_add_manually(&self.library_db, &playlist_id) {
+            self.toast(crate::tr!("smart-add-blocked"));
+            return;
+        }
         self.lists.added(&playlist_id, tracks);
         self.sync_card_count(&playlist_id);
         // Kept downloaded: they're downloaded at once, as liked songs are. Turned on and not
@@ -81,7 +85,7 @@ impl App {
         } else {
             self.download_kept(&playlist_id, tracks);
         }
-        self.backend.request(Req::AddToPlaylist { playlist_id, tracks: tracks.to_vec(), duplicates });
+        self.backend.request(Req::AddToPlaylist { playlist_id, tracks: tracks.to_vec(), duplicates, db: self.library_db.clone() });
     }
 
     /// Songs added to a playlist are liked too, unless its "Adding songs likes them" is off.

@@ -80,6 +80,11 @@ struct Describe {
 }
 
 impl SmartPlaylistsState {
+    pub fn new(db: &crate::library_db::LibraryDb) -> Self {
+        let hidden = db.known_mirror_ids().inspect_err(|e| log::warn!("loading hidden smart mirrors: {e:#}")).unwrap_or_default();
+        Self { mirror_view: crate::smart_mirror::View { hidden, ..Default::default() }, ..Self::default() }
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -169,7 +174,10 @@ pub fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
     if changed_account {
         s.mirror_epoch = Some(epoch);
         s.mirroring = false;
-        s.mirror_view = Default::default();
+        s.mirror_view.bound.clear();
+        s.mirror_view.duplicates.clear();
+        s.mirror_view.scope = None;
+        s.mirror_view.more = false;
     }
     let due = s.dirty || s.loaded_at.is_none_or(|t| now - t > RELOAD_EVERY);
     if due {
@@ -234,10 +242,9 @@ pub fn create(app: &mut App, name: &str) {
 
 /// Take a smart playlist away, with its copy; a series' window takes its whole series.
 fn delete(app: &mut App, id: &str) {
-    let result = match series::series_of(id) {
-        Some(sid) => app.library_db.delete_smart_series(sid),
-        None => app.library_db.delete_smart_playlist(id),
-    };
+    let scope = app.smart_ui.mirror_view.scope.as_ref().filter(|_| app.smart_ui.mirror_epoch == Some(app.backend.api().epoch()));
+    let series = series::series_of(id);
+    let result = app.library_db.delete_smart_with_mirror(series.unwrap_or(id), series.is_some(), scope);
     if let Err(e) = result {
         log::warn!("delete smart playlist {id}: {e:#}");
         return;
@@ -345,6 +352,19 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         });
     });
     ui.add_space(22.0);
+
+    if let Some(ids) = app.smart_ui.mirror_view.duplicates.get(id)
+        && !ids.is_empty() && app.smart_ui.mirror_epoch == Some(app.backend.api().epoch())
+    {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(crate::tr!("smart-extra-copies", count = ids.len())).color(theme::text_dim()));
+            if pill(ui, crate::tr!("ui-delete"), None, false).clicked() {
+                app.dialog = Some(super::Dialog::ConfirmDeleteMirrorDuplicates {
+                    epoch: app.backend.api().epoch(), smart: id.to_owned(), ids: ids.clone(),
+                });
+            }
+        });
+    }
 
     if editing {
         editor(app, ui);

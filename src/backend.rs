@@ -136,11 +136,12 @@ pub enum Req {
     /// A smart playlist's copy on YouTube Music made (`mirror` none) or brought in step:
     /// its name and songs. `hash` comes back with the answer, for what was copied.
     SyncSmartMirrors { db: Arc<crate::library_db::LibraryDb>, epoch: u64 },
+    DeleteMirrorDuplicates { db: Arc<crate::library_db::LibraryDb>, epoch: u64, smart: String, ids: Vec<String> },
     /// `cover`: its picture changed too.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
     SortPlaylist { id: String, actions: serde_json::Value },
-    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates },
+    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates, db: Arc<crate::library_db::LibraryDb> },
     /// Which of the account's playlists have the song, for the Add to playlist dialog's ticks.
     PlaylistsWith(String),
     /// `(videoId, setVideoId)` entries to take out of the playlist (a song without its
@@ -205,6 +206,7 @@ impl Req {
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
             Req::RemoveRating { .. } => crate::tr!("backend-rating"),
             Req::CreatePlaylist { .. } | Req::SyncSmartMirrors { .. } => crate::tr!("transfer-create-playlist"),
+            Req::DeleteMirrorDuplicates { .. } => crate::tr!("ui-delete"),
             Req::EditPlaylist { .. } => crate::tr!("dialog-edit-playlist"),
             Req::SortPlaylist { .. } => crate::tr!("ui-sort"),
             Req::AddToPlaylist { .. } | Req::PlaylistsWith(_) => crate::tr!("ui-add-playlist"),
@@ -585,6 +587,7 @@ pub enum Resp {
     PlaylistCreated { id: String, added: Vec<Track>, add_error: Option<String> },
     /// A smart playlist's copy is in step (its id), or couldn't be made so.
     SmartMirrors { epoch: u64, view: Option<crate::smart_mirror::View> },
+    SmartMirrorDuplicatesDeleted { epoch: u64, error: Option<String> },
     PlaylistChanged { id: String, change: PlaylistChange },
     /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
     /// already.
@@ -1764,6 +1767,11 @@ impl Backend {
                         .inspect_err(|e| log::warn!("smart mirror sync: {e:#}")).ok();
                     Resp::SmartMirrors { epoch, view }
                 }
+                Req::DeleteMirrorDuplicates { db, epoch, smart, ids } => {
+                    let error = self.smart_mirrors.lock().await.delete_duplicates(api, &db, epoch, &smart, &ids).await
+                        .err().map(|e| crate::tr!("backend-error", operation = what, error = e.to_string()));
+                    Resp::SmartMirrorDuplicatesDeleted { epoch, error }
+                }
                 Req::EditPlaylist { id, title, description, privacy, cover } => {
                     ytm::edit_playlist(api, &id, &title, &description, privacy.as_deref()).await?;
                     // The name and description are saved by now: a picture that fails says
@@ -1795,8 +1803,17 @@ impl Backend {
                         Resp::PlaylistChanged { id, change: PlaylistChange::SortFailed }
                     }
                 },
-                Req::AddToPlaylist { playlist_id, tracks, duplicates } => {
+                Req::AddToPlaylist { playlist_id, tracks, duplicates, db } => {
+                    // Serialize the last check with mirror discovery and creation, including when
+                    // the UI is still processing the mirror view.
+                    let _mirror_sync = self.smart_mirrors.lock().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                    if !crate::smart_mirror::can_add_manually(&db, &playlist_id) {
+                        return Ok(Some(Resp::AddedToPlaylist {
+                            id: playlist_id, video_ids, added: Vec::new(),
+                            error: Some(crate::tr!("smart-add-blocked").to_owned()),
+                        }));
+                    }
                     // A failure says which songs too, so they stop showing in the playlist.
                     match ytm::add_videos_confirmed(api, &playlist_id, &video_ids, duplicates).await {
                         Ok(Some(ids)) => Resp::AddedToPlaylist { id: playlist_id, video_ids, added: confirmed_tracks(tracks, ids), error: None },
