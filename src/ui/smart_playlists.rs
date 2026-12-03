@@ -1269,14 +1269,15 @@ fn save_editing(app: &mut App) {
         }
         None => {
             // A series made one playlist: its windows go, and this stands for them.
-            if let Some(sid) = &e.was_series {
-                let _ = db.delete_smart_series(sid);
+            if e.was_series.is_some() {
                 p.id = format!("sp-{}", uuid::Uuid::new_v4());
                 p.ytm_mirror_playlist_id = None;
                 p.created_at = now;
             }
-            if let Err(err) = db.upsert_smart_playlist(&p) {
+            if let Err(err) = db.save_smart_playlist(&p, e.was_series.as_deref()) {
                 log::warn!("smart playlist {}: {err:#}", p.id);
+                app.toast(crate::tr!("smart-save-error"));
+                return;
             }
             p.id
         }

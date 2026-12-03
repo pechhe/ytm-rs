@@ -43,6 +43,7 @@ smart-period-month = month
 smart-period-year = year
 smart-sort-by = Sort by:
 smart-save = Save
+smart-save-error = Couldn’t save this smart playlist.
 smart-card-subtitle = Smart playlist • { $count ->
     [one] 1 song
    *[other] { $count } songs

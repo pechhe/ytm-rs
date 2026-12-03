@@ -770,8 +770,14 @@ impl LibraryDb {
     }
 
     pub fn upsert_smart_playlist(&self, sp: &SmartPlaylist) -> Result<()> {
+        self.save_smart_playlist(sp, None)
+    }
+
+    /// If an edit turns a series into one playlist, only remove its windows on success.
+    pub fn save_smart_playlist(&self, sp: &SmartPlaylist, replaces_series: Option<&str>) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        if let Some(id) = replaces_series { Self::remove_smart_series(&tx, id)?; }
         Self::write_smart_playlist(&tx, sp)?;
         Self::validate_smart_graph(&tx)?;
         tx.commit()?;
@@ -1130,9 +1136,15 @@ impl LibraryDb {
     pub fn delete_smart_series(&self, id: &str) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM smart_playlists WHERE substr(id, 1, length(?1) + 1) = ?1 || '@'", [id])?;
-        tx.execute("DELETE FROM smart_series WHERE id = ?1", [id])?;
+        Self::remove_smart_series(&tx, id)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn remove_smart_series(conn: &Connection, id: &str) -> Result<()> {
+        conn.execute("DELETE FROM scoped_smart_frozen WHERE substr(playlist_id, 1, length(?1) + 1) = ?1 || '@'", [id])?;
+        conn.execute("DELETE FROM smart_playlists WHERE substr(id, 1, length(?1) + 1) = ?1 || '@'", [id])?;
+        conn.execute("DELETE FROM smart_series WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -1937,6 +1949,11 @@ mod tests {
         assert_eq!(db.list_smart_playlists().unwrap(), before);
         db.upsert_smart_playlist(&a).unwrap();
         assert!(db.upsert_smart_playlist(&b).is_err());
+        let mut window = template.clone();
+        window.id = "ss-kept@2026-01-01".into();
+        db.upsert_smart_playlist(&window).unwrap();
+        assert!(db.save_smart_playlist(&b, Some("ss-kept")).is_err());
+        assert!(db.list_smart_playlists().unwrap().iter().any(|p| p.id == window.id));
         db.upsert_track(&TrackInput { video_id: "v1".into(), ..Default::default() }, None).unwrap();
         let mut lib = db.library(0).unwrap();
         lib.smart.push(b);
@@ -2088,6 +2105,9 @@ mod tests {
         let flat = old.iter().find(|p| p.id == "sp-old").unwrap();
         assert!(!flat.match_all);
         assert_eq!((flat.rules.len(), flat.limit, &flat.output), (2, Some(5), &smart_playlist::Output::default()));
+        db.upsert_smart_playlist(flat).unwrap();
+        let saved = db.list_smart_playlists().unwrap().into_iter().find(|p| p.id == flat.id).unwrap();
+        assert_eq!(serde_json::to_value(saved).unwrap(), serde_json::to_value(flat).unwrap());
         let winter = old.iter().find(|p| p.id == "ss-s@2025-12-01").unwrap();
         assert!(winter.match_all && matches!(&winter.rules[1], smart_playlist::Node::Group(g) if !g.match_all && g.rules.len() == 1));
         let tracks = db.all_tracks().unwrap();
