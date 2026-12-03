@@ -153,23 +153,18 @@ struct HistoryMeta {
 
 #[derive(Deserialize)]
 struct QueueWire {
-    #[serde(default)]
     current: Option<TrackInput>,
     #[serde(default)]
     current_origin: TrackOrigin,
     #[serde(default)]
     current_context_index: Option<usize>,
-    #[serde(default)]
     manual: Vec<TrackInput>,
-    #[serde(default)]
     auto: Vec<TrackInput>,
     #[serde(default)]
     auto_indices: Vec<Option<usize>>,
-    #[serde(default)]
     history: Vec<TrackInput>,
     #[serde(default)]
     history_meta: Vec<HistoryMeta>,
-    #[serde(default)]
     context: Option<PlayContext>,
     #[serde(default)]
     context_tracks: Vec<TrackInput>,
@@ -177,11 +172,8 @@ struct QueueWire {
     context_history: Vec<StoredContext>,
     #[serde(default)]
     last_context_index: Option<usize>,
-    #[serde(default)]
     play_next_cursor: usize,
-    #[serde(default)]
     shuffle: bool,
-    #[serde(default)]
     repeat: Repeat,
     #[serde(default = "seed_rng")]
     rng_state: u64,
@@ -640,11 +632,13 @@ impl Queue {
 
     /// Go back to the previous track from the history stack.
     ///
-    /// Restores that entry's context label and `auto` (the rest of its context
-    /// after its position, reshuffled if shuffle is on) when its track list is
-    /// still in the 5-context history cache, otherwise keeping the current
-    /// `auto` and label. Never clears, replaces, or reorders existing `manual`
-    /// tracks (a displaced `Manual` current track returns to `manual[0]`).
+    /// Within the active context, keeps existing `auto` edits intact and pushes a
+    /// displaced `Auto` current track back to `auto[0]`. When crossing into a
+    /// different cached context, restores that context's label and rebuilds `auto`
+    /// from its stored track list after that position (reshuffled if shuffle is on).
+    /// When the target context was evicted from the 5-context history cache, keeps
+    /// the current `auto` and label. Never clears, replaces, or reorders existing
+    /// `manual` tracks (a displaced `Manual` current track returns to `manual[0]`).
     pub fn previous(&mut self) -> Option<&TrackInput> {
         let prev = self.history.pop()?;
         let meta = self.history_meta.pop().unwrap_or_default();
@@ -671,22 +665,22 @@ impl Queue {
                         .context
                         .as_ref()
                         .is_some_and(|active| active.id == stored.context.id);
-                    self.context = Some(stored.context);
-                    self.context_tracks = stored.tracks;
+                    if !was_same_active {
+                        self.context = Some(stored.context);
+                        self.context_tracks = stored.tracks;
+                    }
 
-                    match meta.origin {
+                    let restore_idx = match meta.origin {
                         TrackOrigin::Auto => {
                             let valid_idx = meta
                                 .context_index
                                 .filter(|&idx| idx < self.context_tracks.len());
                             self.current_context_index = valid_idx;
-                            self.last_context_index = valid_idx;
-                            if let Some(idx) = valid_idx {
-                                self.populate_auto_from_context(idx + 1);
-                            } else {
-                                self.auto.clear();
-                                self.auto_indices.clear();
-                            }
+                            self.last_context_index = valid_idx.or_else(|| {
+                                meta.last_context_index
+                                    .filter(|&idx| idx < self.context_tracks.len())
+                            });
+                            valid_idx
                         }
                         TrackOrigin::Manual => {
                             self.current_context_index = None;
@@ -694,17 +688,19 @@ impl Queue {
                                 .last_context_index
                                 .filter(|&idx| idx < self.context_tracks.len());
                             self.last_context_index = valid_last;
-                            if was_same_active {
-                                if let Some(cur) = displaced_auto {
-                                    self.push_auto_front(cur, displaced_ctx_idx);
-                                }
-                            } else if let Some(idx) = valid_last {
-                                self.populate_auto_from_context(idx + 1);
-                            } else {
-                                self.auto.clear();
-                                self.auto_indices.clear();
-                            }
+                            valid_last
                         }
+                    };
+
+                    if was_same_active {
+                        if let Some(cur) = displaced_auto {
+                            self.push_auto_front(cur, displaced_ctx_idx);
+                        }
+                    } else if let Some(idx) = restore_idx {
+                        self.populate_auto_from_context(idx + 1);
+                    } else {
+                        self.auto.clear();
+                        self.auto_indices.clear();
                     }
                 } else {
                     // Context track list was dropped from the 5-context cache:
@@ -1217,7 +1213,10 @@ mod tests {
         // Manual order must never be affected by shuffle.
         assert_eq!(ids(q.manual()), vec!["m1", "m2", "m3"]);
 
-        // Auto still contains the exact multiset of remaining tracks.
+        // Auto matches the exact non-identity permutation for seed 42 and the same multiset.
+        let expected_shuffled = vec!["5", "3", "8", "4", "6", "2", "9", "7"];
+        assert_ne!(ids(q.auto()), vec!["2", "3", "4", "5", "6", "7", "8", "9"]);
+        assert_eq!(ids(q.auto()), expected_shuffled);
         let mut auto_sorted: Vec<&str> = ids(q.auto());
         auto_sorted.sort();
         assert_eq!(auto_sorted, vec!["2", "3", "4", "5", "6", "7", "8", "9"]);
@@ -1228,6 +1227,7 @@ mod tests {
         assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("m3"));
 
         let played = q.advance().unwrap().video_id.clone();
+        assert_eq!(played, "5");
         let played_num: usize = played.parse().unwrap();
         q.set_shuffle(false);
         assert!(!q.shuffle());
@@ -1242,6 +1242,26 @@ mod tests {
     #[test]
     fn play_from_context_while_shuffle_on_shuffles_auto() {
         let mut q = Queue::with_seed(1337);
+        q.set_shuffle(true);
+        let all = tracks(&["0", "1", "2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(
+            q.play_from_context(playlist_ctx("pl", "Shuffled"), all, 0),
+            PlayFromContextOutcome::Played
+        );
+        assert_eq!(q.current().map(|t| t.video_id.as_str()), Some("0"));
+        assert!(q.manual().is_empty());
+
+        let expected_shuffled = vec!["5", "2", "6", "1", "8", "3", "7", "4"];
+        assert_ne!(ids(q.auto()), vec!["1", "2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(ids(q.auto()), expected_shuffled);
+        let mut auto_sorted = ids(q.auto());
+        auto_sorted.sort();
+        assert_eq!(auto_sorted, vec!["1", "2", "3", "4", "5", "6", "7", "8"]);
+    }
+
+    #[test]
+    fn play_now_while_shuffle_on_shuffles_auto_and_preserves_manual() {
+        let mut q = Queue::with_seed(1337);
         q.add_to_queue(tracks(&["m1", "m2"]));
         q.set_shuffle(true);
         let all = tracks(&["0", "1", "2", "3", "4", "5", "6", "7", "8"]);
@@ -1249,6 +1269,9 @@ mod tests {
         assert_eq!(q.current().map(|t| t.video_id.as_str()), Some("0"));
         assert_eq!(ids(q.manual()), vec!["m1", "m2"]);
 
+        let expected_shuffled = vec!["5", "2", "6", "1", "8", "3", "7", "4"];
+        assert_ne!(ids(q.auto()), vec!["1", "2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(ids(q.auto()), expected_shuffled);
         let mut auto_sorted = ids(q.auto());
         auto_sorted.sort();
         assert_eq!(auto_sorted, vec!["1", "2", "3", "4", "5", "6", "7", "8"]);
@@ -1735,6 +1758,63 @@ mod tests {
         // Unshuffling keeps the appended tracks in context order too.
         q.set_shuffle(false);
         assert_eq!(ids(q.auto()), vec!["a2", "a3", "a4", "a5", "a6", "a7"]);
+    }
+
+    #[test]
+    fn previous_within_active_context_preserves_auto_edits_and_manual() {
+        let mut q = Queue::new();
+        q.play_from_context(
+            playlist_ctx("ctx-a", "Playlist A"),
+            tracks(&["A1", "A2", "A3", "A4", "A5", "A6"]),
+            0,
+        );
+        // Advance to A2 -> auto=[A3, A4, A5, A6].
+        assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("A2"));
+        // Remove A3 and move A4 to manual -> auto=[A5, A6], manual=[A4].
+        assert_eq!(q.remove_auto(0).map(|t| t.video_id), Some("A3".to_owned()));
+        assert!(q.move_auto_to_manual(0, 0));
+        assert_eq!(ids(q.manual()), vec!["A4"]);
+        assert_eq!(ids(q.auto()), vec!["A5", "A6"]);
+
+        // Stepping back within the same context puts displaced A2 at auto[0]
+        // without restoring removed A3 or duplicating moved A4.
+        assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("A1"));
+        assert_eq!(ids(q.manual()), vec!["A4"]);
+        assert_eq!(ids(q.auto()), vec!["A2", "A5", "A6"]);
+    }
+
+    #[test]
+    fn previous_within_active_context_shuffled_keeps_unplayed_when_history_was_last() {
+        let mut q = Queue::with_seed(123);
+        q.set_shuffle(true);
+        q.play_from_context(
+            playlist_ctx("ctx-a", "Shuffled A"),
+            tracks(&["A1", "A2", "A3", "A4"]),
+            0,
+        );
+        // Seed 123 shuffles ["A2", "A3", "A4"] to ["A4", "A2", "A3"], so A4 (last in context) plays first.
+        assert_eq!(ids(q.auto()), vec!["A4", "A2", "A3"]);
+        assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("A4"));
+        assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("A2"));
+        assert_eq!(ids(q.auto()), vec!["A3"]);
+
+        // Previous to A4 (index 3, last in context order) must not drop unplayed A3.
+        assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("A4"));
+        assert_eq!(ids(q.auto()), vec!["A2", "A3"]);
+
+        // Unshuffling keeps the remaining tracks [A2, A3] rotated after A4.
+        q.set_shuffle(false);
+        assert_eq!(ids(q.auto()), vec!["A2", "A3"]);
+    }
+
+    #[test]
+    fn deserialize_rejects_non_queue_json() {
+        for raw in ["{}", "[]", r#"{"unrelated":true}"#, r#"{"manual":[]}"#] {
+            assert!(
+                serde_json::from_str::<Queue>(raw).is_err(),
+                "expected {raw} to be rejected"
+            );
+        }
     }
 }
 

@@ -1158,6 +1158,60 @@ mod tests {
     }
 
     #[test]
+    fn ffi_queue_import_and_from_json_reject_non_queue_json_without_wiping() {
+        unsafe {
+            let take = |ptr: *mut c_char| -> Option<String> {
+                if ptr.is_null() {
+                    return None;
+                }
+                let s = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+                ytm_core_free_string(ptr);
+                Some(s)
+            };
+
+            let q = ytm_core_queue_new();
+            let ctx_json = CString::new(
+                r#"{"id":"pl-1","name":"Live Queue","kind":"playlist"}"#,
+            )
+            .unwrap();
+            let list_json = CString::new(
+                r#"[{"video_id":"v1","title":"One","artist":"A","album":null,"duration_secs":100,"art_url":null,"is_upload":false},{"video_id":"v2","title":"Two","artist":"A","album":null,"duration_secs":100,"art_url":null,"is_upload":false}]"#,
+            )
+            .unwrap();
+            assert_eq!(
+                ytm_core_queue_play_from_context_json(q, ctx_json.as_ptr(), list_json.as_ptr(), 0),
+                0
+            );
+            let add_json = CString::new(
+                r#"[{"video_id":"m1","title":"M1","artist":"A","album":null,"duration_secs":100,"art_url":null,"is_upload":false}]"#,
+            )
+            .unwrap();
+            assert!(ytm_core_queue_add_to_queue_json(q, add_json.as_ptr()));
+
+            let before_export = take(ytm_core_queue_export_json(q)).unwrap();
+
+            for raw in ["{}", "[]", r#"{"unrelated":true}"#] {
+                let c_raw = CString::new(raw).unwrap();
+                assert!(
+                    ytm_core_queue_from_json(c_raw.as_ptr()).is_null(),
+                    "from_json should reject {raw}"
+                );
+                assert!(
+                    !ytm_core_queue_import_json(q, c_raw.as_ptr()),
+                    "import_json should reject {raw}"
+                );
+                assert_eq!(
+                    take(ytm_core_queue_export_json(q)).unwrap(),
+                    before_export,
+                    "live queue must remain untouched after rejecting {raw}"
+                );
+            }
+
+            ytm_core_queue_free(q);
+        }
+    }
+
+    #[test]
     fn ffi_catch_returns_fallback_on_panic() {
         assert!(!catch_ffi(false, || panic!("simulated ffi panic")));
         assert_eq!(catch_ffi(-1, || panic!("simulated ffi panic")), -1);
