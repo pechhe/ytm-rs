@@ -283,19 +283,7 @@ impl App {
                 self.backend.request(Req::RemoveRating { video_id, was_disliked: true });
             }
             Action::RemoveLike(track) => self.request_unlike(Unlike::Rating(track)),
-            Action::Love(track) => {
-                if !self.logged_in {
-                    self.toast(crate::tr!("status-sign-in-like"));
-                    return;
-                }
-                if !self.liked.contains(&track.id) && !self.like_tracks(vec![track.clone()], None, false) {
-                    return;
-                }
-                if let Err(e) = self.loved.love(&self.library_db, &track) {
-                    return self.rating_db_error(e);
-                }
-                self.smart_ui.mark_dirty();
-            }
+            Action::Love(track) => self.love_track(track),
             Action::LikeOnAdd(id, on) => {
                 if let Err(e) = self.library_db.set_like_on_add(&id, on) {
                     log::warn!("playlist {id}: {e:#}");

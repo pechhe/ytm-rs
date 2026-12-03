@@ -50,7 +50,7 @@ impl RatingTargets {
     fn of(req: &Req) -> Option<Self> {
         let (ids, discovers_pair) = match req {
             Req::Like { video_id, like } => ([video_id.clone()].into(), !like),
-            Req::Dislike { video_id, .. } | Req::RemoveRating { video_id, .. } => ([video_id.clone()].into(), false),
+            Req::Dislike { video_id, .. } | Req::RemoveRating { video_id, .. } | Req::EnsureLiked { video_id } => ([video_id.clone()].into(), false),
             Req::UnlikeBoth { song, video } => ([song.clone(), video.clone()].into(), false),
             Req::LikeMany { video_ids, like, versions } => {
                 let mut ids: HashSet<_> = video_ids.iter().cloned().collect();
@@ -235,6 +235,8 @@ pub enum Req {
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
     GaplessStarted { video_id: String, generation: u64 },
     Like { video_id: String, like: bool },
+    /// Love added to a liked song: reassert the like quietly after any earlier unlike.
+    EnsureLiked { video_id: String },
     /// Take away the likes of a music video and the song version standing in for it.
     UnlikeBoth { song: String, video: String },
     /// Several likes (or unlikes) one after another, for a selection.
@@ -311,7 +313,7 @@ impl Req {
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
             Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
-            Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
+            Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } | Req::EnsureLiked { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
             Req::RemoveRating { .. } => crate::tr!("backend-rating"),
             Req::CreatePlaylist { .. } | Req::SyncSmartMirrors { .. } => crate::tr!("transfer-create-playlist"),
@@ -336,7 +338,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. } | Req::EnsureLiked { .. })
     }
 }
 
@@ -1879,6 +1881,10 @@ impl Backend {
                             Resp::LikedMany { video_ids: Vec::new(), failed: vec![video_id], like, others: Vec::new() }
                         }
                     }
+                }
+                Req::EnsureLiked { video_id } => {
+                    ytm::set_like(api, &video_id, true).await?;
+                    return Ok(None);
                 }
                 Req::UnlikeBoth { song, video } => {
                     let epoch = api.epoch();
@@ -3644,6 +3650,25 @@ mod rating_write_tests {
         let Some(Resp::Liked { video_ids, others, .. }) = writes.current_response(first.stamp, 1, response) else { panic!("original video's unlike still applies") };
         assert_eq!(video_ids, ["video"]);
         assert!(others.is_empty(), "the newer audio like must survive the old acknowledgment");
+    }
+
+    #[test]
+    fn loving_liked_audio_reasserts_only_its_like_after_counterpart_discovery() {
+        let mut writes = RatingWrites::default();
+        let first = reserve(&mut writes, like("video", false), 1);
+        let love = Req::EnsureLiked { video_id: "audio".into() };
+        assert!(love.quiet());
+        let second = RatingTargets::of(&love).map(|targets| writes.reserve(targets, 1));
+        let response = Resp::Liked { video_ids: vec!["video".into()], like: false, others: vec!["audio".into()] };
+        let Some(Resp::Liked { video_ids, others, .. }) = writes.current_response(first.stamp, 1, response) else { panic!("the video unlike still applies") };
+        assert_eq!(video_ids, ["video"]);
+        assert!(others.is_empty(), "the old receipt cannot clear the new love");
+        let second = second.unwrap();
+        let mut waiting = std::pin::pin!(wait_for_rating_writes(second.waits));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(first.done);
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]

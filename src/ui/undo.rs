@@ -146,6 +146,15 @@ impl LikeState<'_> {
         Ok((tracks, changed))
     }
 
+    fn love(&mut self, track: &Track, already_liked: bool, send: impl FnOnce(Req)) -> anyhow::Result<()> {
+        self.loved.love(self.db, track)?;
+        if already_liked {
+            self.restore_reliked([track.id.clone()].into(), None);
+            send(Req::EnsureLiked { video_id: track.id.clone() });
+        }
+        Ok(())
+    }
+
     fn restore_reliked(&mut self, keep: HashSet<String>, paired: Option<&str>) -> bool {
         let Some(Undo::Unlike(pending)) = self.undo.as_mut() else { return false };
         pending.targets.retain(|id| !keep.contains(id));
@@ -190,6 +199,28 @@ impl App {
             Ok(done) => done,
             Err(e) => { self.rating_db_error(e); return false; }
         };
+        self.after_liking(before, &tracks, changed);
+        true
+    }
+
+    pub(super) fn love_track(&mut self, track: Track) {
+        if !self.logged_in {
+            self.toast(crate::tr!("status-sign-in-like"));
+            return;
+        }
+        let already_liked = self.liked.contains(&track.id);
+        if !already_liked && !self.like_tracks(vec![track.clone()], None, false) {
+            return;
+        }
+        let before = self.pending_unlikes().len();
+        let backend = self.backend.clone();
+        match self.like_state().love(&track, already_liked, |req| backend.request(req)) {
+            Ok(()) => self.after_liking(before, &[], true),
+            Err(e) => self.rating_db_error(e),
+        }
+    }
+
+    fn after_liking(&mut self, before: usize, tracks: &[Track], loves_changed: bool) {
         if before != self.pending_unlikes().len() {
             match (&self.undo, &mut self.toast) {
                 (Some(Undo::Unlike(pending)), Some((msg, _))) => *msg = pending.notice(),
@@ -197,19 +228,18 @@ impl App {
                 _ => {},
             }
         }
-        if changed {
+        if loves_changed {
             self.smart_ui.mark_dirty();
         }
         if before != self.pending_unlikes().len() || !tracks.is_empty() {
             self.after_put_back(LIKED_MUSIC);
         }
         if !tracks.is_empty() {
-            self.download_kept(LIKED_MUSIC, &tracks);
+            self.download_kept(LIKED_MUSIC, tracks);
         }
         if tracks.len() > 10 {
             self.toast(crate::tr!("status-liking", count = tracks.len()));
         }
-        true
     }
 
     pub(super) fn toast_undo(&mut self, msg: impl Into<String>, undo: Undo) {
@@ -534,6 +564,23 @@ mod tests {
 
     fn batch(ids: &[&str], versions: UnlikeVersions) -> Req {
         Req::LikeMany { video_ids: ids.iter().map(|id| (*id).to_owned()).collect(), like: false, versions }
+    }
+
+    #[test]
+    fn loving_liked_audio_preserves_it_from_a_parked_counterpart_unlike() {
+        let mut h = Hearts::new();
+        let (audio, video) = (song("audio"), song("video"));
+        h.liked.extend([audio.id.clone(), video.id.clone()]);
+        h.unlike(&[video], Req::Like { video_id: "video".into(), like: false }, true);
+        let mut sent = Vec::new();
+        h.state().love(&audio, true, |req| sent.push(req)).unwrap();
+        h.sent.extend(sent);
+        h.settle();
+        let [Req::EnsureLiked { video_id }, Req::LikeMany { video_ids, like: false, versions }] = &h.sent[..] else { panic!("expected the audio like and the parked video unlike") };
+        assert_eq!(video_id, "audio");
+        assert_eq!(video_ids, &["video"]);
+        assert!(versions.keep.contains("audio"));
+        h.assert_loved(&["audio"]);
     }
 
     #[test]
