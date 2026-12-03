@@ -142,7 +142,7 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                     album: None,
                 };
                 let caption = if snap.identified.as_deref() == Some(c.id.as_str()) {
-                    crate::tr!("radio-just-identified", station = c.station.as_str())
+                    crate::tr!("radio-just-identified", time = clock(c.heard_at_ms), station = c.station.as_str())
                 } else {
                     format!("{}  ·  {}", clock(c.heard_at_ms), c.station)
                 };
