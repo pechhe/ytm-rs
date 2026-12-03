@@ -210,21 +210,20 @@ impl Suggest {
 /// The reasons, in a line: "3 songs by Mira Vale, similar tempo (~92 BPM)".
 pub(super) fn reasons(reasons: &[Reason]) -> String {
     // The three that say most: past those it's a paragraph.
-    let line = reasons
-        .iter()
-        .take(3)
-        .map(|r| match r {
-            Reason::Artist { name, songs } => crate::tr!("suggest-reason-artist", count = *songs, artist = name.as_str()),
-            Reason::Album { songs } => crate::tr!("suggest-reason-album", count = *songs),
-            Reason::Tempo { bpm } => crate::tr!("suggest-reason-tempo", bpm = *bpm),
-            Reason::Key { key } => crate::tr!("suggest-reason-key", key = key.as_str()),
-            Reason::Era { from, to } => crate::tr!("suggest-reason-era", from = from.to_string(), to = to.to_string()),
-            Reason::Words { word } => crate::tr!("suggest-reason-words", word = word.as_str()),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut chars = line.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    let reason = |r: &Reason, position: &str| match r {
+        Reason::Artist { name, songs } => crate::tr!("suggest-reason-artist", count = *songs, artist = name.as_str(), position = position),
+        Reason::Album { songs } => crate::tr!("suggest-reason-album", count = *songs, position = position),
+        Reason::Tempo { bpm } => crate::tr!("suggest-reason-tempo", bpm = *bpm, position = position),
+        Reason::Key { key } => crate::tr!("suggest-reason-key", key = key.as_str(), position = position),
+        Reason::Era { from, to } => crate::tr!("suggest-reason-era", from = from.to_string(), to = to.to_string(), position = position),
+        Reason::Words { word } => crate::tr!("suggest-reason-words", word = word.as_str(), position = position),
+    };
+    match reasons {
+        [] => String::new(),
+        [first] => reason(first, "first"),
+        [first, second] => crate::tr!("suggest-reasons-two", first = reason(first, "first"), second = reason(second, "next")),
+        [first, second, third, ..] => crate::tr!("suggest-reasons-three", first = reason(first, "first"), second = reason(second, "next"), third = reason(third, "next")),
+    }
 }
 
 /// A song as kept with a like: the track itself when it came with one, else rebuilt from
@@ -734,6 +733,9 @@ mod tests {
         assert_eq!(line, "3 songs by Mira Vale, similar tempo (~92 BPM), key fits (8A)");
         assert_eq!(reasons(&[Reason::Artist { name: "Mira Vale".into(), songs: 1 }]), "A song by Mira Vale");
         assert_eq!(reasons(&[Reason::Words { word: "slow".into() }]), "Fits “slow”");
+        assert_eq!(reasons(&[Reason::Tempo { bpm: 92 }, Reason::Album { songs: 1 }]), "Similar tempo (~92 BPM), a song from its album");
+        assert_eq!(crate::tr!("suggest-reason-tempo", bpm = 92, position = "first"), "Similar tempo (~92 BPM)");
+        assert_eq!(crate::tr!("suggest-reasons-two", first = "A", second = "B"), "A, B");
         assert_eq!(reasons(&[]), "");
     }
 

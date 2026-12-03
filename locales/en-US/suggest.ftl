@@ -21,15 +21,36 @@ suggest-include-older-desc = Also list songs liked before suggestions were turne
 suggest-nothing-to-sort = Every liked song is sorted. New likes show here until they're in one of your playlists.
 suggest-no-match = No playlist fits it well yet
 suggest-dismiss = Don't sort this song
+# The first reason starts the line; the others follow it as fragments.
+suggest-reasons-two = { $first }, { $second }
+suggest-reasons-three = { $first }, { $second }, { $third }
 suggest-reason-artist = { $count ->
-    [one] a song by { $artist }
+    [one] { $position ->
+        [first] A song by { $artist }
+       *[next] a song by { $artist }
+    }
    *[other] { $count } songs by { $artist }
 }
 suggest-reason-album = { $count ->
-    [one] a song from its album
+    [one] { $position ->
+        [first] A song from its album
+       *[next] a song from its album
+    }
    *[other] { $count } songs from its album
 }
-suggest-reason-tempo = similar tempo (~{ $bpm } BPM)
-suggest-reason-key = key fits ({ $key })
-suggest-reason-era = same years ({ $from }–{ $to })
-suggest-reason-words = fits “{ $word }”
+suggest-reason-tempo = { $position ->
+    [first] Similar tempo (~{ $bpm } BPM)
+   *[next] similar tempo (~{ $bpm } BPM)
+}
+suggest-reason-key = { $position ->
+    [first] Key fits ({ $key })
+   *[next] key fits ({ $key })
+}
+suggest-reason-era = { $position ->
+    [first] Same years ({ $from }–{ $to })
+   *[next] same years ({ $from }–{ $to })
+}
+suggest-reason-words = { $position ->
+    [first] Fits “{ $word }”
+   *[next] fits “{ $word }”
+}
