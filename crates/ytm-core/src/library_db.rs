@@ -443,8 +443,10 @@ impl LibraryDb {
     }
 
     fn repair_spotify_matches(conn: &Connection) -> Result<()> {
+        // Only verified YouTube Music catalog matches record a Spotify origin. Old
+        // import metadata and a Spotify URI alone can belong to genuine uploads.
         conn.execute("UPDATE tracks SET is_upload = 0 WHERE is_upload AND source != 'upload'
-            AND (source = 'spotify_import' OR spotify_uri IS NOT NULL)", [])?;
+            AND EXISTS (SELECT 1 FROM track_origins AS o WHERE o.video_id = tracks.video_id AND o.source = ?1)", [Source::Spotify.key()])?;
         Ok(())
     }
 
@@ -2023,19 +2025,23 @@ mod tests {
     }
 
     #[test]
-    fn spotify_match_repair_preserves_proven_uploads_and_resists_old_syncs() {
+    fn spotify_match_repair_only_clears_flags_with_catalog_match_evidence() {
         let conn = Connection::open_in_memory().unwrap();
         let db = LibraryDb::init(conn).unwrap();
         db.conn.lock().unwrap().execute_batch("DELETE FROM library_migrations WHERE name = 'spotify_match_flags_v1';
             INSERT INTO tracks (video_id, title, artist, first_seen_at, source, is_upload, spotify_uri) VALUES
-            ('old-match', '', '', 0, 'spotify_import', 1, NULL),
-            ('enriched-match', '', '', 0, 'ytm', 1, 'spotify:track:x'),
-            ('actual-upload', '', '', 0, 'upload', 1, 'spotify:track:y');").unwrap();
+            ('legacy-import', '', '', 0, 'spotify_import', 1, NULL),
+            ('ambiguous-upload', '', '', 0, 'ytm', 1, 'spotify:track:x'),
+            ('actual-upload', '', '', 0, 'upload', 1, 'spotify:track:y'),
+            ('verified-match', '', '', 0, 'ytm', 1, NULL);
+            INSERT INTO track_origins (video_id, source, name, at) VALUES
+            ('verified-match', 'spotify', 'Matched playlist', 0), ('actual-upload', 'spotify', 'Matched playlist', 0);").unwrap();
         let before = db.export_sync_snapshot().unwrap();
         let db = LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
         let check = || {
             let flags: std::collections::HashMap<_, _> = db.all_tracks().unwrap().into_iter().map(|t| (t.video_id, t.is_upload)).collect();
-            assert!(!flags["old-match"] && !flags["enriched-match"] && flags["actual-upload"]);
+            assert!(flags["legacy-import"] && flags["ambiguous-upload"] && flags["actual-upload"]);
+            assert!(!flags["verified-match"]);
         };
         check();
         db.merge_sync_snapshot(&before).unwrap();
