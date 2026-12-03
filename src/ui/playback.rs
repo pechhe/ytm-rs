@@ -643,6 +643,10 @@ impl App {
         // Started already: the hook for a song that's begun runs (the next one's prefetched).
         self.buffering = true;
         self.seek_drag = None;
+        // The engine gave its stream's length as it was heard; with none, the listed one.
+        if self.audio.status.stream_duration(generation).is_none() {
+            self.audio.status.duration_ms.store(m.track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
+        }
         let song = m.playing_as.flatten().map(|song| as_listed(song, &m.track));
         self.playing_as = song.clone().map(|song| PlayingAs { generation, listed: m.track.id.clone(), song });
         self.show_playing(song.unwrap_or(m.track), Duration::ZERO);
