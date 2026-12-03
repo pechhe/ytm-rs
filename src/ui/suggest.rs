@@ -5,7 +5,6 @@
 //! in none of them, each with its suggestions. Nothing is ever added without a click.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 
 use egui::{Align2, Pos2, RichText, Sense, Ui, vec2};
 use ytm_core::suggest::{self, Liked, Profile, Reason, SongFacts, SortTarget, Suggestion};
@@ -85,16 +84,20 @@ pub struct Suggest {
     /// Keep the old rows for Added feedback, even when the next view needs rebuilding.
     rows_dirty: bool,
     prompt: Option<Prompt>,
-    /// Each target's songs as last kept from its loaded list, so an unchanged load isn't kept again.
-    kept: HashMap<String, u64>,
     /// Reads of targets' songs asked for this run and not all here yet.
     reads: HashMap<String, Read>,
     /// Descriptions as typed, kept once the box is left.
     typing: HashMap<String, String>,
     /// Cached targets have had their refresh started this launch (for this account).
     launch_refreshed: bool,
-    /// Songs just added from a suggestion this run: the playlist, and when.
-    added: HashMap<String, (String, f64)>,
+    /// Songs just added from a suggestion this run.
+    added: HashMap<String, Added>,
+}
+
+struct Added {
+    playlist: String,
+    at: f64,
+    missing_from_read: bool,
 }
 
 struct Prompt {
@@ -168,23 +171,53 @@ impl Suggest {
     }
 
     fn added(&mut self, video_id: &str, playlist_id: &str, now: f64) {
-        self.added.insert(video_id.to_owned(), (playlist_id.to_owned(), now));
+        self.added.insert(video_id.to_owned(), Added { playlist: playlist_id.to_owned(), at: now, missing_from_read: false });
     }
 
     /// The playlist a song was just added to, while its button still says Added.
     fn adding(&self, video_id: &str, now: f64) -> Option<&str> {
-        self.added.get(video_id).filter(|(_, at)| now - at < ADDED_SECS).map(|(id, _)| id.as_str())
+        self.added.get(video_id).filter(|add| now - add.at < ADDED_SECS).map(|add| add.playlist.as_str())
     }
 
     /// Added, and done saying so: out of To sort until YouTube Music says otherwise.
     fn gone(&self, video_id: &str, now: f64) -> bool {
-        self.added.get(video_id).is_some_and(|(_, at)| now - at >= ADDED_SECS)
+        self.added.get(video_id).is_some_and(|add| now - add.at >= ADDED_SECS)
+    }
+
+    fn reconcile_added(&mut self, list: &super::lists::Opened) {
+        for add in self.added.values_mut().filter(|a| a.playlist == list.c.id) {
+            add.missing_from_read = true;
+        }
+        for track in list.confirmed_tracks() {
+            if let Some(add) = self.added.get_mut(&track.id).filter(|a| a.playlist == list.c.id) {
+                add.missing_from_read = false;
+            }
+        }
+    }
+
+    /// A read can put a song back in To sort without cutting short its Added feedback.
+    fn expire_missing_adds(&mut self, now: f64) -> Option<f64> {
+        let mut next = None::<f64>;
+        self.added.retain(|_, add| {
+            if !add.missing_from_read {
+                return true;
+            }
+            let wait = add.at + ADDED_SECS - now;
+            if wait > 0.0 {
+                next = Some(next.map_or(wait, |next| next.min(wait)));
+                true
+            } else {
+                self.rows_dirty = true;
+                false
+            }
+        });
+        next
     }
 
     /// To sort worked out again: a song still saying Added keeps its place, though it's
     /// sorted by now. Past that, what's worked out is what's so.
     fn keep_adding(&mut self, old: Vec<Row>, mut rows: Vec<Row>, now: f64) -> Vec<Row> {
-        self.added.retain(|id, (_, at)| now - *at < ADDED_SECS || rows.iter().any(|r| &r.track.id == id));
+        self.added.retain(|id, add| now - add.at < ADDED_SECS || rows.iter().any(|r| &r.track.id == id));
         for (i, r) in old.into_iter().enumerate() {
             if self.adding(&r.track.id, now).is_some() {
                 if let Some(at) = rows.iter().position(|n| n.track.id == r.track.id) {
@@ -275,18 +308,10 @@ fn track_of(l: &Liked) -> Track {
     t
 }
 
-fn keep_membership(db: ytm_core::suggest::SortStore<'_>, kept: &mut HashMap<String, u64>, list: &super::lists::Opened) -> anyhow::Result<bool> {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    list.confirmed_tracks().for_each(|t| t.id.hash(&mut hash));
-    let seen = hash.finish();
-    let id = &list.c.id;
-    if kept.get(id) == Some(&seen) {
-        return Ok(false);
-    }
+fn keep_membership(db: ytm_core::suggest::SortStore<'_>, list: &super::lists::Opened) -> anyhow::Result<()> {
+    // Confirmed edits can change storage between reads, even if both reads get the same songs.
     let songs: Vec<_> = list.confirmed_tracks().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
-    db.set_sort_target_songs(id, &songs)?;
-    kept.insert(id.clone(), seen);
-    Ok(true)
+    db.set_sort_target_songs(&list.c.id, &songs)
 }
 
 impl App {
@@ -300,7 +325,6 @@ impl App {
             log::warn!("sorting target {id}: {e:#}");
             return;
         }
-        self.suggest.kept.remove(&id);
         self.suggest.reads.remove(&id);
         self.suggest.reload(&self.library_db);
         if on {
@@ -326,9 +350,11 @@ impl App {
         }
         if let Some(list) = self.lists.get(id).filter(|o| o.complete && o.load == load) {
             self.suggest.reads.remove(id);
-            match keep_membership(self.library_db.sorting(&self.suggest.owner), &mut self.suggest.kept, list) {
-                Ok(true) => self.suggest.reload(&self.library_db),
-                Ok(false) => {},
+            match keep_membership(self.library_db.sorting(&self.suggest.owner), list) {
+                Ok(()) => {
+                    self.suggest.reconcile_added(list);
+                    self.suggest.reload(&self.library_db);
+                }
                 Err(e) => log::warn!("sorting target {id}: {e:#}"),
             }
         }
@@ -402,6 +428,12 @@ impl App {
         let songs: Vec<_> = tracks.iter().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
         if let Err(e) = self.library_db.sorting(&self.suggest.owner).add_sort_target_songs(playlist_id, &songs) {
             log::warn!("sorting target {playlist_id}: {e:#}");
+        } else {
+            for track in tracks {
+                if let Some(add) = self.suggest.added.get_mut(&track.id).filter(|a| a.playlist == playlist_id) {
+                    add.missing_from_read = false;
+                }
+            }
         }
         self.suggest.changed();
     }
@@ -427,7 +459,7 @@ impl App {
 pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
     if let Some(p) = &mut app.suggest.prompt {
         let hovered = ctx.memory(|m| m.area_rect(prompt_id())).zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.contains(p));
-        let added_at = app.suggest.added.get(&p.track.id).map(|(_, at)| *at);
+        let added_at = app.suggest.added.get(&p.track.id).map(|add| add.at);
         if p.shown >= 0.0 && hovered && added_at.is_none() {
             p.shown = p.shown.max(now - 1.0);
         }
@@ -437,6 +469,9 @@ pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
         } else if let Some(left) = left {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
+    }
+    if let Some(wait) = app.suggest.expire_missing_adds(now) {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
     }
     let signed_in = app.logged_in && !app.suggest.owner.is_empty();
     for id in app.suggest.launch_reads(signed_in) {
@@ -613,7 +648,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     ui.add_space((list.len() - last) as f32 * h);
     // The row leaves once Added has been seen.
-    if let Some(left) = app.suggest.added.values().map(|(_, at)| ADDED_SECS - (now - at)).filter(|l| *l > 0.0).reduce(f64::min) {
+    if let Some(left) = app.suggest.added.values().map(|add| ADDED_SECS - (now - add.at)).filter(|l| *l > 0.0).reduce(f64::min) {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
     }
     match todo {
@@ -822,14 +857,13 @@ mod tests {
             artists: vec![], description: None, thumbs: vec![], tracks: vec![], set_ids: vec![], count: Some(0), owned: true, sorts: vec![],
         };
         lists.arrived(start.load, empty, false, &[]).unwrap();
-        let mut kept = HashMap::new();
         {
             let db = crate::library_db::LibraryDb::open(&dir).unwrap();
             db.sorting("").set_sort_target(id, "Late Night", true).unwrap();
             db.sorting("").record_sort_like(&track_input(&track, false), None, crate::library_db::now_unix()).unwrap();
             lists.added(id, std::slice::from_ref(&track));
             assert_eq!(lists.get(id).unwrap().c.tracks.len(), 1);
-            keep_membership(db.sorting(""), &mut kept, lists.get(id).unwrap()).unwrap();
+            keep_membership(db.sorting(""), lists.get(id).unwrap()).unwrap();
         }
         {
             let db = crate::library_db::LibraryDb::open(&dir).unwrap();
@@ -837,12 +871,55 @@ mod tests {
             state.update_rows(&db, 0.0);
             assert_eq!(state.rows.as_ref().unwrap()[0].track.id, "v");
             lists.confirm_add(id, &["v".to_owned()], &[track]);
-            keep_membership(db.sorting(""), &mut kept, lists.get(id).unwrap()).unwrap();
+            keep_membership(db.sorting(""), lists.get(id).unwrap()).unwrap();
         }
         let db = crate::library_db::LibraryDb::open(&dir).unwrap();
         let mut state = Suggest::new(&db, None);
         state.update_rows(&db, 0.0);
         assert!(state.rows.as_ref().unwrap().is_empty());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_empty_read_reconciles_a_confirmed_add_after_external_removal() {
+        use crate::backend::Collection;
+        use super::super::lists::Lists;
+
+        let dir = std::env::temp_dir().join(format!("ytm-sort-{}", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        let store = db.sorting("");
+        let song = track_input(&Track { id: "v".into(), title: "Song".into(), ..Default::default() }, false);
+        let id = "PL1";
+        store.set_sort_target(id, "Late Night", true).unwrap();
+        store.record_sort_like(&song, None, crate::library_db::now_unix()).unwrap();
+        let empty = || Collection {
+            id: id.into(), is_album: false, save_id: None, mix: None, title: id.into(), subtitle: String::new(),
+            artists: vec![], description: None, thumbs: vec![], tracks: vec![], set_ids: vec![], count: Some(0), owned: true, sorts: vec![],
+        };
+        let mut lists = Lists::default();
+        let start = lists.load(id, false, false).unwrap();
+        lists.arrived(start.load, empty(), false, &[]).unwrap();
+        keep_membership(db.sorting(""), lists.get(id).unwrap()).unwrap();
+
+        let mut state = Suggest::new(&db, None);
+        state.added("v", id, 0.0);
+        store.add_sort_target_songs(id, &[song]).unwrap();
+        state.update_rows(&db, 0.0);
+        assert!(state.rows.as_ref().unwrap().is_empty());
+
+        let refresh = lists.load(id, false, true).unwrap();
+        lists.arrived(refresh.load, empty(), false, &[]).unwrap();
+        let list = lists.get(id).unwrap();
+        keep_membership(db.sorting(""), list).unwrap();
+        state.reconcile_added(list);
+        state.reload(&db);
+        assert!(state.expire_missing_adds(1.0).is_some());
+        assert_eq!(state.adding("v", 1.0), Some(id));
+        assert!(state.expire_missing_adds(1.3).is_none());
+        state.update_rows(&db, 1.3);
+        assert!(!state.gone("v", 1.3));
+        assert_eq!(state.rows.as_ref().unwrap().iter().map(|r| r.track.id.as_str()).collect::<Vec<_>>(), ["v"]);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
