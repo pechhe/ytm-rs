@@ -683,7 +683,7 @@ impl App {
                     self.toast(error);
                 }
             }
-            Resp::PlaylistChanged { id, change } => self.on_playlist_changed(id, change),
+            Resp::PlaylistChanged { id, change } => self.on_playlist_changed(id, change, true),
             Resp::Subscribed { channel_id, on, ok } => {
                 // As it now stands, over a reload fetched before the change.
                 let now = self.subscriptions.finish(&channel_id, on, ok);
@@ -720,12 +720,13 @@ impl App {
                 }
                 self.toast(error);
             }
-            Resp::AddedToPlaylist { id, video_ids, added, sorted, error: None, .. } => {
+            Resp::AddedToPlaylist { id, video_ids, attempt, added, sorted, error: None, .. } => {
                 self.like_added(&id, &added, sorted.is_some());
                 let members = sorted.as_deref().unwrap_or(&added);
                 self.sorted_into(&id, members);
                 self.lists.confirm_add(&id, &video_ids, members);
-                self.on_playlist_changed(id, PlaylistChange::Added);
+                let notify = attempt.is_none_or(|a| matches!(&video_ids[..], [song] if self.suggest.add_answered(song, a, true)));
+                self.on_playlist_changed(id, PlaylistChange::Added, notify);
             }
             Resp::AlreadyInPlaylist { id, tracks, .. } => self.already_in_playlist(id, tracks),
             Resp::PlaylistsWith { video_id, ids } => {
@@ -735,7 +736,7 @@ impl App {
                     ticks.answered(ids);
                 }
             }
-            Resp::AddedToPlaylist { id, video_ids, error: Some(e), .. } => {
+            Resp::AddedToPlaylist { id, video_ids, attempt, error: Some(e), .. } => {
                 // Ticked in the Add to playlist dialog: not after all.
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && tracks.iter().any(|t| video_ids.contains(&t.id))
@@ -744,12 +745,13 @@ impl App {
                 }
                 // Shown as added: out again, and a reload makes sure of the rest.
                 self.lists.add_failed(&id, &video_ids);
-                self.suggest.not_added(&video_ids);
                 self.sync_card_count(&id);
                 if self.lists.get(&id).is_some() {
                     self.load_list(&id, false, true);
                 }
-                self.on_error(e);
+                if attempt.is_none_or(|a| matches!(&video_ids[..], [song] if self.suggest.add_answered(song, a, false))) {
+                    self.on_error(e);
+                }
             }
             Resp::PlaylistMoved { id, move_id, ok } => {
                 // Not for moves of an account or channel left since.
@@ -1033,7 +1035,7 @@ impl App {
     }
 
     /// Apply an acknowledged playlist change.
-    fn on_playlist_changed(&mut self, id: String, change: PlaylistChange) {
+    fn on_playlist_changed(&mut self, id: String, change: PlaylistChange, notify: bool) {
         self.request_library();
         // A sort taken waits on, for the reload in its order; anything else ends it.
         match self.sorting.get_mut(&id) {
@@ -1063,6 +1065,9 @@ impl App {
             if self.lists.known(&id) {
                 self.load_list(&id, false, true);
             }
+        }
+        if !notify {
+            return;
         }
         let message = match change {
             // Their earlier toasts offer Undo.

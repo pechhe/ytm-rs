@@ -95,27 +95,28 @@ impl App {
     /// YouTube Music goes on listing it without them. With [`Duplicates::Ask`], YouTube
     /// Music adds none if it has some already, and the listener is asked (issue #339).
     pub(super) fn add_to_playlist(&mut self, playlist_id: String, tracks: &[Track], duplicates: Duplicates) {
-        self.send_playlist_add(playlist_id, tracks, PlaylistAdd::Manual(duplicates));
+        self.send_playlist_add(&playlist_id, tracks, PlaylistAdd::Manual(duplicates));
     }
 
-    pub(super) fn send_playlist_add(&mut self, playlist_id: String, tracks: &[Track], kind: PlaylistAdd) {
+    pub(super) fn send_playlist_add(&mut self, playlist_id: &str, tracks: &[Track], kind: PlaylistAdd) -> bool {
         if !self.logged_in || self.account_epoch != self.backend.api().epoch() {
-            return;
+            return false;
         }
-        if !crate::smart_mirror::can_add_manually(&self.library_db, &playlist_id) {
+        if !crate::smart_mirror::can_add_manually(&self.library_db, playlist_id) {
             self.toast(crate::tr!("smart-add-blocked"));
-            return;
+            return false;
         }
-        self.lists.added(&playlist_id, tracks);
-        self.sync_card_count(&playlist_id);
+        self.lists.added(playlist_id, tracks);
+        self.sync_card_count(playlist_id);
         // Kept downloaded: they're downloaded at once, as liked songs are. Turned on and not
         // checked yet, they join its first check, which a check of these alone would end.
-        if self.kept_asking.contains(&playlist_id) && !self.kept_pending.contains_key(&playlist_id) {
-            self.kept_followup.entry(playlist_id.clone()).or_default().extend_from_slice(tracks);
+        if self.kept_asking.contains(playlist_id) && !self.kept_pending.contains_key(playlist_id) {
+            self.kept_followup.entry(playlist_id.to_owned()).or_default().extend_from_slice(tracks);
         } else {
-            self.download_kept(&playlist_id, tracks);
+            self.download_kept(playlist_id, tracks);
         }
-        self.backend.request(Req::AddToPlaylist { epoch: self.account_epoch, playlist_id, tracks: tracks.to_vec(), kind, db: self.library_db.clone() });
+        self.backend.request(Req::AddToPlaylist { epoch: self.account_epoch, playlist_id: playlist_id.to_owned(), tracks: tracks.to_vec(), kind, db: self.library_db.clone() });
+        true
     }
 
     /// Manually added songs are liked too, unless its "Adding songs likes them" is off.
@@ -157,7 +158,6 @@ impl App {
     pub(super) fn already_in_playlist(&mut self, playlist_id: String, tracks: Vec<Track>) {
         let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
         self.lists.add_failed(&playlist_id, &video_ids);
-        self.suggest.not_added(&video_ids);
         self.sync_card_count(&playlist_id);
         // Which ones: one song is that song; of more, the ones a playlist kept whole here
         // lists (it may be out of date, so none found names none).

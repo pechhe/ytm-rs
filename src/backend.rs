@@ -594,7 +594,7 @@ pub enum Resp {
     RemoveFailed { id: String, video_ids: Vec<String>, error: String },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
-    AddedToPlaylist { epoch: u64, id: String, video_ids: Vec<String>, added: Vec<Track>, sorted: Option<Vec<Track>>, error: Option<String> },
+    AddedToPlaylist { epoch: u64, id: String, video_ids: Vec<String>, attempt: Option<u64>, added: Vec<Track>, sorted: Option<Vec<Track>>, error: Option<String> },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
     AlreadyInPlaylist { epoch: u64, id: String, tracks: Vec<Track> },
     /// The playlists that have the song (`None`: YouTube Music didn't say).
@@ -1810,7 +1810,7 @@ impl Backend {
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     if !crate::smart_mirror::can_add_manually(&db, &playlist_id) {
                         return Ok(Some(Resp::AddedToPlaylist {
-                            epoch, id: playlist_id, video_ids, added: Vec::new(), sorted: None,
+                            epoch, id: playlist_id, video_ids, attempt: kind.attempt(), added: Vec::new(), sorted: None,
                             error: Some(crate::tr!("smart-add-blocked").to_owned()),
                         }));
                     }
@@ -3279,31 +3279,39 @@ fn a_quiet_collection_failure_wakes_the_app_after_queuing_the_end() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlaylistAdd {
     Manual(ytm::Duplicates),
-    Suggestion,
+    Suggestion(u64),
 }
 
 impl PlaylistAdd {
     fn duplicates(self) -> ytm::Duplicates {
         match self {
             Self::Manual(duplicates) => duplicates,
-            Self::Suggestion => ytm::Duplicates::Skip,
+            Self::Suggestion(_) => ytm::Duplicates::Skip,
+        }
+    }
+
+    fn attempt(self) -> Option<u64> {
+        match self {
+            Self::Manual(_) => None,
+            Self::Suggestion(attempt) => Some(attempt),
         }
     }
 }
 
 fn playlist_add_answer(epoch: u64, id: String, tracks: Vec<Track>, kind: PlaylistAdd, result: anyhow::Result<Option<HashSet<String>>>, what: &str) -> Resp {
     let video_ids = tracks.iter().map(|t| t.id.clone()).collect();
+    let attempt = kind.attempt();
     match result {
         Ok(Some(ids)) => {
             // A successful Skip confirms membership whether the entry is new or was already there.
-            let sorted = (kind == PlaylistAdd::Suggestion).then(|| tracks.clone());
-            Resp::AddedToPlaylist { epoch, id, video_ids, added: confirmed_tracks(tracks, ids), sorted, error: None }
+            let sorted = attempt.map(|_| tracks.clone());
+            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added: confirmed_tracks(tracks, ids), sorted, error: None }
         }
         Ok(None) if kind.duplicates() == ytm::Duplicates::Ask => Resp::AlreadyInPlaylist { epoch, id, tracks },
         result => {
             let e = result.err().unwrap_or_else(|| anyhow::anyhow!("unexpected duplicate response"));
             log::warn!("{what} failed: {e:#}");
-            Resp::AddedToPlaylist { epoch, id, video_ids, added: Vec::new(), sorted: None, error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
+            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added: Vec::new(), sorted: None, error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
         }
     }
 }
@@ -3312,10 +3320,12 @@ fn playlist_add_answer(epoch: u64, id: String, tracks: Vec<Track>, kind: Playlis
 #[test]
 fn a_suggestion_skips_duplicates_and_confirms_existing_membership() {
     let song = Track { id: "v".to_owned(), ..Default::default() };
-    let kind = PlaylistAdd::Suggestion;
+    let kind = PlaylistAdd::Suggestion(7);
     assert_eq!(kind.duplicates(), ytm::Duplicates::Skip);
     let answer = playlist_add_answer(0, "PL1".to_owned(), vec![song.clone()], kind, Ok(Some(HashSet::new())), "add");
-    assert!(matches!(answer, Resp::AddedToPlaylist { added, sorted: Some(sorted), error: None, .. } if added.is_empty() && sorted == [song]));
+    assert!(matches!(answer, Resp::AddedToPlaylist { added, sorted: Some(sorted), attempt: Some(7), error: None, .. } if added.is_empty() && sorted.as_slice() == std::slice::from_ref(&song)));
+    let failure = playlist_add_answer(0, "PL1".to_owned(), vec![song], kind, Err(anyhow::anyhow!("test error")), "add");
+    assert!(matches!(failure, Resp::AddedToPlaylist { attempt: Some(7), error: Some(_), .. }));
 }
 
 fn confirmed_tracks(tracks: Vec<Track>, mut added: HashSet<String>) -> Vec<Track> {

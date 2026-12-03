@@ -93,6 +93,9 @@ pub struct Suggest {
     launch_refreshed: bool,
     /// Songs just added from a suggestion this run.
     added: HashMap<String, Added>,
+    next_add: u64,
+    /// The latest unanswered attempt per song, even after its feedback expires.
+    pending_adds: HashMap<String, u64>,
 }
 
 struct Added {
@@ -193,7 +196,13 @@ impl Suggest {
         self.rows_dirty = true;
     }
 
-    fn added(&mut self, video_id: &str, playlist_id: &str, now: f64) {
+    fn reserve_add(&mut self) -> u64 {
+        self.next_add += 1;
+        self.next_add
+    }
+
+    fn added(&mut self, video_id: &str, playlist_id: &str, now: f64, attempt: u64) {
+        self.pending_adds.insert(video_id.to_owned(), attempt);
         self.added.insert(video_id.to_owned(), Added { playlist: playlist_id.to_owned(), at: now, missing_from_read: false });
         if let Some(prompt) = self.prompt.as_mut().filter(|p| p.track.id == video_id) {
             prompt.added = Some((playlist_id.to_owned(), now));
@@ -270,14 +279,23 @@ impl Suggest {
         self.rows_dirty = false;
     }
 
-    /// Songs YouTube Music didn't add after all: to sort again.
-    pub(super) fn not_added(&mut self, video_ids: &[String]) {
-        for id in video_ids {
-            self.added.remove(id);
+    /// A reply can change feedback only for the attempt it answers.
+    pub(super) fn add_answered(&mut self, video_id: &str, attempt: u64, confirmed: bool) -> bool {
+        if self.pending_adds.get(video_id) != Some(&attempt) {
+            return false;
         }
-        if let Some(prompt) = self.prompt.as_mut().filter(|p| video_ids.contains(&p.track.id)) {
-            prompt.added = None;
+        self.pending_adds.remove(video_id);
+        if confirmed {
+            if let Some(add) = self.added.get_mut(video_id) {
+                add.missing_from_read = false;
+            }
+        } else {
+            self.added.remove(video_id);
+            if let Some(prompt) = self.prompt.as_mut().filter(|p| p.track.id == video_id) {
+                prompt.added = None;
+            }
         }
+        true
     }
 }
 
@@ -443,9 +461,11 @@ impl App {
         if self.account_epoch != self.backend.api().epoch() || !self.suggest.is_target(&playlist_id) || !self.liked.contains(&track.id) {
             return;
         }
-        self.suggest.added(&track.id, &playlist_id, now);
+        let attempt = self.suggest.reserve_add();
         // Its answer says "Added to playlist", as Add to playlist's does.
-        self.send_playlist_add(playlist_id, std::slice::from_ref(&track), PlaylistAdd::Suggestion);
+        if self.send_playlist_add(&playlist_id, std::slice::from_ref(&track), PlaylistAdd::Suggestion(attempt)) {
+            self.suggest.added(&track.id, &playlist_id, now, attempt);
+        }
     }
 
     /// Songs YouTube Music took into a playlist, from here or anywhere else in the app: in
@@ -457,12 +477,6 @@ impl App {
         let songs: Vec<_> = tracks.iter().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
         if let Err(e) = self.library_db.sorting(&self.suggest.owner).add_sort_target_songs(playlist_id, &songs) {
             log::warn!("sorting target {playlist_id}: {e:#}");
-        } else {
-            for track in tracks {
-                if let Some(add) = self.suggest.added.get_mut(&track.id).filter(|a| a.playlist == playlist_id) {
-                    add.missing_from_read = false;
-                }
-            }
         }
         self.suggest.changed();
     }
@@ -833,7 +847,7 @@ mod tests {
     #[test]
     fn an_added_song_says_so_then_leaves_unless_it_wasnt_added() {
         let mut s = Suggest::default();
-        s.added("v1", "PL1", 100.0);
+        s.added("v1", "PL1", 100.0, 1);
         // Its button says Added, and the row stays while it does.
         assert_eq!(s.adding("v1", 100.5), Some("PL1"));
         assert!(!s.gone("v1", 100.5));
@@ -842,9 +856,41 @@ mod tests {
         assert_eq!(s.adding("v1", 101.3), None);
         assert!(s.gone("v1", 101.3));
         // YouTube Music didn't add it: it's to sort again.
-        s.not_added(&["v1".to_owned()]);
+        assert!(s.add_answered("v1", 1, false));
         assert!(!s.gone("v1", 101.3));
         assert_eq!(s.adding("v1", 101.3), None);
+    }
+
+    #[test]
+    fn a_late_failure_does_not_clear_a_newer_add_after_a_read_restored_the_row() {
+        let mut s = Suggest::default();
+        s.added("v", "PL1", 0.0, 1);
+        // A complete read of PL1 didn't find the song. The row can return even
+        // though the first edit has not answered yet.
+        s.added.get_mut("v").unwrap().missing_from_read = true;
+        assert!(s.expire_missing_adds(1.3).is_none());
+        assert!(!s.gone("v", 1.3));
+
+        s.added("v", "PL2", 1.4, 2);
+        assert!(!s.add_answered("v", 1, false)); // PL1's late failure.
+        assert_eq!(s.adding("v", 1.5), Some("PL2"));
+        assert!(s.add_answered("v", 2, false));
+        assert_eq!(s.adding("v", 1.5), None);
+    }
+
+    #[test]
+    fn only_the_current_success_can_override_a_read_of_the_same_playlist() {
+        let mut s = Suggest::default();
+        s.added("v", "PL1", 0.0, 1);
+        s.added.get_mut("v").unwrap().missing_from_read = true;
+        assert!(s.expire_missing_adds(1.3).is_none());
+
+        s.added("v", "PL1", 1.4, 2);
+        s.added.get_mut("v").unwrap().missing_from_read = true;
+        assert!(!s.add_answered("v", 1, true));
+        assert!(s.added["v"].missing_from_read);
+        assert!(s.add_answered("v", 2, true));
+        assert!(!s.added["v"].missing_from_read);
     }
 
     #[test]
@@ -855,7 +901,7 @@ mod tests {
         };
         let fade = PROMPT_FADE_SECS;
         assert_eq!(state.prompt.as_ref().unwrap().fade_window(fade), Some((8.1, 8.5)));
-        state.added("v", "PL1", 1.0);
+        state.added("v", "PL1", 1.0, 1);
         assert_eq!(state.adding("v", 2.19), Some("PL1"));
         assert_eq!(state.prompt.as_ref().unwrap().opacity(2.19, 0.25, fade), 1.0);
         // A quick confirmation may have removed the row without removing the card.
@@ -880,7 +926,7 @@ mod tests {
         db.sorting("b:").set_sort_target("PL2", "B", true).unwrap();
         let mut state = Suggest::new(&db, Some(&scope_a));
         state.prompt = Some(Prompt { track: Track::default(), suggestions: vec![], shown: 0.0, generation: 1, added: None });
-        state.added("v", "PL1", 0.0);
+        state.added("v", "PL1", 0.0, 1);
         state.reset_account(&db, Some(&scope_b));
         assert!(state.prompt.is_none() && state.added.is_empty());
         assert!(!state.is_target("PL1") && state.is_target("PL2"));
@@ -953,7 +999,7 @@ mod tests {
         keep_membership(db.sorting(""), lists.get(id).unwrap()).unwrap();
 
         let mut state = Suggest::new(&db, None);
-        state.added("v", id, 0.0);
+        state.added("v", id, 0.0, 1);
         store.add_sort_target_songs(id, &[song]).unwrap();
         state.update_rows(&db, 0.0);
         assert!(state.rows.as_ref().unwrap().is_empty());
@@ -985,7 +1031,7 @@ mod tests {
         let mut s = Suggest::new(&db, None);
         s.update_rows(&db, 100.0);
         assert_eq!(s.rows.as_ref().unwrap().len(), 1);
-        s.added("v", "PL1", 100.0);
+        s.added("v", "PL1", 100.0, 1);
         db.sorting("").add_sort_target_songs("PL1", &[song]).unwrap();
         s.changed();
         s.update_rows(&db, 100.2);
@@ -1001,7 +1047,7 @@ mod tests {
         let row = |id: &str| Row { track: Track { id: id.into(), ..Default::default() }, suggestions: Vec::new() };
         let ids = |rows: &[Row]| rows.iter().map(|r| r.track.id.clone()).collect::<Vec<_>>();
         let mut s = Suggest::default();
-        s.added("b", "PL1", 100.0);
+        s.added("b", "PL1", 100.0, 1);
         // YouTube Music took it at once: it's sorted, but still says Added, in its place.
         let rows = s.keep_adding(vec![row("a"), row("b"), row("c")], vec![row("a"), row("c")], 100.5);
         assert_eq!(ids(&rows), ["a", "b", "c"]);
