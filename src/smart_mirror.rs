@@ -45,10 +45,12 @@ pub(crate) trait MirrorRemote {
     async fn playlist_ids(&self) -> Result<Vec<String>>;
     async fn inspect(&self, id: &str) -> Result<Inspection>;
     async fn entries(&self, playlist: Collection, token: Option<String>) -> Result<Vec<(String, Option<String>)>>;
-    async fn create(&self, title: &str, marker: &str) -> Result<String>;
-    async fn edit(&self, id: &str, description: &str, title: Option<&str>, gone: &[(String, String)], new: &[String]) -> Result<()>;
+    async fn create(&self, title: &str, marker: &str, check: &WriteCheck<'_>) -> Result<String>;
+    async fn edit(&self, id: &str, description: &str, title: Option<&str>, gone: &[(String, String)], new: &[String], check: &WriteCheck<'_>) -> Result<()>;
     async fn delete(&self, id: &str) -> Result<()>;
 }
+
+pub(crate) type WriteCheck<'a> = dyn Fn() -> Result<()> + std::marker::Sync + 'a;
 
 #[derive(Default)]
 pub(crate) struct Sync {
@@ -293,6 +295,12 @@ fn rotation_allowed(db: &LibraryDb, smart: &str, rotation_scope: Option<&(String
 async fn sync(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), smart: &str, bound: Option<&SmartMirror>, plan: Plan<'_>) -> Result<Progress> {
     let Plan { title, ids, rotation_scope } = plan;
     if !rotation_allowed(db, smart, rotation_scope)? { return Ok(Progress::Disabled); }
+    let check = |expected| {
+        anyhow::ensure!(rotation_allowed(db, smart, rotation_scope)?, "rotating mirror disabled");
+        let current = db.smart_mirrors(scope)?.into_iter().find(|m| m.smart_id == smart);
+        anyhow::ensure!(current.as_ref().map(|m| m.playlist_id.as_str()) == expected, "mirror binding changed");
+        Ok(())
+    };
     if let Some(m) = bound {
         let id = &m.playlist_id;
         match remote.inspect(id).await? {
@@ -309,7 +317,7 @@ async fn sync(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, Strin
                 let mut seen = HashSet::new();
                 let new: Vec<_> = ids.iter().filter(|v| !have.contains(v.as_str()) && seen.insert(v.as_str())).cloned().collect();
                 if !rotation_allowed(db, smart, rotation_scope)? { return Ok(Progress::Disabled); }
-                remote.edit(id, &description, new_title, &gone, &new).await?;
+                remote.edit(id, &description, new_title, &gone, &new, &|| check(Some(id))).await?;
                 return Ok(Progress::Synced);
             }
             Inspection::Missing => db.forget_smart_mirror(scope, smart)?,
@@ -320,7 +328,7 @@ async fn sync(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, Strin
     let marker = new_marker();
     // A lost reply can leave a copy even though no receipt was recorded.
     db.record_mirror_nonce(scope, smart, &marker)?;
-    let id = remote.create(title, &marker).await?;
+    let id = remote.create(title, &marker, &|| check(None)).await?;
     db.record_mirror_create(scope, smart, &id)?;
     Ok(Progress::Created)
 }
@@ -352,6 +360,7 @@ mod tests {
         failed_entries: Cell<bool>,
         scans: Cell<usize>,
         add_lock: Option<&'a Mutex<Sync>>,
+        on_refusal: Option<&'a dyn Fn()>,
     }
 
     impl MockRemote<'_> {
@@ -393,7 +402,8 @@ mod tests {
             Ok((0..self.continued_entries.get().unwrap_or_default()).map(|i| (i.to_string(), self.entries_with_ids.get().then(|| format!("set-{i}")))).collect())
         }
 
-        async fn create(&self, _: &str, marker: &str) -> Result<String> {
+        async fn create(&self, _: &str, marker: &str, check: &WriteCheck<'_>) -> Result<String> {
+            check()?;
             self.created.borrow_mut().push(marker.to_owned());
             let id = format!("PLcreated{}", self.created.borrow().len());
             anyhow::ensure!(!self.lost_reply.replace(false), "create reply lost");
@@ -401,10 +411,18 @@ mod tests {
             Ok(id)
         }
 
-        async fn edit(&self, id: &str, _: &str, _: Option<&str>, removed: &[(String, String)], added: &[String]) -> Result<()> {
-            self.edited.borrow_mut().push(id.to_owned());
-            self.last_edit_counts.set((removed.len(), added.len()));
-            Ok(())
+        async fn edit(&self, id: &str, _: &str, _: Option<&str>, removed: &[(String, String)], added: &[String], check: &WriteCheck<'_>) -> Result<()> {
+            let refused = Cell::new(false);
+            Api::retry_signed_in("browse/edit_playlist", || async {
+                check()?;
+                if let Some(on_refusal) = self.on_refusal.filter(|_| !refused.replace(true)) {
+                    on_refusal();
+                    anyhow::bail!(crate::ytmapi::ApiError { status: 403, msg: String::new() });
+                }
+                self.edited.borrow_mut().push(id.to_owned());
+                self.last_edit_counts.set((removed.len(), added.len()));
+                Ok(())
+            }).await
         }
 
         async fn delete(&self, id: &str) -> Result<()> {
@@ -695,6 +713,29 @@ mod tests {
         assert_eq!(remote.edited.borrow().len(), 1);
         assert!(remote.deleted.borrow().is_empty());
         assert_eq!(db.smart_mirrors(&s).unwrap()[0].playlist_id, "PLold");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mirror_edit_cannot_send_after_opt_out_or_binding_change() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let smart = smart(&db);
+        let s = scope();
+        for opt_out in [true, false] {
+            db.set_rotating_mirror(&s, &smart, true).unwrap();
+            db.record_mirror_create(&s, &smart, "PLold").unwrap();
+            let bound = db.smart_mirrors(&s).unwrap().remove(0);
+            let revoke = || if opt_out {
+                db.set_rotating_mirror(&s, &smart, false).unwrap();
+            } else {
+                db.record_mirror_create(&s, &smart, "PLreplacement").unwrap();
+            };
+            let remote = MockRemote { on_refusal: Some(&revoke), ..Default::default() };
+            remote.add("PLold", Some("copy"));
+            let plan = Plan { title: "Daily", ids: &["wanted".into()], rotation_scope: Some(&s) };
+            assert!(sync(&remote, &db, &s, &smart, Some(&bound), plan).await.is_err());
+            assert!(remote.edited.borrow().is_empty());
+        }
     }
 
     #[test]
