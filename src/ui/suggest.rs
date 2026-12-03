@@ -72,6 +72,7 @@ impl Read {
 
 #[derive(Default)]
 pub struct Suggest {
+    owner: String,
     pub targets: Vec<SortTarget>,
     profiles: Vec<Profile>,
     /// The targets or their songs changed: learned again before they're next used.
@@ -117,13 +118,22 @@ pub(super) struct Row {
 }
 
 impl Suggest {
-    pub fn new(db: &crate::library_db::LibraryDb) -> Self {
-        let mut s = Self { stale: true, ..Self::default() };
+    pub fn new(db: &crate::library_db::LibraryDb, scope: Option<&(String, String)>) -> Self {
+        let owner = scope.map_or_else(String::new, |(account, channel)| format!("{account}:{channel}"));
+        let mut s = Self { owner, ..Self::default() };
+        if let Err(e) = db.sorting(&s.owner).claim_unowned() {
+            log::warn!("claim sorting data: {e:#}");
+        }
         s.reload(db);
         s
     }
 
+    pub(super) fn reset_account(&mut self, db: &crate::library_db::LibraryDb, scope: Option<&(String, String)>) {
+        *self = Self::new(db, scope);
+    }
+
     fn reload(&mut self, db: &crate::library_db::LibraryDb) {
+        let db = db.sorting(&self.owner);
         self.targets = db.sort_targets().inspect_err(|e| log::warn!("sorting targets: {e:#}")).unwrap_or_default();
         self.enabled_at = db.sort_enabled_at();
         self.include_older = db.sort_include_older();
@@ -145,6 +155,7 @@ impl Suggest {
     /// The targets as learned now.
     fn profiles(&mut self, db: &crate::library_db::LibraryDb) -> &[Profile] {
         if self.stale {
+            let db = db.sorting(&self.owner);
             self.profiles = self.targets.iter().map(|t| Profile::learn(t, &db.sort_target_songs(&t.playlist_id).unwrap_or_default())).collect();
             self.stale = false;
         }
@@ -190,8 +201,9 @@ impl Suggest {
             return;
         }
         let old = self.rows.take().unwrap_or_default();
-        let new = db.sort_likes().unwrap_or_default();
-        let older = if self.include_older { db.older_likes().unwrap_or_default() } else { Vec::new() };
+        let store = db.sorting(&self.owner);
+        let new = store.sort_likes().unwrap_or_default();
+        let older = if self.include_older { store.older_likes().unwrap_or_default() } else { Vec::new() };
         self.profiles(db);
         let liked = suggest::to_sort(new, older, self.enabled_at, &self.profiles, &self.dismissed, |_| true);
         let rows = liked.iter().map(|l| Row { track: track_of(l), suggestions: suggest::suggest(&self.profiles, &l.facts) }).collect();
@@ -263,7 +275,7 @@ fn track_of(l: &Liked) -> Track {
     t
 }
 
-fn keep_membership(db: &crate::library_db::LibraryDb, kept: &mut HashMap<String, u64>, list: &super::lists::Opened) -> anyhow::Result<bool> {
+fn keep_membership(db: ytm_core::suggest::SortStore<'_>, kept: &mut HashMap<String, u64>, list: &super::lists::Opened) -> anyhow::Result<bool> {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     list.confirmed_tracks().for_each(|t| t.id.hash(&mut hash));
     let seen = hash.finish();
@@ -281,7 +293,10 @@ impl App {
     /// Sort liked songs into this playlist, or stop. Its songs are learned from the list
     /// when it's here whole, and asked for otherwise.
     pub(super) fn set_sort_target(&mut self, id: String, title: String, on: bool) {
-        if let Err(e) = self.library_db.set_sort_target(&id, &title, on) {
+        if self.account_epoch != self.backend.api().epoch() {
+            return;
+        }
+        if let Err(e) = self.library_db.sorting(&self.suggest.owner).set_sort_target(&id, &title, on) {
             log::warn!("sorting target {id}: {e:#}");
             return;
         }
@@ -298,7 +313,7 @@ impl App {
     }
 
     pub(super) fn start_sort_read(&mut self, id: &str) {
-        if self.logged_in {
+        if self.logged_in && self.account_epoch == self.backend.api().epoch() {
             self.suggest.reads.entry(id.to_owned()).and_modify(|r| *r = r.retry(false)).or_insert(Read::ASKED);
             self.load_list(id, false, false);
         }
@@ -306,12 +321,12 @@ impl App {
 
     /// A successful full read, not an older copy after a failed refresh.
     pub(super) fn keep_sort_read(&mut self, id: &str, load: u64) {
-        if !self.suggest.is_target(id) {
+        if self.account_epoch != self.backend.api().epoch() || !self.suggest.is_target(id) {
             return;
         }
         if let Some(list) = self.lists.get(id).filter(|o| o.complete && o.load == load) {
             self.suggest.reads.remove(id);
-            match keep_membership(&self.library_db, &mut self.suggest.kept, list) {
+            match keep_membership(self.library_db.sorting(&self.suggest.owner), &mut self.suggest.kept, list) {
                 Ok(true) => self.suggest.reload(&self.library_db),
                 Ok(false) => {},
                 Err(e) => log::warn!("sorting target {id}: {e:#}"),
@@ -321,6 +336,9 @@ impl App {
 
     /// Try again: ask for a target's songs whose read failed.
     fn retry_read(&mut self, id: &str, auto: bool) {
+        if self.account_epoch != self.backend.api().epoch() {
+            return;
+        }
         if let Some(r) = self.suggest.reads.get_mut(id) {
             *r = r.retry(auto);
             self.load_list(id, false, false);
@@ -329,13 +347,13 @@ impl App {
 
     /// Liked songs to sort, once there's somewhere to sort them.
     pub(super) fn note_likes(&mut self, tracks: &[Track]) {
-        if self.suggest.targets.is_empty() {
+        if self.account_epoch != self.backend.api().epoch() || self.suggest.targets.is_empty() {
             return;
         }
         let now = crate::library_db::now_unix();
         for t in tracks {
             let json = serde_json::to_string(t).ok();
-            if let Err(e) = self.library_db.record_sort_like(&track_input(t, crate::ytm::uploaded(&t.id)), json.as_deref(), now) {
+            if let Err(e) = self.library_db.sorting(&self.suggest.owner).record_sort_like(&track_input(t, crate::ytm::uploaded(&t.id)), json.as_deref(), now) {
                 log::warn!("like to sort {}: {e:#}", t.id);
             }
         }
@@ -344,7 +362,7 @@ impl App {
 
     /// A song liked or loved by itself: offer the playlists it fits best, if any fit well.
     pub(super) fn offer_targets(&mut self, track: &Track) {
-        if self.suggest.targets.is_empty() {
+        if self.account_epoch != self.backend.api().epoch() || self.suggest.targets.is_empty() {
             return;
         }
         let input = track_input(track, crate::ytm::uploaded(&track.id));
@@ -367,6 +385,9 @@ impl App {
         if !self.logged_in {
             return self.toast(crate::tr!("status-sign-in-edit"));
         }
+        if self.account_epoch != self.backend.api().epoch() || !self.suggest.is_target(&playlist_id) || !self.liked.contains(&track.id) {
+            return;
+        }
         self.suggest.added(&track.id, &playlist_id, now);
         // Its answer says "Added to playlist", as Add to playlist's does.
         self.send_playlist_add(playlist_id, std::slice::from_ref(&track), PlaylistAdd::Suggestion);
@@ -379,14 +400,14 @@ impl App {
             return;
         }
         let songs: Vec<_> = tracks.iter().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
-        if let Err(e) = self.library_db.add_sort_target_songs(playlist_id, &songs) {
+        if let Err(e) = self.library_db.sorting(&self.suggest.owner).add_sort_target_songs(playlist_id, &songs) {
             log::warn!("sorting target {playlist_id}: {e:#}");
         }
         self.suggest.changed();
     }
 
     fn dismiss_sort(&mut self, video_id: &str) {
-        if let Err(e) = self.library_db.dismiss_sort(video_id) {
+        if let Err(e) = self.library_db.sorting(&self.suggest.owner).dismiss_sort(video_id) {
             log::warn!("dismiss {video_id}: {e:#}");
         }
         self.suggest.dismissed.insert(video_id.to_owned());
@@ -417,7 +438,8 @@ pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
     }
-    for id in app.suggest.launch_reads(app.logged_in) {
+    let signed_in = app.logged_in && !app.suggest.owner.is_empty();
+    for id in app.suggest.launch_reads(signed_in) {
         app.start_sort_read(&id);
     }
     let mut due = Vec::new();
@@ -661,7 +683,7 @@ fn targets(app: &mut App, ui: &mut Ui) {
                     target_description(ui, text)
                 };
                 if edit.lost_focus() && text.trim() != t.description {
-                    if let Err(e) = app.library_db.set_sort_target_description(&t.playlist_id, text) {
+                    if let Err(e) = app.library_db.sorting(&app.suggest.owner).set_sort_target_description(&t.playlist_id, text) {
                         log::warn!("describe {}: {e:#}", t.playlist_id);
                     }
                     app.suggest.reload(&app.library_db);
@@ -701,7 +723,7 @@ fn targets(app: &mut App, ui: &mut Ui) {
         app.retry_read(&id, false);
     }
     if older != app.suggest.include_older {
-        if let Err(e) = app.library_db.set_sort_include_older(older) {
+        if let Err(e) = app.library_db.sorting(&app.suggest.owner).set_sort_include_older(older) {
             log::warn!("include older likes: {e:#}");
         }
         app.suggest.include_older = older;
@@ -764,6 +786,27 @@ mod tests {
     }
 
     #[test]
+    fn switching_accounts_drops_the_old_offer_and_added_feedback() {
+        let dir = std::env::temp_dir().join(format!("ytm-sort-{}", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        let scope_a = ("a".to_owned(), String::new());
+        let scope_b = ("b".to_owned(), String::new());
+        db.sorting("a:").set_sort_target("PL1", "A", true).unwrap();
+        db.sorting("b:").set_sort_target("PL2", "B", true).unwrap();
+        let mut state = Suggest::new(&db, Some(&scope_a));
+        state.prompt = Some(Prompt { track: Track::default(), suggestions: vec![], shown: 0.0, generation: 1 });
+        state.added("v", "PL1", 0.0);
+        state.reset_account(&db, Some(&scope_b));
+        assert!(state.prompt.is_none() && state.added.is_empty());
+        assert!(!state.is_target("PL1") && state.is_target("PL2"));
+        state.reset_account(&db, Some(&scope_a));
+        assert!(state.prompt.is_none() && state.added.is_empty());
+        assert!(state.is_target("PL1") && !state.is_target("PL2"));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_unconfirmed_add_is_still_to_sort_after_db_replay() {
         use crate::backend::Collection;
         use super::super::lists::Lists;
@@ -782,22 +825,22 @@ mod tests {
         let mut kept = HashMap::new();
         {
             let db = crate::library_db::LibraryDb::open(&dir).unwrap();
-            db.set_sort_target(id, "Late Night", true).unwrap();
-            db.record_sort_like(&track_input(&track, false), None, crate::library_db::now_unix()).unwrap();
+            db.sorting("").set_sort_target(id, "Late Night", true).unwrap();
+            db.sorting("").record_sort_like(&track_input(&track, false), None, crate::library_db::now_unix()).unwrap();
             lists.added(id, std::slice::from_ref(&track));
             assert_eq!(lists.get(id).unwrap().c.tracks.len(), 1);
-            keep_membership(&db, &mut kept, lists.get(id).unwrap()).unwrap();
+            keep_membership(db.sorting(""), &mut kept, lists.get(id).unwrap()).unwrap();
         }
         {
             let db = crate::library_db::LibraryDb::open(&dir).unwrap();
-            let mut state = Suggest::new(&db);
+            let mut state = Suggest::new(&db, None);
             state.update_rows(&db, 0.0);
             assert_eq!(state.rows.as_ref().unwrap()[0].track.id, "v");
             lists.confirm_add(id, &["v".to_owned()], &[track]);
-            keep_membership(&db, &mut kept, lists.get(id).unwrap()).unwrap();
+            keep_membership(db.sorting(""), &mut kept, lists.get(id).unwrap()).unwrap();
         }
         let db = crate::library_db::LibraryDb::open(&dir).unwrap();
-        let mut state = Suggest::new(&db);
+        let mut state = Suggest::new(&db, None);
         state.update_rows(&db, 0.0);
         assert!(state.rows.as_ref().unwrap().is_empty());
         drop(db);
@@ -808,15 +851,15 @@ mod tests {
     fn a_fast_confirmation_does_not_cut_short_added() {
         let dir = std::env::temp_dir().join(format!("ytm-sort-{}", uuid::Uuid::new_v4()));
         let db = crate::library_db::LibraryDb::open(&dir).unwrap();
-        db.set_sort_target("PL1", "Late Night", true).unwrap();
+        db.sorting("").set_sort_target("PL1", "Late Night", true).unwrap();
         let track = Track { id: "v".into(), title: "Song".into(), ..Default::default() };
         let song = track_input(&track, false);
-        db.record_sort_like(&song, None, crate::library_db::now_unix()).unwrap();
-        let mut s = Suggest::new(&db);
+        db.sorting("").record_sort_like(&song, None, crate::library_db::now_unix()).unwrap();
+        let mut s = Suggest::new(&db, None);
         s.update_rows(&db, 100.0);
         assert_eq!(s.rows.as_ref().unwrap().len(), 1);
         s.added("v", "PL1", 100.0);
-        db.add_sort_target_songs("PL1", &[song]).unwrap();
+        db.sorting("").add_sort_target_songs("PL1", &[song]).unwrap();
         s.changed();
         s.update_rows(&db, 100.2);
         assert_eq!(s.rows.as_ref().unwrap()[0].track.id, "v");
@@ -845,9 +888,9 @@ mod tests {
     fn launch_refreshes_even_a_fresh_snapshot_without_removing_it() {
         let dir = std::env::temp_dir().join(format!("ytm-sort-{}", uuid::Uuid::new_v4()));
         let db = crate::library_db::LibraryDb::open(&dir).unwrap();
-        db.set_sort_target("PL1", "Late Night", true).unwrap();
-        db.set_sort_target_songs("PL1", &[]).unwrap();
-        let mut s = Suggest::new(&db);
+        db.sorting("").set_sort_target("PL1", "Late Night", true).unwrap();
+        db.sorting("").set_sort_target_songs("PL1", &[]).unwrap();
+        let mut s = Suggest::new(&db, None);
         assert!(s.targets[0].synced_at.is_some());
         assert!(s.launch_reads(false).is_empty());
         assert_eq!(s.launch_reads(true), ["PL1"]);

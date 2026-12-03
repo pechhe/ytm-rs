@@ -99,6 +99,9 @@ impl App {
     }
 
     pub(super) fn send_playlist_add(&mut self, playlist_id: String, tracks: &[Track], kind: PlaylistAdd) {
+        if !self.logged_in || self.account_epoch != self.backend.api().epoch() {
+            return;
+        }
         if !crate::smart_mirror::can_add_manually(&self.library_db, &playlist_id) {
             self.toast(crate::tr!("smart-add-blocked"));
             return;
@@ -112,7 +115,7 @@ impl App {
         } else {
             self.download_kept(&playlist_id, tracks);
         }
-        self.backend.request(Req::AddToPlaylist { playlist_id, tracks: tracks.to_vec(), kind, db: self.library_db.clone() });
+        self.backend.request(Req::AddToPlaylist { epoch: self.account_epoch, playlist_id, tracks: tracks.to_vec(), kind, db: self.library_db.clone() });
     }
 
     /// Manually added songs are liked too, unless its "Adding songs likes them" is off.

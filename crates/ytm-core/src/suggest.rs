@@ -278,9 +278,289 @@ fn tempo_word(word: &str) -> Option<std::ops::Range<f32>> {
 
 // ---- Storage, in library.db ----
 
+const SORT_TABLES: [(&str, &str); 5] = [
+    ("sort_targets", "playlist_id, title, description, added_at, synced_at"),
+    ("sort_target_songs", "playlist_id, video_id, title, artist, album"),
+    ("sort_likes", "video_id, title, artist, album, liked_at, track_json"),
+    ("sort_dismissed", "video_id, dismissed_at"),
+    ("sort_settings", "key, value"),
+];
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
+    let tx = conn.unchecked_transaction()?;
+    let legacy: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('sort_targets') WHERE name = 'playlist_id')
+             AND NOT EXISTS (SELECT 1 FROM pragma_table_info('sort_targets') WHERE name = 'owner')",
+        [], |row| row.get(0),
+    )?;
+    if legacy {
+        for (table, _) in SORT_TABLES {
+            tx.execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_legacy"))?;
+        }
+    }
+    tx.execute_batch(
         "
+        CREATE TABLE IF NOT EXISTS sort_targets (
+            owner TEXT NOT NULL DEFAULT '',
+            playlist_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            added_at INTEGER NOT NULL,
+            synced_at INTEGER,
+            PRIMARY KEY(owner, playlist_id)
+        );
+        CREATE TABLE IF NOT EXISTS sort_target_songs (
+            owner TEXT NOT NULL DEFAULT '',
+            playlist_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            album TEXT,
+            PRIMARY KEY(owner, playlist_id, video_id)
+        );
+        -- Likes made here while suggestions were on, waiting to be sorted.
+        CREATE TABLE IF NOT EXISTS sort_likes (
+            owner TEXT NOT NULL DEFAULT '',
+            video_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            album TEXT,
+            liked_at INTEGER NOT NULL,
+            track_json TEXT,
+            PRIMARY KEY(owner, video_id)
+        );
+        CREATE TABLE IF NOT EXISTS sort_dismissed (
+            owner TEXT NOT NULL DEFAULT '',
+            video_id TEXT NOT NULL,
+            dismissed_at INTEGER NOT NULL,
+            PRIMARY KEY(owner, video_id)
+        );
+        CREATE TABLE IF NOT EXISTS sort_settings (
+            owner TEXT NOT NULL DEFAULT '',
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY(owner, key)
+        );
+        ",
+    )?;
+    if legacy {
+        for (table, columns) in SORT_TABLES {
+            tx.execute_batch(&format!("INSERT INTO {table} ({columns}) SELECT {columns} FROM {table}_legacy; DROP TABLE {table}_legacy;"))?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The song's facts: the given ones, with the library's audio features and year joined on.
+const FACTS: &str = "LEFT JOIN tracks AS t ON t.video_id = s.video_id";
+
+fn facts_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SongFacts> {
+    Ok(SongFacts {
+        video_id: r.get(0)?,
+        title: r.get(1)?,
+        artist: r.get(2)?,
+        album: r.get(3)?,
+        bpm: r.get::<_, Option<f64>>(4)?.map(|b| b as f32),
+        key: r.get(5)?,
+        year: r.get(6)?,
+    })
+}
+
+/// Sorting data for one account and channel.
+pub struct SortStore<'a> {
+    db: &'a LibraryDb,
+    owner: &'a str,
+}
+
+impl LibraryDb {
+    pub fn sorting<'a>(&'a self, owner: &'a str) -> SortStore<'a> {
+        SortStore { db: self, owner }
+    }
+}
+
+impl SortStore<'_> {
+    pub fn claim_unowned(&self) -> Result<()> {
+        if self.owner.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.db.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (table, _) in SORT_TABLES {
+            // A scoped row takes precedence if the key was also set while signed out.
+            tx.execute(&format!("UPDATE OR IGNORE {table} SET owner = ?1 WHERE owner = ''"), [self.owner])?;
+            tx.execute(&format!("DELETE FROM {table} WHERE owner = ''"), [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn sort_targets(&self) -> Result<Vec<SortTarget>> {
+        let conn = self.db.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT playlist_id, title, description, added_at, synced_at FROM sort_targets WHERE owner = ?1 ORDER BY added_at, playlist_id")?;
+        let rows = stmt.query_map([self.owner], |r| Ok(SortTarget { playlist_id: r.get(0)?, title: r.get(1)?, description: r.get(2)?, added_at: r.get(3)?, synced_at: r.get(4)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sort liked songs into this playlist (`on`), or stop. The first one turned on starts
+    /// the count of likes to sort.
+    pub fn set_sort_target(&self, playlist_id: &str, title: &str, on: bool) -> Result<()> {
+        let mut conn = self.db.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if on {
+            let now = now_unix();
+            tx.execute(
+                "INSERT INTO sort_targets (owner, playlist_id, title, added_at) VALUES (?4, ?1, ?2, ?3)
+                 ON CONFLICT(owner, playlist_id) DO UPDATE SET title = excluded.title",
+                params![playlist_id, title, now, self.owner],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO sort_settings (owner, key, value) VALUES (?2, 'enabled_at', ?1)", params![now.to_string(), self.owner])?;
+        } else {
+            tx.execute("DELETE FROM sort_targets WHERE playlist_id = ?1 AND owner = ?2", params![playlist_id, self.owner])?;
+            tx.execute("DELETE FROM sort_target_songs WHERE playlist_id = ?1 AND owner = ?2", params![playlist_id, self.owner])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_sort_target_description(&self, playlist_id: &str, description: &str) -> Result<()> {
+        self.db.conn.lock().unwrap().execute("UPDATE sort_targets SET description = ?2 WHERE playlist_id = ?1 AND owner = ?3", params![playlist_id, description.trim(), self.owner])?;
+        Ok(())
+    }
+
+    /// The target's songs as read whole: they replace what was kept.
+    pub fn set_sort_target_songs(&self, playlist_id: &str, songs: &[TrackInput]) -> Result<()> {
+        let mut conn = self.db.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if tx.query_row("SELECT 1 FROM sort_targets WHERE playlist_id = ?1 AND owner = ?2", params![playlist_id, self.owner], |_| Ok(())).optional()?.is_none() {
+            return Ok(());
+        }
+        tx.execute("DELETE FROM sort_target_songs WHERE playlist_id = ?1 AND owner = ?2", params![playlist_id, self.owner])?;
+        self.insert_target_songs(&tx, playlist_id, songs)?;
+        tx.execute("UPDATE sort_targets SET synced_at = ?2 WHERE playlist_id = ?1 AND owner = ?3", params![playlist_id, now_unix(), self.owner])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Songs added to the target here, before it's next read whole.
+    pub fn add_sort_target_songs(&self, playlist_id: &str, songs: &[TrackInput]) -> Result<()> {
+        let conn = self.db.conn.lock().unwrap();
+        if conn.query_row("SELECT 1 FROM sort_targets WHERE playlist_id = ?1 AND owner = ?2", params![playlist_id, self.owner], |_| Ok(())).optional()?.is_some() {
+            self.insert_target_songs(&conn, playlist_id, songs)?;
+        }
+        Ok(())
+    }
+
+    fn insert_target_songs(&self, conn: &Connection, playlist_id: &str, songs: &[TrackInput]) -> Result<()> {
+        let mut stmt = conn.prepare("INSERT OR REPLACE INTO sort_target_songs (owner, playlist_id, video_id, title, artist, album) VALUES (?6, ?1, ?2, ?3, ?4, ?5)")?;
+        for s in songs {
+            stmt.execute(params![playlist_id, s.video_id, s.title, s.artist, s.album, self.owner])?;
+        }
+        Ok(())
+    }
+
+    pub fn sort_target_songs(&self, playlist_id: &str) -> Result<Vec<SongFacts>> {
+        let conn = self.db.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.video_id, s.title, s.artist, s.album, t.bpm, t.musical_key, t.release_year FROM sort_target_songs AS s {FACTS} WHERE s.playlist_id = ?1 AND s.owner = ?2"
+        ))?;
+        Ok(stmt.query_map(params![playlist_id, self.owner], facts_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A like made here while suggestions are on. Liked again, it keeps its first time.
+    pub fn record_sort_like(&self, song: &TrackInput, track_json: Option<&str>, at: i64) -> Result<()> {
+        self.db.conn.lock().unwrap().execute(
+            "INSERT INTO sort_likes (owner, video_id, title, artist, album, liked_at, track_json) VALUES (?7, ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(owner, video_id) DO UPDATE SET track_json = COALESCE(excluded.track_json, sort_likes.track_json)",
+            params![song.video_id, song.title, song.artist, song.album, at, track_json, self.owner],
+        )?;
+        Ok(())
+    }
+
+    pub fn sort_likes(&self) -> Result<Vec<Liked>> {
+        let conn = self.db.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.video_id, s.title, s.artist, s.album, t.bpm, t.musical_key, t.release_year, s.liked_at, s.track_json, t.art_url, t.duration_secs FROM sort_likes AS s {FACTS} WHERE s.owner = ?1"
+        ))?;
+        let rows = stmt.query_map([self.owner], |r| Ok(Liked { facts: facts_row(r)?, liked_at: r.get(7)?, track_json: r.get(8)?, art_url: r.get(9)?, duration_secs: r.get::<_, Option<i64>>(10)?.map(|d| d.max(0) as u32) }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every other liked song the library knows, for "Include older likes".
+    pub fn older_likes(&self) -> Result<Vec<Liked>> {
+        let conn = self.db.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT video_id, title, artist, album, bpm, musical_key, release_year, liked_at, art_url, duration_secs FROM tracks AS s
+             WHERE liked_at IS NOT NULL AND title != '' AND NOT EXISTS (SELECT 1 FROM sort_likes AS l WHERE l.video_id = s.video_id AND l.owner = ?1)",
+        )?;
+        let rows = stmt.query_map([self.owner], |r| {
+            Ok(Liked { facts: facts_row(r)?, liked_at: r.get(7)?, track_json: None, art_url: r.get(8)?, duration_secs: r.get::<_, Option<i64>>(9)?.map(|d| d.max(0) as u32) })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn dismiss_sort(&self, video_id: &str) -> Result<()> {
+        self.db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO sort_dismissed (owner, video_id, dismissed_at) VALUES (?3, ?1, ?2)", params![video_id, now_unix(), self.owner])?;
+        Ok(())
+    }
+
+    pub fn sort_dismissed(&self) -> Result<HashSet<String>> {
+        let conn = self.db.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT video_id FROM sort_dismissed WHERE owner = ?1")?;
+        Ok(stmt.query_map([self.owner], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// When the first target was turned on; `None` before.
+    pub fn sort_enabled_at(&self) -> Option<i64> {
+        self.sort_setting("enabled_at").and_then(|v| v.parse().ok())
+    }
+
+    pub fn sort_include_older(&self) -> bool {
+        self.sort_setting("include_older").as_deref() == Some("1")
+    }
+
+    pub fn set_sort_include_older(&self, on: bool) -> Result<()> {
+        self.db.conn.lock().unwrap().execute(
+            "INSERT INTO sort_settings (owner, key, value) VALUES (?2, 'include_older', ?1) ON CONFLICT(owner, key) DO UPDATE SET value = excluded.value",
+            params![if on { "1" } else { "0" }, self.owner],
+        )?;
+        Ok(())
+    }
+
+    fn sort_setting(&self, key: &str) -> Option<String> {
+        let conn = self.db.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM sort_settings WHERE key = ?1 AND owner = ?2", params![key, self.owner], |r| r.get(0)).optional().ok().flatten()
+    }
+}
+
+impl LibraryDb {
+    /// A song's facts, with what the library knows of it.
+    pub fn song_facts(&self, song: &TrackInput) -> Result<SongFacts> {
+        let conn = self.conn.lock().unwrap();
+        let known = conn
+            .query_row("SELECT bpm, musical_key, release_year FROM tracks WHERE video_id = ?1", params![song.video_id], |r| {
+                Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i32>>(2)?))
+            })
+            .optional()?
+            .unwrap_or_default();
+        Ok(SongFacts { video_id: song.video_id.clone(), title: song.title.clone(), artist: song.artist.clone(), album: song.album.clone(), bpm: known.0.map(|b| b as f32), key: known.1, year: known.2 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_only_unowned_rows_and_preserves_both_scopes() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (table, _) in SORT_TABLES {
+                conn.execute_batch(&format!("DROP TABLE {table};")).unwrap();
+            }
+            conn.execute_batch(
+                "
         CREATE TABLE IF NOT EXISTS sort_targets (
             playlist_id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
@@ -313,180 +593,53 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
-        ",
-    )?;
-    Ok(())
-}
-
-/// The song's facts: the given ones, with the library's audio features and year joined on.
-const FACTS: &str = "LEFT JOIN tracks AS t ON t.video_id = s.video_id";
-
-fn facts_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SongFacts> {
-    Ok(SongFacts {
-        video_id: r.get(0)?,
-        title: r.get(1)?,
-        artist: r.get(2)?,
-        album: r.get(3)?,
-        bpm: r.get::<_, Option<f64>>(4)?.map(|b| b as f32),
-        key: r.get(5)?,
-        year: r.get(6)?,
-    })
-}
-
-impl LibraryDb {
-    pub fn sort_targets(&self) -> Result<Vec<SortTarget>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT playlist_id, title, description, added_at, synced_at FROM sort_targets ORDER BY added_at, playlist_id")?;
-        let rows = stmt.query_map([], |r| Ok(SortTarget { playlist_id: r.get(0)?, title: r.get(1)?, description: r.get(2)?, added_at: r.get(3)?, synced_at: r.get(4)? }))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Sort liked songs into this playlist (`on`), or stop. The first one turned on starts
-    /// the count of likes to sort.
-    pub fn set_sort_target(&self, playlist_id: &str, title: &str, on: bool) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        if on {
-            let now = now_unix();
-            tx.execute(
-                "INSERT INTO sort_targets (playlist_id, title, added_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(playlist_id) DO UPDATE SET title = excluded.title",
-                params![playlist_id, title, now],
-            )?;
-            tx.execute("INSERT OR IGNORE INTO sort_settings (key, value) VALUES ('enabled_at', ?1)", params![now.to_string()])?;
-        } else {
-            tx.execute("DELETE FROM sort_targets WHERE playlist_id = ?1", params![playlist_id])?;
-            tx.execute("DELETE FROM sort_target_songs WHERE playlist_id = ?1", params![playlist_id])?;
+                INSERT INTO sort_targets VALUES ('PL1', 'Account A', 'original', 10, 20);
+                INSERT INTO sort_target_songs VALUES ('PL1', 'a-song', 'Song', 'Artist', NULL);
+                INSERT INTO sort_likes VALUES ('v', 'Liked on A', 'Artist', NULL, 11, NULL);
+                INSERT INTO sort_dismissed VALUES ('dismissed-a', 12);
+                INSERT INTO sort_settings VALUES ('enabled_at', '10'), ('include_older', '1');
+                ",
+            ).unwrap();
+            migrate(&conn).unwrap();
+            migrate(&conn).unwrap();
         }
-        tx.commit()?;
-        Ok(())
-    }
 
-    pub fn set_sort_target_description(&self, playlist_id: &str, description: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute("UPDATE sort_targets SET description = ?2 WHERE playlist_id = ?1", params![playlist_id, description.trim()])?;
-        Ok(())
-    }
+        let a = db.sorting("account-a:brand-a");
+        let b = db.sorting("account-b:");
+        let unowned = db.sorting("");
+        unowned.claim_unowned().unwrap();
+        assert!(a.sort_targets().unwrap().is_empty());
+        assert_eq!(unowned.sort_targets().unwrap()[0].description, "original");
 
-    /// The target's songs as read whole: they replace what was kept.
-    pub fn set_sort_target_songs(&self, playlist_id: &str, songs: &[TrackInput]) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        if tx.query_row("SELECT 1 FROM sort_targets WHERE playlist_id = ?1", params![playlist_id], |_| Ok(())).optional()?.is_none() {
-            return Ok(());
-        }
-        tx.execute("DELETE FROM sort_target_songs WHERE playlist_id = ?1", params![playlist_id])?;
-        Self::insert_target_songs(&tx, playlist_id, songs)?;
-        tx.execute("UPDATE sort_targets SET synced_at = ?2 WHERE playlist_id = ?1", params![playlist_id, now_unix()])?;
-        tx.commit()?;
-        Ok(())
-    }
+        a.claim_unowned().unwrap();
+        assert!(unowned.sort_targets().unwrap().is_empty());
+        assert_eq!(a.sort_targets().unwrap()[0].synced_at, Some(20));
+        assert_eq!(a.sort_target_songs("PL1").unwrap()[0].video_id, "a-song");
+        assert_eq!(a.sort_likes().unwrap()[0].facts.title, "Liked on A");
+        assert!(a.sort_dismissed().unwrap().contains("dismissed-a"));
+        assert_eq!(a.sort_enabled_at(), Some(10));
+        assert!(a.sort_include_older());
 
-    /// Songs added to the target here, before it's next read whole.
-    pub fn add_sort_target_songs(&self, playlist_id: &str, songs: &[TrackInput]) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        if conn.query_row("SELECT 1 FROM sort_targets WHERE playlist_id = ?1", params![playlist_id], |_| Ok(())).optional()?.is_some() {
-            Self::insert_target_songs(&conn, playlist_id, songs)?;
-        }
-        Ok(())
-    }
+        b.claim_unowned().unwrap();
+        assert!(b.sort_targets().unwrap().is_empty());
+        assert!(b.sort_target_songs("PL1").unwrap().is_empty());
+        assert!(b.sort_likes().unwrap().is_empty());
+        assert!(b.sort_dismissed().unwrap().is_empty());
+        assert!(!b.sort_include_older());
+        b.set_sort_target("PL1", "Account B", true).unwrap();
+        b.set_sort_target_description("PL1", "separate").unwrap();
+        b.set_sort_target_songs("PL1", &[input("b-song", "Other Artist")]).unwrap();
+        b.record_sort_like(&input("v", "Other Artist"), None, 100).unwrap();
+        b.dismiss_sort("dismissed-b").unwrap();
+        assert_eq!(b.sort_targets().unwrap()[0].description, "separate");
+        assert_eq!(b.sort_target_songs("PL1").unwrap()[0].video_id, "b-song");
 
-    fn insert_target_songs(conn: &Connection, playlist_id: &str, songs: &[TrackInput]) -> Result<()> {
-        let mut stmt = conn.prepare("INSERT OR REPLACE INTO sort_target_songs (playlist_id, video_id, title, artist, album) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-        for s in songs {
-            stmt.execute(params![playlist_id, s.video_id, s.title, s.artist, s.album])?;
-        }
-        Ok(())
+        a.claim_unowned().unwrap();
+        assert_eq!(a.sort_targets().unwrap()[0].description, "original");
+        assert_eq!(a.sort_target_songs("PL1").unwrap()[0].video_id, "a-song");
+        assert_eq!(a.sort_likes().unwrap()[0].liked_at, 11);
+        assert!(!a.sort_dismissed().unwrap().contains("dismissed-b"));
     }
-
-    pub fn sort_target_songs(&self, playlist_id: &str) -> Result<Vec<SongFacts>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT s.video_id, s.title, s.artist, s.album, t.bpm, t.musical_key, t.release_year FROM sort_target_songs AS s {FACTS} WHERE s.playlist_id = ?1"
-        ))?;
-        Ok(stmt.query_map(params![playlist_id], facts_row)?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// A song's facts, with what the library knows of it.
-    pub fn song_facts(&self, song: &TrackInput) -> Result<SongFacts> {
-        let conn = self.conn.lock().unwrap();
-        let known = conn
-            .query_row("SELECT bpm, musical_key, release_year FROM tracks WHERE video_id = ?1", params![song.video_id], |r| {
-                Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i32>>(2)?))
-            })
-            .optional()?
-            .unwrap_or_default();
-        Ok(SongFacts { video_id: song.video_id.clone(), title: song.title.clone(), artist: song.artist.clone(), album: song.album.clone(), bpm: known.0.map(|b| b as f32), key: known.1, year: known.2 })
-    }
-
-    /// A like made here while suggestions are on. Liked again, it keeps its first time.
-    pub fn record_sort_like(&self, song: &TrackInput, track_json: Option<&str>, at: i64) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO sort_likes (video_id, title, artist, album, liked_at, track_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(video_id) DO UPDATE SET track_json = COALESCE(excluded.track_json, sort_likes.track_json)",
-            params![song.video_id, song.title, song.artist, song.album, at, track_json],
-        )?;
-        Ok(())
-    }
-
-    pub fn sort_likes(&self) -> Result<Vec<Liked>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT s.video_id, s.title, s.artist, s.album, t.bpm, t.musical_key, t.release_year, s.liked_at, s.track_json, t.art_url, t.duration_secs FROM sort_likes AS s {FACTS}"
-        ))?;
-        let rows = stmt.query_map([], |r| Ok(Liked { facts: facts_row(r)?, liked_at: r.get(7)?, track_json: r.get(8)?, art_url: r.get(9)?, duration_secs: r.get::<_, Option<i64>>(10)?.map(|d| d.max(0) as u32) }))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Every other liked song the library knows, for "Include older likes".
-    pub fn older_likes(&self) -> Result<Vec<Liked>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT video_id, title, artist, album, bpm, musical_key, release_year, liked_at, art_url, duration_secs FROM tracks AS s
-             WHERE liked_at IS NOT NULL AND title != '' AND NOT EXISTS (SELECT 1 FROM sort_likes AS l WHERE l.video_id = s.video_id)",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Liked { facts: facts_row(r)?, liked_at: r.get(7)?, track_json: None, art_url: r.get(8)?, duration_secs: r.get::<_, Option<i64>>(9)?.map(|d| d.max(0) as u32) })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn dismiss_sort(&self, video_id: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO sort_dismissed (video_id, dismissed_at) VALUES (?1, ?2)", params![video_id, now_unix()])?;
-        Ok(())
-    }
-
-    pub fn sort_dismissed(&self) -> Result<HashSet<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT video_id FROM sort_dismissed")?;
-        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// When the first target was turned on; `None` before.
-    pub fn sort_enabled_at(&self) -> Option<i64> {
-        self.sort_setting("enabled_at").and_then(|v| v.parse().ok())
-    }
-
-    pub fn sort_include_older(&self) -> bool {
-        self.sort_setting("include_older").as_deref() == Some("1")
-    }
-
-    pub fn set_sort_include_older(&self, on: bool) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO sort_settings (key, value) VALUES ('include_older', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![if on { "1" } else { "0" }],
-        )?;
-        Ok(())
-    }
-
-    fn sort_setting(&self, key: &str) -> Option<String> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT value FROM sort_settings WHERE key = ?1", params![key], |r| r.get(0)).optional().ok().flatten()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     fn target(id: &str, title: &str, description: &str) -> SortTarget {
         SortTarget { playlist_id: id.into(), title: title.into(), description: description.into(), added_at: 0, synced_at: None }
@@ -590,24 +743,25 @@ mod tests {
     #[test]
     fn targets_their_songs_likes_and_dismissals_are_kept() {
         let db = LibraryDb::open_in_memory().unwrap();
-        assert_eq!(db.sort_enabled_at(), None);
-        db.set_sort_target("PL1", "Late Night", true).unwrap();
-        let enabled = db.sort_enabled_at().expect("turning one on starts the count");
-        db.set_sort_target_description("PL1", " late-night, slow ").unwrap();
-        db.set_sort_target_songs("PL1", &[input("a", "Mira Vale"), input("b", "Red Atlas")]).unwrap();
-        db.add_sort_target_songs("PL1", &[input("c", "Juniper")]).unwrap();
+        let store = db.sorting("a:");
+        assert_eq!(store.sort_enabled_at(), None);
+        store.set_sort_target("PL1", "Late Night", true).unwrap();
+        let enabled = store.sort_enabled_at().expect("turning one on starts the count");
+        store.set_sort_target_description("PL1", " late-night, slow ").unwrap();
+        store.set_sort_target_songs("PL1", &[input("a", "Mira Vale"), input("b", "Red Atlas")]).unwrap();
+        store.add_sort_target_songs("PL1", &[input("c", "Juniper")]).unwrap();
         // Not a target: nothing kept for it.
-        db.set_sort_target_songs("PL9", &[input("x", "X")]).unwrap();
-        db.add_sort_target_songs("PL9", &[input("x", "X")]).unwrap();
-        let targets = db.sort_targets().unwrap();
+        store.set_sort_target_songs("PL9", &[input("x", "X")]).unwrap();
+        store.add_sort_target_songs("PL9", &[input("x", "X")]).unwrap();
+        let targets = store.sort_targets().unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].description, "late-night, slow");
         assert!(targets[0].synced_at.is_some());
-        assert_eq!(db.sort_target_songs("PL1").unwrap().len(), 3);
-        assert!(db.sort_target_songs("PL9").unwrap().is_empty());
+        assert_eq!(store.sort_target_songs("PL1").unwrap().len(), 3);
+        assert!(store.sort_target_songs("PL9").unwrap().is_empty());
         // Read whole again, its songs are what it has now.
-        db.set_sort_target_songs("PL1", &[input("a", "Mira Vale")]).unwrap();
-        assert_eq!(db.sort_target_songs("PL1").unwrap().len(), 1);
+        store.set_sort_target_songs("PL1", &[input("a", "Mira Vale")]).unwrap();
+        assert_eq!(store.sort_target_songs("PL1").unwrap().len(), 1);
 
         // Audio features come from the library's analysis of the song.
         db.upsert_track(&input("new", "Mira Vale"), Some(true)).unwrap();
@@ -615,24 +769,24 @@ mod tests {
         let facts = db.song_facts(&input("new", "Mira Vale")).unwrap();
         assert_eq!((facts.bpm, facts.key.as_deref()), (Some(92.0), Some("8A")));
 
-        db.record_sort_like(&input("new", "Mira Vale"), Some("{}"), enabled + 5).unwrap();
-        db.record_sort_like(&input("new", "Mira Vale"), None, enabled + 50).unwrap();
-        let likes = db.sort_likes().unwrap();
+        store.record_sort_like(&input("new", "Mira Vale"), Some("{}"), enabled + 5).unwrap();
+        store.record_sort_like(&input("new", "Mira Vale"), None, enabled + 50).unwrap();
+        let likes = store.sort_likes().unwrap();
         assert_eq!(likes.len(), 1);
         assert_eq!((likes[0].liked_at, likes[0].track_json.as_deref(), likes[0].facts.bpm), (enabled + 5, Some("{}"), Some(92.0)));
         // Older likes are the library's other liked songs.
         db.upsert_track(&input("old", "X"), Some(true)).unwrap();
-        assert_eq!(db.older_likes().unwrap().iter().map(|l| l.facts.video_id.as_str()).collect::<Vec<_>>(), ["old"]);
+        assert_eq!(store.older_likes().unwrap().iter().map(|l| l.facts.video_id.as_str()).collect::<Vec<_>>(), ["old"]);
 
-        db.dismiss_sort("old").unwrap();
-        assert!(db.sort_dismissed().unwrap().contains("old"));
-        assert!(!db.sort_include_older());
-        db.set_sort_include_older(true).unwrap();
-        assert!(db.sort_include_older());
+        store.dismiss_sort("old").unwrap();
+        assert!(store.sort_dismissed().unwrap().contains("old"));
+        assert!(!store.sort_include_older());
+        store.set_sort_include_older(true).unwrap();
+        assert!(store.sort_include_older());
 
         // Turned off, its songs go; the count of likes keeps its start.
-        db.set_sort_target("PL1", "Late Night", false).unwrap();
-        assert!(db.sort_targets().unwrap().is_empty() && db.sort_target_songs("PL1").unwrap().is_empty());
-        assert_eq!(db.sort_enabled_at(), Some(enabled));
+        store.set_sort_target("PL1", "Late Night", false).unwrap();
+        assert!(store.sort_targets().unwrap().is_empty() && store.sort_target_songs("PL1").unwrap().is_empty());
+        assert_eq!(store.sort_enabled_at(), Some(enabled));
     }
 }

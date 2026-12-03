@@ -905,6 +905,7 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
+    account_epoch: u64,
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
@@ -1063,7 +1064,7 @@ impl App {
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let remote_enabled = get("remote_enabled").is_some_and(|v| v == "1");
         let app_icon = crate::appicon::load(backend.data_dir());
-        let offline_playlist_scope = backend.playlist_cache_scope();
+        let (account_epoch, offline_playlist_scope) = backend.playlist_account();
         let offline_playlists = offline_playlists::Snapshots::load(backend.data_dir(), offline_playlist_scope.as_ref());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
         let disable_rtss = crate::rtss::load(backend.data_dir());
@@ -1080,7 +1081,7 @@ impl App {
             get("download_opus_only").is_some_and(|v| v == "1"),
         );
         crate::lastfm::init(backend.data_dir());
-        let logged_in = backend.is_logged_in();
+        let logged_in = offline_playlist_scope.is_some();
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
@@ -1108,6 +1109,7 @@ impl App {
         }
         let library_db = crate::library_db::LibraryDb::open(backend.data_dir())
             .expect("opening local library.db");
+        let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
         let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());
         let dj_mix = get("dj_mix").is_some_and(|v| v == "1");
@@ -1433,12 +1435,13 @@ impl App {
             lyric_clock: Default::default(),
             record_angle: 0.0,
             logged_in,
+            account_epoch,
             signing_in: Default::default(),
             loved: Arc::new(library_db.loved_ids().unwrap_or_default()),
             album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
             like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
             smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
-            suggest: suggest::Suggest::new(&library_db),
+            suggest,
             library_db,
             radio,
             radio_ui: Default::default(),

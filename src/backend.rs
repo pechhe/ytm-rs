@@ -141,7 +141,7 @@ pub enum Req {
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
     SortPlaylist { id: String, actions: serde_json::Value },
-    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, kind: PlaylistAdd, db: Arc<crate::library_db::LibraryDb> },
+    AddToPlaylist { epoch: u64, playlist_id: String, tracks: Vec<Track>, kind: PlaylistAdd, db: Arc<crate::library_db::LibraryDb> },
     /// Which of the account's playlists have the song, for the Add to playlist dialog's ticks.
     PlaylistsWith(String),
     /// `(videoId, setVideoId)` entries to take out of the playlist (a song without its
@@ -594,9 +594,9 @@ pub enum Resp {
     RemoveFailed { id: String, video_ids: Vec<String>, error: String },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
-    AddedToPlaylist { id: String, video_ids: Vec<String>, added: Vec<Track>, sorted: Option<Vec<Track>>, error: Option<String> },
+    AddedToPlaylist { epoch: u64, id: String, video_ids: Vec<String>, added: Vec<Track>, sorted: Option<Vec<Track>>, error: Option<String> },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
-    AlreadyInPlaylist { id: String, tracks: Vec<Track> },
+    AlreadyInPlaylist { epoch: u64, id: String, tracks: Vec<Track> },
     /// The playlists that have the song (`None`: YouTube Music didn't say).
     PlaylistsWith { video_id: String, ids: Option<HashSet<String>> },
     /// YouTube Music answered a song dragged to a new place.
@@ -1323,7 +1323,10 @@ impl Backend {
         };
         let this = self.clone();
         let t0 = std::time::Instant::now();
-        let epoch = self.api.epoch();
+        let epoch = match &req {
+            Req::AddToPlaylist { epoch, .. } => *epoch,
+            _ => self.api.epoch(),
+        };
         let task = self.rt.spawn(async move {
             let r = this.handle(req).await;
             log::debug!("{what}: done in {:?}", t0.elapsed());
@@ -1755,7 +1758,7 @@ impl Backend {
                     let mut add_error = None;
                     if !tracks.is_empty() && api.epoch() == epoch {
                         let video_ids: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
-                        match ytm::add_videos_confirmed(api, &id, &video_ids, ytm::Duplicates::Skip).await {
+                        match ytm::add_videos_confirmed_at(api, epoch, &id, &video_ids, ytm::Duplicates::Skip).await {
                             Ok(Some(ids)) => added = confirmed_tracks(tracks, ids),
                             Ok(None) => {}
                             Err(e) => add_error = Some(crate::tr!("backend-error", operation = crate::tr!("ui-add-playlist"), error = e.to_string())),
@@ -1804,19 +1807,19 @@ impl Backend {
                         Resp::PlaylistChanged { id, change: PlaylistChange::SortFailed }
                     }
                 },
-                Req::AddToPlaylist { playlist_id, tracks, kind, db } => {
+                Req::AddToPlaylist { epoch, playlist_id, tracks, kind, db } => {
                     // Serialize the last check with mirror creation even if the UI is stale.
                     // The discovery scan does not hold this lock.
                     let _mirror_sync = self.smart_mirrors.lock().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     if !crate::smart_mirror::can_add_manually(&db, &playlist_id) {
                         return Ok(Some(Resp::AddedToPlaylist {
-                            id: playlist_id, video_ids, added: Vec::new(), sorted: None,
+                            epoch, id: playlist_id, video_ids, added: Vec::new(), sorted: None,
                             error: Some(crate::tr!("smart-add-blocked").to_owned()),
                         }));
                     }
-                    let result = ytm::add_videos_confirmed(api, &playlist_id, &video_ids, kind.duplicates()).await;
-                    playlist_add_answer(playlist_id, tracks, kind, result, what)
+                    let result = ytm::add_videos_confirmed_at(api, epoch, &playlist_id, &video_ids, kind.duplicates()).await;
+                    playlist_add_answer(epoch, playlist_id, tracks, kind, result, what)
                 }
                 Req::PlaylistsWith(video_id) => {
                     let ids = ytm::playlists_with(api, &video_id).await.inspect_err(|e| log::warn!("playlists with {video_id}: {e:#}")).ok();
@@ -3242,8 +3245,12 @@ impl Backend {
     }
 
     pub fn playlist_cache_scope(&self) -> Option<(String, String)> {
-        let account = self.api.account()?;
-        Some((account.cache_id().to_owned(), account.channel().unwrap_or_default().to_owned()))
+        self.playlist_account().1
+    }
+
+    pub fn playlist_account(&self) -> (u64, Option<(String, String)>) {
+        let (epoch, account) = self.api.account_snapshot();
+        (epoch, account.map(|a| (a.cache_id().to_owned(), a.channel().unwrap_or_default().to_owned())))
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -3251,8 +3258,6 @@ impl Backend {
     }
 }
 
-/// Make a smart playlist's copy on YouTube Music (a private playlist), or bring the one
-/// it has in step: songs it no longer has out, new ones in, and its name. Its id.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlaylistAdd {
     Manual(ytm::Duplicates),
@@ -3268,19 +3273,19 @@ impl PlaylistAdd {
     }
 }
 
-fn playlist_add_answer(id: String, tracks: Vec<Track>, kind: PlaylistAdd, result: anyhow::Result<Option<HashSet<String>>>, what: &str) -> Resp {
+fn playlist_add_answer(epoch: u64, id: String, tracks: Vec<Track>, kind: PlaylistAdd, result: anyhow::Result<Option<HashSet<String>>>, what: &str) -> Resp {
     let video_ids = tracks.iter().map(|t| t.id.clone()).collect();
     match result {
         Ok(Some(ids)) => {
             // A successful Skip confirms membership whether the entry is new or was already there.
             let sorted = (kind == PlaylistAdd::Suggestion).then(|| tracks.clone());
-            Resp::AddedToPlaylist { id, video_ids, added: confirmed_tracks(tracks, ids), sorted, error: None }
+            Resp::AddedToPlaylist { epoch, id, video_ids, added: confirmed_tracks(tracks, ids), sorted, error: None }
         }
-        Ok(None) if kind.duplicates() == ytm::Duplicates::Ask => Resp::AlreadyInPlaylist { id, tracks },
+        Ok(None) if kind.duplicates() == ytm::Duplicates::Ask => Resp::AlreadyInPlaylist { epoch, id, tracks },
         result => {
             let e = result.err().unwrap_or_else(|| anyhow::anyhow!("unexpected duplicate response"));
             log::warn!("{what} failed: {e:#}");
-            Resp::AddedToPlaylist { id, video_ids, added: Vec::new(), sorted: None, error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
+            Resp::AddedToPlaylist { epoch, id, video_ids, added: Vec::new(), sorted: None, error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
         }
     }
 }
@@ -3291,7 +3296,7 @@ fn a_suggestion_skips_duplicates_and_confirms_existing_membership() {
     let song = Track { id: "v".to_owned(), ..Default::default() };
     let kind = PlaylistAdd::Suggestion;
     assert_eq!(kind.duplicates(), ytm::Duplicates::Skip);
-    let answer = playlist_add_answer("PL1".to_owned(), vec![song.clone()], kind, Ok(Some(HashSet::new())), "add");
+    let answer = playlist_add_answer(0, "PL1".to_owned(), vec![song.clone()], kind, Ok(Some(HashSet::new())), "add");
     assert!(matches!(answer, Resp::AddedToPlaylist { added, sorted: Some(sorted), error: None, .. } if added.is_empty() && sorted == [song]));
 }
 

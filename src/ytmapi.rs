@@ -113,6 +113,12 @@ impl Api {
         self.account.read().unwrap().clone()
     }
 
+    /// The session and its epoch from the same read of the account slot.
+    pub fn account_snapshot(&self) -> (u64, Option<Arc<Session>>) {
+        let slot = self.account.read().unwrap();
+        (self.epoch(), slot.clone())
+    }
+
     /// Which sign-in and channel requests go as: changes with each sign-in, sign-out
     /// and channel switch, so an answer asked for before one can be told apart.
     pub fn epoch(&self) -> u64 {
@@ -339,16 +345,18 @@ impl Api {
     /// Pin the account and channel of a multi-step edit, never falling back to a visitor
     /// or picking up a different account between the ownership check and the write.
     pub async fn call_at(&self, epoch: u64, endpoint: &str, body: Value, own: bool) -> anyhow::Result<Value> {
-        let session = {
-            let slot = self.account.read().unwrap();
-            anyhow::ensure!(self.epoch() == epoch, "account changed");
-            slot.clone().ok_or_else(|| anyhow::anyhow!("signed out"))?
-        };
+        let session = self.account_at(epoch)?;
         if own {
             self.call_as(endpoint, body, &session.on_channel(None)).await
         } else {
             self.call_as(endpoint, body, &session).await
         }
+    }
+
+    fn account_at(&self, epoch: u64) -> anyhow::Result<Arc<Session>> {
+        let (current, session) = self.account_snapshot();
+        anyhow::ensure!(current == epoch, "account changed");
+        session.ok_or_else(|| anyhow::anyhow!("signed out"))
     }
 
     /// Like `call_signed_in`, as the Google account's own channel whichever channel the
@@ -721,6 +729,24 @@ fn utc_offset_minutes() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_queued_playlist_add_cannot_pick_up_another_accounts_session() {
+        let dir = std::env::temp_dir().join(format!("ytm-add-{}", uuid::Uuid::new_v4()));
+        let api = Api::new(&dir);
+        let set_account = |name: &str| {
+            let mut slot = api.account.write().unwrap();
+            *slot = Some(Arc::new(Session::new(name.to_owned(), 0, None)));
+            api.epoch.fetch_add(1, Relaxed) + 1
+        };
+        let a = set_account("fake A");
+        assert_eq!(api.account_at(a).unwrap().cookie, "fake A");
+        let pending = crate::ytm::add_videos_confirmed_at(&api, a, "PL1", &[], crate::ytm::Duplicates::Skip);
+        let b = set_account("fake B");
+        assert_eq!(api.account_at(b).unwrap().cookie, "fake B");
+        // It stops at credential selection, before touching the network.
+        assert_eq!(pending.await.unwrap_err().to_string(), "account changed");
+    }
 
     #[test]
     fn session_refusals() {

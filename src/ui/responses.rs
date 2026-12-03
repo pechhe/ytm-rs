@@ -225,6 +225,11 @@ impl App {
     }
 
     fn on_resp(&mut self, r: Resp, now: f64) {
+        if let Resp::AddedToPlaylist { epoch, .. } | Resp::AlreadyInPlaylist { epoch, .. } = &r
+            && (*epoch != self.account_epoch || *epoch != self.backend.api().epoch())
+        {
+            return;
+        }
         match r {
             Resp::Home(page) => self.on_home(page),
             Resp::HomeMore(page) => {
@@ -715,14 +720,14 @@ impl App {
                 }
                 self.toast(error);
             }
-            Resp::AddedToPlaylist { id, video_ids, added, sorted, error: None } => {
+            Resp::AddedToPlaylist { id, video_ids, added, sorted, error: None, .. } => {
                 self.like_added(&id, &added, sorted.is_some());
                 let members = sorted.as_deref().unwrap_or(&added);
                 self.sorted_into(&id, members);
                 self.lists.confirm_add(&id, &video_ids, members);
                 self.on_playlist_changed(id, PlaylistChange::Added);
             }
-            Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
+            Resp::AlreadyInPlaylist { id, tracks, .. } => self.already_in_playlist(id, tracks),
             Resp::PlaylistsWith { video_id, ids } => {
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && matches!(&tracks[..], [t] if t.id == video_id)
@@ -1113,13 +1118,16 @@ impl App {
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
         self.undo = None;
         // So is a question about adding to its playlist.
-        if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. })) {
+        if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. } | Dialog::PickPlaylist { .. })) {
             self.dialog = None;
         }
         self.toast_after_unlike = None;
         self.ratings.reset();
-        self.related.sync_account(self.backend.api().epoch());
+        let (epoch, scope) = self.backend.playlist_account();
+        self.account_epoch = epoch;
+        self.related.sync_account(epoch);
         self.logged_in = v;
+        self.suggest.reset_account(&self.library_db, scope.as_ref());
         self.switch_offline_playlists();
         self.channels = None;
         self.channels_asked = None;

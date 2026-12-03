@@ -2134,6 +2134,10 @@ pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], dupl
 /// The videos with confirmed new entries, or `None` when a duplicate prompt is needed.
 /// A successful overall status alone doesn't identify individual adds (e.g. Skip).
 pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
+    add_videos_confirmed_at(api, api.epoch(), playlist_id, video_ids, duplicates).await
+}
+
+pub async fn add_videos_confirmed_at(api: &Api, epoch: u64, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
     // DEDUPE_OPTION_SKIP skips the check, not the songs: it's the one that adds twice.
     let option = match duplicates {
         Duplicates::Ask => "DEDUPE_OPTION_CHECK",
@@ -2141,7 +2145,7 @@ pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[Str
         Duplicates::Add => "DEDUPE_OPTION_SKIP",
     };
     let actions: Vec<Value> = video_ids.iter().map(|v| json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": v, "dedupeOption": option})).collect();
-    let value = api.call_signed_in("browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
+    let value = api.call_at(epoch, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions}), false).await?;
     confirmed_adds(&value, duplicates)
 }
 
