@@ -911,6 +911,19 @@ impl DjPreroll {
     }
 }
 
+fn finish_track(shared: &mut Option<Arc<Shared>>, generation: u64, at: Duration, dj: bool) -> AudioEvent {
+    // A failed download ending the decoder is not an EOF handoff. At a normal
+    // DJ EOF, keep the buffer: the ensuing preroll still has A as Now Playing.
+    let failure = shared.as_ref().and_then(|s| s.failure());
+    if !dj || failure.is_some() {
+        *shared = None;
+    }
+    match failure {
+        Some(failure) => AudioEvent::Interrupted { generation, at, failure },
+        None => AudioEvent::Finished { generation },
+    }
+}
+
 /// A song queued right behind the playing one in `player` for gapless handoff.
 struct Queued {
     generation: u64,
@@ -2155,7 +2168,11 @@ fn run(
             wake();
         }
         match cmd {
-            Ok(AudioCmd::CancelDjPreroll { .. } | AudioCmd::DjPrerollExhausted { .. }) => {}
+            Ok(AudioCmd::CancelDjPreroll { .. } | AudioCmd::DjPrerollExhausted { .. }) => {
+                if current == 0 && dj_preroll.is_none() && !status.dj_mix() {
+                    shared = None;
+                }
+            }
             Ok(AudioCmd::Start { generation, mut decoder, shared: s, at }) => {
                 if generation != status.wanted_gen.load(Ordering::Relaxed) {
                     log::debug!("audio: dropping stale generation {generation}");
@@ -2402,6 +2419,8 @@ fn run(
                 let heard = output.pulled();
                 put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
                 seek_progress.pending = None;
+                // A seek can restart an EOF deck restored by canceling an unheard handoff.
+                status.playing.store(!status.hushed.load(Ordering::Relaxed), Ordering::Relaxed);
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
                 wake();
@@ -2638,7 +2657,7 @@ fn run(
                 // podcast feed's file not all in memory: its seek reads at the new spot,
                 // which would wait on the download inside the device's callback.
                 let in_place = seekable && shared.as_ref().is_none_or(|s| !s.feed || s.is_complete());
-                if in_place && output.pulled() && !output.casting() && player.try_seek(pos).is_ok() {
+                if in_place && !player.empty() && output.pulled() && !output.casting() && player.try_seek(pos).is_ok() {
                     log::debug!("audio: seek to {pos:?} in place");
                     position_start = pos;
                     seek_progress.pending = None;
@@ -2904,6 +2923,8 @@ fn run(
         if dj_waiting.as_ref().is_some_and(|l| l.heard()) {
             dj_waiting = None;
             dj_preroll = None;
+            // Empty decks were retained only so a pre-commit seek could reopen A.
+            fading.retain(|f| !f.player.empty());
             status.stream_ms.store(shared.as_ref().map_or(0, |s| s.duration_ms), Ordering::Relaxed);
             status.started_gen.store(current, Ordering::Release);
             if let Some(d) = length {
@@ -3031,14 +3052,9 @@ fn run(
                     continue;
                 }
                 clear_queued(&mut queued, &mut prepare_sent, true);
-                // A failed download ends the decoder early: that's not the song ending.
-                let event = match shared.as_ref().and_then(|s| s.failure()) {
-                    Some(failure) => AudioEvent::Interrupted { generation: current, at: song_pos(&song_ms), failure },
-                    None => AudioEvent::Finished { generation: current },
-                };
+                let event = finish_track(&mut shared, current, song_pos(&song_ms), status.dj_mix());
                 let _ = events.send(event);
                 current = 0;
-                shared = None;
                 status.playing.store(false, Ordering::Relaxed);
                 wake();
             }
@@ -3617,6 +3633,38 @@ mod tests {
         let player = Player::connect_new(mixer);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.5; 96_000]));
         Fading { player, shared: None, norm: Arc::default(), out: Arc::default(), waiting: Some((Instant::now(), None)), outro: false, dj: Some(link.clone()), song_ms: Some(Arc::new(AtomicU64::new(pos_ms))) }
+    }
+
+    #[test]
+    fn seeking_canceled_preroll_reopens_the_outgoing_song_even_after_eof() {
+        let status = AudioStatus::default();
+        status.dj_mix.store(true, Ordering::Relaxed);
+        status.wanted_gen.store(2, Ordering::Relaxed);
+        let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(8_000));
+        let end = Duration::from_secs(1);
+        let mut shared = Some(Shared::from_bytes(include_bytes!("testdata/opus.webm").to_vec(), 1_000, None));
+        let event = finish_track(&mut shared, 1, end, status.dj_mix());
+        assert!(matches!(event, AudioEvent::Finished { generation: 1 }));
+
+        let link = dj::DjLink::for_plan(None, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+        let mut outgoing = mixing_out_at(&mixer, &link, 1_000);
+        outgoing.player = Player::connect_new(&mixer); // A has already reached EOF.
+        outgoing.shared = shared.take();
+        let mut fading = vec![outgoing];
+        let request = DjRequest { out_gen: 1, in_gen: 2, armed: None, automatic: true };
+        let p = DjPreroll { request, link: link.clone(), slot: dj::DeckSlot::default(), length: Some(Duration::from_secs(1)), tail: None, position_start: Duration::ZERO, seekable: true, prepared_seek: Prepared::default() };
+        p.request.arm_cut(&link, 120.0);
+        release_lonely_dj_deck(&link, &fading);
+        assert!(link.begun() && !link.heard());
+        let mut restored = p.cancel(None, &status, &mut fading).expect("B hasn't rendered");
+        assert!(restored.player.empty());
+        let shared = restored.shared.take().expect("the ended song still needs a source for seeking");
+        let pos = Duration::from_millis(250);
+        let (tx, rx) = unbounded();
+        build_seek(SeekJob { shared, prepared: p.prepared_seek, pos, live: None, generation: p.request.out_gen, seek: 1 }, &Default::default(), &tx);
+        let AudioCmd::Replace { generation: 1, at, mut decoder, .. } = rx.try_recv().unwrap() else { panic!("seek must rebuild A's decoder") };
+        assert_eq!(at, pos);
+        assert!(decoder.next().is_some());
     }
 
     #[test]
