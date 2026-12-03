@@ -353,14 +353,14 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     });
     ui.add_space(22.0);
 
-    if let Some(ids) = app.smart_ui.mirror_view.duplicates.get(id)
-        && !ids.is_empty() && app.smart_ui.mirror_epoch == Some(app.backend.api().epoch())
+    if let Some(copies) = app.smart_ui.mirror_view.duplicates.get(id)
+        && !copies.is_empty() && app.smart_ui.mirror_epoch == Some(app.backend.api().epoch())
     {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::tr!("smart-extra-copies", count = ids.len())).color(theme::text_dim()));
+            ui.label(RichText::new(crate::tr!("smart-extra-copies", count = copies.len())).color(theme::text_dim()));
             if pill(ui, crate::tr!("ui-delete"), None, false).clicked() {
                 app.dialog = Some(super::Dialog::ConfirmDeleteMirrorDuplicates {
-                    epoch: app.backend.api().epoch(), smart: id.to_owned(), ids: ids.clone(),
+                    epoch: app.backend.api().epoch(), smart: id.to_owned(), copies: copies.clone(),
                 });
             }
         });

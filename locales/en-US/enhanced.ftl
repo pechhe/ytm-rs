@@ -33,6 +33,10 @@ smart-extra-copies =
     }
 smart-delete-extra-title = Delete extra copies?
 smart-delete-extra-body = This permanently deletes these extra playlists from YouTube Music. Your smart playlist and its main copy are kept.
+smart-extra-track-count = { $count ->
+    [one] 1 track
+   *[other] { $count } tracks
+}
 smart-add-blocked = Can't add songs to a smart playlist copy.
 smart-copying = Syncing to YouTube Music…
 smart-local = Kept on this Mac

@@ -757,8 +757,18 @@ impl LibraryDb {
     }
 
     pub fn clear_mirror_duplicate(&self, scope: &(String, String), id: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute("UPDATE local_smart_mirror_ids SET duplicate_of = NULL, marker = NULL
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        // Remove a legacy binding too, or it would keep the disproven ID blocked
+        // and reinsert it into the ledger on the next startup.
+        tx.execute("DELETE FROM local_smart_mirrors WHERE account = ?1 AND channel = ?2 AND playlist_id = ?3
+            AND NOT EXISTS (SELECT 1 FROM local_smart_mirror_ids
+                WHERE account = ?1 AND channel = ?2 AND playlist_id = ?3 AND created)", params![scope.0, scope.1, id])?;
+        tx.execute("DELETE FROM local_smart_mirror_ids
+            WHERE account = ?1 AND channel = ?2 AND playlist_id = ?3 AND NOT created", params![scope.0, scope.1, id])?;
+        tx.execute("UPDATE local_smart_mirror_ids SET duplicate_of = NULL, marker = NULL
             WHERE account = ?1 AND channel = ?2 AND playlist_id = ?3", params![scope.0, scope.1, id])?;
+        tx.commit()?;
         Ok(())
     }
 

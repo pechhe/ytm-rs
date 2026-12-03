@@ -83,7 +83,12 @@ impl MirrorRemote for Remote<'_> {
             }
             anyhow::bail!("unrecognized playlist response");
         }
-        let (playlist, token, _) = parse_playlist(&v, id).context("missing playlist header")?;
+        let (mut playlist, token, _) = parse_playlist(&v, id).context("missing playlist header")?;
+        if token.is_some() {
+            // parse_playlist falls back to the number of loaded tracks. A confirmation
+            // needs the full count, so leave it unknown if we need to read the rest.
+            playlist.count = header(two).and_then(|h| super::song_count(&h["secondSubtitle"]));
+        }
         Ok(Inspection::Found(Box::new(playlist), token))
     }
 

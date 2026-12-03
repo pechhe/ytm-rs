@@ -106,7 +106,7 @@ impl App {
                 Some(n) => crate::tr!("dialog-cache-freed-size", size = crate::cache::size_text(n)),
                 None => crate::tr!("dialog-cache-frees-space").to_owned(),
             };
-            match confirm(ctx, crate::tr!("dialog-clear-cache-title"), &body, crate::tr!("settings-clear"), crate::tr!("settings-clear-cache")) {
+            match confirm(ctx, crate::tr!("dialog-clear-cache-title"), &body, crate::tr!("settings-clear"), crate::tr!("settings-clear-cache"), |_| {}) {
                 Some(true) => {
                     self.clear_cache(ctx);
                     self.dialog = None;
@@ -119,7 +119,7 @@ impl App {
         if let Some(Dialog::ConfirmDelete { id, title }) = &self.dialog {
             let (id, title) = (id.clone(), title.clone());
             let body = crate::tr!("dialog-delete-playlist-body", title = title.as_str());
-            match confirm(ctx, crate::tr!("dialog-delete-playlist-title"), &body, crate::tr!("ui-delete"), crate::tr!("dialog-delete-playlist")) {
+            match confirm(ctx, crate::tr!("dialog-delete-playlist-title"), &body, crate::tr!("ui-delete"), crate::tr!("dialog-delete-playlist"), |_| {}) {
                 Some(true) => {
                     self.dialog = None;
                     self.delete_soon(id);
@@ -129,11 +129,25 @@ impl App {
             }
             return;
         }
-        if let Some(Dialog::ConfirmDeleteMirrorDuplicates { .. }) = &self.dialog {
+        if let Some(Dialog::ConfirmDeleteMirrorDuplicates { copies, .. }) = &self.dialog {
             let title = crate::tr!("smart-delete-extra-title");
-            match confirm(ctx, title, crate::tr!("smart-delete-extra-body"), crate::tr!("ui-delete"), title) {
+            match confirm(ctx, title, crate::tr!("smart-delete-extra-body"), crate::tr!("ui-delete"), title, |ui| {
+                ui.add_space(10.0);
+                let height = (ctx.content_rect().height() - 230.0).clamp(70.0, 260.0);
+                egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                    for copy in copies {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.hyperlink_to(&copy.title, format!("https://music.youtube.com/playlist?list={}", copy.id));
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new(crate::tr!("smart-extra-track-count", count = copy.count)).color(theme::text_dim()));
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+            }) {
                 Some(true) => {
-                    if let Some(Dialog::ConfirmDeleteMirrorDuplicates { epoch, smart, ids }) = self.dialog.take() {
+                    if let Some(Dialog::ConfirmDeleteMirrorDuplicates { epoch, smart, copies }) = self.dialog.take() {
+                        let ids = copies.into_iter().map(|copy| copy.id).collect();
                         self.backend.request(Req::DeleteMirrorDuplicates { epoch, db: self.library_db.clone(), smart, ids });
                     }
                 }
@@ -145,7 +159,7 @@ impl App {
         if let Some(Dialog::ConfirmDeleteUpload { entity, title }) = &self.dialog {
             let (entity, title) = (entity.clone(), title.clone());
             let body = crate::tr!("dialog-delete-upload-body", title = title.as_str());
-            match confirm(ctx, crate::tr!("dialog-delete-upload-title"), &body, crate::tr!("ui-delete"), crate::tr!("dialog-delete-upload")) {
+            match confirm(ctx, crate::tr!("dialog-delete-upload-title"), &body, crate::tr!("ui-delete"), crate::tr!("dialog-delete-upload"), |_| {}) {
                 Some(true) => {
                     self.dialog = None;
                     self.backend.request(Req::DeleteUpload { entity, title });
@@ -838,7 +852,7 @@ fn download_confirmation(ctx: &egui::Context, prompt: &DownloadConfirmation, acc
 
 /// A question like "Delete playlist?" as a modal card, its answer in red: Some(true)
 /// yes, Some(false) cancel, None still open. `name` is the button's, for screen readers.
-fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &str) -> Option<bool> {
+fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &str, details: impl FnOnce(&mut Ui)) -> Option<bool> {
     let mut answer = None;
     widgets::modal_extras(ctx, egui::Id::unique("confirm-delete"));
     let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
@@ -848,6 +862,7 @@ fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &s
             ui.label(egui::RichText::new(heading).font(theme::bold(22.0)).color(theme::text()));
             ui.add_space(10.0);
             ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
+            details(ui);
             ui.add_space(22.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;

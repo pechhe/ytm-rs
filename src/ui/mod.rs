@@ -362,7 +362,7 @@ enum Dialog {
     /// `thumbs`: its cover now; `cover`: what Save does to it.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover> },
     ConfirmDelete { id: String, title: String },
-    ConfirmDeleteMirrorDuplicates { epoch: u64, smart: String, ids: Vec<String> },
+    ConfirmDeleteMirrorDuplicates { epoch: u64, smart: String, copies: Vec<crate::smart_mirror::ExtraCopy> },
     /// Deleting an uploaded song (`Track::upload`), asked about first.
     ConfirmDeleteUpload { entity: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
