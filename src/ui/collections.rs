@@ -82,9 +82,11 @@ impl App {
         }
     }
 
-    /// Opening an album or playlist page: loaded unless a copy from the last few minutes is kept.
+    /// Sorting playlists refresh on open even when the cached copy is recent.
     pub(super) fn visit_list(&mut self, id: &str, album: bool) {
-        if let Some(s) = self.lists.visit(id, album, std::time::Instant::now()) {
+        if !album && self.suggest.is_target(id) && self.logged_in {
+            self.start_sort_read(id);
+        } else if let Some(s) = self.lists.visit(id, album, std::time::Instant::now()) {
             self.start_load(s);
         }
     }
@@ -213,7 +215,7 @@ impl App {
     pub(super) fn start_load(&self, s: Start) {
         self.backend.request(match s.album {
             true => Req::Album { id: s.id, load: s.load },
-            false => Req::Playlist { id: s.id, load: s.load, stream: s.stream },
+            false => Req::Playlist { quiet: self.suggest.is_target(&s.id) && self.page_list() != Some(s.id.as_str()), id: s.id, load: s.load, stream: s.stream },
         });
     }
 
@@ -312,6 +314,7 @@ impl App {
             log::debug!("hearts: {} liked (from Liked Music's first page or whole copy)", self.liked.len());
         }
         if let Arrival::Done(done) = arrival {
+            self.keep_sort_read(&id, load);
             self.load_done(&id, done);
         }
         self.sync_card_count(&id);
@@ -347,6 +350,9 @@ impl App {
         }
         self.fill_queue(&id, load, page.tracks, more);
         if let Some(done) = page.done {
+            if !failed {
+                self.keep_sort_read(&id, load);
+            }
             self.load_done(&id, done);
         }
         self.sync_card_count(&id);

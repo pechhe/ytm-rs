@@ -20,8 +20,6 @@ use crate::backend::PlaylistAdd;
 
 /// How long the offer stays after a like, unless the pointer is on it.
 const PROMPT_SECS: f64 = 8.0;
-/// A target's songs are read again at launch when last read longer ago than this.
-const RESYNC_SECS: i64 = 12 * 3600;
 /// A read of a target's songs that failed is tried again by itself this long after, once.
 const RETRY_SECS: f64 = 30.0;
 /// How long a playlist's button says Added before the offer closes or the To sort row leaves.
@@ -92,8 +90,8 @@ pub struct Suggest {
     reads: HashMap<String, Read>,
     /// Descriptions as typed, kept once the box is left.
     typing: HashMap<String, String>,
-    /// When loaded lists were last looked at for targets' songs.
-    looked: f64,
+    /// Cached targets have had their refresh started this launch (for this account).
+    launch_refreshed: bool,
     /// Songs just added from a suggestion this run: the playlist, and when.
     added: HashMap<String, (String, f64)>,
 }
@@ -135,6 +133,13 @@ impl Suggest {
 
     pub fn is_target(&self, id: &str) -> bool {
         self.targets.iter().any(|t| t.playlist_id == id)
+    }
+
+    fn launch_reads(&mut self, logged_in: bool) -> Vec<String> {
+        if !logged_in || std::mem::replace(&mut self.launch_refreshed, true) {
+            return Vec::new();
+        }
+        self.targets.iter().map(|t| t.playlist_id.clone()).collect()
     }
 
     /// The targets as learned now.
@@ -284,9 +289,34 @@ impl App {
         self.suggest.kept.remove(&id);
         self.suggest.reads.remove(&id);
         self.suggest.reload(&self.library_db);
-        if on && !self.lists.get(&id).is_some_and(|o| o.complete) {
-            self.suggest.reads.insert(id.clone(), Read::ASKED);
-            self.load_list(&id, false, false);
+        if on {
+            if let Some(load) = self.lists.get(&id).filter(|o| o.complete).map(|o| o.load) {
+                self.keep_sort_read(&id, load);
+            } else {
+                self.start_sort_read(&id);
+            }
+        }
+    }
+
+    pub(super) fn start_sort_read(&mut self, id: &str) {
+        if self.logged_in {
+            self.suggest.reads.entry(id.to_owned()).and_modify(|r| *r = r.retry(false)).or_insert(Read::ASKED);
+            self.load_list(id, false, false);
+        }
+    }
+
+    /// A successful full read, not an older copy after a failed refresh.
+    pub(super) fn keep_sort_read(&mut self, id: &str, load: u64) {
+        if !self.suggest.is_target(id) {
+            return;
+        }
+        if let Some(list) = self.lists.get(id).filter(|o| o.complete && o.load == load) {
+            self.suggest.reads.remove(id);
+            match keep_membership(&self.library_db, &mut self.suggest.kept, list) {
+                Ok(true) => self.suggest.reload(&self.library_db),
+                Ok(false) => {},
+                Err(e) => log::warn!("sorting target {id}: {e:#}"),
+            }
         }
     }
 
@@ -372,8 +402,8 @@ impl App {
     }
 }
 
-/// Each frame: the offer goes with the next song or once it's been up long enough, and
-/// targets' songs are kept as their lists come in.
+/// Each frame: expire the offer, and refresh the targets once at launch plus one retry
+/// for each failed read.
 pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
     if let Some(p) = &mut app.suggest.prompt {
         let hovered = ctx.memory(|m| m.area_rect(prompt_id())).zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.contains(p));
@@ -388,49 +418,23 @@ pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
     }
-    if app.suggest.targets.is_empty() {
-        return;
+    for id in app.suggest.launch_reads(app.logged_in) {
+        app.start_sort_read(&id);
     }
-    if now - app.suggest.looked < 1.0 {
-        if !app.suggest.reads.is_empty() {
-            // The reply may be the last repaint before this scan runs again.
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 - (now - app.suggest.looked)));
-        }
-        return;
-    }
-    app.suggest.looked = now;
-    let ids: Vec<(String, Option<i64>)> = app.suggest.targets.iter().map(|t| (t.playlist_id.clone(), t.synced_at)).collect();
-    let mut changed = false;
-    for (id, synced) in ids {
-        match app.lists.get(&id).filter(|o| o.complete && !app.lists.loading(&id)) {
-            Some(o) => {
-                app.suggest.reads.remove(&id);
-                match keep_membership(&app.library_db, &mut app.suggest.kept, o) {
-                    Ok(saved) => changed |= saved,
-                    Err(e) => log::warn!("sorting target {id}: {e:#}"),
-                }
+    let mut due = Vec::new();
+    for (id, read) in &mut app.suggest.reads {
+        if matches!(read, Read::Reading { .. }) && !app.lists.loading(id) {
+            *read = read.failed_and_wake(ctx, now);
+        } else if let Some(wait) = read.retry_in(now) {
+            if wait == 0.0 {
+                due.push(id.clone());
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             }
-            None => match app.suggest.reads.get(&id).copied() {
-                // Its load ended, and the list isn't here whole: it failed.
-                Some(r @ Read::Reading { .. }) if !app.lists.loading(&id) => {
-                    app.suggest.reads.insert(id, r.failed_and_wake(ctx, now));
-                }
-                Some(r) => match r.retry_in(now) {
-                    Some(wait) if wait <= 0.0 => app.retry_read(&id, true),
-                    Some(wait) => ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait)),
-                    None => {}
-                },
-                // Read again once a run, when it's been a while: never on a like.
-                None if app.logged_in && synced.is_none_or(|at| crate::library_db::now_unix() - at > RESYNC_SECS) => {
-                    app.suggest.reads.insert(id.clone(), Read::ASKED);
-                    app.load_list(&id, false, false);
-                }
-                None => {}
-            },
         }
     }
-    if changed {
-        app.suggest.reload(&app.library_db);
+    for id in due {
+        app.retry_read(&id, true);
     }
 }
 
@@ -833,6 +837,22 @@ mod tests {
         let rows = s.keep_adding(rows, vec![row("a"), row("c")], 101.5);
         assert_eq!(ids(&rows), ["a", "c"]);
         assert!(s.added.is_empty());
+    }
+
+    #[test]
+    fn launch_refreshes_even_a_fresh_snapshot_without_removing_it() {
+        let dir = std::env::temp_dir().join(format!("ytm-sort-{}", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        db.set_sort_target("PL1", "Late Night", true).unwrap();
+        db.set_sort_target_songs("PL1", &[]).unwrap();
+        let mut s = Suggest::new(&db);
+        assert!(s.targets[0].synced_at.is_some());
+        assert!(s.launch_reads(false).is_empty());
+        assert_eq!(s.launch_reads(true), ["PL1"]);
+        assert!(s.launch_reads(true).is_empty());
+        assert!(s.is_target("PL1"));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
