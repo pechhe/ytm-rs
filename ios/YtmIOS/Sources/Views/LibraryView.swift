@@ -29,6 +29,29 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             List {
+                // The account's playlists, as YouTube Music's library lists them
+                if !client.playlists.isEmpty {
+                    Section("Playlists (\(client.playlists.count))") {
+                        ForEach(client.playlists) { pl in
+                            NavigationLink {
+                                PlaylistDetailView(playlistId: pl.id, title: pl.title)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ArtworkView(url: pl.artURL, placeholder: "music.note.list")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(pl.title).font(.body.weight(.medium)).lineLimit(1)
+                                        Text(pl.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if client.isSignedIn, let status = client.lastStatus {
+                    Section("Playlists") {
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
                 // Playlist Folders Section (synced from Spotify / Mac ytm-rs / iCloud snapshot)
                 Section {
                     if store.folders.isEmpty {
@@ -50,11 +73,15 @@ struct LibraryView: View {
                                 } else {
                                     ForEach(folder.playlist_ids, id: \.self) { pid in
                                         let pl = client.playlists.first(where: { $0.id == pid })
-                                        HStack {
-                                            Image(systemName: "music.note.list")
-                                                .foregroundStyle(.pink)
-                                            Text(pl?.title ?? pid)
-                                                .font(.subheadline)
+                                        NavigationLink {
+                                            PlaylistDetailView(playlistId: pid, title: pl?.title ?? pid)
+                                        } label: {
+                                            HStack {
+                                                Image(systemName: "music.note.list")
+                                                    .foregroundStyle(.pink)
+                                                Text(pl?.title ?? pid)
+                                                    .font(.subheadline)
+                                            }
                                         }
                                     }
                                 }
@@ -134,6 +161,7 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("Library")
+            .refreshable { await client.syncLibrary(into: store) }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -207,13 +235,7 @@ struct TrackRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(track.is_upload ? Color.purple.opacity(0.25) : Color.secondary.opacity(0.18))
-                .frame(width: 44, height: 44)
-                .overlay(
-                    Image(systemName: track.is_upload ? "arrow.up.circle.fill" : "music.note")
-                        .foregroundStyle(track.is_upload ? .purple : .pink)
-                )
+            ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note")
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title)
@@ -250,5 +272,74 @@ struct TrackRowView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// A playlist's songs, from the last sync, playable in order or as a DJ mix.
+struct PlaylistDetailView: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var player: DjAudioEngine
+
+    let playlistId: String
+    let title: String
+
+    private var tracks: [TrackRecordDTO] {
+        let byId = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
+        return (client.playlistTrackIds[playlistId] ?? []).compactMap { byId[$0] }
+    }
+
+    var body: some View {
+        let tracks = self.tracks
+        List {
+            if tracks.isEmpty {
+                ContentUnavailableView(
+                    "No Songs Yet",
+                    systemImage: "music.note.list",
+                    description: Text("Pull to sync this playlist from YouTube Music.")
+                )
+            } else {
+                Section {
+                    ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
+                        TrackRowView(track: track)
+                            .contentShape(Rectangle())
+                            .onTapGesture { player.playList(tracks, startAt: idx) }
+                    }
+                } header: {
+                    HStack {
+                        Text("\(tracks.count) songs")
+                        Spacer()
+                        Button("Shuffle") { player.playList(tracks.shuffled(), startAt: 0) }
+                            .font(.caption.weight(.semibold))
+                        Button("DJ Mix Play") {
+                            player.djMixEnabled = true
+                            player.playList(store.orderForDjMix(tracks), startAt: 0)
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await client.syncLibrary(into: store) }
+    }
+}
+
+/// A song's or playlist's cover, or a symbol while there's none.
+struct ArtworkView: View {
+    let url: String?
+    let placeholder: String
+
+    var body: some View {
+        let box = RoundedRectangle(cornerRadius: 6)
+        AsyncImage(url: url.flatMap(URL.init(string:))) { image in
+            image.resizable().scaledToFill()
+        } placeholder: {
+            box.fill(Color.secondary.opacity(0.18))
+                .overlay(Image(systemName: placeholder).foregroundStyle(.pink))
+        }
+        .frame(width: 44, height: 44)
+        .clipShape(box)
     }
 }

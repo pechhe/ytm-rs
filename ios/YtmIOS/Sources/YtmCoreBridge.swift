@@ -231,12 +231,17 @@ public final class YtmCoreStore: ObservableObject {
     }
 
     public func upsertTrack(_ input: TrackInputDTO, liked: Bool? = nil) {
-        guard let handle,
-              let data = try? encoder.encode(input),
-              let json = String(data: data, encoding: .utf8)
-        else { return }
+        upsertTracks([input], liked: liked)
+    }
+
+    /// Saves many songs, then reads the library back once.
+    public func upsertTracks(_ inputs: [TrackInputDTO], liked: Bool? = nil) {
+        guard let handle else { return }
         let flag: Int32 = liked == true ? 1 : (liked == false ? 0 : -1)
-        _ = json.withCString { ytm_core_upsert_track_json(handle, $0, flag) }
+        for input in inputs {
+            guard let data = try? encoder.encode(input), let json = String(data: data, encoding: .utf8) else { continue }
+            _ = json.withCString { ytm_core_upsert_track_json(handle, $0, flag) }
+        }
         refresh()
     }
 

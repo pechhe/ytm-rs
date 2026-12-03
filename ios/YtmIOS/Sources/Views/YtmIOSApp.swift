@@ -72,15 +72,22 @@ struct MiniPlayerBar: View {
                 Text(track.title)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
+                if let banner = player.statusBanner {
+                    Text(banner)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                } else {
                 HStack(spacing: 6) {
-                    Text(track.artist)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if let bpm = track.bpm {
-                        Text("\(Int(bpm.rounded())) BPM\(track.musical_key.map { " · \($0)" } ?? "")")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.pink)
+                        Text(track.artist)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if let bpm = track.bpm {
+                            Text("\(Int(bpm.rounded())) BPM\(track.musical_key.map { " · \($0)" } ?? "")")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.pink)
+                        }
                     }
                 }
             }

@@ -180,6 +180,7 @@ public final class DjAudioEngine: ObservableObject {
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
         crossfadeTriggeredForId = nil
+        statusBanner = nil
         store?.recordPlay(track.toInput())
         recomputeTransitionPlan()
         positionSecs = 0
@@ -202,11 +203,16 @@ public final class DjAudioEngine: ObservableObject {
         }
 
         Task {
-            guard let streamURL = await client?.resolveStreamURL(videoId: track.video_id) else {
-                statusBanner = "Sign in to YouTube Music to stream catalog tracks"
-                return
+            guard let client else { return }
+            do {
+                let streamURL = try await client.streamURL(videoId: track.video_id)
+                guard currentTrack?.video_id == track.video_id else { return }
+                statusBanner = nil
+                attachAndPlay(url: streamURL, track: track)
+            } catch {
+                statusBanner = "Can't play \(track.title): \(error.localizedDescription)"
+                isPlaying = false
             }
-            attachAndPlay(url: streamURL, track: track)
         }
     }
 

@@ -1,15 +1,7 @@
-import CryptoKit
 import Foundation
 import Security
 import SwiftUI
 import WebKit
-
-public struct YtmPlaylistSummary: Identifiable, Hashable, Codable {
-    public let id: String
-    public let title: String
-    public let subtitle: String
-    public let artURL: String?
-}
 
 public enum KeychainCookieStore {
     private static let service = "com.henrypetch.ytmrs.auth"
@@ -53,107 +45,115 @@ public enum KeychainCookieStore {
     }
 }
 
+/// The signed-in YouTube Music account: sign-in, syncing its library into the shared
+/// store, search, and where songs play from.
 @MainActor
 public final class YTMClient: ObservableObject {
     @Published public private(set) var isSignedIn: Bool = false
     @Published public private(set) var isSyncing: Bool = false
+    /// The library's playlists, and each one's songs (video ids, in order).
     @Published public private(set) var playlists: [YtmPlaylistSummary] = []
+    @Published public private(set) var playlistTrackIds: [String: [String]] = [:]
     @Published public private(set) var searchResults: [TrackInputDTO] = []
     @Published public var lastStatus: String?
 
-    private var cookieHeader: String?
+    private let api: YTMAPI
+
+    private struct Cache: Codable {
+        var playlists: [YtmPlaylistSummary]
+        var trackIds: [String: [String]]
+    }
+
+    private static var cacheURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ytm-rs", isDirectory: true)
+            .appendingPathComponent("playlists.json")
+    }
 
     public init() {
-        if let saved = KeychainCookieStore.load(), !saved.isEmpty {
-            self.cookieHeader = saved
-            self.isSignedIn = true
+        let saved = KeychainCookieStore.load().flatMap { $0.isEmpty ? nil : $0 }
+        api = YTMAPI(cookie: saved)
+        isSignedIn = saved != nil
+        // Google replaces some cookies as they're used; the saved copy must keep up.
+        api.onCookiesChanged = { KeychainCookieStore.save($0) }
+        if let data = try? Data(contentsOf: Self.cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
+            playlists = cache.playlists
+            playlistTrackIds = cache.trackIds
         }
     }
 
     public func setCookies(_ header: String) {
-        KeychainCookieStore.save(header)
-        cookieHeader = header
-        isSignedIn = !header.isEmpty
+        let clean = YTMAPI.youtubeOnly(header)
+        KeychainCookieStore.save(clean)
+        api.setCookie(clean)
+        isSignedIn = !clean.isEmpty
     }
 
     public func signOut() {
         KeychainCookieStore.clear()
-        cookieHeader = nil
+        api.setCookie(nil)
         isSignedIn = false
         playlists = []
+        playlistTrackIds = [:]
+        lastStatus = nil
+        try? FileManager.default.removeItem(at: Self.cacheURL)
     }
 
-    private func sapisidHash(cookies: String) -> String? {
-        let pairs = cookies.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
-        var sapisid: String?
-        for pair in pairs {
-            if pair.hasPrefix("__Secure-3PAPISID=") {
-                sapisid = String(pair.dropFirst("__Secure-3PAPISID=".count))
-                break
-            } else if pair.hasPrefix("SAPISID=") {
-                sapisid = String(pair.dropFirst("SAPISID=".count))
-            }
-        }
-        guard let sapisid, !sapisid.isEmpty else { return nil }
-        let ts = Int(Date().timeIntervalSince1970)
-        let input = "\(ts) \(sapisid) https://music.youtube.com"
-        let digest = Insecure.SHA1.hash(data: Data(input.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return "SAPISIDHASH \(ts)_\(hex)"
+    /// youtube.com's cookies from the sign-in web view's store, when it has a sign-in.
+    static func webKitCookies() async -> String? {
+        let all = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let yt = all.filter { $0.domain.hasSuffix("youtube.com") }
+        guard yt.contains(where: { $0.name == "SAPISID" || $0.name == "__Secure-3PAPISID" }) else { return nil }
+        return YTMAPI.youtubeOnly(yt.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
     }
 
-    private func innerTubePost(endpoint: String, body: [String: Any]) async throws -> [String: Any] {
-        let url = URL(string: "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false")!
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
-        req.setValue("https://music.youtube.com/", forHTTPHeaderField: "Referer")
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-        if let cookies = cookieHeader {
-            req.setValue(cookies, forHTTPHeaderField: "Cookie")
-            if let auth = sapisidHash(cookies: cookies) {
-                req.setValue(auth, forHTTPHeaderField: "Authorization")
-            }
-        }
-        var payload = body
-        payload["context"] = [
-            "client": [
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20251201.01.00",
-                "hl": "en",
-                "gl": "US",
-            ]
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-        return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    private static func input(_ t: YtmTrack, upload: Bool = false) -> TrackInputDTO {
+        TrackInputDTO(video_id: t.videoId, title: t.title, artist: t.artist, album: t.album, duration_secs: t.durationSecs, art_url: t.artURL, is_upload: upload)
     }
 
-    /// Sync Liked Music, Uploads, and Library Playlists from YouTube Music into shared YtmCoreStore.
+    /// Reads the library's playlists and every song in them, Liked Music, Library ›
+    /// Songs and uploads, into the shared store.
     public func syncLibrary(into store: YtmCoreStore) async {
-        guard isSignedIn else { return }
+        guard isSignedIn, !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
         do {
-            async let likedJson = innerTubePost(endpoint: "browse", body: ["browseId": "FEmusic_liked_videos"])
-            async let uploadsJson = innerTubePost(endpoint: "browse", body: ["browseId": "FEmusic_library_privately_owned_tracks"])
-            async let playlistsJson = innerTubePost(endpoint: "browse", body: ["browseId": "FEmusic_liked_playlists"])
+            var signedIn = try await api.readPage(force: true)
+            // Cookies saved by an earlier version mixed google.com's in under the same
+            // names; the web view's store still has the sign-in as it should be.
+            if !signedIn, let fresh = await Self.webKitCookies(), fresh != api.currentCookie {
+                setCookies(fresh)
+                signedIn = try await api.readPage(force: true)
+            }
+            guard signedIn else {
+                lastStatus = "YouTube Music says you're signed out. Sign out, then sign in again."
+                return
+            }
+            lastStatus = "Reading your playlists…"
+            let lists = try await api.libraryPlaylists()
+            var ids: [String: [String]] = [:]
+            var songs = Set<String>()
+            for (i, p) in lists.enumerated() {
+                lastStatus = "Reading \(p.title) (\(i + 1) of \(lists.count))…"
+                let tracks = try await api.playlistTracks(p.id)
+                store.upsertTracks(tracks.map { Self.input($0) }, liked: p.id == "LM" ? true : nil)
+                ids[p.id] = tracks.map(\.videoId)
+                songs.formUnion(ids[p.id] ?? [])
+            }
+            lastStatus = "Reading your library's songs and uploads…"
+            let saved = YTMAPI.tracks(in: try await api.browseList("FEmusic_liked_videos"))
+            store.upsertTracks(saved.map { Self.input($0) })
+            let uploads = YTMAPI.tracks(in: try await api.browseList("FEmusic_library_privately_owned_tracks"))
+            store.upsertTracks(uploads.map { Self.input($0, upload: true) })
+            songs.formUnion(saved.map(\.videoId))
+            songs.formUnion(uploads.map(\.videoId))
 
-            let (l, u, p) = try await (likedJson, uploadsJson, playlistsJson)
-            let likedTracks = Self.extractTracks(from: l, isUpload: false)
-            for t in likedTracks {
-                store.upsertTrack(t, liked: true)
+            playlists = lists
+            playlistTrackIds = ids
+            if let data = try? JSONEncoder().encode(Cache(playlists: lists, trackIds: ids)) {
+                try? data.write(to: Self.cacheURL, options: .atomic)
             }
-            let uploadedTracks = Self.extractTracks(from: u, isUpload: true)
-            for t in uploadedTracks {
-                store.upsertTrack(t, liked: nil)
-            }
-            playlists = Self.extractPlaylists(from: p)
-            lastStatus = "Synced \(likedTracks.count) liked, \(uploadedTracks.count) uploads, \(playlists.count) playlists"
+            lastStatus = "Synced \(lists.count) playlists, \(songs.count) songs"
         } catch {
             lastStatus = "Sync failed: \(error.localizedDescription)"
         }
@@ -166,139 +166,17 @@ public final class YTMClient: ObservableObject {
             return
         }
         do {
-            let json = try await innerTubePost(endpoint: "search", body: ["query": q, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"])
-            searchResults = Self.extractTracks(from: json, isUpload: false)
+            // Songs only.
+            let json = try await api.call("search", ["query": q, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"])
+            searchResults = YTMAPI.tracks(in: json).map { Self.input($0) }
         } catch {
             lastStatus = "Search failed: \(error.localizedDescription)"
         }
     }
 
-    /// Resolve a playable audio stream URL for a YouTube Music videoId (IOS client direct adaptive stream).
-    public func resolveStreamURL(videoId: String) async -> URL? {
-        let url = URL(string: "https://music.youtube.com/youtubei/v1/player?prettyPrint=false")!
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let cookies = cookieHeader {
-            req.setValue(cookies, forHTTPHeaderField: "Cookie")
-            if let auth = sapisidHash(cookies: cookies) {
-                req.setValue(auth, forHTTPHeaderField: "Authorization")
-            }
-        }
-        let body: [String: Any] = [
-            "videoId": videoId,
-            "context": [
-                "client": [
-                    "clientName": "IOS_MUSIC",
-                    "clientVersion": "7.25.50",
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.0",
-                    "hl": "en",
-                    "gl": "US",
-                ]
-            ],
-        ]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let streaming = json["streamingData"] as? [String: Any]
-        else { return nil }
-
-        if let hls = streaming["hlsManifestUrl"] as? String, let u = URL(string: hls) {
-            return u
-        }
-        let adaptive = (streaming["adaptiveFormats"] as? [[String: Any]]) ?? []
-        let audioFormats = adaptive.filter { ($0["mimeType"] as? String)?.hasPrefix("audio/mp4") == true }
-            .sorted { (($0["bitrate"] as? Int) ?? 0) > (($1["bitrate"] as? Int) ?? 0) }
-        if let best = audioFormats.first?["url"] as? String, let u = URL(string: best) {
-            return u
-        }
-        return nil
-    }
-
-    // MARK: - Recursive InnerTube JSON Extractors
-
-    private static func extractTracks(from node: Any, isUpload: Bool) -> [TrackInputDTO] {
-        var out: [TrackInputDTO] = []
-        var seen = Set<String>()
-        func walk(_ obj: Any) {
-            if let dict = obj as? [String: Any] {
-                if let item = dict["musicResponsiveListItemRenderer"] as? [String: Any],
-                   let track = parseTrackRenderer(item, isUpload: isUpload),
-                   seen.insert(track.video_id).inserted {
-                    out.append(track)
-                }
-                for v in dict.values { walk(v) }
-            } else if let arr = obj as? [Any] {
-                for v in arr { walk(v) }
-            }
-        }
-        walk(node)
-        return out
-    }
-
-    private static func parseTrackRenderer(_ item: [String: Any], isUpload: Bool) -> TrackInputDTO? {
-        let videoId = (((item["playlistItemData"] as? [String: Any])?["videoId"] as? String)
-            ?? ((((item["overlay"] as? [String: Any])?["musicItemThumbnailOverlayRenderer"] as? [String: Any])?["content"] as? [String: Any])?["musicPlayButtonRenderer"] as? [String: Any])?["playNavigationEndpoint"].flatMap { ($0 as? [String: Any])?["watchEndpoint"] as? [String: Any] }?["videoId"] as? String)
-        guard let videoId, !videoId.isEmpty else { return nil }
-
-        let cols = (item["flexColumns"] as? [[String: Any]]) ?? []
-        let colText: (Int) -> String = { idx in
-            guard idx < cols.count,
-                  let runs = ((cols[idx]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]]
-            else { return "" }
-            return runs.compactMap { $0["text"] as? String }.joined()
-        }
-        let title = colText(0)
-        guard !title.isEmpty else { return nil }
-        let sub = colText(1)
-        let parts = sub.components(separatedBy: " • ")
-        let artist = parts.first ?? ""
-        let album = parts.count > 1 ? parts[1] : nil
-        let thumbs = ((((item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]) ?? []
-        let artUrl = thumbs.last?["url"] as? String
-
-        return TrackInputDTO(
-            video_id: videoId,
-            title: title,
-            artist: artist,
-            album: album,
-            duration_secs: nil,
-            art_url: artUrl,
-            is_upload: isUpload
-        )
-    }
-
-    private static func extractPlaylists(from node: Any) -> [YtmPlaylistSummary] {
-        var out: [YtmPlaylistSummary] = []
-        var seen = Set<String>()
-        func walk(_ obj: Any) {
-            if let dict = obj as? [String: Any] {
-                if let r = dict["musicTwoRowItemRenderer"] as? [String: Any],
-                   let nav = r["navigationEndpoint"] as? [String: Any],
-                   let browse = nav["browseEndpoint"] as? [String: Any],
-                   let bid = browse["browseId"] as? String,
-                   bid.hasPrefix("VL"),
-                   seen.insert(bid).inserted {
-                    let titleRuns = (r["title"] as? [String: Any])?["runs"] as? [[String: Any]] ?? []
-                    let title = titleRuns.compactMap { $0["text"] as? String }.joined()
-                    let subRuns = (r["subtitle"] as? [String: Any])?["runs"] as? [[String: Any]] ?? []
-                    let subtitle = subRuns.compactMap { $0["text"] as? String }.joined()
-                    let thumbs = ((((r["thumbnailRenderer"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]) ?? []
-                    let art = thumbs.last?["url"] as? String
-                    if !title.isEmpty {
-                        out.append(YtmPlaylistSummary(id: String(bid.dropFirst(2)), title: title, subtitle: subtitle, artURL: art))
-                    }
-                }
-                for v in dict.values { walk(v) }
-            } else if let arr = obj as? [Any] {
-                for v in arr { walk(v) }
-            }
-        }
-        walk(node)
-        return out
+    /// Where a song's audio plays from.
+    public func streamURL(videoId: String) async throws -> URL {
+        try await api.audioURL(videoId: videoId)
     }
 }
 
@@ -332,18 +210,15 @@ public struct YTMWebAuthView: UIViewRepresentable {
             self.onCookiesCaptured = onCookiesCaptured
         }
 
+        /// Once music.youtube.com's page says it's signed in, its youtube.com cookies.
         public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard !captured, webView.url?.host?.contains("music.youtube.com") == true else { return }
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-                guard let self, !self.captured else { return }
-                let yt = cookies.filter { $0.domain.contains("youtube.com") || $0.domain.contains("google.com") }
-                let hasAuth = yt.contains { $0.name == "SAPISID" || $0.name == "__Secure-3PAPISID" }
-                if hasAuth {
+            guard !captured, webView.url?.host == "music.youtube.com" else { return }
+            webView.evaluateJavaScript("!!(window.ytcfg && ytcfg.get('LOGGED_IN'))") { [weak self] result, _ in
+                guard let self, !self.captured, (result as? Bool) == true else { return }
+                Task { @MainActor in
+                    guard !self.captured, let header = await YTMClient.webKitCookies() else { return }
                     self.captured = true
-                    let header = yt.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-                    DispatchQueue.main.async {
-                        self.onCookiesCaptured(header)
-                    }
+                    self.onCookiesCaptured(header)
                 }
             }
         }
