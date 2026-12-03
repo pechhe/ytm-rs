@@ -1315,10 +1315,10 @@ struct ReviewCandidates {
     album_uncertain: bool,
 }
 
-// Don't replace a plausible video with an unrelated song just because it is audio.
+// Prefer songs to videos only among matching recordings, not when the audio is a different version.
 fn default_rank(hit: &YtTrack, t: &Track) -> (bool, bool, (i32, bool, bool, i32, i32)) {
-    let score = score(hit, t);
-    (score.0 > 0, !hit.has_video(), score)
+    let score @ (_, matching_song, matching_recording, ..) = score(hit, t);
+    (matching_recording, matching_song, score)
 }
 
 fn preferred_default<'a>(rows: impl DoubleEndedIterator<Item = &'a YtTrack>, t: &Track) -> Option<&'a YtTrack> {
@@ -1757,6 +1757,22 @@ mod tests {
         assert_eq!(choices.default_pick(&t, Some(&video)), Some(&song));
         let choices = rank_candidates(vec![video.clone()], vec![wrong], vec![], &t);
         assert_eq!(choices.default_pick(&t, None), Some(&video));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_album_default_keeps_matching_video_over_wrong_recordings() {
+        let t = track_of("Cheap Hotel", &["FKA twigs"], 212);
+        let first = YtTrack { video: true, ..timed(hit("Cheap Hotel", "FKA twigs"), "a-video", 212) };
+        let second = YtTrack { id: "b-video".into(), ..first.clone() };
+        let album = vec![first.clone(), second];
+        let picked = search_with_album(&t, albums::AlbumRows { rows: album.clone(), incomplete: false }, async { Ok(None) }).await.unwrap();
+        assert_eq!(picked, Some((first.clone(), false)));
+
+        for (title, byline) in [("Cheap Hotel (Live)", "FKA twigs"), ("Cheap Hotel", "FKA twigs, Another Artist")] {
+            let wrong = timed(hit(title, byline), "wrong-song", 212);
+            let choices = rank_candidates(album.clone(), vec![wrong], vec![], &t);
+            assert_eq!(choices.default_pick(&t, Some(&first)), None, "{title}: {byline}");
+        }
     }
 
     #[test]
