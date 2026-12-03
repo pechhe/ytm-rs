@@ -147,14 +147,15 @@ impl Recipe {
     pub fn grounded(&self, prompt: &str, lib: &Library) -> Recipe {
         let tracks = &lib.tracks;
         let prompt = prompt.to_lowercase();
-        let series_field = self.series.as_ref().and_then(|s| parse_enum::<RuleField>(&s.field)).filter(|f| f.is_date()).unwrap_or(RuleField::LikedDate);
+        let series = self.series.clone().filter(|_| requests_series(&prompt));
+        let series_field = series.as_ref().and_then(|s| parse_enum::<RuleField>(&s.field)).filter(|f| f.is_date()).unwrap_or(RuleField::LikedDate);
         let rules = self
             .rules
             .iter()
             .filter_map(|r| resolve_playlist(r, lib))
             .filter(|r| {
                 let Some(rule) = r.to_rule() else { return false };
-                if self.series.is_some() && rule.field == series_field {
+                if series.is_some() && rule.field == series_field {
                     return false;
                 }
                 if !value_reads(&rule) {
@@ -174,19 +175,32 @@ impl Recipe {
                 }
             })
             .collect();
-        Recipe { rules, ..self.clone() }
+        // Validate the original references even if grounding drops a rule.
+        Recipe { rules: if self.validate_groups().is_ok() { rules } else { self.rules.clone() }, series, ..self.clone() }
     }
 
-    /// The rules, nested in their groups. A rule naming no group there is goes at the
-    /// top; a group whose parent isn't an earlier group too (so groups can't loop); a
-    /// group left with nothing in it goes.
-    pub fn tree(&self) -> Vec<Node> {
+    fn validate_groups(&self) -> Result<(), String> {
+        for (i, group) in self.groups.iter().enumerate() {
+            if !(0..=i as i64).contains(&group.parent) {
+                return Err(format!("group {} has invalid parent {}", i + 1, group.parent));
+            }
+        }
+        for rule in &self.rules {
+            if !(0..=self.groups.len() as i64).contains(&rule.group) {
+                return Err(format!("rule has invalid group {}", rule.group));
+            }
+        }
+        Ok(())
+    }
+
+    /// The rules, nested in their groups. Empty groups are omitted.
+    fn tree(&self) -> Result<Vec<Node>, String> {
+        self.validate_groups()?;
         fn build(recipe: &Recipe, rules: &[(i64, Rule)], group: i64) -> Vec<Node> {
             let mut out: Vec<Node> = rules.iter().filter(|(g, _)| *g == group).map(|(_, r)| Node::Rule(r.clone())).collect();
             for (i, g) in recipe.groups.iter().enumerate() {
                 let number = i as i64 + 1;
-                let parent = if (0..number).contains(&g.parent) { g.parent } else { 0 };
-                if parent == group {
+                if g.parent == group {
                     let inner = build(recipe, rules, number);
                     if !inner.is_empty() {
                         out.push(Node::Group(Group { match_all: g.match_all, negate: g.negate, rules: inner }));
@@ -195,9 +209,8 @@ impl Recipe {
             }
             out
         }
-        let groups = self.groups.len() as i64;
-        let rules: Vec<(i64, Rule)> = self.rules.iter().filter_map(|r| Some((if (1..=groups).contains(&r.group) { r.group } else { 0 }, r.to_rule()?))).collect();
-        build(self, &rules, 0)
+        let rules: Vec<(i64, Rule)> = self.rules.iter().filter_map(|r| Some((r.group, r.to_rule()?))).collect();
+        Ok(build(self, &rules, 0))
     }
 
     fn output(&self) -> Output {
@@ -237,7 +250,7 @@ impl Recipe {
 
     /// Make the recipe into a smart playlist or a series, `id` being the new one's.
     pub fn build(&self, id: &str, now: i64) -> Result<Built, String> {
-        let rules = self.tree();
+        let rules = self.tree()?;
         let sort_by: SortBy = parse_enum(&self.sort_by).unwrap_or(SortBy::LikedDate);
         let limit = (self.limit > 0).then_some(self.limit as usize);
         let name = self.name.trim();
@@ -289,6 +302,20 @@ impl Recipe {
             updated_at: now,
         }))
     }
+}
+
+/// A distinct playlist per period, not just a date filter on one playlist.
+fn requests_series(prompt: &str) -> bool {
+    let words: Vec<_> = prompt.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let period = |w: &str| WindowUnit::from_key(w).is_some() || matches!(w, "season" | "quarter" | "decade" | "period" | "spring" | "summer" | "fall" | "autumn" | "winter");
+    words.iter().enumerate().any(|(i, w)| {
+        let tail = &words[i + 1..];
+        match *w {
+            "each" | "every" => tail.first().is_some_and(|w| period(w)) || tail.first().is_some_and(|w| *w == "calendar" || w.parse::<u32>().is_ok()) && tail.get(1).is_some_and(|w| period(w)),
+            "per" => tail.first().is_some_and(|w| period(w)) && words[..i].iter().any(|w| matches!(*w, "playlist" | "playlists" | "one")),
+            _ => false,
+        }
+    })
 }
 
 /// The windows a description names, a word and a year ("winter 2026"), lowercase; not
@@ -610,7 +637,27 @@ mod tests {
         let kept: Vec<String> = r.grounded("songs for a night drive", &Library::of_tracks(tracks.clone())).rules.into_iter().map(|r| r.value).collect();
         assert_eq!(kept, ["burial", "night drive", "3"]);
         let series = Recipe { series: Some(RecipeSeries { field: "LikedDate".into(), ..Default::default() }), rules: vec![rule("LikedDate", "InLastDays", "30")], ..Default::default() };
-        assert!(series.grounded("", &Library::of_tracks(tracks)).rules.is_empty());
+        assert!(series.grounded("one playlist per month", &Library::of_tracks(tracks)).rules.is_empty());
+    }
+
+    #[test]
+    fn series_requires_an_explicit_period_and_invalid_group_links_are_rejected() {
+        let mut recipe = Recipe {
+            series: Some(RecipeSeries { field: "LikedDate".into(), unit: "months".into(), ..Default::default() }),
+            rules: vec![RecipeRule { field: "LikedDate".into(), op: "InThis".into(), value: "month".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let lib = Library::default();
+        let now = parse_date_start("2026-02-10").unwrap();
+        let grounded = recipe.grounded("one playlist of songs I liked this month", &lib);
+        let Built::Playlist(playlist) = grounded.build("sp-1", now).unwrap() else { panic!("not a playlist") };
+        assert!(matches!(&playlist.rules[..], [Node::Rule(rule)] if rule.op == RuleOp::InThis));
+        assert!(recipe.grounded("songs I liked: a playlist for each month", &lib).series.is_some());
+        recipe.rules[0].group = 2;
+        assert!(recipe.grounded("every month", &lib).build("sp-1", now).is_err());
+        recipe.rules[0].group = 1;
+        recipe.groups.push(RecipeGroup { parent: 1, ..Default::default() });
+        assert!(recipe.build("sp-1", now).is_err());
     }
 
     #[test]
