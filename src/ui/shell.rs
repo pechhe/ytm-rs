@@ -2373,7 +2373,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let show_like = !chrome.like_on_hover || liked || on_song || lresp.has_focus();
         let like_a = theme::anim_bool(ui.ctx(), lresp.id.with("show"), show_like, 0.15);
         let idle = theme::lerp_color(theme::text_dim(), theme::text(), lh);
-        let outline = theme::with_alpha(theme::lerp_color(idle, super::ratings::LoveStyle::current().liked(), pop), like_a);
+        let outline = theme::with_alpha(theme::lerp_color(idle, super::ratings::liked_color(), pop), like_a);
         if let Some(action) = super::ratings::player_heart(app, ui, &lresp, lpos, size, pop, outline, like_a) {
             app.actions.push(action);
         }

@@ -361,47 +361,14 @@ fn loved_id() -> Id {
     Id::unique("loved-songs")
 }
 
-/// The loved heart's look, three ways for now to pick one: `YTM_HEART_STYLE=a|b|c`
-/// (a dev switch; b without it). Each sets liked's and loved's colours and the moment a
-/// song's loved. The like before it and the unlike after are the same in all three.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum LoveStyle {
-    /// a: liked a lighter rose; loving deepens it to red as the shoulder sparkle twinkles in.
-    Subtle,
-    /// b: liked a lighter rose; loving pops the heart, red at once, and sparkles burst out.
-    Playful,
-    /// c: liked a muted red; loving pops the heart in a ring of sparkles and a glow, and a
-    /// faint glow stays.
-    Bold,
+/// A liked heart's color: a loved one's red ([`theme::RED`]), held back.
+pub(super) fn liked_color() -> Color32 {
+    // Less of the light on a light background, where it would fade into it.
+    theme::lerp_color(theme::RED, Color32::WHITE, if theme::light() { 0.22 } else { 0.4 })
 }
 
-impl LoveStyle {
-    pub fn current() -> Self {
-        match super::dev::dev_var("YTM_HEART_STYLE") {
-            Some("a") => Self::Subtle,
-            Some("c") => Self::Bold,
-            _ => Self::Playful,
-        }
-    }
-
-    /// A liked heart's colour: a loved one's red ([`theme::RED`]), held back.
-    pub fn liked(self) -> Color32 {
-        match self {
-            // Less of the light on a light background, where it would fade into it.
-            Self::Subtle | Self::Playful => theme::lerp_color(theme::RED, Color32::WHITE, if theme::light() { 0.22 } else { 0.4 }),
-            Self::Bold => theme::lerp_color(theme::RED, theme::text_dim(), 0.45),
-        }
-    }
-
-    /// How long the moment a song's loved lasts, in written seconds.
-    fn length(self) -> f32 {
-        match self {
-            Self::Subtle => 0.5,
-            Self::Playful => 0.55,
-            Self::Bold => 0.65,
-        }
-    }
-}
+/// How long the moment a song is loved lasts, in written seconds.
+const LOVE_MOMENT: f32 = 0.55;
 
 /// Written seconds since the heart `id` went from liked to loved, while that moment runs.
 /// A heart first drawn loved (a song come up, a row scrolled in, an Undo, loved while it
@@ -425,7 +392,7 @@ pub(super) fn love_moment(ui: &Ui, id: Id, heart: Heart) -> Option<f32> {
         }
     });
     let t = ((now - start) / theme::secs(1.0)) as f32;
-    if theme::anim_off() || t >= LoveStyle::current().length() {
+    if theme::anim_off() || t >= LOVE_MOMENT {
         return None;
     }
     ctx.request_repaint();
@@ -436,55 +403,31 @@ pub(super) fn love_moment(ui: &Ui, id: Id, heart: Heart) -> Option<f32> {
 /// seconds into the moment it was loved ([`love_moment`]), from `liked`'s colour.
 pub(super) fn loved_heart(ui: &Ui, center: egui::Pos2, size: f32, alpha: f32, moment: Option<f32>, liked: Color32) {
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
-    let style = LoveStyle::current();
     let t = moment.unwrap_or(f32::INFINITY);
     let at = |len: f32| (t / len).clamp(0.0, 1.0);
-    let bump = |len: f32| (PI * at(len)).sin();
     let fade = |c: Color32, a: f32| theme::with_alpha(c, a * alpha);
-    let (pop, deepen, twinkle) = match style {
-        LoveStyle::Subtle => (0.0, theme::ease_out(at(0.35)), at(0.45)),
-        LoveStyle::Playful => (0.26 * bump(0.25), theme::ease_out(at(0.12)), at(0.3)),
-        LoveStyle::Bold => (0.32 * bump(0.28), theme::ease_out(at(0.28)), at(0.3)),
-    };
-    let red = theme::lerp_color(liked, theme::RED, deepen);
+    let pop = 0.26 * (PI * at(0.25)).sin();
+    let red = theme::lerp_color(liked, theme::RED, theme::ease_out(at(0.12)));
     let drawn = size * (1.0 + pop);
-    if style == LoveStyle::Bold {
-        // A faint glow round it, blooming as it's loved.
-        let bloom = 1.0 - at(0.6);
-        glow(ui, center + vec2(0.0, size * 0.04), size * (0.85 + 0.45 * (1.0 - bloom * bloom)), fade(theme::RED, 0.2 + 0.4 * bloom * bloom));
-    }
     let ink = fade(red, 1.0);
     widgets::heart(ui, center, drawn, 1.0, ink, ink);
-    match style {
-        LoveStyle::Playful if moment.is_some() => {
-            // Six sparkles burst out from behind it, big and small, and fade.
-            let s = at(0.5);
-            for i in 0..6 {
-                let a = i as f32 * TAU / 6.0 - FRAC_PI_2 + PI / 6.0;
-                let p = center + vec2(a.cos(), a.sin()) * size * (0.45 + 0.75 * theme::ease_out(s));
-                let (r, c) = if i % 2 == 0 { (0.17, theme::RED) } else { (0.12, style.liked()) };
-                sparkle(ui, p, size * r * (1.0 - 0.5 * s), a, fade(c, (1.0 - s).powf(1.5)));
-            }
+    if moment.is_some() {
+        // Six sparkles burst out from behind it, big and small, and fade.
+        let s = at(0.5);
+        for i in 0..6 {
+            let a = i as f32 * TAU / 6.0 - FRAC_PI_2 + PI / 6.0;
+            let p = center + vec2(a.cos(), a.sin()) * size * (0.45 + 0.75 * theme::ease_out(s));
+            let (r, c) = if i % 2 == 0 { (0.17, theme::RED) } else { (0.12, liked_color()) };
+            sparkle(ui, p, size * r * (1.0 - 0.5 * s), a, fade(c, (1.0 - s).powf(1.5)));
         }
-        LoveStyle::Bold if moment.is_some() => {
-            // A ring goes out from it with eight sparkles on it, thinning as it goes.
-            let s = at(0.5);
-            let r = size * (0.5 + 0.85 * theme::ease_out(s));
-            ui.painter().circle_stroke(center, r, egui::Stroke::new(size * 0.06 * (1.0 - s), fade(theme::RED, 0.8 * (1.0 - s))));
-            for i in 0..8 {
-                let a = i as f32 * TAU / 8.0 - FRAC_PI_2;
-                sparkle(ui, center + vec2(a.cos(), a.sin()) * r, size * 0.17 * (1.0 - s), a, fade(theme::RED, 1.0 - s));
-            }
-        }
-        _ => {}
     }
-    // The shoulder sparkle comes in past its size and back, turning, and in Subtle with a glint.
+    // The shoulder sparkle comes in past its size and back, turning.
+    let twinkle = at(0.3);
     let grow = overshoot(twinkle);
-    let turn = (1.0 - theme::ease_out(twinkle)) * if style == LoveStyle::Subtle { FRAC_PI_2 } else { PI / 4.0 };
-    let glint = if style == LoveStyle::Subtle { 0.55 * (PI * twinkle).sin() } else { 0.0 };
+    let turn = (1.0 - theme::ease_out(twinkle)) * (PI / 4.0);
     let shoulder = center + vec2(drawn * 0.5, -drawn * 0.42);
     sparkle(ui, shoulder, drawn * 0.36 * grow, turn, fade(theme::bg(), 1.0));
-    sparkle(ui, shoulder, drawn * 0.26 * grow, turn, fade(theme::lerp_color(red, Color32::WHITE, glint), 1.0));
+    sparkle(ui, shoulder, drawn * 0.26 * grow, turn, fade(red, 1.0));
 }
 
 /// Past 1 and back: the shoulder sparkle's way in.
@@ -492,19 +435,6 @@ fn overshoot(t: f32) -> f32 {
     const C: f32 = 2.2;
     let u = t.clamp(0.0, 1.0) - 1.0;
     1.0 + (C + 1.0) * u * u * u + C * u * u
-}
-
-/// A soft disc of `color` fading out to nothing at `r`.
-fn glow(ui: &Ui, center: egui::Pos2, r: f32, color: Color32) {
-    const STEPS: u32 = 32;
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, color);
-    for i in 0..STEPS {
-        let a = i as f32 * std::f32::consts::TAU / STEPS as f32;
-        mesh.colored_vertex(center + vec2(a.cos(), a.sin()) * r, Color32::TRANSPARENT);
-        mesh.add_triangle(0, i + 1, (i + 1) % STEPS + 1);
-    }
-    ui.painter().add(mesh);
 }
 
 /// A four-pointed star, `r` from its centre to a point, turned `turn` radians.
@@ -550,7 +480,7 @@ pub(super) fn star_points(center: egui::Pos2, r: f32, points: usize, inner: f32)
 pub(super) fn player_heart(app: &App, ui: &Ui, resp: &Response, center: egui::Pos2, size: f32, pop: f32, outline: Color32, alpha: f32) -> Option<Action> {
     let heart = Heart::of(app.heard_liked(), app.heard_loved());
     let moment = love_moment(ui, resp.id, heart);
-    let liked = LoveStyle::current().liked();
+    let liked = liked_color();
     if alpha > 0.0 {
         if heart == Heart::Loved {
             loved_heart(ui, center, size, alpha, moment, liked);
@@ -906,7 +836,7 @@ mod tests {
             .clear();
             moment
         };
-        let length = f64::from(LoveStyle::current().length());
+        let length = f64::from(LOVE_MOMENT);
         assert_eq!(frame(0.0, Some(Heart::Liked)), None);
         assert_eq!(frame(1.0, Some(Heart::Loved)), Some(0.0));
         assert!(frame(1.0 + length / 2.0, Some(Heart::Loved)).is_some_and(|t| (t - length as f32 / 2.0).abs() < 1e-3));
