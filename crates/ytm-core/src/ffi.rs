@@ -310,12 +310,15 @@ pub unsafe extern "C" fn ytm_core_dj_analyze_pcm_json(
     // SAFETY: Caller provides a valid buffer of \`sample_count\` f32 samples.
     let mono = unsafe { std::slice::from_raw_parts(samples, sample_count) };
     let _ = duration_ms;
-    let full = dj::analyze(mono, sample_rate);
-    if let (Some(h), Some(vid)) = (unsafe { handle.as_ref() }, cstr_to_str(video_id)) {
-        let _ = h.db.save_track_analysis(vid, &full);
-    }
-    let analysis: DjAnalysis = full.summary();
-    json_c_string(&analysis)
+    std::panic::catch_unwind(|| {
+        let full = dj::analyze(mono, sample_rate);
+        if let (Some(h), Some(vid)) = (unsafe { handle.as_ref() }, cstr_to_str(video_id)) {
+            let _ = h.db.save_track_analysis(vid, &full);
+        }
+        let analysis: DjAnalysis = full.summary();
+        json_c_string(&analysis)
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Create a per-deck real-time DJ transition DSP filter for iOS AVAudioEngine.

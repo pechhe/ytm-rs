@@ -244,7 +244,8 @@ impl Analyzer {
         self.bands.run(&self.held, self.held_from, self.n, None);
         self.key.run(&self.held, self.held_from, self.n);
         // Let go of what no frame needs any more, now and then (not every push).
-        let keep = self.bands.needs_from().min(self.key.needs_from()).max(self.held_from);
+        // At high rates both frame cursors can point beyond the samples received.
+        let keep = self.bands.needs_from().min(self.key.needs_from()).min(self.n).max(self.held_from);
         if keep - self.held_from > 1 << 16 {
             self.held.drain(..keep - self.held_from);
             self.held_from = keep;
@@ -1082,6 +1083,19 @@ pub(crate) mod tests {
             (at, k) = (at + n, k + 1);
         }
         assert_eq!(a.finish(), whole);
+    }
+
+    #[test]
+    fn high_rate_audio_matches_when_streamed_in_odd_chunks() {
+        for sr in [48_000, 96_000, 192_000] {
+            let pcm = synth_track(120.0, sr, 0.37, 12, 55.0);
+            let whole = analyze(&pcm, sr);
+            let mut streamed = Analyzer::new(sr, pcm.len());
+            for chunk in pcm.chunks(65_537) {
+                streamed.push(chunk);
+            }
+            assert_eq!(streamed.finish(), whole, "{sr} Hz");
+        }
     }
 
     /// Counts the bytes this thread has allocated, and the most it has held at once.
