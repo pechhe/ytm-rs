@@ -44,6 +44,10 @@ struct RadioDebugView: View {
         .task {
             let args = ProcessInfo.processInfo.arguments
             if args.contains("--radio-fixtures") { fixtureProbe() }
+            if args.contains("--radio-interruption-check") {
+                let passed = (try? radio.interruptionProbe()) == true
+                record(passed ? "PASS: interruption without resume preserved rewind" : "FAIL: interruption without resume")
+            }
             if args.contains("--radio-live-check") { await liveProbe() }
         }
     }

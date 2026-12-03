@@ -289,11 +289,42 @@ public final class RadioModel: ObservableObject {
 
     private func interruption(began: Bool, resume: Bool) {
         interrupted = began || !resume
-        if !began && resume {
+        guard !began else { return }
+        if resume {
             try? PlaybackSession.shared.activate(.radio)
             try? output?.start()
+        } else {
+            // Leave the playhead untouched and let the user restart the engine.
+            pause()
         }
     }
+
+    #if DEBUG
+    /// Exercise the model transition directly, without a live stream or a system interruption.
+    func interruptionProbe() throws -> Bool {
+        guard let station = stations.first else { return false }
+        stop()
+        defer { stop() }
+        try PlaybackSession.shared.activate(.radio)
+        currentStation = station
+        output = RadioOutput(ring: RadioRing())
+        let rewoundPosition: Int64 = 18_500
+        position = rewoundPosition
+        behindLive = 30
+        followingLive = false
+        updateNowPlaying()
+
+        interruption(began: true, resume: false)
+        interruption(began: false, resume: false)
+        guard isPaused, !isLive, !followingLive, position == rewoundPosition, behindLive == 30,
+              MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 0 else {
+            return false
+        }
+        resume()
+        return !isPaused && position == rewoundPosition && !followingLive
+            && MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 1
+    }
+    #endif
 
     private func updateNowPlaying() {
         guard PlaybackSession.shared.owner == .radio, let station = currentStation else { return }

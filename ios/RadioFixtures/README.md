@@ -13,7 +13,7 @@ cp ios/RadioFixtures/test* "$DATA/Documents/RadioFixtures/"
 xcrun simctl launch --terminate-running-process --console "$SIM" "$APP" --radio-debug --radio-fixtures
 ```
 
-The probe reports each fixture's seek, behind-live, stereo PCM, and mono fingerprint through `RADIO_PROBE` lines. It does not use network or player-account data. To exercise the stations and recognition, pass `--radio-live-check`; this saves successful captures to that installation's local SQLite database. A separate simulator bundle ID keeps the live run isolated from any existing library.
+The probe reports each fixture's seek, behind-live, stereo PCM, and mono fingerprint through `RADIO_PROBE` lines. It does not use network or player-account data. Pass `--radio-interruption-check` to test the model's pause, Now Playing rate, and rewind position after an interruption ends without permission to resume. To exercise the stations and recognition, pass `--radio-live-check`; this saves successful captures to that installation's local SQLite database. A separate simulator bundle ID keeps the live run isolated from any existing library.
 
 To check HLS networking against an in-process loopback server on macOS (no simulator or external network), set `CARGO_TARGET_DIR` to an absolute build directory outside the checkout and run:
 
