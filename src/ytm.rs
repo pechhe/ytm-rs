@@ -371,7 +371,7 @@ fn suggested_hit(r: &Value, podcasts: bool) -> Option<Card> {
     // An episode names its show where a song names its artists.
     if !show_links(detail).is_empty() {
         let t = episode_row(r).filter(|_| podcasts)?;
-        return Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None });
+        return Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), cover_kind: Default::default(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None });
     }
     let mut t = list_item(r)?;
     // These rows lead with their kind ("Song • Daft Punk • 401M plays"), in the language
@@ -386,7 +386,7 @@ fn suggested_hit(r: &Value, podcasts: bool) -> Option<Card> {
             t.artists.remove(0);
         }
     }
-    Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None })
+    Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), cover_kind: Default::default(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None })
 }
 
 fn parse_suggestions(v: &Value) -> Vec<Suggestion> {
@@ -1147,6 +1147,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
                 Target::Playlist(_) => page.playlists.push(card),
                 Target::Artist(_) => page.similar.push(card),
                 Target::Song(_) => page.videos.push(card),
+                Target::SmartSeries(_) => {},
             }
         }
         if !releases.is_empty() {
@@ -2477,7 +2478,7 @@ fn two_row(r: &Value) -> Option<Card> {
     };
     let round = matches!(target, Target::Artist(_));
     let album = matches!(target, Target::Song(_)).then(|| menu_album(&r["menu"])).flatten();
-    Some(Card { title, subtitle, thumbs, target, round, links: artist_links(&r["subtitle"]), album })
+    Some(Card { title, subtitle, thumbs, cover_kind: Default::default(), target, round, links: artist_links(&r["subtitle"]), album })
 }
 
 /// What a browse endpoint opens.
@@ -2523,7 +2524,7 @@ fn list_card(r: &Value) -> Option<Card> {
         _ => parts.join(" • "),
     };
     let round = matches!(target, Target::Artist(_));
-    Some(Card { title, subtitle, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), target, round, links: artist_links(detail), album: None })
+    Some(Card { title, subtitle, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), cover_kind: Default::default(), target, round, links: artist_links(detail), album: None })
 }
 
 /// A podcast episode as Home's Podcasts feed and a show's page list it: its show stands

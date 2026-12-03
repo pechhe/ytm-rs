@@ -871,7 +871,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 // Under the nav's icons, which centre on their row on a labelled rail.
                 let img_x = if item.rail_labels && t > 0.5 { rect.shrink2(vec2(item.side_margin, 0.0)).center().x } else { rect.left() + icon_x };
                 let img = Rect::from_center_size(pos2(img_x, rect.center().y), Vec2::splat(36.0));
-                paint_cover(ui, img, &c.thumbs, theme::thumb_radius(), 1.0);
+                widgets::paint_card_cover(ui, img, c, theme::thumb_radius(), 1.0);
                 if let Target::Album(id) | Target::Playlist(id) = &c.target {
                     widgets::download_veil(ui, img, theme::thumb_radius(), id);
                 }
@@ -1599,7 +1599,7 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
     let item_radius = app.look().app.search_look.item_radius;
     let resp = match app.link_preview.as_ref().filter(|(l, _)| *l == link).map(|(_, song)| song.as_ref()) {
         Some(Ok(t)) if !(app.hide_explicit && t.explicit) => {
-            let c = Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: Vec::new(), album: None };
+            let c = Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), cover_kind: Default::default(), target: Target::Song(t.clone()), round: false, links: Vec::new(), album: None };
             hit_row(ui, item_radius, &c, &format!("{} • {hint}", t.artist_line()), true)
         }
         // Not looked up yet, or nothing to show for it.
@@ -1607,7 +1607,7 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
             let (glyph, label) = match &link {
                 Link::Song { .. } | Link::Page(Target::Song(_)) => (icon::MUSIC, crate::tr!("link-play-song")),
                 Link::Page(Target::Album(_)) => (icon::DISC_3, crate::tr!("link-open-album")),
-                Link::Page(Target::Playlist(_)) => (icon::LIST_MUSIC, crate::tr!("link-open-playlist")),
+                Link::Page(Target::Playlist(_) | Target::SmartSeries(_)) => (icon::LIST_MUSIC, crate::tr!("link-open-playlist")),
                 Link::Page(Target::Artist(_)) => (icon::USER, crate::tr!("link-open-artist")),
                 Link::Resolve(_) => (icon::LINK, crate::tr!("link-open")),
                 Link::Jam(_) => (icon::USERS, crate::tr!("nav-listen-together")),

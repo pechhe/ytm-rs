@@ -59,6 +59,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Smart(id) => super::smart_playlists::page(app, ui, id, now),
+            Page::SmartSeries(id) => smart_series(app, ui, id),
             Page::Uploader => super::uploader_ui::page(app, ui),
             Page::Radio => super::radio::page(app, ui),
             Page::Jam => super::jam::page(app, ui),
@@ -849,6 +850,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 title: t.title.clone(),
                 subtitle: format!("{} • {}", tr!("ui-song"), t.artist_line()),
                 thumbs: t.thumbs.clone(),
+                cover_kind: Default::default(),
                 target: Target::Song(t.clone()),
                 round: false,
                 links: t.artists.clone(),
@@ -1639,6 +1641,30 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
 
 // ------------------------------------------------------------------ library
 
+fn library_grid(ui: &mut Ui, cards: &[Card], order: impl IntoIterator<Item = usize>, pinned: Option<&[String]>, acts: &mut Vec<Action>) {
+    let g = arrive::group(ui, "library-grid");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
+        for (k, i) in order.into_iter().enumerate() {
+            let pin = pinned.map(|p| matches!(&cards[i].target, Target::Playlist(id) if p.contains(id)));
+            arrive::item(ui, g, k, 16.0, |ui| card(ui, &cards[i], CARD, false, pin, acts));
+        }
+    });
+}
+
+fn smart_series(app: &mut App, ui: &mut Ui, id: &str) {
+    let Some(name) = app.smart_ui.series_name(id) else {
+        ui.label(RichText::new(tr!("smart-series-gone")).color(theme::text_dim()));
+        return;
+    };
+    let cards: Vec<_> = app.smart_ui.series_cards(id).cloned().collect();
+    page_title(ui, name);
+    ui.add_space(8.0);
+    ui.label(RichText::new(tr!("smart-series-count", count = cards.len())).color(theme::text_dim()));
+    ui.add_space(14.0);
+    library_grid(ui, &cards, 0..cards.len(), None, &mut app.actions);
+}
+
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     page_title(ui, tr!("nav-library"));
     ui.add_space(12.0);
@@ -1669,17 +1695,6 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
         return;
     }
-    // `pinned`: on Library › Playlists, where playlists are pinned.
-    let grid = |ui: &mut Ui, cards: &[Card], order: &[usize], pinned: Option<&[String]>, acts: &mut Vec<Action>| {
-        let g = arrive::group(ui, "library-grid");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
-            for (k, &i) in order.iter().enumerate() {
-                let pin = pinned.map(|p| matches!(&cards[i].target, Target::Playlist(id) if p.contains(id)));
-                arrive::item(ui, g, k, 16.0, |ui| card(ui, &cards[i], CARD, false, pin, acts));
-            }
-        });
-    };
     let rows = Rows::new(app, now);
     let plain = |_: usize, _: &Track| None;
     match tab {
@@ -1817,7 +1832,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             let with_smart;
             let cards: &[Card] = match tab {
                 LibTab::Playlists => {
-                    with_smart = app.smart_ui.with_smart(lib.map_or(&[][..], |lib| &lib.playlists));
+                    with_smart = app.smart_ui.library_cards(lib.map_or(&[][..], |lib| &lib.playlists));
                     &with_smart
                 }
                 LibTab::Albums => lib.map_or(&[], |lib| &lib.albums),
@@ -1837,7 +1852,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             ui.add_space(14.0);
             let pinned = (tab == LibTab::Playlists).then_some(app.pinned.as_slice());
             let order = super::collections::pinned_first(pinned.unwrap_or_default(), cards, app.find.cards(page, cards));
-            grid(ui, cards, &order, pinned, &mut app.actions);
+            library_grid(ui, cards, order, pinned, &mut app.actions);
         }
     }
 }

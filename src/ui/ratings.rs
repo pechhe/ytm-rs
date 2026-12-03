@@ -302,10 +302,9 @@ fn loved_id() -> Id {
     Id::unique("loved-songs")
 }
 
-/// A loved song's heart: filled in the accent, with a sparkle on its shoulder.
+/// A loved song's heart: filled in like red, with a sparkle on its shoulder.
 pub(super) fn loved_heart(ui: &Ui, center: egui::Pos2, size: f32, alpha: f32) {
-    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(Id::unique("accent"))).unwrap_or(theme::RED);
-    let ink = theme::with_alpha(accent, alpha);
+    let ink = theme::with_alpha(theme::RED, alpha);
     widgets::heart(ui, center, size, 1.0, ink, ink);
     let at = center + vec2(size * 0.5, -size * 0.42);
     sparkle(ui, at, size * 0.36, theme::with_alpha(theme::bg(), alpha));

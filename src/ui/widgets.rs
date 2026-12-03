@@ -4,7 +4,7 @@
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
 use super::Action;
-use crate::model::{Card, Link, Target, Thumb, Track, pick_thumb, sized};
+use crate::model::{Card, CoverKind, Link, Target, Thumb, Track, pick_thumb, sized};
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
 
@@ -748,9 +748,6 @@ fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32,
     if !ui.is_rect_visible(rect) {
         return true;
     }
-    if super::smart_playlists::paint_cover(ui, rect, thumbs, radius) {
-        return true;
-    }
     let px = fetch_px(px);
     ui.painter().rect_filled(rect, radius, theme::glass_panel(0.07));
     let Some(t) = pick_thumb(thumbs, px.min(544)) else {
@@ -778,6 +775,61 @@ fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32,
     shown
 }
 
+pub(super) fn paint_card_cover(ui: &Ui, rect: Rect, card: &Card, radius: f32, zoom: f32) {
+    paint_cover_kind(ui, rect, &card.cover_kind, &card.thumbs, radius, zoom);
+}
+
+pub(super) fn paint_cover_kind(ui: &Ui, rect: Rect, kind: &CoverKind, thumbs: &[Thumb], radius: f32, zoom: f32) {
+    if !ui.is_rect_visible(rect) { return; }
+    let corners = CornerRadius::from(radius);
+    match kind {
+        CoverKind::Image => paint_cover(ui, rect, thumbs, radius, zoom),
+        CoverKind::SmartMosaic(arts) => smart_mosaic(ui, rect, corners, arts),
+        CoverKind::SeriesMosaic(members) => match members.as_slice() {
+            [] => smart_mosaic(ui, rect, corners, &[]),
+            [arts] => smart_mosaic(ui, rect, corners, arts),
+            _ => {
+                for ((tile, corners), arts) in mosaic_tiles(rect, corners, members.len()).zip(members) {
+                    smart_mosaic(ui, tile, corners, arts);
+                }
+            }
+        },
+    }
+}
+
+fn mosaic_tiles(rect: Rect, corners: CornerRadius, count: usize) -> impl Iterator<Item = (Rect, CornerRadius)> {
+    let c = rect.center();
+    let [l, t, r, b] = [rect.left(), rect.top(), rect.right(), rect.bottom()];
+    let top_end = if count >= 3 { c.y } else { b };
+    [
+        (Rect::from_min_max(pos2(l, t), pos2(c.x, top_end)), CornerRadius { nw: corners.nw, sw: if count < 3 { corners.sw } else { 0 }, ..CornerRadius::ZERO }),
+        (Rect::from_min_max(pos2(c.x, t), pos2(r, top_end)), CornerRadius { ne: corners.ne, se: if count < 3 { corners.se } else { 0 }, ..CornerRadius::ZERO }),
+        (Rect::from_min_max(pos2(l, c.y), pos2(if count == 3 { r } else { c.x }, b)), CornerRadius { sw: corners.sw, se: if count == 3 { corners.se } else { 0 }, ..CornerRadius::ZERO }),
+        (Rect::from_min_max(c, pos2(r, b)), CornerRadius { se: corners.se, ..CornerRadius::ZERO }),
+    ].into_iter().take(count)
+}
+
+fn smart_mosaic(ui: &Ui, rect: Rect, corners: CornerRadius, arts: &[Thumb]) {
+    if arts.is_empty() {
+        let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+        ui.painter().rect_filled(rect, corners, theme::with_alpha(accent, 0.28));
+        icon_at(ui, rect.center(), icon::SPARKLES, rect.size().min_elem() * 0.42, theme::text());
+        return;
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    if arts.len() >= 4 {
+        for ((tile, corners), art) in mosaic_tiles(rect, corners, 4).zip(arts) {
+            paint_cover_corners(ui, tile, std::slice::from_ref(art), corners, (tile.size().max_elem() * ppp) as u32);
+        }
+    } else {
+        paint_cover_corners(ui, rect, &arts[..1], corners, (rect.size().max_elem() * ppp) as u32);
+    }
+    let size = (rect.size().min_elem() * 0.24).min(24.0);
+    let at = rect.right_top() + vec2(-size * 0.8, size * 0.8);
+    ui.painter().circle_filled(at, size * 0.62, theme::shade(0.8));
+    icon_at(ui, at, icon::SPARKLES, size, Color32::WHITE);
+}
+
 /// `url` over what's painted at `rect`, once it has loaded: nothing meanwhile, nor if it
 /// fails, so what's under it shows.
 pub fn paint_when_ready(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect) {
@@ -793,7 +845,10 @@ pub fn paint_cover_corners(ui: &Ui, rect: Rect, thumbs: &[Thumb], corners: Corne
     let Some(t) = pick_thumb(thumbs, px.min(544)) else { return };
     let url = steady_url(ui.ctx(), &t.url, px);
     if let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), rect.size()) {
-        egui::Image::from_texture(texture).uv(t.square_uv()).corner_radius(corners).paint_at(ui, rect);
+        let uv = t.square_uv();
+        let ratio = rect.width() / rect.height().max(1.0);
+        let size = uv.size() * vec2(ratio.min(1.0), (1.0 / ratio).min(1.0));
+        egui::Image::from_texture(texture).uv(Rect::from_center_size(uv.center(), size)).corner_radius(corners).paint_at(ui, rect);
     }
 }
 
@@ -881,7 +936,7 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     if look.card_stroke > 0.0 {
         ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(look.card_stroke)), egui::StrokeKind::Inside);
     }
-    paint_cover(ui, img, &c.thumbs, radius, 1.0 + cl.image_zoom * h * theme::hover_k());
+    paint_card_cover(ui, img, c, radius, 1.0 + cl.image_zoom * h * theme::hover_k());
     if h > 0.0 && !c.round {
         ui.painter().rect_filled(img, radius, theme::shade(cl.image_dim * h));
     }
@@ -896,7 +951,8 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     let active = active_state(ui, &c.target);
     let h = if active.is_some() { 1.0 } else { h };
     let mut play_hit = false;
-    if h > 0.01 {
+    let series = matches!(c.target, Target::SmartSeries(_));
+    if h > 0.01 && !series {
         let center = if cl.play_center { img.center() } else { img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h)) };
         let prect = Rect::from_center_size(center, Vec2::splat(cl.play_px.max(32.0)));
         let p = ui.interact(prect, resp.id.with("play"), Sense::click());
@@ -936,12 +992,17 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     linked_text(ui, pos2(rect.left() + mark_w, sub_y), &c.subtitle, &c.links, theme::regular(13.0), theme::with_alpha(theme::text_dim(), cl.subtitle_alpha), width - 36.0 - mark_w, acts);
     // On the subtitle line, whose width leaves room for it, so a two-line title never sits under it.
     let more_rect = Rect::from_center_size(pos2(rect.right() - 16.0, sub_y + 8.0), Vec2::splat(30.0));
-    let more = more_button(ui, more_rect, resp.id.with("more"), crate::tr!("ui-options"));
-    let behavior = if matches!(c.target, Target::Song(_)) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
-    menu_popup(&more).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
-    // Right-click anywhere on the card opens the same menu, even on the play button,
-    // a linked name or ⋮, which take the click themselves.
-    right_click_menu(&resp).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+    let more_clicked = if series {
+        false
+    } else {
+        let more = more_button(ui, more_rect, resp.id.with("more"), crate::tr!("ui-options"));
+        let behavior = if matches!(c.target, Target::Song(_)) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
+        menu_popup(&more).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+        // Right-click anywhere on the card opens the same menu, even on the play button,
+        // a linked name or ⋮, which take the click themselves.
+        right_click_menu(&resp).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+        more.clicked()
+    };
 
     if play_hit {
         match &c.target {
@@ -949,7 +1010,7 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
             Target::Song(t) => acts.push(Action::Open(Target::Song(t.clone()))),
             t => acts.push(Action::PlayCollection(t.clone(), false)),
         }
-    } else if resp.clicked() && !more.clicked() {
+    } else if resp.clicked() && !more_clicked {
         acts.push(Action::Open(c.target.clone()));
     }
 }

@@ -48,7 +48,7 @@ impl App {
                 let from_song = || current?.artists.iter().find(|a| a.id.as_deref() == Some(id.as_str())).map(|a| a.name.clone());
                 (crate::tr!("player-playing-artist"), self.artist.as_ref().filter(|a| &a.id == id).map(|a| a.name.clone()).or_else(played).or_else(from_song)?)
             }
-            Target::Song(_) => return None,
+            Target::Song(_) | Target::SmartSeries(_) => return None,
         };
         (!name.trim().is_empty()).then(|| (label, name, source.clone()))
     }
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn pinned_playlists_come_first() {
-        let card = |id: &str| Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
+        let card = |id: &str| Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), cover_kind: Default::default(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
         let cards = [card("a"), card("b"), card("c"), card("d")];
         let pinned = ["d".to_owned(), "b".to_owned(), "gone".to_owned()];
         assert_eq!(pinned_first(&pinned, &cards, 0..4), [3, 1, 0, 2]);

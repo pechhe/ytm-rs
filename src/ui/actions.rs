@@ -163,6 +163,7 @@ impl App {
             Action::Open(Target::Playlist(id)) if id == LIBRARY_SONGS => self.go(Page::Library(LibTab::Saved)),
             Action::Open(Target::Playlist(id)) => self.go(Page::Playlist(id)),
             Action::Open(Target::Artist(id)) => self.go(Page::Artist(id)),
+            Action::Open(Target::SmartSeries(id)) => self.go(Page::SmartSeries(id)),
             Action::OpenLink(link, queue) => self.open_link(link, queue),
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
@@ -843,7 +844,7 @@ impl App {
 /// Whether a link to it opens for others: an uploaded album's or artist's page opens
 /// only for the account that uploaded it.
 pub(super) fn shareable(target: &Target) -> bool {
-    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id)) && !matches!(target, Target::Playlist(id) if is_smart_id(id))
+    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id)) && !matches!(target, Target::Playlist(id) if is_smart_id(id)) && !matches!(target, Target::SmartSeries(_))
 }
 
 fn share_url(target: &Target) -> String {
@@ -852,6 +853,7 @@ fn share_url(target: &Target) -> String {
         Target::Playlist(id) => format!("https://music.youtube.com/playlist?list={}", crate::ytm::list_id(id)),
         Target::Album(id) => format!("https://music.youtube.com/browse/{id}"),
         Target::Artist(id) => format!("https://music.youtube.com/channel/{id}"),
+        Target::SmartSeries(_) => String::new(),
     }
 }
 

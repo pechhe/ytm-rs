@@ -23,6 +23,11 @@ smart-card-subtitle = Smart playlist • { $count ->
    *[other] { $count } songs
 }
 smart-gone = This smart playlist was deleted.
+smart-series-gone = This series was deleted.
+smart-series-count = { $count ->
+    [one] 1 playlist
+   *[other] { $count } playlists
+}
 smart-kind = Smart playlist
 smart-in-series = Part of { $name }
 smart-copied = Copied to YouTube Music

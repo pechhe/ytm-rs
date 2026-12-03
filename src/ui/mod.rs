@@ -94,6 +94,7 @@ pub enum Page {
     Transfer,
     /// A smart playlist (kept here, listed with the others), by its id.
     Smart(String),
+    SmartSeries(String),
     /// Seamless Upload Manager & watched inbox.
     Uploader,
     /// Live radio, with rewind and song capture.

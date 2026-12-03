@@ -167,6 +167,21 @@ pub enum Target {
     Album(String),
     Playlist(String),
     Artist(String),
+    SmartSeries(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum CoverKind {
+    #[default]
+    Image,
+    SmartMosaic(Vec<Thumb>),
+    SeriesMosaic(Vec<Vec<Thumb>>),
+}
+
+impl CoverKind {
+    fn is_image(&self) -> bool {
+        matches!(self, Self::Image)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -174,6 +189,8 @@ pub struct Card {
     pub title: String,
     pub subtitle: String,
     pub thumbs: Vec<Thumb>,
+    #[serde(default, skip_serializing_if = "CoverKind::is_image")]
+    pub cover_kind: CoverKind,
     pub target: Target,
     /// Artists are shown as circles.
     pub round: bool,

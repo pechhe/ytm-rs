@@ -693,7 +693,7 @@ fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> Sea
             Target::Album(_) => r.albums.push(c),
             Target::Playlist(id) if ytm::list_id(id) != id => r.podcasts.push(c),
             Target::Playlist(_) => r.playlists.push(c),
-            Target::Song(_) => {}
+            Target::Song(_) | Target::SmartSeries(_) => {}
         }
     }
     r
@@ -1422,6 +1422,7 @@ impl Backend {
             Target::Playlist(id) => ytm::playlist(api, id, me, None).await.map(|c| (c.title, c.tracks))?,
             Target::Artist(id) => ytm::artist(api, id, false).await.map(|a| (a.name, a.top))?,
             Target::Song(t) => (t.title.clone(), vec![t.clone()]),
+            Target::SmartSeries(_) => anyhow::bail!("a smart series is not a playlist"),
         })
     }
 
@@ -3466,7 +3467,7 @@ mod artist_pic_tests {
 
     fn artist(name: &str, id: &str, url: &str) -> Card {
         let thumbs = vec![Thumb { url: url.into(), width: 120, height: 120 }];
-        Card { title: name.into(), subtitle: String::new(), thumbs, target: Target::Artist(id.into()), round: true, links: Vec::new(), album: None }
+        Card { title: name.into(), subtitle: String::new(), thumbs, cover_kind: Default::default(), target: Target::Artist(id.into()), round: true, links: Vec::new(), album: None }
     }
 
     #[test]
@@ -3650,6 +3651,7 @@ mod explore_tests {
             title: title.into(),
             subtitle: subtitle.into(),
             thumbs: vec![],
+            cover_kind: Default::default(),
             target,
             round: false,
             links: artist_id.map(|id| model::Link { name: "Artist".into(), id: Some(id.into()) }).into_iter().collect(),

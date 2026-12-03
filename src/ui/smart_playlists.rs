@@ -14,24 +14,11 @@ use super::widgets::{self, pill};
 use super::{App, Page};
 use crate::backend::Req;
 use crate::library_db::{TrackRecord, TrackRecordExt, now_unix};
-use crate::model::{Card, Target, Thumb, Track};
+use crate::model::{Card, CoverKind, Target, Thumb, Track};
 use crate::smart_playlist::{LikeLevel, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, evaluate, format_date};
 use crate::theme::{self, icon};
 use ytm_core::recipe::{Built, Recipe};
 use ytm_core::series::{self, SmartSeries, WindowUnit, YearRule};
-
-/// The thumbnail a smart playlist's card has: its cover is drawn, sparkles on a tint.
-const SMART_COVER: &str = "smart-playlist:";
-
-pub(super) fn paint_cover(ui: &Ui, rect: egui::Rect, thumbs: &[Thumb], radius: f32) -> bool {
-    if thumbs.first().is_none_or(|t| t.url != SMART_COVER) {
-        return false;
-    }
-    let accent = ui.ctx().data(|d| d.get_temp::<egui::Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
-    ui.painter().rect_filled(rect, radius, theme::with_alpha(accent, 0.28));
-    widgets::icon_at(ui, rect.center(), icon::SPARKLES, rect.width() * 0.42, theme::text());
-    true
-}
 
 /// Seconds between looks at the library for what smart playlists hold now.
 const RELOAD_EVERY: f64 = 30.0;
@@ -41,6 +28,7 @@ pub struct SmartPlaylistsState {
     pub playlists: Vec<SmartPlaylist>,
     pub series: Vec<SmartSeries>,
     pub tracks: Vec<TrackRecord>,
+    cards: Vec<Card>,
     /// The playlist (or series) whose rules are being edited, on its page.
     pub editing: Option<Editing>,
     pub dj_order_preview: bool,
@@ -116,18 +104,54 @@ impl SmartPlaylistsState {
     /// The account's playlists as the app lists them: the copies of smart playlists out,
     /// and the smart ones in after Liked Music, a series' newest window first.
     pub fn with_smart(&self, cards: &[Card]) -> Vec<Card> {
+        self.merge_cards(cards, self.cards.iter().cloned())
+    }
+
+    pub fn library_cards(&self, cards: &[Card]) -> Vec<Card> {
+        let mut groups = HashSet::new();
+        let smart = self.cards.iter().filter_map(|card| {
+            let Some(id) = card_series(card).filter(|id| self.series_name(id).is_some()) else { return Some(card.clone()) };
+            groups.insert(id).then(|| self.series_card(id))
+        });
+        self.merge_cards(cards, smart)
+    }
+
+    fn merge_cards(&self, cards: &[Card], smart: impl IntoIterator<Item = Card>) -> Vec<Card> {
         let mut out: Vec<Card> = cards.iter().filter(|c| !self.is_mirror(&c.target)).cloned().collect();
-        let at = out.iter().position(|c| c.target == Target::Playlist(super::LIKED_MUSIC.to_owned())).map_or(0, |i| i + 1);
+        let at = out.iter().position(|c| matches!(&c.target, Target::Playlist(id) if id == super::LIKED_MUSIC)).map_or(0, |i| i + 1);
+        out.splice(at..at, smart);
+        out
+    }
+
+    pub fn series_cards(&self, id: &str) -> impl Iterator<Item = &Card> {
+        self.cards.iter().filter(move |card| card_series(card) == Some(id))
+    }
+
+    fn series_card(&self, id: &str) -> Card {
+        let count = self.series_cards(id).count();
+        Card {
+            title: self.series_name(id).unwrap_or(id).to_owned(),
+            subtitle: crate::tr!("smart-series-count", count = count),
+            thumbs: Vec::new(),
+            cover_kind: CoverKind::SeriesMosaic(self.series_cards(id).take(4).filter_map(|c| match &c.cover_kind {
+                CoverKind::SmartMosaic(arts) => Some(arts.clone()),
+                _ => None,
+            }).collect()),
+            target: Target::SmartSeries(id.to_owned()),
+            round: false,
+            links: Vec::new(),
+            album: None,
+        }
+    }
+
+    fn rebuild_cards(&mut self, now: i64) {
         let mut smart: Vec<&SmartPlaylist> = self.playlists.iter().collect();
         // Plain ones first, newest first; then each series, newest window first.
         smart.sort_by(|a, b| {
             let (sa, sb) = (series::series_of(&a.id), series::series_of(&b.id));
             sa.cmp(&sb).then_with(|| if sa.is_some() { b.id.cmp(&a.id) } else { b.created_at.cmp(&a.created_at) })
         });
-        let now = now_unix();
-        let smart_cards = smart.into_iter().map(|p| card(p, evaluate(p, &self.tracks, now).len()));
-        out.splice(at..at, smart_cards);
-        out
+        self.cards = smart.into_iter().map(|p| card(p, &evaluate(p, &self.tracks, now))).collect();
     }
 
     fn series_named(&self, id: &str) -> Option<&SmartSeries> {
@@ -146,17 +170,34 @@ impl SmartPlaylistsState {
             Ok(tracks) => { self.tracks = tracks; true }
             Err(e) => { log::warn!("smart playlist tracks: {e:#}"); false }
         };
+        self.rebuild_cards(now_unix());
         self.loaded_at = Some(now);
         self.dirty = false;
     }
 }
 
+fn card_series(card: &Card) -> Option<&str> {
+    match &card.target {
+        Target::Playlist(id) => series::series_of(id),
+        _ => None,
+    }
+}
+
+fn mosaic<'a>(urls: impl IntoIterator<Item = &'a str>) -> CoverKind {
+    let mut seen = HashSet::new();
+    let arts = urls.into_iter().filter(|url| !url.is_empty())
+        .filter(|url| seen.insert(crate::model::sized(url, 544))).take(4)
+        .map(|url| Thumb { url: url.to_owned(), width: 0, height: 0 }).collect();
+    CoverKind::SmartMosaic(arts)
+}
+
 /// A smart playlist's card, for the sidebar and Library.
-fn card(p: &SmartPlaylist, songs: usize) -> Card {
+fn card(p: &SmartPlaylist, songs: &[TrackRecord]) -> Card {
     Card {
         title: p.name.clone(),
-        subtitle: crate::tr!("smart-card-subtitle", count = songs),
-        thumbs: vec![Thumb { url: SMART_COVER.to_owned(), width: 0, height: 0 }],
+        subtitle: crate::tr!("smart-card-subtitle", count = songs.len()),
+        thumbs: Vec::new(),
+        cover_kind: mosaic(songs.iter().filter_map(|t| t.art_url.as_deref())),
         target: Target::Playlist(p.id.clone()),
         round: false,
         links: Vec::new(),
@@ -288,6 +329,7 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         Some(s) => s.expand(&app.smart_ui.tracks, now_unix()).ok().and_then(|p| p.into_iter().next()).map(|p| evaluate(&p, &app.smart_ui.tracks, now_unix())).unwrap_or_default(),
         None => evaluate(&sp, &app.smart_ui.tracks, now_unix()),
     };
+    let cover = mosaic(matched.iter().filter_map(|t| t.art_url.as_deref()));
     if app.smart_ui.dj_order_preview {
         matched = crate::audio::dj::order_for_dj_mix(&matched);
     }
@@ -297,7 +339,7 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // ---- Header: the cover, its name and what it is, and its buttons.
     ui.horizontal(|ui| {
         let (img, _) = ui.allocate_exact_size(vec2(160.0, 160.0), egui::Sense::hover());
-        widgets::paint_cover(ui, img, &card(&sp, 0).thumbs, theme::card_radius(), 1.0);
+        widgets::paint_cover_kind(ui, img, &cover, &[], theme::card_radius(), 1.0);
         ui.add_space(22.0);
         ui.vertical(|ui| {
             ui.add_space(26.0);
@@ -940,16 +982,47 @@ mod tests {
     }
 
     fn playlist_card(id: &str) -> Card {
-        Card { title: id.into(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None }
+        Card { title: id.into(), subtitle: String::new(), thumbs: Vec::new(), cover_kind: Default::default(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None }
     }
 
     #[test]
     fn smart_playlists_list_after_liked_music_and_stand_for_their_copies() {
         let mut s = SmartPlaylistsState { playlists: vec![sp("sp-a", Some("PLmine")), sp("ss-x@2025-12-01", None), sp("ss-x@2026-03-01", None)], ..Default::default() };
+        s.rebuild_cards(0);
         s.mirror_view.hidden.insert("PLcopy".into());
         let cards = [playlist_card("LM"), playlist_card("PLmine"), playlist_card("PLcopy")];
         let ids: Vec<String> = s.with_smart(&cards).into_iter().map(|c| match c.target { Target::Playlist(id) => id, _ => String::new() }).collect();
         assert_eq!(ids, ["LM", "sp-a", "ss-x@2026-03-01", "ss-x@2025-12-01", "PLmine"]);
+    }
+
+    #[test]
+    fn mosaic_uses_the_first_four_distinct_arts() {
+        let first = "https://lh3.googleusercontent.com/one=w120-h120";
+        let duplicate = "https://lh3.googleusercontent.com/one=w226-h226";
+        let CoverKind::SmartMosaic(arts) = mosaic(["", first, duplicate, "two", "three", "four", "five"]) else { panic!("expected a mosaic") };
+        assert_eq!(arts.iter().map(|art| art.url.as_str()).collect::<Vec<_>>(), [first, "two", "three", "four"]);
+    }
+
+    #[test]
+    fn library_collapses_a_series_but_keeps_its_members_in_order() {
+        let series = SmartSeries {
+            id: "ss-x".into(), name: "Liked by season".into(), field: RuleField::LikedDate,
+            length: 3, unit: WindowUnit::Months, anchor: "2025-12-01".into(), labels: Vec::new(),
+            name_template: "{start}".into(), year_rule: YearRule::default(), match_all: true, rules: Vec::new(),
+            sort_by: SortBy::LikedDate, sort_desc: true, limit: None, created_at: 0, updated_at: 0,
+        };
+        let mut s = SmartPlaylistsState {
+            series: vec![series],
+            playlists: vec![sp("sp-a", None), sp("ss-x@2025-12-01", None), sp("ss-x@2026-03-01", None)],
+            ..Default::default()
+        };
+        s.rebuild_cards(0);
+        let cards = s.library_cards(&[playlist_card("LM"), playlist_card("PLmine")]);
+        assert_eq!(cards.iter().map(|c| c.target.clone()).collect::<Vec<_>>(), [
+            Target::Playlist("LM".into()), Target::Playlist("sp-a".into()), Target::SmartSeries("ss-x".into()), Target::Playlist("PLmine".into()),
+        ]);
+        assert!(matches!(&cards[2].cover_kind, CoverKind::SeriesMosaic(members) if members.len() == 2));
+        assert_eq!(s.series_cards("ss-x").map(|c| c.title.as_str()).collect::<Vec<_>>(), ["ss-x@2026-03-01", "ss-x@2025-12-01"]);
     }
 
     #[test]
