@@ -760,7 +760,7 @@ impl App {
                 }
             }
             // For the next song being mixed into: kept for when it's heard.
-            Resp::PlayingAs { generation, listed, song } if self.mixing_in.as_ref().is_some_and(|m| m.generation == generation && m.track.id == listed) => {
+            Resp::PlayingAs { generation, listed, song } if self.mixing_in.as_ref().is_some_and(|m| m.generation == generation && m.entry.track.id == listed) => {
                 if let Some(m) = &mut self.mixing_in {
                     m.playing_as = Some(song);
                 }

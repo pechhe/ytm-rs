@@ -3,24 +3,34 @@
 //! and asks for radio.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::jam::QueueEntry as JamEntry;
 use crate::model::Track;
 
 /// A song at one place in the playback queue.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Entry {
     pub track: Track,
     pub jam: Option<Arc<JamEntry>>,
+    /// Identity of this occurrence, kept by queue moves and Undo snapshots.
+    pub(super) id: u64,
 }
 
 impl Entry {
     pub fn new(track: Track, jam: Option<JamEntry>) -> Self {
-        Self { track, jam: jam.map(Arc::new) }
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self { track, jam: jam.map(Arc::new), id: NEXT_ID.fetch_add(1, Ordering::Relaxed) }
     }
 
     pub fn jam_id(&self) -> Option<&str> {
         self.jam.as_ref().map(|e| e.id.as_str())
+    }
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Track::default().into()
     }
 }
 
@@ -274,28 +284,39 @@ impl Queue {
 
     /// What plays after the current song, to fetch ahead.
     pub fn upcoming(&self) -> Option<&Track> {
+        self.upcoming_entry().map(|e| &e.track)
+    }
+
+    pub(super) fn upcoming_entry(&self) -> Option<&Entry> {
         let i = self.index?;
-        let entry = match self.repeat {
+        match self.repeat {
             Repeat::One => None,
             Repeat::All => self.entries.get(i + 1).or(self.entries.first()),
             Repeat::Off => self.entries.get(i + 1),
-        };
-        entry.map(|e| &e.track)
+        }
     }
 
     /// The incoming deck was heard before a queue edit could cancel it. Keep the
-    /// queue's remaining order but ensure the current row is what's actually playing.
-    pub(super) fn heard_mix(&mut self, track: &Track) {
-        if self.upcoming().is_some_and(|next| next.id == track.id) {
+    /// queue's remaining order, consuming the exact occurrence played by the deck.
+    pub(super) fn heard_mix(&mut self, entry: Entry) {
+        if self.upcoming_entry().is_some_and(|next| next.id == entry.id) {
             self.advance();
         }
-        if self.current().is_some_and(|current| current.id == track.id) {
+        if self.current_entry().is_some_and(|current| current.id == entry.id) {
             return;
         }
-        if let Some(current) = self.index.and_then(|i| self.entries.get_mut(i)) {
-            *current = track.clone().into();
+        let entry = if let Some(i) = self.entries.iter().position(|e| e.id == entry.id) {
+            if let Some(current) = self.index.as_mut().filter(|current| **current > i) {
+                *current -= 1;
+            }
+            self.entries.remove(i)
         } else {
-            self.entries.insert(0, track.clone().into());
+            entry
+        };
+        if let Some(current) = self.index.and_then(|i| self.entries.get_mut(i)) {
+            *current = entry;
+        } else {
+            self.entries.insert(0, entry);
             self.index = Some(0);
         }
     }
@@ -766,7 +787,7 @@ mod tests {
 
         let mut q = Queue::new(Repeat::Off);
         q.replace(vec![track("a"), track("b"), track("c")], 0, None);
-        let mut preroll = MixingIn { generation: 2, track: track("b"), cancel_requested: false, playing_as: None };
+        let mut preroll = MixingIn { generation: 2, entry: q.upcoming_entry().unwrap().clone(), cancel_requested: false, playing_as: None };
         assert!(preroll.cancel_if_replaced(&q).is_none());
         q.clear().unwrap();
         assert!(matches!(preroll.cancel_if_replaced(&q), Some(AudioCmd::CancelDjPreroll { generation: Some(2) })));
@@ -777,10 +798,23 @@ mod tests {
 
         // If B became audible just before cancellation, MixedIn must show B instead
         // without restoring any of the cleared queue.
-        q.heard_mix(&preroll.track);
+        q.heard_mix(preroll.entry);
         assert_eq!(q.current().map(|t| t.id.as_str()), Some("b"));
         assert_eq!(ids(&q), ["b"]);
         assert!(q.upcoming().is_none());
+    }
+
+    #[test]
+    fn hearing_a_moved_mix_consumes_only_the_original_occurrence() {
+        let mut q = Queue::new(Repeat::Off);
+        q.replace(vec![track("a"), track("b"), track("c"), track("b"), track("d")], 0, None);
+        let incoming = q.upcoming_entry().unwrap().clone();
+        let (played, duplicate) = (incoming.id, q.entries[3].id);
+        assert!(q.move_track(1, 5));
+        q.heard_mix(incoming);
+        assert_eq!(q.current_entry().map(|e| e.id), Some(played));
+        assert_eq!(ids(&q), ["b", "c", "b", "d"]);
+        assert_eq!(q.entries[2].id, duplicate);
     }
 
     #[test]

@@ -608,20 +608,21 @@ impl App {
         self.top_up();
     }
 
-    /// Mixing into the next song `track`: it's asked for now, to start under the song
+    /// Mixing into the next queue entry: it's asked for now, to start under the song
     /// playing, which hands off to it. Until it's heard (see `mixed_in`), the song playing
     /// is still the one shown, and the queue stays on it.
-    fn mix_into(&mut self, track: Track) {
+    fn mix_into(&mut self, entry: super::queue::Entry) {
+        let track = &entry.track;
         self.clear_staged();
         let out_gen = self.generation;
         let generation = self.alloc_generation();
         self.audio.status.wanted_gen.store(generation, Ordering::Relaxed);
-        self.dj_incoming(out_gen, &track, generation, true);
+        self.dj_incoming(out_gen, track, generation, true);
         self.audio.start_dj_handoff(generation);
         self.audio.send(AudioCmd::Warm);
-        let song_of = self.song_of(&track);
+        let song_of = self.song_of(track);
         self.backend.request(Req::Play { video_id: track.id.clone(), generation, at: Duration::ZERO, report: true, song_of, song: None });
-        self.mixing_in = Some(MixingIn { generation, track, playing_as: None, cancel_requested: false });
+        self.mixing_in = Some(MixingIn { generation, entry, playing_as: None, cancel_requested: false });
     }
 
     /// A queue edit can still call off a mix whose incoming deck hasn't been heard.
@@ -636,7 +637,8 @@ impl App {
         let Some(m) = self.mixing_in.take_if(|m| m.generation == generation) else { return };
         self.note_where_left();
         self.left_from = None;
-        self.queue.heard_mix(&m.track);
+        let track = m.entry.track.clone();
+        self.queue.heard_mix(m.entry);
         self.queue.started();
         self.resume_at = None;
         self.resume_counts = false;
@@ -647,11 +649,11 @@ impl App {
         self.seek_drag = None;
         // The engine gave its stream's length as it was heard; with none, the listed one.
         if self.audio.status.stream_duration(generation).is_none() {
-            self.audio.status.duration_ms.store(m.track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
+            self.audio.status.duration_ms.store(track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         }
-        let song = m.playing_as.flatten().map(|song| as_listed(song, &m.track));
-        self.playing_as = song.clone().map(|song| PlayingAs { generation, listed: m.track.id.clone(), song });
-        self.show_playing(song.unwrap_or(m.track), Duration::ZERO);
+        let song = m.playing_as.flatten().map(|song| as_listed(song, &track));
+        self.playing_as = song.clone().map(|song| PlayingAs { generation, listed: track.id.clone(), song });
+        self.show_playing(song.unwrap_or(track), Duration::ZERO);
     }
 
     /// Where the track playing was left, for a long one to pick up from there next time.
@@ -1092,7 +1094,7 @@ impl App {
             }
         }
         // Mixing, a skip mixes too (over a few bars) into the song it's worked out for.
-        if let Some(next) = self.queue.upcoming().filter(|t| self.dj_mixes_into(t)).cloned() {
+        if let Some(next) = self.queue.upcoming_entry().filter(|e| self.dj_mixes_into(&e.track)).cloned() {
             self.recoveries = 0;
             return self.mix_into(next);
         }

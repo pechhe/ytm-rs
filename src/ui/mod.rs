@@ -2890,7 +2890,7 @@ struct PlayingAs {
 /// The next song being mixed into, asked for as play `generation`.
 struct MixingIn {
     generation: u64,
-    track: Track,
+    entry: queue::Entry,
     cancel_requested: bool,
     /// What the backend said plays for it, once it has: its song version, or itself (None).
     playing_as: Option<Option<Track>>,
@@ -2898,7 +2898,7 @@ struct MixingIn {
 
 impl MixingIn {
     fn cancel_if_replaced(&mut self, queue: &Queue) -> Option<AudioCmd> {
-        if self.cancel_requested || queue.upcoming().is_some_and(|next| next.id == self.track.id) {
+        if self.cancel_requested || queue.upcoming_entry().is_some_and(|next| next.id == self.entry.id) {
             return None;
         }
         self.cancel_requested = true;
