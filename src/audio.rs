@@ -20,6 +20,7 @@ pub use crate::stream::TrackDecoder;
 pub mod dj;
 pub mod eq;
 pub mod limiter;
+mod retire;
 pub mod reverb;
 pub mod spectrum;
 pub mod stereo;
@@ -1626,7 +1627,7 @@ fn clear(player: &mut Player, output: &Output) {
 /// Puts `song`, the playing song at another spot (a seek's new decoder), in place of what
 /// `player` has. `heard`: the old spot is still going out, so it crossfades into the new one.
 #[allow(clippy::too_many_arguments)]
-fn put_in<S: rodio::Source + Send + 'static>(player: &mut Player, mixer: &Mixer, fading: &mut Vec<Fading>, fade_out: &mut Arc<AtomicU32>, norm: &Arc<AtomicU32>, status: &Arc<AudioStatus>, song: S, heard: bool) {
+fn put_in<S: rodio::Source + Send + 'static>(player: &mut Player, mixer: &Mixer, fading: &mut Vec<Fading>, fade_out: &mut Arc<AtomicU32>, norm: &Arc<AtomicU32>, status: &Arc<AudioStatus>, song: S, heard: bool, retired: &mut retire::RetiredSources) {
     let paused = player.is_paused();
     let fade = heard && !paused;
     // The song in before the mixer gets it: the mixer takes the format it starts with.
@@ -1636,7 +1637,7 @@ fn put_in<S: rodio::Source + Send + 'static>(player: &mut Player, mixer: &Mixer,
         fresh.pause();
     }
     let old_out = std::mem::replace(fade_out, Arc::new(AtomicU32::new(0)));
-    fresh.append(Meter::new(song, status.clone(), if fade { SEEK_FADE_MS } else { 0 }, fade_out.clone()).with_norm(norm.clone()));
+    fresh.append(retired.wrap(Meter::new(song, status.clone(), if fade { SEEK_FADE_MS } else { 0 }, fade_out.clone()).with_norm(norm.clone())));
     let old = std::mem::replace(player, fresh);
     mixer.add(out);
     if fade {
@@ -2040,8 +2041,9 @@ fn run(
     events: Sender<AudioEvent>,
     wake: impl Fn(),
 ) {
-    // Keep the handoff mailboxes alive until after the output has been dropped.
+    // Keep the handoff mailboxes and source retirements alive until after the output.
     let mut deck_slots = dj::DeckSlots::default();
+    let mut retired = retire::RetiredSources::default();
     // An open device costs CPU even while silent, and keeps Windows awake: it waits for
     // the first song, as after `IDLE_CLOSE`.
     let (mut output, found) = Output::new(device);
@@ -2142,6 +2144,7 @@ fn run(
     // Whether the volume was the speaker's, last time round: it changes hands with the output.
     let mut on_speaker = false;
     loop {
+        retired.collect();
         deck_slots.collect();
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise,
         // waking to let go of the device.
@@ -2301,11 +2304,11 @@ fn run(
                         dj_waiting = Some(job.link.clone());
                         let song = tempo::Tempo::with_factor(decoder, status.speed.clone(), from, song_ms.clone(), job.factor.clone());
                         let deck = dj::DjDeck::new(song, song_ms.clone(), deck_slot.clone()).incoming(job);
-                        player.append(Meter::new(deck, status.clone(), 0, fade_out.clone()).with_norm(norm.clone()));
+                        player.append(retired.wrap(Meter::new(deck, status.clone(), 0, fade_out.clone()).with_norm(norm.clone())));
                     }
                     None => {
                         position_start = at + lead;
-                        player.append(Meter::new(tempo(decoder, position_start, &song_ms, &deck_slot), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone()));
+                        player.append(retired.wrap(Meter::new(tempo(decoder, position_start, &song_ms, &deck_slot), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone())));
                     }
                 }
                 if !status.hushed.load(Ordering::Relaxed) {
@@ -2365,7 +2368,7 @@ fn run(
                 let gate = GaplessGate { generation, cancelled: cancelled.clone(), prev_failed, started: started.clone(), tx: tx.clone() };
                 let next_slot = deck_slots.new_slot();
                 let next_deck = dj::DjDeck::new(*next_tempo, next_song_ms.clone(), next_slot.clone());
-                player.append(Meter::new(next_deck, status.clone(), 0, next_fade_out.clone()).with_norm(next_norm.clone()).with_gate(gate));
+                player.append(retired.wrap(Meter::new(next_deck, status.clone(), 0, next_fade_out.clone()).with_norm(next_norm.clone()).with_gate(gate)));
                 log::debug!("audio: queued gapless generation {generation} behind {after} (norm {gain:.3})");
                 queued = Some(Queued { generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, cancelled, started, slot: next_slot });
             }
@@ -2445,7 +2448,7 @@ fn run(
                     output.flush();
                 }
                 let heard = output.pulled();
-                put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
+                put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard, &mut retired);
                 seek_progress.pending = None;
                 // A seek can restart an EOF deck restored by canceling an unheard handoff.
                 status.playing.store(!status.hushed.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -2950,6 +2953,7 @@ fn run(
             dj_waiting = None;
             dj_preroll = None;
             // Empty decks were retained only so a pre-commit seek could reopen A.
+            // The source itself keeps its buffer until the engine reclaims it.
             fading.retain(|f| !f.player.empty());
             status.stream_ms.store(shared.as_ref().map_or(0, |s| s.duration_ms), Ordering::Relaxed);
             status.started_gen.store(current, Ordering::Release);
@@ -4210,6 +4214,7 @@ mod tests {
     #[test]
     fn a_seek_to_a_new_decoder_crossfades_instead_of_jumping() {
         use std::num::NonZero;
+        let mut retired = retire::RetiredSources::default();
         let (mixer, mut source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         let status = Arc::new(AudioStatus::default());
         let norm = Arc::new(AtomicU32::new(1f32.to_bits()));
@@ -4221,7 +4226,7 @@ mod tests {
         let mut out: Vec<f32> = source.by_ref().take(48_000).collect();
         let mut later = sine();
         rodio::Source::try_seek(&mut later, Duration::from_millis(213)).unwrap();
-        put_in(&mut player, &mixer, &mut fading, &mut fade_out, &norm, &status, later, true);
+        put_in(&mut player, &mixer, &mut fading, &mut fade_out, &norm, &status, later, true, &mut retired);
         out.extend(source.by_ref().take(9_600));
         assert!(largest_step(&out) < 0.03, "{}", largest_step(&out));
         // The old spot has faded out and is done.
