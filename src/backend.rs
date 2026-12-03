@@ -842,7 +842,7 @@ async fn like_one(api: &ytmapi::Api, id: &str, like: bool, versions: &UnlikeVers
         if api.epoch() != epoch {
             return false;
         }
-        match tokio::time::timeout(LIKE_WAIT, ytm::set_like(api, id, like)).await {
+        match tokio::time::timeout(LIKE_WAIT, ytm::set_like(api, epoch, id, like)).await {
             Ok(Ok(())) => {
                 // Outside that wait: it takes longer, and checking Liked Music afterwards
                 // catches a like that's still there.
@@ -852,7 +852,7 @@ async fn like_one(api: &ytmapi::Api, id: &str, like: bool, versions: &UnlikeVers
                         Some(video) => {
                             tokio::time::sleep(LIKE_GAP).await;
                             if api.epoch() != epoch { return false; }
-                            ytm::set_like(api, video, false).await.map(|()| Some(video.clone()))
+                            ytm::set_like(api, epoch, video, false).await.map(|()| Some(video.clone()))
                         }
                         None => ytm::remove_other_half_like(api, id, epoch, &versions.keep).await,
                     };
@@ -890,12 +890,12 @@ async fn like_one(api: &ytmapi::Api, id: &str, like: bool, versions: &UnlikeVers
 /// or the known stand-ins in Liked Music).
 pub async fn like_many(
     api: &ytmapi::Api,
+    epoch: u64,
     ids: Vec<String>,
     like: bool,
     versions: &UnlikeVersions,
     mut progress: impl FnMut(Option<&str>, usize),
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let epoch = api.epoch();
     let _turn = match LIKES.try_lock() {
         Ok(turn) => turn,
         Err(_) => {
@@ -1633,6 +1633,7 @@ impl Backend {
 
     async fn handle(&self, req: Req, stamp: Option<RatingStamp>) -> Option<Resp> {
         let api = &*self.api;
+        let rating_epoch = || stamp.expect("rating writes must be reserved").epoch;
         // Personalised pages ask as the account when signed in, like music.youtube.com.
         let me = self.is_logged_in();
         let (what, quiet) = (req.name(), req.quiet());
@@ -1869,8 +1870,8 @@ impl Backend {
                     return Ok(None);
                 }
                 Req::Like { video_id, like } => {
-                    let epoch = api.epoch();
-                    match ytm::set_like(api, &video_id, like).await {
+                    let epoch = rating_epoch();
+                    match ytm::set_like(api, epoch, &video_id, like).await {
                         Ok(_) => {
                             let other = if like { None } else { ytm::remove_other_half_like(api, &video_id, epoch, &HashSet::new()).await? };
                             Resp::Liked { video_ids: vec![video_id], like, others: other.into_iter().collect() }
@@ -1883,17 +1884,14 @@ impl Backend {
                     }
                 }
                 Req::EnsureLiked { video_id } => {
-                    ytm::set_like(api, &video_id, true).await?;
+                    ytm::set_like(api, rating_epoch(), &video_id, true).await?;
                     return Ok(None);
                 }
                 Req::UnlikeBoth { song, video } => {
-                    let epoch = api.epoch();
-                    let song_went = ytm::set_like(api, &song, false).await;
+                    let epoch = rating_epoch();
+                    let song_went = ytm::set_like(api, epoch, &song, false).await;
                     tokio::time::sleep(LIKE_GAP).await;
-                    if api.epoch() != epoch {
-                        return Ok(None);
-                    }
-                    let video_went = ytm::set_like(api, &video, false).await;
+                    let video_went = ytm::set_like(api, epoch, &video, false).await;
                     if song_went.is_ok() && video_went.is_ok() {
                         Resp::Liked { video_ids: vec![song, video], like: false, others: Vec::new() }
                     } else {
@@ -1906,16 +1904,16 @@ impl Backend {
                         Resp::LikedMany { video_ids, failed, like: false, others: Vec::new() }
                     }
                 }
-                Req::LikeMany { video_ids, like, versions } => self.like_many(video_ids, like, versions, stamp).await?,
+                Req::LikeMany { video_ids, like, versions } => self.like_many(video_ids, like, versions, stamp.expect("rating writes must be reserved")).await?,
                 Req::Dislike { video_id, skip_generation } => {
-                    let result = ytm::dislike(api, &video_id).await;
+                    let result = ytm::dislike(api, rating_epoch(), &video_id).await;
                     if let Err(e) = &result {
                         log::warn!("disliking {video_id}: {e:#}");
                     }
                     Resp::Disliked { video_id, skip_generation, ok: result.is_ok() }
                 }
                 Req::RemoveRating { video_id, was_disliked } => {
-                    let result = ytm::set_like(api, &video_id, false).await;
+                    let result = ytm::set_like(api, rating_epoch(), &video_id, false).await;
                     if let Err(e) = &result {
                         log::warn!("removing rating of {video_id}: {e:#}");
                     }
@@ -3390,11 +3388,11 @@ impl Backend {
     /// Like or unlike a selection, one at a time, then check Liked Music and try again
     /// what didn't take. Unlikes still listed after that count as refused; likes aren't
     /// counted so (songs that can't be played are liked but not listed).
-    async fn like_many(&self, ids: Vec<String>, like: bool, versions: UnlikeVersions, stamp: Option<RatingStamp>) -> anyhow::Result<Resp> {
+    async fn like_many(&self, ids: Vec<String>, like: bool, versions: UnlikeVersions, stamp: RatingStamp) -> anyhow::Result<Resp> {
         let total = ids.len();
-        let (done, mut failed, others) = like_many(&self.api, ids, like, &versions, |taken, n| {
+        let (done, mut failed, others) = like_many(&self.api, stamp.epoch, ids, like, &versions, |taken, n| {
             let progress = Resp::LikeProgress { taken: taken.into_iter().map(str::to_owned).collect(), done: n, total, like };
-            let _ = self.tx.send(tag_rating_response(stamp, progress));
+            let _ = self.tx.send(tag_rating_response(Some(stamp), progress));
             self.wake();
         })
         .await;

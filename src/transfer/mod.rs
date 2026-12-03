@@ -1148,11 +1148,12 @@ impl Transfer {
     /// Like one song; `count`: it adds to the transfer's liked songs (not when it's one
     /// liked once already that YouTube Music dropped).
     async fn like_one(&self, api: &Api, id: &str, count: bool) -> Result<()> {
+        let epoch = self.pinned.lock().unwrap().as_ref().expect("running transfer is pinned").1;
         let (mut tries, mut hung) = (0, 0);
         loop {
             // Refusals are held seconds before they're answered: send a slow one again
             // right away (it isn't a refusal yet, so no pause).
-            let Ok(sent) = tokio::time::timeout(crate::backend::LIKE_WAIT, ytm::set_like(api, id, true)).await else {
+            let Ok(sent) = tokio::time::timeout(crate::backend::LIKE_WAIT, ytm::set_like(api, epoch, id, true)).await else {
                 log::debug!("like {id}: no answer in {:?}; sending it again", crate::backend::LIKE_WAIT);
                 hung += 1;
                 if hung == 10 {
@@ -1659,13 +1660,13 @@ mod live {
 
         let before = listed(&api).await.len();
         let t = Instant::now();
-        let (done, failed, _) = crate::backend::like_many(&api, ids.clone(), true, &Default::default(), |_, _| {}).await;
+        let (done, failed, _) = crate::backend::like_many(&api, api.epoch(), ids.clone(), true, &Default::default(), |_, _| {}).await;
         let now = listed(&api).await;
         let have = ids.iter().filter(|id| now.contains(*id)).count();
         println!("like: {} taken, {} refused in {:.1}s ({:.2} s/song); Liked Music {} -> {}, {have} of {} listed", done.len(), failed.len(), t.elapsed().as_secs_f32(), t.elapsed().as_secs_f32() / ids.len().max(1) as f32, before, now.len(), ids.len());
 
         let t = Instant::now();
-        let (done, failed, _) = crate::backend::like_many(&api, ids.clone(), false, &Default::default(), |_, _| {}).await;
+        let (done, failed, _) = crate::backend::like_many(&api, api.epoch(), ids.clone(), false, &Default::default(), |_, _| {}).await;
         let now = listed(&api).await;
         let left = ids.iter().filter(|id| now.contains(*id)).count();
         println!("unlike: {} taken, {} refused in {:.1}s ({:.2} s/song); Liked Music now {}, {left} of {} still listed", done.len(), failed.len(), t.elapsed().as_secs_f32(), t.elapsed().as_secs_f32() / ids.len().max(1) as f32, now.len(), ids.len());
@@ -1680,7 +1681,7 @@ mod live {
         let api = crate::ytmapi::Api::new(&dir);
         let ids: Vec<String> = crate::ytm::playlist(&api, "LM", true, None).await.unwrap().tracks.into_iter().map(|t| t.id).collect();
         let t = std::time::Instant::now();
-        let (done, failed, _) = crate::backend::like_many(&api, ids.clone(), false, &Default::default(), |_, _| {}).await;
+        let (done, failed, _) = crate::backend::like_many(&api, api.epoch(), ids.clone(), false, &Default::default(), |_, _| {}).await;
         let left = crate::ytm::playlist(&api, "LM", true, None).await.map(|p| p.tracks.len()).unwrap_or(usize::MAX);
         println!("unlike all: {} listed, {} taken, {} refused in {:.1}s; Liked Music now lists {left}", ids.len(), done.len(), failed.len(), t.elapsed().as_secs_f32());
     }
@@ -1821,7 +1822,7 @@ mod live {
         songs.truncate(60);
         println!("liking {} songs, 500 ms apart", songs.len());
         for id in songs.iter().rev() {
-            crate::ytm::set_like(&api, id, true).await.unwrap();
+            crate::ytm::set_like(&api, api.epoch(), id, true).await.unwrap();
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let t = Instant::now();
@@ -1843,7 +1844,7 @@ mod live {
         println!("A: {} unlikes, no gap", a.len());
         let t = Instant::now();
         for id in a {
-            if let Err(e) = crate::ytm::set_like(&api, id, false).await {
+            if let Err(e) = crate::ytm::set_like(&api, api.epoch(), id, false).await {
                 println!("  unlike {id}: {e:#}");
             }
         }
@@ -1862,7 +1863,7 @@ mod live {
         println!("C: {} unlikes, 400 ms apart", c.len());
         let t = Instant::now();
         for id in c {
-            if let Err(e) = crate::ytm::set_like(&api, id, false).await {
+            if let Err(e) = crate::ytm::set_like(&api, api.epoch(), id, false).await {
                 println!("  unlike {id}: {e:#}");
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1903,7 +1904,7 @@ mod live {
         } else {
             println!("unliking one by one, {gap:?} apart");
             for id in &pick {
-                if let Err(e) = crate::ytm::set_like(&api, id, false).await {
+                if let Err(e) = crate::ytm::set_like(&api, api.epoch(), id, false).await {
                     println!("unlike {id}: {e:#}");
                 }
                 tokio::time::sleep(gap).await;
@@ -1925,7 +1926,7 @@ mod live {
         }
         // Back as they were: oldest first, so the newest ends up on top again.
         for id in pick.iter().rev() {
-            if let Err(e) = crate::ytm::set_like(&api, id, true).await {
+            if let Err(e) = crate::ytm::set_like(&api, api.epoch(), id, true).await {
                 println!("like {id}: {e:#}");
             }
             tokio::time::sleep(Duration::from_millis(600)).await;

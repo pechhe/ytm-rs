@@ -356,6 +356,7 @@ async fn apply_post_actions(
     like_after: bool,
     liked_at: Option<i64>,
 ) -> Result<()> {
+    let epoch = api.epoch();
     if let Some(pid) = dest_playlist_id.filter(|s| !s.is_empty()) {
         if crate::smart_mirror::can_add_manually(db, pid) {
             ytm::add_videos(api, pid, std::slice::from_ref(&track.id), ytm::Duplicates::Skip).await?;
@@ -364,7 +365,7 @@ async fn apply_post_actions(
         }
     }
     if like_after {
-        ytm::set_like(api, &track.id, true).await?;
+        ytm::set_like(api, epoch, &track.id, true).await?;
     }
     let effective_liked = if like_after { Some(true) } else { None };
     let _ = db.upsert_ytm_track(track, true, effective_liked);

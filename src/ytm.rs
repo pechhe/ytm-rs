@@ -1985,10 +1985,33 @@ fn parse_song_rating(v: &Value, video_id: &str) -> Option<SongRating> {
 }
 
 /// Like or un-like a song for the signed-in account.
-pub async fn set_like(api: &Api, video_id: &str, like: bool) -> anyhow::Result<()> {
-    let endpoint = if like { "like/like" } else { "like/removelike" };
-    write(api, endpoint, json!({ "target": { "videoId": video_id } })).await?;
+pub async fn set_like(api: &Api, epoch: u64, video_id: &str, like: bool) -> anyhow::Result<()> {
+    rate(api, epoch, if like { "like/like" } else { "like/removelike" }, video_id).await
+}
+
+async fn rate(api: &Api, epoch: u64, endpoint: &str, video_id: &str) -> anyhow::Result<()> {
+    let body = json!({"target": {"videoId": video_id}});
+    check_write(api.call_at(epoch, endpoint, body, false).await?)?;
     Ok(())
+}
+
+#[tokio::test]
+async fn rating_after_a_worker_checks_the_epoch_cannot_be_sent_as_the_new_account() {
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = sent.clone();
+    let api = Api::mocked(move |endpoint, _, account| {
+        requests.lock().unwrap().push((endpoint.to_owned(), account.unwrap().cookie.clone()));
+        Ok(json!({"status": "STATUS_SUCCEEDED"}))
+    });
+    api.switch_mock_account("A");
+    let epoch = api.epoch();
+    assert_eq!(api.epoch(), epoch); // The worker's early check passed.
+    api.switch_mock_account("B");
+
+    assert!(set_like(&api, epoch, "song", false).await.is_err());
+    assert!(sent.lock().unwrap().is_empty());
+    set_like(&api, api.epoch(), "song", true).await.unwrap();
+    assert_eq!(*sent.lock().unwrap(), [("like/like".into(), "B".into())]);
 }
 
 /// After taking a song's like away, its other half's. A music video and its song are
@@ -2001,19 +2024,18 @@ pub async fn remove_other_half_like(api: &Api, video_id: &str, epoch: u64, keep:
         return Ok(None);
     }
     let body = json!({"videoId": video_id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true});
-    let v = api.call_signed_in("next", body).await?;
+    let v = api.call_at(epoch, "next", body, false).await?;
     let Some(other) = parse_other_half(&v, video_id, keep) else { return Ok(None) };
     tokio::time::sleep(crate::backend::LIKE_GAP).await;
     if api.epoch() != epoch {
         return Ok(None);
     }
-    set_like(api, &other, false).await?;
+    set_like(api, epoch, &other, false).await?;
     Ok(Some(other))
 }
 
-pub async fn dislike(api: &Api, video_id: &str) -> anyhow::Result<()> {
-    write(api, "like/dislike", json!({"target": {"videoId": video_id}})).await?;
-    Ok(())
+pub async fn dislike(api: &Api, epoch: u64, video_id: &str) -> anyhow::Result<()> {
+    rate(api, epoch, "like/dislike", video_id).await
 }
 
 /// Tell YouTube the account played a song, so it lands in watch history (and from
@@ -2086,7 +2108,10 @@ fn cpn() -> String {
 
 /// Check the response here so a rejected edit never looks successful in the UI.
 async fn write(api: &Api, endpoint: &str, body: Value) -> anyhow::Result<Value> {
-    let value = api.call_signed_in(endpoint, body).await?;
+    check_write(api.call_signed_in(endpoint, body).await?)
+}
+
+fn check_write(value: Value) -> anyhow::Result<Value> {
     if value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")) {
         anyhow::bail!("YouTube Music rejected the change");
     }
