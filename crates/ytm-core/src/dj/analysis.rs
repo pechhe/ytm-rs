@@ -179,56 +179,132 @@ fn env_range(len: usize, from: f64, to: f64, hz: f32) -> (usize, usize) {
 
 /// Works out the analysis of a whole song, from its samples mixed down to mono.
 pub fn analyze(mono: &[f32], sample_rate: u32) -> TrackAnalysis {
-    let sr = sample_rate.max(8_000) as f32;
-    let duration_ms = mono.len() as f32 / sr * 1000.0;
-    let bands = band_envelopes(mono, sr);
-    let (onsets, onset_hz) = onsets(mono, sample_rate);
-    let (bpm, beat0) = beat_grid(&onsets, onset_hz);
-    let (kicks, kick_hz) = self::onsets(&low_pass(mono, 100.0, sample_rate), sample_rate);
-    let snapped = on_the_kicks(&kicks, kick_hz, bpm as f64, beat0);
-    let beat0 = snapped.unwrap_or(beat0);
-    let beat_ms = 60_000.0 / bpm as f64;
-    let anchor = downbeat_anchor(&bands, beat0, beat_ms, duration_ms as f64);
-    let key = estimate_camelot_key(mono, sample_rate);
+    let mut a = Analyzer::new(sample_rate, mono.len());
+    for piece in mono.chunks(1 << 16) {
+        a.push(piece);
+    }
+    a.finish()
+}
 
-    let total: Vec<f32> = (0..bands.bass.len()).map(|i| bands.bass[i] + bands.mid[i] + bands.high[i]).collect();
-    let peak = total.iter().copied().fold(0.0f32, f32::max).max(1e-12);
-    let loud = |e: f32| e > peak * 1e-4;
-    let frame_ms = 1000.0 / ENV_HZ;
-    let music_start_ms = total.iter().position(|&e| loud(e)).map_or(0.0, |i| i as f32 * frame_ms);
-    let music_end_ms = total.iter().rposition(|&e| loud(e)).map_or(duration_ms, |i| (i + 1) as f32 * frame_ms);
+/// Works a song's analysis out from its samples (mixed down to mono) as they come,
+/// holding what it measures rather than the song: a few MB for 20 minutes, where its
+/// samples would take hundreds. The same, sample for sample, as `analyze` on them all.
+pub struct Analyzer {
+    sr: u32,
+    /// Samples taken so far.
+    n: usize,
+    /// The samples from `held_from` on, which frames still to come need.
+    held: Vec<f32>,
+    held_from: usize,
+    bands: BandFrames,
+    onsets: OnsetLevels,
+    /// The lows the kick drum's found in (a two-pole low-pass at 100 Hz), and their onsets.
+    kick_lp: (f32, f32, f32),
+    kicks: OnsetLevels,
+    key: KeyFrames,
+}
 
-    let sections = sections(&bands, anchor, beat_ms * 4.0, music_start_ms as f64, music_end_ms as f64);
-    let grid_confidence = grid_confidence(&kicks, kick_hz, beat_ms, anchor, (music_start_ms as f64, music_end_ms as f64), snapped.is_some());
+impl Analyzer {
+    /// For about `len` samples at `sample_rate` (where the key's measured depends on it;
+    /// `analyze`'s is exact).
+    pub fn new(sample_rate: u32, len: usize) -> Self {
+        Self {
+            sr: sample_rate,
+            n: 0,
+            held: Vec::new(),
+            held_from: 0,
+            bands: BandFrames::new(sample_rate.max(8_000) as f32),
+            onsets: OnsetLevels::new(sample_rate),
+            kick_lp: (1.0 - (-2.0 * PI * 100.0 / sample_rate.max(8_000) as f32).exp(), 0.0, 0.0),
+            kicks: OnsetLevels::new(sample_rate),
+            key: KeyFrames::new(sample_rate, len),
+        }
+    }
 
-    let to_u8 = |env: &[f32]| -> (Vec<u8>, f32) {
-        let amps: Vec<f32> = env.iter().map(|e| e.sqrt()).collect();
-        let r = percentile(&amps, 0.98).max(1e-6);
-        (amps.iter().map(|a| (a / r * 255.0).round().clamp(0.0, 255.0) as u8).collect(), r)
-    };
-    let (bass, rb) = to_u8(&bands.bass);
-    let (mid, rm) = to_u8(&bands.mid);
-    let (high, rh) = to_u8(&bands.high);
-    let vocal = vocal_estimate(&bands, music_start_ms, music_end_ms);
+    /// How many samples it's taken.
+    pub fn len(&self) -> usize {
+        self.n
+    }
 
-    TrackAnalysis {
-        version: ANALYSIS_VERSION,
-        duration_ms,
-        bpm,
-        anchor_ms: anchor as f32,
-        key,
-        bass,
-        mid,
-        high,
-        band_ref: [rb, rm, rh],
-        vocal,
-        phrases: sections.phrases,
-        phrase_change: sections.change,
-        music_start_ms,
-        music_end_ms,
-        intro_end_ms: sections.intro_end,
-        outro_start_ms: sections.outro_start,
-        grid_confidence,
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// The next samples.
+    pub fn push(&mut self, mono: &[f32]) {
+        self.onsets.push(mono);
+        let (k, l1, l2) = &mut self.kick_lp;
+        for &x in mono {
+            *l1 += *k * (x - *l1);
+            *l2 += *k * (*l1 - *l2);
+            self.kicks.sample(*l2);
+        }
+        self.held.extend_from_slice(mono);
+        self.n += mono.len();
+        self.bands.run(&self.held, self.held_from, self.n, None);
+        self.key.run(&self.held, self.held_from, self.n);
+        // Let go of what no frame needs any more, now and then (not every push).
+        let keep = self.bands.needs_from().min(self.key.needs_from()).max(self.held_from);
+        if keep - self.held_from > 1 << 16 {
+            self.held.drain(..keep - self.held_from);
+            self.held_from = keep;
+        }
+    }
+
+    pub fn finish(mut self) -> TrackAnalysis {
+        let sample_rate = self.sr;
+        let sr = sample_rate.max(8_000) as f32;
+        let duration_ms = self.n as f32 / sr * 1000.0;
+        self.bands.run(&self.held, self.held_from, self.n, Some(self.n));
+        let bands = self.bands.out;
+        let (onsets, onset_hz) = self.onsets.finish();
+        let (bpm, beat0) = beat_grid(&onsets, onset_hz);
+        let (kicks, kick_hz) = self.kicks.finish();
+        let snapped = on_the_kicks(&kicks, kick_hz, bpm as f64, beat0);
+        let beat0 = snapped.unwrap_or(beat0);
+        let beat_ms = 60_000.0 / bpm as f64;
+        let anchor = downbeat_anchor(&bands, beat0, beat_ms, duration_ms as f64);
+        let key = self.key.finish(self.n);
+
+        let total: Vec<f32> = (0..bands.bass.len()).map(|i| bands.bass[i] + bands.mid[i] + bands.high[i]).collect();
+        let peak = total.iter().copied().fold(0.0f32, f32::max).max(1e-12);
+        let loud = |e: f32| e > peak * 1e-4;
+        let frame_ms = 1000.0 / ENV_HZ;
+        let music_start_ms = total.iter().position(|&e| loud(e)).map_or(0.0, |i| i as f32 * frame_ms);
+        let music_end_ms = total.iter().rposition(|&e| loud(e)).map_or(duration_ms, |i| (i + 1) as f32 * frame_ms);
+
+        let sections = sections(&bands, anchor, beat_ms * 4.0, music_start_ms as f64, music_end_ms as f64);
+        let grid_confidence = grid_confidence(&kicks, kick_hz, beat_ms, anchor, (music_start_ms as f64, music_end_ms as f64), snapped.is_some());
+
+        let to_u8 = |env: &[f32]| -> (Vec<u8>, f32) {
+            let amps: Vec<f32> = env.iter().map(|e| e.sqrt()).collect();
+            let r = percentile(&amps, 0.98).max(1e-6);
+            (amps.iter().map(|a| (a / r * 255.0).round().clamp(0.0, 255.0) as u8).collect(), r)
+        };
+        let (bass, rb) = to_u8(&bands.bass);
+        let (mid, rm) = to_u8(&bands.mid);
+        let (high, rh) = to_u8(&bands.high);
+        let vocal = vocal_estimate(&bands, music_start_ms, music_end_ms);
+
+        TrackAnalysis {
+            version: ANALYSIS_VERSION,
+            duration_ms,
+            bpm,
+            anchor_ms: anchor as f32,
+            key,
+            bass,
+            mid,
+            high,
+            band_ref: [rb, rm, rh],
+            vocal,
+            phrases: sections.phrases,
+            phrase_change: sections.change,
+            music_start_ms,
+            music_end_ms,
+            intro_end_ms: sections.intro_end,
+            outro_start_ms: sections.outro_start,
+            grid_confidence,
+        }
     }
 }
 
@@ -253,38 +329,84 @@ impl Bands {
 
 const FFT_N: usize = 2048;
 
-fn band_envelopes(mono: &[f32], sr: f32) -> Bands {
-    let hop = (sr / ENV_HZ).round() as usize;
-    let frames = mono.len() / hop;
-    let mut planner = RealFftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(FFT_N);
-    let window: Vec<f32> = (0..FFT_N).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / FFT_N as f32).cos()).collect();
-    let mut input = fft.make_input_vec();
-    let mut spectrum = fft.make_output_vec();
-    let mut scratch = fft.make_scratch_vec();
-    let bin_hz = sr / FFT_N as f32;
-    let bin = |hz: f32| ((hz / bin_hz).round() as usize).clamp(1, FFT_N / 2);
-    let (b0, b1, b2, b3) = (bin(30.0), bin(BASS_TOP), bin(MID_TOP), bin(16_000.0));
-    let (v0, v1) = (bin(300.0), bin(3_000.0));
-    let (h0, h1) = (bin(5_000.0), bin(12_000.0));
-    let mut out = Bands { bass: vec![0.0; frames], mid: vec![0.0; frames], high: vec![0.0; frames], voice_flux: vec![0.0; frames], hiss_flux: vec![0.0; frames] };
-    let mut prev = vec![0.0f32; FFT_N / 2 + 1];
-    // Energies are per sample of the frame, so they don't depend on the FFT size.
-    let norm = 1.0 / (FFT_N as f32 * FFT_N as f32 * 0.375);
-    for f in 0..frames {
-        let centre = (f * hop + hop / 2) as isize;
-        let start = centre - FFT_N as isize / 2;
-        for (i, x) in input.iter_mut().enumerate() {
-            let at = start + i as isize;
-            *x = if at >= 0 && (at as usize) < mono.len() { mono[at as usize] * window[i] } else { 0.0 };
+/// The band envelopes (`Bands`), a frame at a time as the samples for it come.
+struct BandFrames {
+    hop: usize,
+    fft: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
+    window: Vec<f32>,
+    input: Vec<f32>,
+    spectrum: Vec<realfft::num_complex::Complex<f32>>,
+    scratch: Vec<realfft::num_complex::Complex<f32>>,
+    /// The bands' and fluxes' FFT bins.
+    bins: [usize; 8],
+    /// Last frame's log magnitudes, for the fluxes.
+    prev: Vec<f32>,
+    /// Energies are per sample of the frame, so they don't depend on the FFT size.
+    norm: f32,
+    out: Bands,
+}
+
+impl BandFrames {
+    fn new(sr: f32) -> Self {
+        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT_N);
+        let bin_hz = sr / FFT_N as f32;
+        let bin = |hz: f32| ((hz / bin_hz).round() as usize).clamp(1, FFT_N / 2);
+        Self {
+            hop: (sr / ENV_HZ).round() as usize,
+            window: (0..FFT_N).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / FFT_N as f32).cos()).collect(),
+            input: fft.make_input_vec(),
+            spectrum: fft.make_output_vec(),
+            scratch: fft.make_scratch_vec(),
+            fft,
+            bins: [bin(30.0), bin(BASS_TOP), bin(MID_TOP), bin(16_000.0), bin(300.0), bin(3_000.0), bin(5_000.0), bin(12_000.0)],
+            prev: vec![0.0; FFT_N / 2 + 1],
+            norm: 1.0 / (FFT_N as f32 * FFT_N as f32 * 0.375),
+            out: Bands { bass: Vec::new(), mid: Vec::new(), high: Vec::new(), voice_flux: Vec::new(), hiss_flux: Vec::new() },
         }
-        if fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch).is_err() {
-            continue;
+    }
+
+    /// Where frame `f`'s window starts (a sample; before the song's start for the first).
+    fn start(&self, f: usize) -> isize {
+        (f * self.hop + self.hop / 2) as isize - FFT_N as isize / 2
+    }
+
+    /// The first sample a frame still to come needs.
+    fn needs_from(&self) -> usize {
+        self.start(self.out.bass.len()).max(0) as usize
+    }
+
+    /// Works out the frames whose samples are all here: `held` from sample `from` up to
+    /// `n`. At the song's `end`, the rest of its frames (one per whole hop), silent past it.
+    fn run(&mut self, held: &[f32], from: usize, n: usize, end: Option<usize>) {
+        loop {
+            let f = self.out.bass.len();
+            let start = self.start(f);
+            let whole = (f + 1) * self.hop <= n;
+            if !whole || (end.is_none() && start + FFT_N as isize > n as isize) {
+                return;
+            }
+            for (i, x) in self.input.iter_mut().enumerate() {
+                let at = start + i as isize;
+                *x = if at >= 0 && (at as usize) < n { held[at as usize - from] * self.window[i] } else { 0.0 };
+            }
+            self.frame();
         }
-        let power = |a: usize, b: usize| spectrum[a..b].iter().map(|c| c.norm_sqr()).sum::<f32>() * norm;
-        out.bass[f] = power(b0, b1);
-        out.mid[f] = power(b1, b2);
-        out.high[f] = power(b2, b3);
+    }
+
+    fn frame(&mut self) {
+        let [b0, b1, b2, b3, v0, v1, h0, h1] = self.bins;
+        if self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch).is_err() {
+            for v in [&mut self.out.bass, &mut self.out.mid, &mut self.out.high, &mut self.out.voice_flux, &mut self.out.hiss_flux] {
+                v.push(0.0);
+            }
+            return;
+        }
+        let spectrum = &self.spectrum;
+        let power = |a: usize, b: usize| spectrum[a..b].iter().map(|c| c.norm_sqr()).sum::<f32>() * self.norm;
+        self.out.bass.push(power(b0, b1));
+        self.out.mid.push(power(b1, b2));
+        self.out.high.push(power(b2, b3));
+        let prev = &mut self.prev;
         let mut flux = |a: usize, b: usize| {
             let mut s = 0.0;
             for k in a..b {
@@ -294,10 +416,10 @@ fn band_envelopes(mono: &[f32], sr: f32) -> Bands {
             }
             s / (b - a).max(1) as f32
         };
-        out.voice_flux[f] = flux(v0, v1);
-        out.hiss_flux[f] = flux(h0, h1);
+        let (voice, hiss) = (flux(v0, v1), flux(h0, h1));
+        self.out.voice_flux.push(voice);
+        self.out.hiss_flux.push(hiss);
     }
-    out
 }
 
 /// Onsets are found at this many frames a second (every 5 ms), for a precise grid.
@@ -307,40 +429,74 @@ const ONSET_HZ: f32 = 200.0;
 /// rise in level (log) of its lows and of all of it, each 5 ms. With the exact rate
 /// (frames a second) they come at.
 pub fn onsets(mono: &[f32], sample_rate: u32) -> (Vec<f32>, f32) {
-    let sr = sample_rate.max(8_000) as f32;
-    let hop = (sr / ONSET_HZ).round() as usize;
-    let n = mono.len() / hop;
-    let a = 1.0 - (-2.0 * PI * 150.0 / sr).exp();
-    let (mut lp1, mut lp2) = (0.0f32, 0.0f32);
-    let mut low = Vec::with_capacity(n);
-    let mut full = Vec::with_capacity(n);
-    for chunk in mono.chunks_exact(hop).take(n) {
-        let (mut el, mut ef) = (0.0f32, 0.0f32);
-        for &s in chunk {
-            lp1 += a * (s - lp1);
-            lp2 += a * (lp1 - lp2);
-            el += lp2 * lp2;
-            ef += s * s;
+    let mut o = OnsetLevels::new(sample_rate);
+    o.push(mono);
+    o.finish()
+}
+
+/// The levels `onsets` works from, a hop at a time as the samples come.
+struct OnsetLevels {
+    sr: f32,
+    hop: usize,
+    /// The lows' two-pole low-pass (150 Hz).
+    a: f32,
+    lp: (f32, f32),
+    /// The hop so far: its samples, and the lows' and all of it's energy.
+    at: usize,
+    energy: (f32, f32),
+    low: Vec<f32>,
+    full: Vec<f32>,
+}
+
+impl OnsetLevels {
+    fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f32;
+        Self { sr, hop: (sr / ONSET_HZ).round() as usize, a: 1.0 - (-2.0 * PI * 150.0 / sr).exp(), lp: (0.0, 0.0), at: 0, energy: (0.0, 0.0), low: Vec::new(), full: Vec::new() }
+    }
+
+    fn push(&mut self, mono: &[f32]) {
+        for &s in mono {
+            self.sample(s);
         }
-        low.push((1.0 + 1e4 * el / hop as f32).ln());
-        full.push((1.0 + 1e4 * ef / hop as f32).ln());
     }
-    let mut o = vec![0.0f32; n];
-    for i in 1..n {
-        o[i] = 0.3 * (low[i] - low[i - 1]).max(0.0) + (full[i] - full[i - 1]).max(0.0);
-    }
-    // Rises only stand out against what's around them.
-    let w = (ONSET_HZ * 0.5) as usize;
-    let mut sum = 0.0f32;
-    let mut mean = vec![0.0f32; n];
-    for i in 0..n {
-        sum += o[i];
-        if i >= w {
-            sum -= o[i - w];
+
+    #[inline]
+    fn sample(&mut self, s: f32) {
+        let (lp1, lp2) = &mut self.lp;
+        *lp1 += self.a * (s - *lp1);
+        *lp2 += self.a * (*lp1 - *lp2);
+        self.energy.0 += *lp2 * *lp2;
+        self.energy.1 += s * s;
+        self.at += 1;
+        if self.at == self.hop {
+            let (el, ef) = std::mem::take(&mut self.energy);
+            self.low.push((1.0 + 1e4 * el / self.hop as f32).ln());
+            self.full.push((1.0 + 1e4 * ef / self.hop as f32).ln());
+            self.at = 0;
         }
-        mean[i] = sum / w.min(i + 1) as f32;
     }
-    (o.iter().zip(&mean).map(|(x, m)| (x - m).max(0.0)).collect(), sr / hop as f32)
+
+    /// The onsets, and the rate they come at. (A last part hop's left out.)
+    fn finish(self) -> (Vec<f32>, f32) {
+        let n = self.full.len();
+        let (low, full) = (self.low, self.full);
+        let mut o = vec![0.0f32; n];
+        for i in 1..n {
+            o[i] = 0.3 * (low[i] - low[i - 1]).max(0.0) + (full[i] - full[i - 1]).max(0.0);
+        }
+        // Rises only stand out against what's around them.
+        let w = (ONSET_HZ * 0.5) as usize;
+        let mut sum = 0.0f32;
+        let mut mean = vec![0.0f32; n];
+        for i in 0..n {
+            sum += o[i];
+            if i >= w {
+                sum -= o[i - w];
+            }
+            mean[i] = sum / w.min(i + 1) as f32;
+        }
+        (o.iter().zip(&mean).map(|(x, m)| (x - m).max(0.0)).collect(), self.sr / self.hop as f32)
+    }
 }
 
 /// The tempo (BPM) and where a beat falls (ms), from onsets at `hz` a second: the
@@ -503,6 +659,7 @@ fn refine_grid(onsets: &[f32], hz: f32, bpm: f64, beat0: f64) -> (f32, f64) {
 const KICK_LAG_MS: f64 = 3.0;
 
 /// Two-pole low-pass at `hz`.
+#[cfg(test)]
 fn low_pass(v: &[f32], hz: f32, sample_rate: u32) -> Vec<f32> {
     let k = 1.0 - (-2.0 * PI * hz / sample_rate.max(8_000) as f32).exp();
     let (mut l1, mut l2) = (0.0f32, 0.0f32);
@@ -743,54 +900,89 @@ fn median(v: Vec<f32>) -> f32 {
 
 /// The song's key from its chromagram against the Krumhansl-Schmuckler profiles, as
 /// a Camelot code ("1A".."12B").
-fn estimate_camelot_key(mono: &[f32], sample_rate: u32) -> String {
-    const N: usize = 4096;
-    if mono.len() < N {
-        return "8A".to_owned();
-    }
-    let mut planner = RealFftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(N);
-    let mut input = vec![0.0f32; N];
-    let mut spectrum = fft.make_output_vec();
-    let mut scratch = fft.make_scratch_vec();
-    let window: Vec<f32> = (0..N).map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / N as f32).cos())).collect();
-    let mut chroma = [0.0f64; 12];
-    // Every few seconds through the song.
-    let step = (mono.len().saturating_sub(N) / 96).max(N / 2);
-    let bin_hz = sample_rate as f64 / N as f64;
-    let mut pos = 0usize;
-    while pos + N <= mono.len() {
-        for i in 0..N {
-            input[i] = mono[pos + i] * window[i];
+/// The key's chroma, from 4096-sample frames every few seconds through the song (about
+/// 96 of them), taken as the samples for each come.
+struct KeyFrames {
+    sr: u32,
+    step: usize,
+    /// Where the next frame starts.
+    next: usize,
+    fft: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
+    window: Vec<f32>,
+    input: Vec<f32>,
+    spectrum: Vec<realfft::num_complex::Complex<f32>>,
+    scratch: Vec<realfft::num_complex::Complex<f32>>,
+    chroma: [f64; 12],
+}
+
+const KEY_N: usize = 4096;
+
+impl KeyFrames {
+    /// For a song of about `len` samples.
+    fn new(sr: u32, len: usize) -> Self {
+        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(KEY_N);
+        Self {
+            sr,
+            step: (len.saturating_sub(KEY_N) / 96).max(KEY_N / 2),
+            next: 0,
+            window: (0..KEY_N).map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / KEY_N as f32).cos())).collect(),
+            input: vec![0.0; KEY_N],
+            spectrum: fft.make_output_vec(),
+            scratch: fft.make_scratch_vec(),
+            fft,
+            chroma: [0.0; 12],
         }
-        if fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch).is_ok() {
-            for (bin, c) in spectrum.iter().enumerate().skip(1) {
-                let freq = bin as f64 * bin_hz;
-                if !(65.0..=2000.0).contains(&freq) {
-                    continue;
+    }
+
+    fn needs_from(&self) -> usize {
+        self.next
+    }
+
+    /// Takes in the frames whose samples are all here: `held` from sample `from` up to `n`.
+    fn run(&mut self, held: &[f32], from: usize, n: usize) {
+        while self.next + KEY_N <= n {
+            let at = self.next - from;
+            for i in 0..KEY_N {
+                self.input[i] = held[at + i] * self.window[i];
+            }
+            let bin_hz = self.sr as f64 / KEY_N as f64;
+            if self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch).is_ok() {
+                for (bin, c) in self.spectrum.iter().enumerate().skip(1) {
+                    let freq = bin as f64 * bin_hz;
+                    if !(65.0..=2000.0).contains(&freq) {
+                        continue;
+                    }
+                    let mag = (c.re as f64).hypot(c.im as f64);
+                    let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+                    self.chroma[(midi.round() as i32).rem_euclid(12) as usize] += mag;
                 }
-                let mag = (c.re as f64).hypot(c.im as f64);
-                let midi = 69.0 + 12.0 * (freq / 440.0).log2();
-                chroma[(midi.round() as i32).rem_euclid(12) as usize] += mag;
             }
-        }
-        pos += step;
-    }
-    const MAJOR: [f64; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-    const MINOR: [f64; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
-    // By pitch class from C.
-    const CAMELOT_MAJOR: [&str; 12] = ["8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B"];
-    const CAMELOT_MINOR: [&str; 12] = ["5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A"];
-    let mut best = ("8A", f64::NEG_INFINITY);
-    for root in 0..12 {
-        for (profile, codes) in [(&MAJOR, &CAMELOT_MAJOR), (&MINOR, &CAMELOT_MINOR)] {
-            let c = correlate(&chroma, profile, root);
-            if c > best.1 {
-                best = (codes[root], c);
-            }
+            self.next += self.step;
         }
     }
-    best.0.to_owned()
+
+    /// The key (Camelot) of the song, `n` samples long.
+    fn finish(&self, n: usize) -> String {
+        if n < KEY_N {
+            return "8A".to_owned();
+        }
+        let chroma = &self.chroma;
+        const MAJOR: [f64; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+        const MINOR: [f64; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+        // By pitch class from C.
+        const CAMELOT_MAJOR: [&str; 12] = ["8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B"];
+        const CAMELOT_MINOR: [&str; 12] = ["5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A"];
+        let mut best = ("8A", f64::NEG_INFINITY);
+        for root in 0..12 {
+            for (profile, codes) in [(&MAJOR, &CAMELOT_MAJOR), (&MINOR, &CAMELOT_MINOR)] {
+                let c = correlate(chroma, profile, root);
+                if c > best.1 {
+                    best = (codes[root], c);
+                }
+            }
+        }
+        best.0.to_owned()
+    }
 }
 
 fn correlate(chroma: &[f64; 12], profile: &[f64; 12], root: usize) -> f64 {
@@ -874,6 +1066,106 @@ pub(crate) mod tests {
             }
         }
         pcm
+    }
+
+    #[test]
+    fn taken_in_pieces_it_works_out_the_same_as_all_at_once() {
+        let sr = 44_100;
+        let pcm = synth_track(124.0, sr, 0.37, 24, 55.0);
+        let whole = analyze(&pcm, sr);
+        // Pieces of all sorts of sizes, some under a hop and some over the FFT's.
+        let mut a = Analyzer::new(sr, pcm.len());
+        let (mut at, mut k) = (0, 0);
+        while at < pcm.len() {
+            let n = [1, 7, 881, 882, 2048, 4097, 65_537, 300_000][k % 8].min(pcm.len() - at);
+            a.push(&pcm[at..at + n]);
+            (at, k) = (at + n, k + 1);
+        }
+        assert_eq!(a.finish(), whole);
+    }
+
+    /// Counts the bytes this thread has allocated, and the most it has held at once.
+    mod counting {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        pub struct Counting;
+
+        thread_local! {
+            static ON: Cell<bool> = const { Cell::new(false) };
+            static NOW: Cell<isize> = const { Cell::new(0) };
+            static PEAK: Cell<isize> = const { Cell::new(0) };
+        }
+
+        fn note(bytes: isize) {
+            let _ = ON.try_with(|on| {
+                if on.get() {
+                    let now = NOW.with(|n| {
+                        n.set(n.get() + bytes);
+                        n.get()
+                    });
+                    PEAK.with(|p| p.set(p.get().max(now)));
+                }
+            });
+        }
+
+        // SAFETY: passes everything straight on to the system's allocator.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+                note(l.size() as isize);
+                unsafe { System.alloc(l) }
+            }
+            unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+                note(l.size() as isize);
+                unsafe { System.alloc_zeroed(l) }
+            }
+            unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+                note(size as isize - l.size() as isize);
+                unsafe { System.realloc(p, l, size) }
+            }
+            unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+                note(-(l.size() as isize));
+                unsafe { System.dealloc(p, l) }
+            }
+        }
+
+        /// Runs `f`: what it returns, and the most it held (bytes) at once on this thread.
+        pub fn peak<R>(f: impl FnOnce() -> R) -> (R, usize) {
+            NOW.with(|n| n.set(0));
+            PEAK.with(|p| p.set(0));
+            ON.with(|on| on.set(true));
+            let r = f();
+            ON.with(|on| on.set(false));
+            (r, PEAK.with(Cell::get) as usize)
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: counting::Counting = counting::Counting;
+
+    #[test]
+    fn a_twenty_minute_song_is_analysed_in_under_50_mib() {
+        let sr = 44_100;
+        // A minute's track, twenty times over, as a decoder would hand it over.
+        let minute = synth_track(124.0, sr, 0.37, 14, 55.0);
+        let len = sr as usize * 1_200;
+        let (a, peak) = counting::peak(|| {
+            let mut a = Analyzer::new(sr, len);
+            let mut block = Vec::with_capacity(4_096);
+            for i in 0..len {
+                block.push(minute[i % minute.len()]);
+                if block.len() == block.capacity() {
+                    a.push(&block);
+                    block.clear();
+                }
+            }
+            a.push(&block);
+            a.finish()
+        });
+        assert!((a.duration_ms - 1_200_000.0).abs() < 1.0 && (a.bpm - 124.0).abs() < 0.5, "{} ms, {} BPM", a.duration_ms, a.bpm);
+        // Its samples alone, as f32, would be 202 MiB.
+        println!("peak while analysing 20 minutes: {:.1} MiB", peak as f64 / (1 << 20) as f64);
+        assert!(peak < 50 << 20, "{peak} bytes");
     }
 
     #[test]

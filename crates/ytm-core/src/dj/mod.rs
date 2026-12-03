@@ -7,7 +7,7 @@ pub mod analysis;
 pub mod dsp;
 pub mod transition;
 
-pub use analysis::{ANALYSIS_VERSION, Band, ENV_HZ, TrackAnalysis, VOCAL_HZ, analyze};
+pub use analysis::{ANALYSIS_VERSION, Analyzer, Band, ENV_HZ, TrackAnalysis, VOCAL_HZ, analyze};
 pub use dsp::DeckDsp;
 pub use transition::{AutoReason, BAR_CHOICES, DeckParams, EqLane, FilterLane, MAX_STRETCH, MIN_GRID_CONFIDENCE, Plan, Preset, TransitionSpec, VolumeLane, auto_spec, best_bpm_ratio, deck_params, grids_trusted, kicks_may_drift, plan};
 

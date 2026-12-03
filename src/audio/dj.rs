@@ -14,15 +14,39 @@ use crate::stream::{self, Shared};
 pub use ytm_core::dj::*;
 
 /// A whole song's mixing analysis, decoded from its stream (which has to be complete).
+/// Mixed down to mono and analysed as it's decoded: the song's samples are never all
+/// held at once.
 pub fn analyze_shared(shared: Arc<Shared>) -> Option<TrackAnalysis> {
-    let mut d = stream::decoder(shared, true).ok()?;
-    let ch = rodio::Source::channels(&d).get() as usize;
-    let rate = rodio::Source::sample_rate(&d).get();
-    let mono = mono(&mut d, ch);
-    if mono.len() < rate as usize * 8 {
+    let length = Duration::from_millis(shared.duration_ms);
+    analyze_source(stream::decoder(shared, true).ok()?, length)
+}
+
+/// A song's analysis from its decoder, about `length` long if it doesn't say.
+fn analyze_source(d: impl rodio::Source, length: Duration) -> Option<TrackAnalysis> {
+    let ch = d.channels().get() as usize;
+    let rate = d.sample_rate().get();
+    let length = d.total_duration().unwrap_or(length);
+    let mut a = Analyzer::new(rate, (length.as_secs_f64() * rate as f64) as usize);
+    // As `mono` mixes down, a block at a time.
+    let mut block = Vec::with_capacity(8_192);
+    let (mut acc, mut i) = (0.0f32, 0usize);
+    for s in d {
+        acc += s;
+        i += 1;
+        if i == ch {
+            block.push(acc / ch as f32);
+            (acc, i) = (0.0, 0);
+            if block.len() == block.capacity() {
+                a.push(&block);
+                block.clear();
+            }
+        }
+    }
+    a.push(&block);
+    if a.len() < rate as usize * 8 {
         return None;
     }
-    Some(analyze(&mono, rate))
+    Some(a.finish())
 }
 
 /// A song from `from_ms` to `to_ms` (or its end), as stereo samples at its own rate.
@@ -84,6 +108,7 @@ pub fn preview(out: Arc<Shared>, inn: Arc<Shared>, plan: &Plan, from_ms: f64, af
 }
 
 /// Interleaved samples mixed down to one channel.
+#[cfg(test)]
 pub fn mono(src: &mut impl Iterator<Item = f32>, ch: usize) -> Vec<f32> {
     let mut out = Vec::new();
     let (mut acc, mut i) = (0.0f32, 0usize);
@@ -741,6 +766,9 @@ mod tests {
         let b = resample_stereo(&b, b_rate, rate);
         let dir = std::path::PathBuf::from(var("YTM_DJ_OUT"));
         let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), rate), analyze(&mono(&mut b.iter().copied(), 2), rate));
+        // As the app analyses it: from its decoder, as it's decoded.
+        let streamed = analyze_source(rodio::Decoder::try_from(std::fs::File::open(var("YTM_DJ_A")).unwrap()).unwrap(), Duration::ZERO).unwrap();
+        println!("A as decoded: the same analysis as all at once: {} ({:.2} BPM {} anchor {:.0} ms, grid confidence {:.2}, {} phrases)", streamed == aa, streamed.bpm, streamed.key, streamed.anchor_ms, streamed.grid_confidence, streamed.phrases.len());
         println!("A: {:.2} BPM {} anchor {:.0} ms, music {:.0}..{:.0}, intro to {:.0}, outro from {:.0}, grid confidence {:.2}", aa.bpm, aa.key, aa.anchor_ms, aa.music_start_ms, aa.music_end_ms, aa.intro_end_ms, aa.outro_start_ms, aa.grid_confidence);
         println!("B: {:.2} BPM {} anchor {:.0} ms, music {:.0}..{:.0}, intro to {:.0}, outro from {:.0}, grid confidence {:.2}", ab.bpm, ab.key, ab.anchor_ms, ab.music_start_ms, ab.music_end_ms, ab.intro_end_ms, ab.outro_start_ms, ab.grid_confidence);
         println!("Auto picks {:?}", auto_spec(&aa, &ab));
