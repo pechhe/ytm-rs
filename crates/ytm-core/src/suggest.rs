@@ -288,14 +288,16 @@ const SORT_TABLES: [(&str, &str); 5] = [
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    let legacy: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('sort_targets') WHERE name = 'playlist_id')
-             AND NOT EXISTS (SELECT 1 FROM pragma_table_info('sort_targets') WHERE name = 'owner')",
-        [], |row| row.get(0),
-    )?;
-    if legacy {
-        for (table, _) in SORT_TABLES {
+    // Older builds could stop after creating only some of the sorting tables.
+    let mut legacy = Vec::new();
+    for (table, columns) in SORT_TABLES {
+        let unscoped: bool = tx.query_row(
+            "SELECT COUNT(*) > 0 AND COUNT(*) FILTER (WHERE name = 'owner') = 0 FROM pragma_table_info(?1)",
+            [table], |row| row.get(0),
+        )?;
+        if unscoped {
             tx.execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_legacy"))?;
+            legacy.push((table, columns));
         }
     }
     tx.execute_batch(
@@ -343,10 +345,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         );
         ",
     )?;
-    if legacy {
-        for (table, columns) in SORT_TABLES {
-            tx.execute_batch(&format!("INSERT INTO {table} ({columns}) SELECT {columns} FROM {table}_legacy; DROP TABLE {table}_legacy;"))?;
-        }
+    for (table, columns) in legacy {
+        tx.execute_batch(&format!("INSERT INTO {table} ({columns}) SELECT {columns} FROM {table}_legacy; DROP TABLE {table}_legacy;"))?;
     }
     tx.commit()?;
     Ok(())
@@ -639,6 +639,35 @@ mod tests {
         assert_eq!(a.sort_target_songs("PL1").unwrap()[0].video_id, "a-song");
         assert_eq!(a.sort_likes().unwrap()[0].liked_at, 11);
         assert!(!a.sort_dismissed().unwrap().contains("dismissed-b"));
+    }
+
+    #[test]
+    fn an_interrupted_legacy_schema_keeps_its_target_and_creates_missing_tables() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (table, _) in SORT_TABLES {
+                conn.execute(&format!("DROP TABLE {table}"), []).unwrap();
+            }
+            conn.execute_batch(
+                "CREATE TABLE sort_targets (
+                    playlist_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '', added_at INTEGER NOT NULL, synced_at INTEGER
+                );
+                INSERT INTO sort_targets VALUES ('PL1', 'Late Night', 'slow', 10, 20);",
+            ).unwrap();
+            migrate(&conn).unwrap();
+        }
+        let store = db.sorting("");
+        let targets = store.sort_targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].description, "slow");
+        assert_eq!(targets[0].synced_at, Some(20));
+        assert!(store.sort_target_songs("PL1").unwrap().is_empty());
+        assert!(store.sort_likes().unwrap().is_empty());
+        assert!(store.sort_dismissed().unwrap().is_empty());
+        store.set_sort_include_older(true).unwrap();
+        assert!(store.sort_include_older());
     }
 
     fn target(id: &str, title: &str, description: &str) -> SortTarget {
