@@ -569,6 +569,10 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
 }
 
+fn target_description(ui: &mut Ui, text: &mut String) -> egui::Response {
+    super::dialogs::text_field(ui, crate::tr!("dialog-description"), text, false, crate::tr!("suggest-describe-hint"))
+}
+
 /// The playlists songs are sorted into, each with its description, and adding another.
 fn targets(app: &mut App, ui: &mut Ui) {
     let mut removed = None;
@@ -599,44 +603,38 @@ fn targets(app: &mut App, ui: &mut Ui) {
                 } else {
                     crate::tr!("suggest-learned", count = songs)
                 };
-                setting_row_wide(ui, &t.title, Some(desc.as_str()), 360.0, |ui| {
-                    // Right to left: the X at the end, the description before it.
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                let mut buttons = |ui: &mut Ui| {
                     if widgets::icon_button(ui, icon::X, 14.0, crate::tr!("suggest-stop-using"), false).clicked() {
                         removed = Some((t.playlist_id.clone(), t.title.clone()));
                     }
-                    let text = app.suggest.typing.entry(t.playlist_id.clone()).or_insert_with(|| t.description.clone());
-                    let (field, _) = ui.allocate_exact_size(vec2(300.0, 34.0), Sense::hover());
-                    let bg = ui.painter().add(egui::Shape::Noop);
-                    let edit = ui.put(
-                        field.shrink2(vec2(12.0, 4.0)),
-                        egui::TextEdit::singleline(text)
-                            .hint_text(RichText::new(crate::tr!("suggest-describe-hint")).color(theme::text_faint()))
-                            .font(theme::regular(13.5))
-                            .frame(egui::Frame::NONE)
-                            .align(Align2::LEFT_CENTER)
-                            .desired_width(field.width() - 24.0),
-                    );
-                    // As Settings' text boxes: a little brighter, and outlined, while typed in.
-                    let focus = theme::anim_bool(ui.ctx(), edit.id.with("focus"), edit.has_focus(), 0.15);
-                    ui.painter().set(bg, egui::Shape::Vec(vec![
-                        egui::Shape::rect_filled(field, 10.0, theme::glass(0.08 + 0.03 * focus)),
-                        egui::Shape::rect_stroke(field, 10.0, egui::Stroke::new(1.0, theme::glass(0.06 + 0.18 * focus)), egui::StrokeKind::Inside),
-                    ]));
-                    if failed {
-                        // The text box was put 12 inside its field: past that, and a gap.
-                        ui.add_space(14.0);
-                        if pill(ui, crate::tr!("ui-try-again"), None, false).clicked() {
-                            retry = Some(t.playlist_id.clone());
-                        }
+                    if failed && pill(ui, crate::tr!("ui-try-again"), None, false).clicked() {
+                        retry = Some(t.playlist_id.clone());
                     }
-                    if edit.lost_focus() && text.trim() != t.description {
-                        if let Err(e) = app.library_db.set_sort_target_description(&t.playlist_id, text) {
-                            log::warn!("describe {}: {e:#}", t.playlist_id);
-                        }
-                        app.suggest.reload(&app.library_db);
+                };
+                let text = app.suggest.typing.entry(t.playlist_id.clone()).or_insert_with(|| t.description.clone());
+                let controls = if failed { 440.0 } else { 340.0 };
+                let title_width = ui.available_width() - controls - ui.spacing().item_spacing.x;
+                let edit = if title_width >= 220.0 {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(vec2(title_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            setting_row_wide(ui, &t.title, Some(desc.as_str()), 0.0, |_| {});
+                        });
+                        ui.allocate_ui_with_layout(vec2(controls, 0.0), egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            buttons(ui);
+                            ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), egui::Layout::top_down(egui::Align::Min), |ui| target_description(ui, text)).inner
+                        }).inner
+                    }).inner
+                } else {
+                    setting_row(ui, &t.title, Some(desc.as_str()), buttons);
+                    target_description(ui, text)
+                };
+                if edit.lost_focus() && text.trim() != t.description {
+                    if let Err(e) = app.library_db.set_sort_target_description(&t.playlist_id, text) {
+                        log::warn!("describe {}: {e:#}", t.playlist_id);
                     }
-                });
+                    app.suggest.reload(&app.library_db);
+                }
+                ui.add_space(8.0);
             });
         }
         if !app.suggest.targets.is_empty() {
@@ -683,6 +681,19 @@ fn targets(app: &mut App, ui: &mut Ui) {
 mod tests {
     use super::*;
     use crate::model::Link;
+
+    #[test]
+    fn description_uses_the_shared_fields_edit_rect() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let description = target_description(ui, &mut String::new());
+                let shared = super::super::dialogs::text_field(ui, crate::tr!("dialog-description"), &mut String::new(), false, crate::tr!("suggest-describe-hint"));
+                assert_eq!(description.rect.size(), shared.rect.size());
+            });
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn reasons_read_as_one_line() {
