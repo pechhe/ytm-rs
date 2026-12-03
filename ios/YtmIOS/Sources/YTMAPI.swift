@@ -138,6 +138,7 @@ public final class YTMAPI: @unchecked Sendable {
     }
 
     public var currentCookie: String? { lock.withLock { cookie } }
+    var currentSignInGeneration: UInt64 { lock.withLock { signInGeneration } }
 
     /// `name=value` pairs, once each, from a header that may hold google.com's too.
     public static func youtubeOnly(_ header: String) -> String {
@@ -240,11 +241,15 @@ public final class YTMAPI: @unchecked Sendable {
     /// POSTs `body` to `/youtubei/v1/<endpoint>` as the web client, signed in when there
     /// are cookies.
     public func call(_ endpoint: String, _ body: [String: Any]) async throws -> [String: Any] {
-        try await call(endpoint, body, generation: lock.withLock { signInGeneration })
+        try await call(endpoint, body, generation: currentSignInGeneration)
     }
 
     private func call(_ endpoint: String, _ body: [String: Any], generation: UInt64) async throws -> [String: Any] {
-        if lock.withLock({ pageReadAt == nil }) {
+        let needsPage = try lock.withLock {
+            guard generation == signInGeneration else { throw YTMError.signedOut }
+            return pageReadAt == nil
+        }
+        if needsPage {
             _ = try? await readPage()
         }
         let (cookie, index, page, visitor, version) = try lock.withLock {
@@ -347,7 +352,7 @@ public final class YTMAPI: @unchecked Sendable {
 
     /// A list's first page as it came, and every row of it.
     private func browsePages(_ browseId: String, maxPages: Int = 100) async throws -> (first: [String: Any], rows: [Any]) {
-        let generation = lock.withLock { signInGeneration }
+        let generation = currentSignInGeneration
         let first = try await call("browse", ["browseId": browseId], generation: generation)
         var (rows, token) = Self.listPage(first)
         var seen = Set<String>()
@@ -370,10 +375,18 @@ public final class YTMAPI: @unchecked Sendable {
 
     // MARK: - Library edits (`src/ytm.rs`: `set_like`, `add_videos`, `remove_videos`)
 
+    #if YTM_LIBRARY_SIGN_IN_PROBE
+    // Pause the probe after the client's executor hop, before building the request.
+    var pauseBeforeEdit: (@Sendable () async -> Void)?
+    #endif
+
     /// A change the response says didn't happen.
     @discardableResult
-    private func edit(_ endpoint: String, _ body: [String: Any]) async throws -> [String: Any] {
-        let json = try await call(endpoint, body)
+    private func edit(_ endpoint: String, _ body: [String: Any], generation: UInt64) async throws -> [String: Any] {
+        #if YTM_LIBRARY_SIGN_IN_PROBE
+        await pauseBeforeEdit?()
+        #endif
+        let json = try await call(endpoint, body, generation: generation)
         if let status = json["status"] as? String, !status.contains("SUCCEEDED") {
             throw YTMError.rejected
         }
@@ -381,16 +394,16 @@ public final class YTMAPI: @unchecked Sendable {
     }
 
     /// Likes or un-likes a song for the signed-in account.
-    public func setLike(videoId: String, like: Bool) async throws {
-        try await edit(like ? "like/like" : "like/removelike", ["target": ["videoId": videoId]])
+    func setLike(videoId: String, like: Bool, generation: UInt64) async throws {
+        try await edit(like ? "like/like" : "like/removelike", ["target": ["videoId": videoId]], generation: generation)
     }
 
     /// Adds a song to a playlist, unless it's there already. The new entry's
     /// `setVideoId`, when the response names one.
-    public func addToPlaylist(_ playlistId: String, videoId: String) async throws -> String? {
+    func addToPlaylist(_ playlistId: String, videoId: String, generation: UInt64) async throws -> String? {
         let json = try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
             ["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId, "dedupeOption": "DEDUPE_OPTION_DROP_DUPLICATE"],
-        ]])
+        ]], generation: generation)
         return Self.addedSetVideoId(json, videoId: videoId)
     }
 
@@ -407,10 +420,10 @@ public final class YTMAPI: @unchecked Sendable {
 
     /// Takes one entry out of a playlist, as the desktop app's `remove_videos` does. Only
     /// that entry: the same song elsewhere in the playlist stays.
-    public func removeFromPlaylist(_ playlistId: String, videoId: String, setVideoId: String) async throws {
+    func removeFromPlaylist(_ playlistId: String, videoId: String, setVideoId: String, generation: UInt64) async throws {
         try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
             ["action": "ACTION_REMOVE_VIDEO", "removedVideoId": videoId, "setVideoId": setVideoId],
-        ]])
+        ]], generation: generation)
     }
 
     /// The playlists saved in the library, Liked Music among them.

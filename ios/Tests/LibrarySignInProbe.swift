@@ -1,6 +1,6 @@
 // Build the host Rust core with cargo build -p ytm-core --locked, then run:
 // mkdir -p /tmp/ytm-library-probe-scratch
-// swiftc -I crates/ytm-core/include -L "$CARGO_TARGET_DIR/debug" -lytm_core \
+// swiftc -D YTM_LIBRARY_SIGN_IN_PROBE -I crates/ytm-core/include -L "$CARGO_TARGET_DIR/debug" -lytm_core \
 //   ios/YtmIOS/Sources/{YTMClient,YTMAPI,YtmCoreBridge,SmartPlaylistDTO}.swift \
 //   ios/Tests/LibrarySignInProbe.swift -o /tmp/ytm-library-probe-scratch/probe
 // /tmp/ytm-library-probe-scratch/probe
@@ -9,6 +9,15 @@ import Foundation
 
 private final class LibraryStub: URLProtocol, @unchecked Sendable {
     static let held = AsyncStream<LibraryStub>.makeStream()
+    private static let lock = NSLock()
+    private static var writeCookies: [String] = []
+
+    static func takeWriteCookies() -> [String] {
+        lock.withLock {
+            defer { writeCookies.removeAll() }
+            return writeCookies
+        }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -20,11 +29,6 @@ private final class LibraryStub: URLProtocol, @unchecked Sendable {
             reply(Data(#"{"LOGGED_IN":true,"VISITOR_DATA":"test"}"#.utf8))
             return
         }
-        if path == "/youtubei/v1/like/like" {
-            Self.held.continuation.yield(self)
-            return
-        }
-        precondition(path == "/youtubei/v1/browse", "Unexpected request: \(path)")
         let data: Data
         if let body = request.httpBody {
             data = body
@@ -43,6 +47,20 @@ private final class LibraryStub: URLProtocol, @unchecked Sendable {
             data = bytes
         }
         let body = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+        switch path {
+        case "/youtubei/v1/like/like", "/youtubei/v1/like/removelike", "/youtubei/v1/browse/edit_playlist":
+            if (body["target"] as? [String: String])?["videoId"] == "late-like" {
+                Self.held.continuation.yield(self)
+                return
+            }
+            Self.lock.withLock {
+                Self.writeCookies.append(request.value(forHTTPHeaderField: "Cookie") ?? "(none)")
+            }
+            reply(Data(#"{"status":"STATUS_SUCCEEDED"}"#.utf8))
+            return
+        case "/youtubei/v1/browse": break
+        default: preconditionFailure("Unexpected request: \(path)")
+        }
         switch body["browseId"] as? String {
         case "FEmusic_liked_playlists":
             replyRows([["musicTwoRowItemRenderer": [
@@ -118,6 +136,39 @@ struct LibrarySignInProbe {
         pendingLike.reply(Data(#"{"status":"STATUS_SUCCEEDED"}"#.utf8))
         await like.value
         precondition(store.tracks.map(\.video_id) == ["account-b"], "Stale like response entered the library")
+        await checkWritesPausedBeforeRequest(client: client, api: api, store: store)
         print("Library sign-in probe passed")
+    }
+
+    @MainActor private static func checkWritesPausedBeforeRequest(client: YTMClient, api: YTMAPI, store: YtmCoreStore) async {
+        let pauses = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        api.pauseBeforeEdit = { await withCheckedContinuation { pauses.continuation.yield($0) } }
+        var paused = pauses.stream.makeAsyncIterator()
+        let track = TrackInputDTO(video_id: "pre-send-edit", title: "Pre-send edit", artist: "", album: nil, duration_secs: nil, art_url: nil, is_upload: false)
+        let playlist = YtmPlaylistSummary(id: "PL-test", title: "Test", subtitle: "", artURL: nil)
+        let origin = PlaylistOrigin(playlistId: playlist.id, entry: PlaylistEntry(videoId: track.video_id, setVideoId: "entry"))
+        let edits: [(String, @MainActor () async -> Void)] = [
+            ("like", { await client.setLiked(track, true, store: store) }),
+            ("unlike", { await client.setLiked(track, false, store: store) }),
+            ("add", { await client.add(track, to: playlist, store: store) }),
+            ("remove", { _ = await client.remove(origin) }),
+        ]
+        var leaks: [String] = []
+        for (name, edit) in edits {
+            client.setCookies("SAPISID=A")
+            let stale = Task { await edit() }
+            let resume = await paused.next()!
+            client.setCookies("SAPISID=B")
+            resume.resume()
+            await stale.value
+            let writes = LibraryStub.takeWriteCookies()
+            if !writes.isEmpty { leaks.append("\(name): \(writes)") }
+
+            let current = Task { await edit() }
+            (await paused.next()!).resume()
+            await current.value
+            precondition(LibraryStub.takeWriteCookies() == ["SAPISID=B"], "Current sign-in should send \(name)")
+        }
+        precondition(leaks.isEmpty, "Edits from a previous sign-in sent requests: \(leaks)")
     }
 }

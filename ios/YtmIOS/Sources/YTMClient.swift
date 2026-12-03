@@ -314,8 +314,10 @@ public final class YTMClient: ObservableObject {
     /// Likes or un-likes a song, here and on YouTube Music.
     public func setLiked(_ track: TrackInputDTO, _ like: Bool, store: YtmCoreStore) async {
         guard let scope = smartPlaylistAccountScope else { return }
+        // The API call can start after a switch; bind it to the sign-in on this actor.
+        let generation = api.currentSignInGeneration
         do {
-            try await api.setLike(videoId: track.video_id, like: like)
+            try await api.setLike(videoId: track.video_id, like: like, generation: generation)
             guard scope == smartPlaylistAccountScope else { return }
             store.upsertTrack(track, liked: like)
             let entry = PlaylistEntry(videoId: track.video_id, setVideoId: nil)
@@ -331,8 +333,9 @@ public final class YTMClient: ObservableObject {
 
     public func add(_ track: TrackInputDTO, to playlist: YtmPlaylistSummary, store: YtmCoreStore) async {
         guard let scope = smartPlaylistAccountScope else { return }
+        let generation = api.currentSignInGeneration
         do {
-            let setVideoId = try await api.addToPlaylist(playlist.id, videoId: track.video_id)
+            let setVideoId = try await api.addToPlaylist(playlist.id, videoId: track.video_id, generation: generation)
             guard scope == smartPlaylistAccountScope else { return }
             store.upsertTrack(track)
             // Without an entry named, the song was there already (or isn't told apart).
@@ -349,9 +352,10 @@ public final class YTMClient: ObservableObject {
     @discardableResult
     public func remove(_ origin: PlaylistOrigin) async -> Bool {
         guard let scope = smartPlaylistAccountScope, let setVideoId = origin.entry.setVideoId else { return false }
+        let generation = api.currentSignInGeneration
         let title = playlists.first { $0.id == origin.playlistId }?.title
         do {
-            try await api.removeFromPlaylist(origin.playlistId, videoId: origin.entry.videoId, setVideoId: setVideoId)
+            try await api.removeFromPlaylist(origin.playlistId, videoId: origin.entry.videoId, setVideoId: setVideoId, generation: generation)
             guard scope == smartPlaylistAccountScope else { return false }
             record(.removed(origin.entry), in: origin.playlistId)
             notice = title.map { String(localized: "Removed from \($0)") } ?? String(localized: "Removed from the playlist")
