@@ -12,6 +12,27 @@ use super::pages::thousands;
 use super::queue::QueueFill;
 use super::{Action, App, Dialog};
 
+fn likes_after_add(tracks: &[Track], liked: &HashSet<String>, from_suggestion: bool) -> Vec<Track> {
+    // The listener already rated a suggested song before adding it. A later reply
+    // must not override an unlike made while it was in flight.
+    if from_suggestion {
+        return Vec::new();
+    }
+    tracks.iter().filter(|t| !liked.contains(&t.id)).cloned().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn unlike_during_a_suggestion_add_is_not_reversed_by_its_reply() {
+    let song = Track { id: "v".into(), ..Default::default() };
+    let mut liked = HashSet::from([song.id.clone()]);
+    let selected = std::slice::from_ref(&song);
+    // The suggestion was clicked while liked; unlike changes the local rating immediately.
+    assert!(liked.remove(&song.id));
+    assert!(likes_after_add(selected, &liked, true).is_empty());
+    assert_eq!(likes_after_add(selected, &liked, false), selected);
+}
+
 impl App {
     /// What the queue was started from, while the song playing is one of it: what kind
     /// of thing it is, its name, and where it opens.
@@ -92,12 +113,12 @@ impl App {
         self.backend.request(Req::AddToPlaylist { playlist_id, tracks: tracks.to_vec(), kind, db: self.library_db.clone() });
     }
 
-    /// Songs added to a playlist are liked too, unless its "Adding songs likes them" is off.
-    pub(super) fn like_added(&mut self, playlist_id: &str, tracks: &[Track]) {
+    /// Manually added songs are liked too, unless its "Adding songs likes them" is off.
+    pub(super) fn like_added(&mut self, playlist_id: &str, tracks: &[Track], from_suggestion: bool) {
         if playlist_id == LIKED_MUSIC || self.like_on_add_off.contains(playlist_id) {
             return;
         }
-        let unliked: Vec<Track> = tracks.iter().filter(|t| !self.liked.contains(&t.id)).cloned().collect();
+        let unliked = likes_after_add(tracks, &self.liked, from_suggestion);
         if !unliked.is_empty() {
             self.apply(Action::LikeMany(unliked, true));
         }

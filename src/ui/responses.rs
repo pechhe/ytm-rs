@@ -663,7 +663,7 @@ impl App {
             Resp::PlaylistCreated { id, added, add_error } => {
                 self.request_library();
                 let songs = added.len();
-                self.like_added(&id, &added);
+                self.like_added(&id, &added, false);
                 self.toast(match songs {
                     0 => crate::tr!("status-playlist-created").to_owned(),
                     n => crate::tr!("status-new-playlist-tracks", count = n),
@@ -716,7 +716,7 @@ impl App {
                 self.toast(error);
             }
             Resp::AddedToPlaylist { id, video_ids, added, sorted, error: None } => {
-                self.like_added(&id, &added);
+                self.like_added(&id, &added, sorted.is_some());
                 let members = sorted.as_deref().unwrap_or(&added);
                 self.sorted_into(&id, members);
                 self.lists.confirm_add(&id, &video_ids, members);
