@@ -211,9 +211,7 @@ public final class YTMClient: ObservableObject {
             return
         }
         do {
-            // Songs only.
-            let json = try await api.call("search", ["query": q, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"])
-            searchResults = YTMAPI.tracks(in: json).map { Self.input($0) }
+            searchResults = try await api.searchSongs(q).map { Self.input($0) }
         } catch {
             lastStatus = "Search failed: \(error.localizedDescription)"
         }

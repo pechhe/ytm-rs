@@ -60,6 +60,7 @@ public final class DjAudioEngine: ObservableObject {
     private var playToken = 0
     /// The play fading out into the next song.
     private var fadingToken: Int?
+    private var attachedToken: Int?
 
     // Real-time Rust DJ filter DSP engine for local audio files & offline playback
     private let audioEngine = AVAudioEngine()
@@ -77,8 +78,11 @@ public final class DjAudioEngine: ObservableObject {
     public var currentTrack: TrackRecordDTO? { currentItem?.track }
 
     public init() {
-        configureAudioSession()
-        configureRemoteCommands()
+        PlaybackSession.shared.register(.music, .init(
+            play: { [weak self] in self?.resume() }, pause: { [weak self] in self?.pause() },
+            previous: { [weak self] in self?.previous() }, next: { [weak self] in self?.next(manual: true) },
+            yield: { [weak self] in self?.yieldAudio() }
+        ))
     }
 
     public func bind(store: YtmCoreStore, client: YTMClient) {
@@ -86,30 +90,21 @@ public final class DjAudioEngine: ObservableObject {
         self.client = client
     }
 
-    private func configureAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
-        try? session.setActive(true)
+    private func acquireAudio() -> Bool {
+        do { try PlaybackSession.shared.activate(.music); return true }
+        catch {
+            statusBanner = error.localizedDescription
+            return false
+        }
     }
 
-    private func configureRemoteCommands() {
-        let center = MPRemoteCommandCenter.shared()
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.resume() }
-            return .success
-        }
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.pause() }
-            return .success
-        }
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.next(manual: true) }
-            return .success
-        }
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.previous() }
-            return .success
-        }
+    private func yieldAudio() {
+        fadingToken = nil
+        activePlayer?.pause()
+        activePlayer?.volume = 1
+        isPlaying = false
+        // Invalidate an in-flight URL lookup, without disturbing an attached item.
+        if attachedToken != playToken { playToken += 1 }
     }
 
     public func playList(_ tracks: [TrackRecordDTO], startAt index: Int = 0, context: String? = nil) {
@@ -245,6 +240,11 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     public func resume() {
+        guard currentTrack != nil, acquireAudio() else { return }
+        if attachedToken != playToken || activePlayer == nil {
+            startCurrentTrack()
+            return
+        }
         activePlayer?.play()
         isPlaying = true
         updateNowPlayingInfo()
@@ -273,7 +273,7 @@ public final class DjAudioEngine: ObservableObject {
     /// Play `token` reached its end, or faded out: again when repeating it, else the
     /// next. One the queue has moved on from by then is left alone.
     private func playEnded(_ token: Int) {
-        guard token == playToken else { return }
+        guard token == playToken, PlaybackSession.shared.owner == .music else { return }
         if repeatMode == .one {
             fadingToken = nil
             activePlayer?.volume = 1
@@ -356,7 +356,7 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     private func startCurrentTrack() {
-        guard let track = currentTrack else { return }
+        guard let track = currentTrack, acquireAudio() else { return }
         playToken += 1
         let token = playToken
         fadingToken = nil
@@ -406,6 +406,7 @@ public final class DjAudioEngine: ObservableObject {
         let player = AVPlayer(playerItem: item)
         activePlayer?.pause()
         activePlayer = player
+        attachedToken = token
         player.play()
         isPlaying = true
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
@@ -432,7 +433,7 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     private func checkDjTransition(remaining: Double, token: Int) {
-        guard djMixEnabled,
+        guard djMixEnabled, isPlaying, PlaybackSession.shared.owner == .music,
               fadingToken != token,
               repeatMode != .one,
               let idx = currentIndex, let upcoming = upcomingIndex, upcoming != idx
@@ -449,7 +450,7 @@ public final class DjAudioEngine: ObservableObject {
             Task { [weak self] in
                 for s in 0..<steps {
                     // Skipped, or another song chosen, mid-fade: that play has it now.
-                    guard let self, token == self.playToken else { return }
+                    guard let self, token == self.playToken, self.fadingToken == token else { return }
                     let p = Float(s) / Float(steps)
                     // Query Rust DjDeckFilter curve gain at progress p
                     var unit: Float = 1.0
@@ -465,7 +466,7 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     private func updateNowPlayingInfo() {
-        guard let track = currentTrack else { return }
+        guard PlaybackSession.shared.owner == .music, let track = currentTrack else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,

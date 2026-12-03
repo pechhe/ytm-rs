@@ -1,0 +1,307 @@
+import AudioToolbox
+import Foundation
+import YtmCoreC
+
+public struct RadioStation: Codable, Hashable, Identifiable {
+    public var id: String { url }
+    public let name: String
+    public let url: String
+    public let about: String
+    public let added: Bool
+}
+
+public struct RadioCapture: Codable, Hashable, Identifiable {
+    public let id: String
+    public let station: String
+    public let heard_at_ms: Int64
+    public let title: String
+    public let artist: String
+    public let track_json: String?
+    public let sure: Bool
+}
+
+enum RadioError: LocalizedError {
+    case unsupported, badResponse(Int), decode(OSStatus), noAudio, rateLimited, storage
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupported: String(localized: "Unsupported radio stream")
+        case .badResponse(let status): String(localized: "The radio service returned HTTP \(status).")
+        case .decode(let code): String(localized: "The radio audio could not be decoded (\(code)).")
+        case .noAudio: String(localized: "Not enough audio is buffered yet.")
+        case .rateLimited: String(localized: "Recognition is temporarily rate limited.")
+        case .storage: String(localized: "The radio library could not be saved.")
+        }
+    }
+}
+
+func radioJSON<T: Decodable>(_ type: T.Type, _ ptr: UnsafeMutablePointer<CChar>?) -> T? {
+    guard let ptr else { return nil }
+    defer { ytm_core_free_string(ptr) }
+    return try? JSONDecoder().decode(type, from: Data(String(cString: ptr).utf8))
+}
+
+/// The Rust ring synchronizes its readers and writer. ARC keeps this handle alive
+/// through networking, playback and a capture even when the selected station changes.
+final class RadioRing: @unchecked Sendable {
+    struct Block {
+        let bytes: Data
+        let sequence: UInt64
+        let at: Int64
+        let line: Int64
+        let codec: Int32
+    }
+
+    private let handle: OpaquePointer
+    private let liveLock = NSLock()
+    private var live = LiveEdge()
+    struct LiveEdge {
+        var primed = true
+        var delay: Int64 = 1_500
+        var tolerance: Int64 = 1_500
+    }
+    var liveEdge: LiveEdge { liveLock.withLock { live } }
+
+    func hlsStarting() { liveLock.withLock { live.primed = false } }
+    func hlsPrimed(longestSegment: Double) {
+        // HLS publishes audio a segment at a time; leave enough runway for the
+        // next publish and a half-segment playlist poll before reaching the head.
+        let segment = Int64(min(30, max(1, longestSegment)) * 1_000)
+        liveLock.withLock { live = LiveEdge(primed: true, delay: segment * 3 / 2, tolerance: segment / 2 + 1_000) }
+    }
+
+    init() { handle = ytm_radio_create()! }
+    deinit { ytm_radio_destroy(handle) }
+
+    var title: String? {
+        guard let ptr = ytm_radio_title(handle) else { return nil }
+        defer { ytm_core_free_string(ptr) }
+        return String(cString: ptr)
+    }
+
+    func startBody(contentType: String, interval: Int) {
+        _ = contentType.withCString { ytm_radio_start_body(handle, $0, max(0, interval)) }
+    }
+
+    func push(_ data: Data, at arrival: Int64 = RadioRing.now, segment: Int64 = 0) throws {
+        guard !data.isEmpty else { return }
+        guard data.withUnsafeBytes({ ytm_radio_push(handle, $0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count, arrival, segment) }) else {
+            throw RadioError.unsupported
+        }
+    }
+
+    func span(at: Int64 = .max) -> YtmRadioSpan? {
+        var s = YtmRadioSpan()
+        return ytm_radio_span_at(handle, at, &s) ? s : nil
+    }
+
+    func seek(_ position: Int64) -> UInt64? {
+        let sequence = ytm_radio_seek(handle, position)
+        return sequence == .max ? nil : sequence
+    }
+
+    func read(_ sequence: UInt64) -> Block? {
+        var info = YtmRadioBlock()
+        let size = ytm_radio_read(handle, sequence, nil, 0, &info)
+        guard size > 0 else { return nil }
+        var data = Data(count: size)
+        let actual = data.withUnsafeMutableBytes {
+            ytm_radio_read(handle, sequence, $0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count, &info)
+        }
+        // The oldest block can change between these calls if the buffer reaches its cap.
+        guard actual > 0, actual <= size else { return nil }
+        if actual < size { data.removeLast(size - actual) }
+        return Block(bytes: data, sequence: info.sequence, at: info.at_ms, line: info.line_ms, codec: info.codec)
+    }
+
+    static var now: Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
+}
+
+// One URLSession per tuned station; HTTP timeouts apply to each read, not to
+// the lifetime of the stream. Use the delegate to pass received Data straight to Rust.
+enum RadioStream {
+    static let agent = "PeachMusic (iOS radio)"
+
+    static var config: URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.httpAdditionalHeaders = ["User-Agent": agent]
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return config
+    }
+
+    static func supported(_ url: URL) -> Bool {
+        ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host != nil
+    }
+
+    static func checked(_ response: URLResponse) throws -> HTTPURLResponse {
+        guard let response = response as? HTTPURLResponse else { throw RadioError.unsupported }
+        guard (200..<300).contains(response.statusCode) else { throw RadioError.badResponse(response.statusCode) }
+        guard let url = response.url, supported(url) else { throw RadioError.unsupported }
+        return response
+    }
+
+    static func run(url: URL, into ring: RadioRing) async throws {
+        let client = URLSession(configuration: config)
+        defer { client.invalidateAndCancel() }
+        var next = url
+        for _ in 0..<6 {
+            guard supported(next) else { throw RadioError.unsupported }
+            if next.pathExtension.lowercased() == "m3u8" {
+                try await hls(next, client: client, ring: ring)
+                return
+            }
+            switch try await Body(ring).run(next) {
+            case .ended: throw URLError(.networkConnectionLost)
+            case .playlist(let base, let text, let pls):
+                if text.contains("#EXT-X-") {
+                    try await hls(base, client: client, ring: ring)
+                    return
+                }
+                let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                let entry = pls ? lines.first(where: { $0.lowercased().hasPrefix("file1=") }).map { String($0.dropFirst(6)) }
+                    : lines.first { !$0.isEmpty && !$0.hasPrefix("#") }
+                guard let entry, let resolved = URL(string: entry, relativeTo: base)?.absoluteURL, resolved != next else { throw RadioError.unsupported }
+                next = resolved
+            }
+        }
+        throw RadioError.unsupported
+    }
+
+    private struct Playlist: Decodable {
+        struct Segment: Decodable { let seconds: Double; let url: URL }
+        let variant: URL?
+        let first: UInt64?
+        let target: Double?
+        let segments: [Segment]?
+        let ended: Bool?
+    }
+
+    private static func hls(_ start: URL, client: URLSession, ring: RadioRing) async throws {
+        var url = start
+        var next: UInt64?
+        var variants = 0
+        if ring.span() == nil { ring.hlsStarting() }
+        while !Task.isCancelled {
+            guard supported(url) else { throw RadioError.unsupported }
+            let (data, response) = try await client.data(from: url)
+            let base = try checked(response).url ?? url
+            let pl = base.absoluteString.withCString { b in
+                String(decoding: data, as: UTF8.self).withCString { radioJSON(Playlist.self, ytm_radio_playlist_json(b, $0)) }
+            }
+            guard let pl else { throw RadioError.unsupported }
+            if let variant = pl.variant {
+                variants += 1
+                guard variants <= 5 else { throw RadioError.unsupported }
+                url = variant
+                continue
+            }
+            guard let first = pl.first, let segments = pl.segments, first <= UInt64.max - UInt64(segments.count) else { throw RadioError.unsupported }
+            let latest = first + UInt64(segments.count)
+            let from = max(first, next ?? (latest - UInt64(min(3, segments.count))))
+            // Stamp this batch together, as the segments describe contiguous audio that
+            // was already available when we read the playlist.
+            let arrival = RadioRing.now
+            for (offset, segment) in segments.enumerated().dropFirst(Int(min(from - first, UInt64(segments.count)))) {
+                try Task.checkCancellation()
+                guard supported(segment.url), (0.001...600).contains(segment.seconds) else { throw RadioError.unsupported }
+                let (bytes, res) = try await client.data(from: segment.url)
+                _ = try checked(res)
+                try ring.push(bytes, at: arrival, segment: Int64((segment.seconds * 1_000).rounded()))
+                next = first + UInt64(offset + 1)
+            }
+            if let longest = segments.map(\.seconds).filter(\.isFinite).max(), ring.span() != nil {
+                ring.hlsPrimed(longestSegment: longest)
+            }
+            if pl.ended == true { return }
+            let delay = min(10, max(1, (pl.target ?? 6) / 2))
+            try await Task.sleep(for: .seconds(delay.isFinite ? delay : 3))
+        }
+    }
+
+    private final class Body: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        enum Result {
+            case ended
+            case playlist(URL, String, Bool)
+        }
+
+        private let ring: RadioRing
+        // The session delegate queue is serial. Only the delegate completes its continuation.
+        private var response: HTTPURLResponse?
+        private var playlist: Data?
+        private var failure: Error?
+        private let lock = NSLock()
+        private var cancelled = false
+        private var continuation: CheckedContinuation<Result, Error>?
+
+        init(_ ring: RadioRing) { self.ring = ring }
+
+        func run(_ url: URL) async throws -> Result {
+            let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+            var request = URLRequest(url: url)
+            request.setValue("1", forHTTPHeaderField: "Icy-MetaData")
+            let task = session.dataTask(with: request)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let cancelled = lock.withLock {
+                        self.continuation = continuation
+                        return self.cancelled
+                    }
+                    if cancelled { task.cancel() } else { task.resume() }
+                }
+            } onCancel: {
+                let started = self.lock.withLock {
+                    self.cancelled = true
+                    return self.continuation != nil
+                }
+                if started { task.cancel() }
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            do {
+                let http = try checked(response)
+                self.response = http
+                let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                if type.contains("scpls") || type.contains("mpegurl") {
+                    playlist = Data()
+                } else {
+                    ring.startBody(contentType: type, interval: Int(http.value(forHTTPHeaderField: "icy-metaint") ?? "") ?? 0)
+                }
+                completionHandler(.allow)
+            } catch {
+                failure = error
+                completionHandler(.cancel)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            do {
+                if playlist != nil {
+                    guard (playlist?.count ?? 0) + data.count <= 1_048_576 else { throw RadioError.unsupported }
+                    playlist?.append(data)
+                } else {
+                    try ring.push(data)
+                }
+            } catch {
+                failure = error
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let continuation = lock.withLock {
+                let pending = self.continuation
+                self.continuation = nil
+                return pending
+            }
+            if let failure = failure ?? error { continuation?.resume(throwing: failure) }
+            else if let playlist, let url = response?.url {
+                let pls = response?.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("scpls") == true
+                continuation?.resume(returning: .playlist(url, String(decoding: playlist, as: UTF8.self), pls))
+            } else { continuation?.resume(returning: .ended) }
+        }
+    }
+}

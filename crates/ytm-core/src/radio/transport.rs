@@ -67,7 +67,7 @@ impl ElementaryStreamConsumer<AudioContext> for AudioConsumer {
     }
 }
 
-pub(crate) fn unpack_audio(segment: &[u8]) -> anyhow::Result<Bytes> {
+pub fn unpack_audio(segment: &[u8]) -> anyhow::Result<Bytes> {
     let (packets, remainder) = segment.as_chunks::<{ Packet::SIZE }>();
     anyhow::ensure!(!packets.is_empty() && remainder.is_empty()
         && packets.iter().all(|packet| packet[0] == 0x47), "invalid MPEG-TS segment");

@@ -176,6 +176,7 @@ public final class YtmCoreStore: ObservableObject {
     @Published public private(set) var tracks: [TrackRecordDTO] = []
     @Published public private(set) var smartPlaylists: [SmartPlaylistDTO] = []
     @Published public private(set) var folders: [PlaylistFolderDTO] = []
+    @Published private(set) var radioImportRevision = 0
 
     public init(directory: URL? = nil) {
         let dir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -195,6 +196,35 @@ public final class YtmCoreStore: ObservableObject {
         guard let ptr else { return nil }
         defer { ytm_core_free_string(ptr) }
         return String(cString: ptr)
+    }
+
+    func radioStations() -> [RadioStation] {
+        radioJSON([RadioStation].self, ytm_core_radio_stations_json(handle)) ?? []
+    }
+
+    func radioCaptures() -> [RadioCapture] {
+        guard let handle else { return [] }
+        return radioJSON([RadioCapture].self, ytm_core_radio_captures_json(handle, 500)) ?? []
+    }
+
+    func saveRadioStation(url: String, name: String) -> Bool {
+        guard let handle else { return false }
+        return url.withCString { u in name.withCString { ytm_core_radio_save_station(handle, u, $0) } }
+    }
+
+    func removeRadioStation(_ url: String) -> Bool {
+        guard let handle else { return false }
+        return url.withCString { ytm_core_radio_remove_station(handle, $0) }
+    }
+
+    func saveRadioCapture(_ capture: RadioCapture) -> Bool {
+        guard let handle, let data = try? encoder.encode(capture) else { return false }
+        return String(decoding: data, as: UTF8.self).withCString { ytm_core_radio_save_capture_json(handle, $0) }
+    }
+
+    func removeRadioCapture(_ id: String) -> Bool {
+        guard let handle else { return false }
+        return id.withCString { ytm_core_radio_remove_capture(handle, $0) }
     }
 
     public func refresh() {
@@ -390,6 +420,7 @@ public final class YtmCoreStore: ObservableObject {
         let count = json.withCString { ytm_core_merge_sync_json(handle, $0) }
         if count >= 0 {
             refresh()
+            radioImportRevision &+= 1
         }
         return count
     }

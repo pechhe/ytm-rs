@@ -8191,7 +8191,11 @@ name = "ytm-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "bytes",
  "chrono",
+ "crc32fast",
+ "mpeg2ts-reader",
  "realfft",
  "rusqlite",
  "serde",
@@ -8210,7 +8214,6 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "cpal 0.18.2",
- "crc32fast",
  "crossbeam-channel",
  "dbus",
  "directories",
@@ -8239,7 +8242,6 @@ dependencies = [
  "mdns-sd",
  "memmap2",
  "mp4ameta",
- "mpeg2ts-reader",
  "native-tls",
  "num-bigint",
  "objc2 0.6.5",

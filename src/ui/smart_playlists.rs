@@ -955,6 +955,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                             app.loved = Arc::new(app.library_db.loved_ids().unwrap_or_default());
                             app.album_stars = app.library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect();
                             app.smart_ui.mark_dirty();
+                            app.radio.captures_changed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             app.toast(crate::tr!("smart-sync-imported", count = n));
                         }
                         Err(e) => app.toast(format!("{e:#}")),

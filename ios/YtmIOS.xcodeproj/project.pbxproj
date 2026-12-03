@@ -22,6 +22,13 @@
 		A100000C0000000000000001 /* SongActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000C0000000000000001 /* SongActions.swift */; };
 		A100000D0000000000000001 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A200000D0000000000000001 /* Localizable.xcstrings */; };
 		A100000E0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A200000E0000000000000001 /* Assets.xcassets */; };
+		A10000200000000000000001 /* RadioStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000200000000000000001 /* RadioStream.swift */; };
+		A10000210000000000000001 /* RadioDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000210000000000000001 /* RadioDecoder.swift */; };
+		A10000220000000000000001 /* RadioOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000220000000000000001 /* RadioOutput.swift */; };
+		A10000230000000000000001 /* RadioRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000230000000000000001 /* RadioRecognition.swift */; };
+		A10000240000000000000001 /* RadioModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000240000000000000001 /* RadioModel.swift */; };
+		A10000250000000000000001 /* PlaybackSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000250000000000000001 /* PlaybackSession.swift */; };
+		A10000260000000000000001 /* RadioDebugView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000260000000000000001 /* RadioDebugView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -42,6 +49,13 @@
 		A200000C0000000000000001 /* SongActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SongActions.swift; sourceTree = "<group>"; };
 		A200000D0000000000000001 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = YtmIOS/Localizable.xcstrings; sourceTree = "<group>"; };
 		A200000E0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = YtmIOS/Assets.xcassets; sourceTree = "<group>"; };
+		A20000200000000000000001 /* RadioStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioStream.swift; sourceTree = "<group>"; };
+		A20000210000000000000001 /* RadioDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioDecoder.swift; sourceTree = "<group>"; };
+		A20000220000000000000001 /* RadioOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioOutput.swift; sourceTree = "<group>"; };
+		A20000230000000000000001 /* RadioRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioRecognition.swift; sourceTree = "<group>"; };
+		A20000240000000000000001 /* RadioModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioModel.swift; sourceTree = "<group>"; };
+		A20000250000000000000001 /* PlaybackSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/PlaybackSession.swift; sourceTree = "<group>"; };
+		A20000260000000000000001 /* RadioDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioDebugView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -74,6 +88,13 @@
 				A20000010000000000000001 /* YtmCoreBridge.swift */,
 				A20000020000000000000001 /* YTMClient.swift */,
 				A200000A0000000000000001 /* YTMAPI.swift */,
+				A20000200000000000000001 /* RadioStream.swift */,
+				A20000210000000000000001 /* RadioDecoder.swift */,
+				A20000220000000000000001 /* RadioOutput.swift */,
+				A20000230000000000000001 /* RadioRecognition.swift */,
+				A20000240000000000000001 /* RadioModel.swift */,
+				A20000250000000000000001 /* PlaybackSession.swift */,
+				A20000260000000000000001 /* RadioDebugView.swift */,
 				A20000030000000000000001 /* DjAudioEngine.swift */,
 				A20000040000000000000001 /* YtmIOSApp.swift */,
 				A20000050000000000000001 /* LibraryView.swift */,
@@ -155,6 +176,13 @@
 				A10000010000000000000001 /* YtmCoreBridge.swift in Sources */,
 				A10000020000000000000001 /* YTMClient.swift in Sources */,
 				A100000A0000000000000001 /* YTMAPI.swift in Sources */,
+				A10000200000000000000001 /* RadioStream.swift in Sources */,
+				A10000210000000000000001 /* RadioDecoder.swift in Sources */,
+				A10000220000000000000001 /* RadioOutput.swift in Sources */,
+				A10000230000000000000001 /* RadioRecognition.swift in Sources */,
+				A10000240000000000000001 /* RadioModel.swift in Sources */,
+				A10000250000000000000001 /* PlaybackSession.swift in Sources */,
+				A10000260000000000000001 /* RadioDebugView.swift in Sources */,
 				A10000030000000000000001 /* DjAudioEngine.swift in Sources */,
 				A10000040000000000000001 /* YtmIOSApp.swift in Sources */,
 				A10000050000000000000001 /* LibraryView.swift in Sources */,

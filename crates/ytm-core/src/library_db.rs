@@ -73,6 +73,10 @@ pub struct SyncSnapshot {
     pub smart_series: Vec<SmartSeries>,
     #[serde(default)]
     pub album_ratings: Vec<AlbumRating>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub radio_captures: Vec<RadioCapture>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub radio_stations: Vec<RadioStation>,
 }
 
 /// An album's star rating (1-5), by its browse id, with its title and artist for showing
@@ -1260,6 +1264,8 @@ impl LibraryDb {
             folders: self.list_folders()?,
             smart_series: self.list_smart_series()?,
             album_ratings: self.album_ratings()?,
+            radio_captures: self.radio_captures(i64::MAX as usize)?,
+            radio_stations: self.radio_stations()?,
         })
     }
 
@@ -1363,6 +1369,26 @@ impl LibraryDb {
                     params![r.browse_id, r.title, r.artist, r.stars.clamp(1, 5), r.rated_at],
                 )?;
             }
+        }
+        if !snap.radio_captures.is_empty() || !snap.radio_stations.is_empty() {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            for c in &snap.radio_captures {
+                tx.execute(
+                    "INSERT INTO radio_captures (id, station, heard_at_ms, title, artist, track_json, sure)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO NOTHING",
+                    params![c.id, c.station, c.heard_at_ms, c.title, c.artist, c.track_json, c.sure as i32],
+                )?;
+            }
+            for s in &snap.radio_stations {
+                tx.execute(
+                    "INSERT INTO radio_stations (url, name, added_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(url) DO UPDATE SET name = excluded.name, added_at = excluded.added_at
+                     WHERE excluded.added_at > radio_stations.added_at",
+                    params![s.url, s.name, s.added_at],
+                )?;
+            }
+            tx.commit()?;
         }
         Ok(merged)
     }
@@ -1534,6 +1560,42 @@ mod tests {
         assert_eq!(rows[0].playlist_id, "PLours");
         db.forget_smart_mirror(&scope, &p.id).unwrap();
         assert!(db.smart_mirrors(&scope).unwrap().is_empty());
+    }
+
+    #[test]
+    fn radio_snapshot_roundtrips_without_duplicate_captures_or_stations() {
+        let from = LibraryDb::open_in_memory().unwrap();
+        let capture = RadioCapture {
+            id: "capture-1".into(),
+            station: "NTS 1".into(),
+            heard_at_ms: 30_000,
+            title: "Track".into(),
+            artist: "Artist".into(),
+            track_json: Some(r#"{"id":"video-id"}"#.into()),
+            sure: true,
+        };
+        from.add_radio_capture(&capture).unwrap();
+        from.add_radio_station("https://example.test/stream", "Station").unwrap();
+
+        let json = serde_json::to_string(&from.export_sync_snapshot().unwrap()).unwrap();
+        let snapshot = serde_json::from_str(&json).unwrap();
+        let to = LibraryDb::open_in_memory().unwrap();
+        to.merge_sync_snapshot(&snapshot).unwrap();
+        to.merge_sync_snapshot(&snapshot).unwrap();
+        assert_eq!(to.radio_captures(10).unwrap(), [capture]);
+        assert_eq!(to.radio_stations().unwrap(), from.radio_stations().unwrap());
+        assert_eq!(to.radio_stations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_legacy_snapshot_imports_without_affecting_local_radio_rows() {
+        let old: SyncSnapshot = serde_json::from_str(r#"{"version":1,"exported_at":0,"tracks":[],"smart_playlists":[],"folders":[]}"#).unwrap();
+        assert!(old.radio_captures.is_empty());
+        assert!(old.radio_stations.is_empty());
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_radio_station("https://example.test/stream", "Local").unwrap();
+        db.merge_sync_snapshot(&old).unwrap();
+        assert_eq!(db.radio_stations().unwrap()[0].name, "Local");
     }
 
     #[test]
