@@ -1165,9 +1165,18 @@ impl Transfer {
         let (mut tries, mut hung) = (0, 0);
         loop {
             self.like_checkpoint(turn).await?;
-            let Some(rating) = ratings.try_like(id) else {
-                log::info!("transfer: skipped {id}: you changed this rating or an edit is still pending");
-                return Ok(false);
+            let rating = match ratings.try_like(id) {
+                crate::backend::TransferLike::Ready(rating) => rating,
+                crate::backend::TransferLike::Skip => {
+                    log::info!("transfer: skipped {id}: you changed this rating or an edit is still pending");
+                    return Ok(false);
+                }
+                crate::backend::TransferLike::Defer(mut done) => {
+                    // A discovering batch can be waiting for LIKES itself.
+                    *turn = None;
+                    let _ = done.changed().await;
+                    continue;
+                }
             };
             // Refusals are held seconds before they're answered: send a slow one again
             // right away (it isn't a refusal yet, so no pause).
@@ -1481,6 +1490,55 @@ mod tests {
         let transfer = Transfer::new(&dir, Arc::new(|| {}), crate::library_db::LibraryDb::open(&dir).unwrap());
         *transfer.job.lock().unwrap() = Some(Job::new(Source::Liked, Dest::Liked));
         transfer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovering_batch_defers_unrelated_transfer_likes() {
+        let _serial = LIKES_TEST.lock().await;
+        let transfer = test_transfer();
+        let first_like = Arc::new(tokio::sync::Notify::new());
+        let listed = Arc::new(Mutex::new(HashSet::from(["unlike".to_owned()])));
+        let api = Api::mocked({
+            let (first_like, listed) = (first_like.clone(), listed.clone());
+            move |endpoint, body, _| {
+                let mut listed = listed.lock().unwrap();
+                if endpoint == "browse" {
+                    return Ok(liked_page(listed.iter().map(String::as_str)));
+                }
+                if endpoint == "next" {
+                    return Ok(json!({}));
+                }
+                let id = body["target"]["videoId"].as_str().unwrap();
+                match endpoint {
+                    "like/like" => {
+                        listed.insert(id.to_owned());
+                        first_like.notify_one();
+                    }
+                    "like/removelike" => assert!(listed.remove(id)),
+                    _ => panic!("unexpected request: {endpoint} {id}"),
+                }
+                Ok(json!({"status": "STATUS_SUCCEEDED"}))
+            }
+        });
+        api.switch_mock_account("A");
+        let ratings = crate::backend::TransferRatings::mocked(api.epoch());
+        let ids: Vec<_> = (0..100).map(|i| format!("song{i}")).collect();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(transfer.like_all(&api, &ratings, &ids), async {
+                first_like.notified().await;
+                let batch = ratings.mock_batch_unlike("unlike");
+                let (done, failed, _) = crate::backend::like_many(
+                    &api, ratings.epoch(), vec!["unlike".into()], false, &Default::default(), |_, _| {},
+                ).await;
+                assert_eq!(done, ["unlike"]);
+                assert!(failed.is_empty());
+                drop(batch);
+            })
+        }).await.expect("the batch and transfer must both finish");
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(transfer.with_job(|j| j.saving), (100, 100));
+        assert_eq!(*listed.lock().unwrap(), ids.into_iter().collect());
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
     }
 
     #[tokio::test(start_paused = true)]

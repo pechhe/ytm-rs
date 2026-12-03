@@ -83,6 +83,12 @@ pub(crate) struct TransferRatings {
     baseline: RatingStamp,
 }
 
+pub(crate) enum TransferLike {
+    Ready(watch::Sender<()>),
+    Skip,
+    Defer(watch::Receiver<()>),
+}
+
 impl TransferRatings {
     fn new(writes: Arc<std::sync::Mutex<RatingWrites>>, epoch: u64) -> Self {
         let serial = writes.lock().unwrap().serial;
@@ -93,7 +99,7 @@ impl TransferRatings {
         self.baseline.epoch
     }
 
-    pub(crate) fn try_like(&self, id: &str) -> Option<watch::Sender<()>> {
+    pub(crate) fn try_like(&self, id: &str) -> TransferLike {
         self.writes.lock().unwrap().reserve_transfer_like(self.baseline, id)
     }
 
@@ -105,6 +111,12 @@ impl TransferRatings {
     #[cfg(test)]
     pub(crate) fn snapshot_for_test(&self) -> Self {
         Self::new(self.writes.clone(), self.epoch())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_batch_unlike(&self, id: &str) -> watch::Sender<()> {
+        let req = Req::LikeMany { video_ids: vec![id.into()], like: false, versions: UnlikeVersions::default() };
+        self.writes.lock().unwrap().reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done
     }
 
     #[cfg(test)]
@@ -177,25 +189,27 @@ impl RatingWrites {
         RatingTurn { stamp, waits, done }
     }
 
-    fn reserve_transfer_like(&mut self, baseline: RatingStamp, id: &str) -> Option<watch::Sender<()>> {
+    fn reserve_transfer_like(&mut self, baseline: RatingStamp, id: &str) -> TransferLike {
         let (pending_epoch, pending) = &self.pending_unlikes;
         let blocked = (*pending_epoch == baseline.epoch && pending.contains(id))
             || (self.epoch == baseline.epoch && self.latest.get(id).is_some_and(|serial| *serial > baseline.serial));
         if blocked {
-            return None;
+            return TransferLike::Skip;
         }
         self.active.retain(|(_, end)| end.has_changed().is_ok());
-        let targets = RatingTargets { ids: [id.to_owned()].into(), discovers_pair: false };
-        // Never wait on a user rating with LIKES held. An unlike discovering its
-        // counterpart can still be writing to this ID, so it counts as an overlap.
-        if self.active.iter().any(|(other, _)| targets.overlaps(other)) {
-            return None;
+        if self.active.iter().any(|(other, _)| other.ids.contains(id)) {
+            return TransferLike::Skip;
+        }
+        // Discovery may find this ID, but until it does, don't skip the song.
+        if let Some((_, end)) = self.active.iter().find(|(other, _)| other.discovers_pair) {
+            return TransferLike::Defer(end.clone());
         }
         // A UI rating queued from here on must wait for us, but transfer writes do
         // not supersede user ratings or change the UI's response generations.
+        let targets = RatingTargets { ids: [id.to_owned()].into(), discovers_pair: false };
         let (done, end) = watch::channel(());
         self.active.push((targets, end));
-        Some(done)
+        TransferLike::Ready(done)
     }
 
     fn remember_counterparts(&mut self, stamp: RatingStamp, response: &Resp) {
@@ -3783,9 +3797,11 @@ mod rating_write_tests {
         let mut writes = RatingWrites::default();
         let baseline = RatingStamp { epoch: 1, serial: 0 };
         writes.pending_unlikes = (1, ["song".to_owned()].into());
-        assert!(writes.reserve_transfer_like(baseline, "song").is_none());
+        assert!(matches!(writes.reserve_transfer_like(baseline, "song"), TransferLike::Skip));
         writes.pending_unlikes.1.clear();
-        let transfer = writes.reserve_transfer_like(baseline, "song").expect("the unlike was undone");
+        let TransferLike::Ready(transfer) = writes.reserve_transfer_like(baseline, "song") else {
+            panic!("the unlike was undone");
+        };
         assert_eq!(writes.serial, baseline.serial, "a transfer is not a user rating");
         let ui = reserve(&mut writes, like("song", false), 1);
         let mut waiting = std::pin::pin!(wait_for_rating_writes(ui.waits));
