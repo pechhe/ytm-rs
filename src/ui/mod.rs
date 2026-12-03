@@ -662,6 +662,9 @@ pub struct App {
     gen_counter: u64,
     /// Next song staged into the audio engine ahead of the current track's end for gapless playback.
     staged: Option<StagedNext>,
+    /// The next song, started under the one playing to be mixed into from it. It's the
+    /// one playing (the queue moves on, Now playing shows it) once it's heard.
+    mixing_in: Option<MixingIn>,
     buffering: bool,
     /// Unplayable songs skipped in a row; a run of them stops playback instead of
     /// racing through the queue.
@@ -1225,6 +1228,7 @@ impl App {
             generation: 0,
             gen_counter: 0,
             staged: None,
+            mixing_in: None,
             buffering: false,
             skip_streak: 0,
             recoveries: 0,
@@ -2880,6 +2884,14 @@ struct PlayingAs {
     generation: u64,
     listed: String,
     song: Track,
+}
+
+/// The next song being mixed into, asked for as play `generation`.
+struct MixingIn {
+    generation: u64,
+    track: Track,
+    /// What the backend said plays for it, once it has: its song version, or itself (None).
+    playing_as: Option<Option<Track>>,
 }
 
 /// The next track staged into the audio engine for gapless handoff behind `after`.

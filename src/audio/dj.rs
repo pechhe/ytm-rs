@@ -188,8 +188,14 @@ impl DjLink {
     }
 }
 
+impl std::fmt::Debug for DjLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DjLink").field("spec", &self.spec).field("start_ms", &self.start_ms()).field("len_ms", &self.len_ms()).field("begun", &self.begun()).finish()
+    }
+}
+
 /// A song's part in a transition.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DeckJob {
     pub link: Arc<DjLink>,
     pub incoming: bool,
@@ -467,7 +473,8 @@ struct Decks {
     limiter: super::limiter::Limiter,
     out_ms: Arc<AtomicU64>,
     in_ms: Arc<AtomicU64>,
-    /// The incoming song's tempo factor.
+    /// The incoming song's tempo factor (the tests watch it).
+    #[cfg_attr(not(test), allow(dead_code))]
     factor: Arc<AtomicU32>,
     /// The outgoing deck has played its last.
     out_ended: bool,

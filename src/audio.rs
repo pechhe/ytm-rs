@@ -90,6 +90,9 @@ pub enum AudioEvent {
     PrepareNext { generation: u64 },
     /// The staged gapless track `generation` is now playing seamlessly after the previous one.
     GaplessAdvanced { generation: u64 },
+    /// Song `generation`, started under the one before to be mixed into from it, is now
+    /// heard: the transition began, or it couldn't be mixed and came straight in.
+    MixedIn { generation: u64 },
     /// The song's download failed, so playback stopped at `at` (or a seek to `at`
     /// couldn't be served). Reopening the song there resolves a fresh stream.
     Interrupted { generation: u64, at: Duration, failure: stream::DownloadFailure },
@@ -215,12 +218,11 @@ impl AudioStatus {
         self.dj_armed.lock().unwrap().clone().filter(|a| a.out_gen == generation && generation != 0)
     }
 
-    /// The crossfade's length in ms, 0 when it's off. Mixing crosses over whenever no
-    /// transition is worked out (a song not analysed yet), over the crossfade's length
-    /// or `DJ_FALLBACK_MS`.
+    /// The crossfade's length in ms, 0 when it's off. Mixing, whenever no transition is
+    /// worked out (a song not analysed yet) it cuts over in `DJ_FALLBACK_MS`, whatever
+    /// the crossfade: a longer one would play two songs' beats on top of each other.
     pub fn effective_crossfade_ms(&self) -> u32 {
-        let cf = self.crossfade_ms.load(Ordering::Relaxed);
-        if self.dj_mix() && cf == 0 { DJ_FALLBACK_MS } else { cf }
+        if self.dj_mix() { DJ_FALLBACK_MS } else { self.crossfade_ms.load(Ordering::Relaxed) }
     }
 
     pub fn position(&self) -> Duration {
@@ -338,8 +340,9 @@ impl Ramp {
     }
 }
 
-/// Mixing crossfades over this long while no transition is worked out.
-const DJ_FALLBACK_MS: u32 = 6_000;
+/// Mixing cuts over in this long while no transition is worked out: under a beat at
+/// any tempo a song's likely to have (a beat at 200 BPM is 300 ms).
+const DJ_FALLBACK_MS: u32 = 120;
 
 /// In a fade-out's length: keep full volume and fade only over its last
 /// `QUICK_FADE_MS`, for a song that's already fading out by itself.
@@ -654,7 +657,8 @@ impl AudioHandle {
         }
     }
 
-    /// Songs mix into each other (DJ mixing), or not.
+    /// Songs mix into each other (DJ mixing), or not. Off, nothing armed goes ahead: not
+    /// even a transition the next song's already been asked for with.
     pub fn set_dj_mix(&self, on: bool) {
         if self.status.dj_mix.swap(on, Ordering::Relaxed) != on && on {
             // A song chained behind for gapless would start without the transition.
@@ -662,6 +666,7 @@ impl AudioHandle {
         }
         if !on {
             self.set_dj_armed(None);
+            *self.status.dj_handoff.lock().unwrap() = None;
         }
     }
 
@@ -1390,42 +1395,65 @@ fn silent_tail(quiet_from: &mut Option<Duration>, level: f32, pos: Duration, len
     pos.saturating_sub(*quiet_from.get_or_insert(pos)) >= SILENT_FOR
 }
 
-/// The song starting, mixed into from the one before: from where (its first downbeat),
-/// and its part.
-struct DjStart {
-    from: Duration,
-    job: dj::DeckJob,
+/// How the song starting comes in after the one before, which was handed off to mix into it.
+#[derive(Debug)]
+enum DjStart {
+    /// Mixed into from its first downbeat (`from`), waiting for the transition to begin.
+    Mix { from: Duration, job: dj::DeckJob },
+    /// The transition can't be had (no room left for it, the start not downloaded): cut
+    /// over, fading over this long (ms), under a beat, so no beats play on top of each other.
+    Cut(u32),
 }
 
+/// A beat of the song mixing out cut over in this much of it, when it can't be mixed.
+const DJ_CUT_BEATS: f64 = 0.25;
+
 /// Whether playback `generation`, starting, is mixed into from the song before (a
-/// transition was armed into it, and that song's waiting for it). If so, moves
-/// `decoder` on to where it comes in, and tells the outgoing song when to begin.
+/// transition was armed into it, and that song's waiting for it), and how. If it's
+/// mixed, moves `decoder` on to where it comes in, and tells the outgoing song when to
+/// begin. `in_memory`: how much of its start is downloaded; `feed`, a podcast feed's file.
 #[allow(clippy::too_many_arguments)]
-fn dj_start(status: &AudioStatus, generation: u64, fading: &mut [Fading], decoder: &mut TrackDecoder, s: &Shared, ch: usize, rate: u32) -> Option<DjStart> {
+fn dj_start(status: &AudioStatus, generation: u64, fading: &mut [Fading], decoder: &mut impl Iterator<Item = f32>, in_memory: Duration, feed: bool, ch: usize, rate: u32) -> Option<DjStart> {
     let armed = status.dj_handoff.lock().unwrap().take().filter(|a| a.in_gen == generation)?;
     let f = fading.iter_mut().find(|f| f.waiting.is_some() && f.dj.is_some())?;
+    let cut = DjStart::Cut(((armed.plan.out_beat_ms * DJ_CUT_BEATS) as u32).max(QUICK_FADE_MS));
     let link = f.dj.clone()?;
+    if feed {
+        return Some(cut);
+    }
     let pos = f.song_ms.as_ref().map_or(0, |m| m.load(Ordering::Relaxed)) as f64;
     let Some((start, len)) = dj::start_at(&armed.plan, pos, armed.out_end_ms) else {
-        log::debug!("audio: too little left of the song to mix, crossfading");
-        return None;
+        log::debug!("audio: no room left to mix into generation {generation}, cutting over");
+        return Some(cut);
     };
     // Only as far as its start is in memory: this thread mustn't wait on the download.
     let from = Duration::from_secs_f64(armed.plan.mix_in_ms / 1000.0);
-    if from > s.head_in_memory().saturating_sub(LEAD_MARGIN) {
-        log::debug!("audio: next song's first downbeat ({from:?}) isn't downloaded yet, crossfading");
-        return None;
+    if from > in_memory.saturating_sub(LEAD_MARGIN) {
+        log::debug!("audio: next song's first downbeat ({from:?}) isn't downloaded yet, cutting over");
+        return Some(cut);
     }
     let frames = (armed.plan.mix_in_ms * rate as f64 / 1000.0).round() as usize;
     if decoder.by_ref().take(frames * ch).count() < frames * ch {
-        return None;
+        return Some(cut);
     }
     // It waits, at full volume, for the transition to begin.
     f.waiting = None;
     link.arm(start, len);
     log::info!("audio: mixing into generation {generation} at {:.0} ms on the outgoing song (it's at {pos:.0}), over {len:.0} ms, {:?}, tempo x{:.4}", start, link.spec, link.ratio);
     let factor = Some(Arc::new(AtomicU32::new((link.ratio as f32).to_bits())));
-    Some(DjStart { from, job: dj::DeckJob { link, incoming: true, factor } })
+    Some(DjStart::Mix { from, job: dj::DeckJob { link, incoming: true, factor } })
+}
+
+/// Whether the song waiting to be mixed into with `link` is heard: the transition began,
+/// or the song it was to mix out of is gone (it ended early, or was cut over).
+fn dj_heard(link: &Arc<dj::DjLink>, fading: &[Fading]) -> bool {
+    link.begun() || fading.iter().all(|f| f.dj.as_ref().is_none_or(|d| !Arc::ptr_eq(d, link)) || f.player.empty())
+}
+
+/// The clock of the song heard while the next one waits to be mixed into, if one does:
+/// the song mixing out, until its transition begins.
+fn mixing_out(fading: &[Fading]) -> Option<&Arc<AtomicU64>> {
+    fading.iter().find(|f| f.dj.as_ref().is_some_and(|l| !l.begun())).and_then(|f| f.song_ms.as_ref())
 }
 
 /// Empties the player without waiting on the device. rodio's `clear` waits for the device
@@ -2014,7 +2042,12 @@ fn run(
                 // memory (a prefetched song's is): this thread mustn't wait on the download.
                 // Mixed into from the song before: from its first downbeat, in step with it.
                 let (ch, rate) = (rodio::Source::channels(&decoder).get() as usize, rodio::Source::sample_rate(&decoder).get());
-                let mix = if at.is_zero() && !s.feed { dj_start(&status, generation, &mut fading, &mut decoder, &s, ch, rate) } else { None };
+                let dj = if at.is_zero() { dj_start(&status, generation, &mut fading, &mut decoder, s.head_in_memory(), s.feed, ch, rate) } else { None };
+                let (mix, cut) = match dj {
+                    Some(DjStart::Mix { from, job }) => (Some((from, job)), None),
+                    Some(DjStart::Cut(ms)) => (None, Some(ms)),
+                    None => (None, None),
+                };
                 let lead = if mix.is_some() {
                     Duration::ZERO
                 } else if at.is_zero() && !s.feed && fading.iter().any(|f| f.waiting.is_some()) {
@@ -2022,9 +2055,12 @@ fn run(
                 } else {
                     Duration::ZERO
                 };
-                let crossfade = status.effective_crossfade_ms();
+                // Not mixed: what was handed off to mix into it fades out, and nothing waits
+                // on it. Mixing was meant, it cuts over, so no beats go on top of each other.
+                let crossfade = cut.unwrap_or_else(|| status.effective_crossfade_ms());
                 let mut fade_in = 0;
                 for f in fading.iter_mut().filter(|f| f.waiting.is_some()) {
+                    f.dj = None;
                     fade_in = f.start(crossfade);
                     log::debug!("audio: crossfade into generation {generation} over {fade_in} ms, {lead:?} of silence skipped");
                 }
@@ -2033,8 +2069,9 @@ fn run(
                 song_ms = Arc::new(AtomicU64::new(0));
                 deck_slot = dj::DeckSlot::default();
                 dj_waiting = None;
+                let mixing = mix.is_some();
                 match mix {
-                    Some(DjStart { from, job }) => {
+                    Some((from, job)) => {
                         position_start = from;
                         dj_waiting = Some(job.link.clone());
                         let song = tempo::Tempo::with_factor(decoder, status.speed.clone(), from, song_ms.clone(), job.factor.clone());
@@ -2050,11 +2087,17 @@ fn run(
                 if let Some(destination::Stream::Chromecast(cast)) = &output.remote {
                     cast.track_ready();
                 }
-                // 0 means the stream didn't say; keep the length the UI already knows.
-                if s.duration_ms > 0 {
-                    status.duration_ms.store(s.duration_ms, Ordering::Relaxed);
+                // 0 means the stream didn't say; keep the length the UI already knows. One
+                // mixed into isn't shown until it's heard: its length goes out then.
+                if mixing {
+                    length = (s.duration_ms > 0).then(|| Duration::from_millis(s.duration_ms));
+                } else {
+                    if s.duration_ms > 0 {
+                        status.duration_ms.store(s.duration_ms, Ordering::Relaxed);
+                    }
+                    length = status.duration();
+                    let _ = events.send(AudioEvent::MixedIn { generation });
                 }
-                length = status.duration();
                 quiet_from = None;
                 tail = None;
                 if let Some(old) = shared.replace(s.clone())
@@ -2268,11 +2311,15 @@ fn run(
                     let _ = deck_slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None });
                 }
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
+                // Mixing, it's what's heard (and shown) until the transition begins.
+                let mixing = link.is_some();
                 fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), outro, dj: link, song_ms: Some(song_ms.clone()) });
                 current = 0;
                 prepared_seek = Prepared::default();
-                status.playing.store(false, Ordering::Relaxed);
-                status.set_position(0);
+                if !mixing {
+                    status.playing.store(false, Ordering::Relaxed);
+                    status.set_position(0);
+                }
             }
             Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
                 clear_queued(&mut queued, &mut prepare_sent, true);
@@ -2346,9 +2393,13 @@ fn run(
                 if !output.casting() {
                     output.flush();
                 }
-                // Seeking ends a crossfade: the new song alone from here.
+                // Seeking ends a crossfade: the new song alone from here. A song waiting to
+                // be mixed into leaves its transition (see `DjDeck`), and is heard now.
                 for f in &fading {
                     f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
+                }
+                if dj_waiting.take().is_some() {
+                    let _ = events.send(AudioEvent::MixedIn { generation: current });
                 }
                 // Paused long enough, the device was let go: a seek in place waits on it.
                 if !output.is_open() && output.open(tx.clone(), &status) {
@@ -2614,13 +2665,22 @@ fn run(
                 log::debug!("audio: crossfade done");
             }
         }
-        // The song being mixed out of went (it ended early, or was cut over): the next
-        // one waits for it no longer.
-        if let Some(link) = &dj_waiting
-            && (link.begun() || fading.iter().all(|f| f.dj.as_ref().is_none_or(|d| !Arc::ptr_eq(d, link)) || f.player.empty()))
-        {
+        // The transition began, or the song being mixed out of went (it ended early, or
+        // was cut over) and the next one waits for it no longer: the next one's heard.
+        if let Some(link) = dj_waiting.as_ref().filter(|l| dj_heard(l, &fading)) {
             link.begin();
             dj_waiting = None;
+            if let Some(d) = length {
+                status.duration_ms.store(d.as_millis() as u64, Ordering::Relaxed);
+            }
+            let _ = events.send(AudioEvent::MixedIn { generation: current });
+            wake();
+        }
+        // Until a transition begins, the song mixing out is what's heard: its position is
+        // the one shown.
+        let mixing_out = mixing_out(&fading);
+        if let Some(ms) = mixing_out {
+            status.set_position(song_pos(ms).as_millis() as u64);
         }
         if current != 0 {
             let pos = song_pos(&song_ms);
@@ -2629,7 +2689,9 @@ fn run(
             } else {
                 pos
             };
-            status.set_position(published.as_millis() as u64);
+            if mixing_out.is_none() {
+                status.set_position(published.as_millis() as u64);
+            }
             // Start the next song early, to crossfade into it, ending where its music
             // does. Not for songs barely longer than the fade, nor while a pause fades out
             // (it'd start the next one playing; and the end can come closer then, once
@@ -3299,6 +3361,94 @@ mod tests {
         let mut s = song(0);
         assert_eq!(skip_lead(&mut s, 2, 1000, MAX_LEAD), Duration::from_millis(10));
         assert_eq!(s.next(), Some(0.5));
+    }
+
+    /// A Cut for `out` into the next song, from 60 s over 8 bars of 500 ms beats.
+    fn dj_armed(in_gen: u64, out_end_ms: f64) -> dj::Armed {
+        use crate::audio::dj::{Plan, Preset, TransitionSpec};
+        let plan = Plan { spec: TransitionSpec::preset(Preset::Cut, true), mix_out_ms: 60_000.0, len_ms: 16_000.0, mix_in_ms: 1_000.0, out_beat_ms: 500.0, out_anchor_ms: 0.0, in_beat_ms: 500.0, in_anchor_ms: 0.0, ratio: 1.0 };
+        dj::Armed { out_gen: 1, in_id: "b".into(), in_gen, plan, out_end_ms }
+    }
+
+    /// The song mixing out, handed off with `link`, at `pos_ms` on its clock and playing.
+    fn mixing_out_at(mixer: &rodio::mixer::Mixer, link: &Arc<dj::DjLink>, pos_ms: u64) -> Fading {
+        use std::num::NonZero;
+        let player = Player::connect_new(mixer);
+        player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.5; 96_000]));
+        Fading { player, shared: None, norm: Arc::default(), out: Arc::default(), waiting: Some((Instant::now(), None)), outro: false, dj: Some(link.clone()), song_ms: Some(Arc::new(AtomicU64::new(pos_ms))) }
+    }
+
+    #[test]
+    fn mixing_with_no_room_for_the_transition_cuts_over_in_under_a_beat() {
+        use std::num::NonZero;
+        let (mixer, _source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+        let status = AudioStatus::default();
+        status.dj_mix.store(true, Ordering::Relaxed);
+        let start = |status: &AudioStatus, armed: dj::Armed, pos_ms: u64, in_memory: Duration| {
+            let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone());
+            *status.dj_handoff.lock().unwrap() = Some(armed);
+            let mut fading = vec![mixing_out_at(&mixer, &link, pos_ms)];
+            let mut decoder = std::iter::repeat_n(0.1f32, 48_000 * 2 * 10);
+            dj_start(status, 2, &mut fading, &mut decoder, in_memory, false, 2, 48_000)
+        };
+        let enough = Duration::from_secs(30);
+        // Room for it: mixed, from the next song's first downbeat.
+        assert!(matches!(start(&status, dj_armed(2, 200_000.0), 58_000, enough), Some(DjStart::Mix { from, .. }) if from == Duration::from_secs(1)));
+        // The song mixing out ends before the transition could: cut over, under a beat.
+        let cut = |d: Option<DjStart>| match d {
+            Some(DjStart::Cut(ms)) => ms,
+            other => panic!("{other:?}"),
+        };
+        assert!(cut(start(&status, dj_armed(2, 70_000.0), 58_000, enough)) < 500);
+        // Asked for late, with no whole phrase left after: the same.
+        assert!(cut(start(&status, dj_armed(2, 90_000.0), 61_000, enough)) < 500);
+        // The next song's first downbeat isn't downloaded yet: the same.
+        assert!(cut(start(&status, dj_armed(2, 200_000.0), 58_000, Duration::from_millis(500))) < 500);
+        // No transition worked out at all (a song not analysed yet), whatever the crossfade
+        // is set to: under a beat at any tempo.
+        status.crossfade_ms.store(6_000, Ordering::Relaxed);
+        assert!(status.effective_crossfade_ms() < 300);
+        status.dj_mix.store(false, Ordering::Relaxed);
+        assert_eq!(status.effective_crossfade_ms(), 6_000);
+    }
+
+    #[test]
+    fn turning_mixing_off_calls_off_a_transition_already_handed_to_the_next_song() {
+        let (tx, _rx) = unbounded();
+        let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
+        audio.set_dj_mix(true);
+        audio.set_dj_armed(Some(dj_armed(0, 200_000.0)));
+        // Song 1 hands off to "b", asked for as 2: the transition goes with it.
+        audio.dj_incoming(1, "b", 2, true);
+        assert!(audio.status.dj_handoff.lock().unwrap().as_ref().is_some_and(|a| a.in_gen == 2));
+        audio.set_dj_mix(false);
+        assert!(audio.status.dj_handoff.lock().unwrap().is_none());
+        assert!(audio.status.dj_armed.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_song_mixed_into_is_heard_once_its_transition_begins() {
+        use std::num::NonZero;
+        let (mixer, _source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+        let status = AudioStatus::default();
+        let armed = dj_armed(2, 200_000.0);
+        let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone());
+        let fading = vec![mixing_out_at(&mixer, &link, 58_000)];
+        // Waiting: the song mixing out is what's heard, and its clock is the one shown.
+        link.arm(60_000.0, 16_000.0);
+        assert!(!dj_heard(&link, &fading));
+        assert_eq!(mixing_out(&fading).map(|ms| ms.load(Ordering::Relaxed)), Some(58_000));
+        // It begins: the next song's heard, and shown from then.
+        link.begin();
+        assert!(dj_heard(&link, &fading));
+        assert!(mixing_out(&fading).is_none());
+        // Or the song mixing out went before it could begin.
+        let other = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone());
+        let mut gone = vec![mixing_out_at(&mixer, &other, 58_000)];
+        assert!(!dj_heard(&other, &gone));
+        // (Played out: nothing left in its player.)
+        gone[0].player = Player::connect_new(&mixer);
+        assert!(dj_heard(&other, &gone));
     }
 
     #[test]

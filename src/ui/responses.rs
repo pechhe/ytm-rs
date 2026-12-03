@@ -78,6 +78,7 @@ impl App {
                 AudioEvent::Ending { .. } => {}
                 AudioEvent::PrepareNext { generation } => self.stage_next(generation),
                 AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
+                AudioEvent::MixedIn { generation } => self.mixed_in(generation),
                 AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
                 AudioEvent::Interrupted { .. } => {}
                 AudioEvent::Error(e) => self.toast(e),
@@ -754,6 +755,12 @@ impl App {
                     *busy = false;
                 }
             }
+            // For the next song being mixed into: kept for when it's heard.
+            Resp::PlayingAs { generation, listed, song } if self.mixing_in.as_ref().is_some_and(|m| m.generation == generation && m.track.id == listed) => {
+                if let Some(m) = &mut self.mixing_in {
+                    m.playing_as = Some(song);
+                }
+            }
             Resp::PlayingAs { generation, listed, song } => {
                 // For the track it was looked up for: joining a jam swaps the queue without a new play.
                 if generation == self.generation
@@ -763,7 +770,7 @@ impl App {
                     let shown = match song {
                         // The song keeps the listed track's album and art when it has none.
                         Some(song) => {
-                            let song = Track { album: song.album.or(track.album.clone()), thumbs: if song.thumbs.is_empty() { track.thumbs.clone() } else { song.thumbs }, ..song };
+                            let song = super::playback::as_listed(song, &track);
                             self.playing_as = Some(PlayingAs { generation, listed: track.id.clone(), song: song.clone() });
                             song
                         }
@@ -1060,6 +1067,9 @@ impl App {
 
     /// A song couldn't play: skip it, or stop when skipping can't help.
     fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
+        // The song to be mixed into won't play: it's the one playing (and failing) now,
+        // so it's skipped or stopped on as any other.
+        self.mixed_in(generation);
         if generation == self.generation {
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {
                 return;

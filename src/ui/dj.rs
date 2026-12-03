@@ -59,8 +59,9 @@ pub(super) struct Dj {
 pub(super) struct Panel {
     /// The two songs; `None` for the playing song into the next, whichever they are.
     pair: Option<(Track, Track)>,
-    /// As changed here, until it's saved.
-    spec: Option<TransitionSpec>,
+    /// As changed here, until it's saved: for the two songs (outgoing, incoming video
+    /// IDs) it was changed for, and no others.
+    draft: Option<((String, String), TransitionSpec)>,
     /// Up next was open before this took its place.
     queue_was_open: bool,
 }
@@ -75,11 +76,39 @@ struct Preview {
     resume: bool,
 }
 
+impl Panel {
+    /// The transition as changed here for `out_id` into `in_id`, if it was.
+    fn draft_for(&self, out_id: &str, in_id: &str) -> Option<TransitionSpec> {
+        self.draft.as_ref().filter(|((a, b), _)| a == out_id && b == in_id).map(|(_, s)| *s)
+    }
+
+    /// The panel shows `pair` (video IDs) now: a change made for another pair is
+    /// dropped, unsaved, and never mixes.
+    fn follow(&mut self, pair: Option<(&str, &str)>) {
+        if self.draft.as_ref().is_some_and(|((a, b), _)| pair != Some((a.as_str(), b.as_str()))) {
+            self.draft = None;
+        }
+    }
+}
+
+impl Dj {
+    /// Songs mix into each other: the session's switch says so, or (when it doesn't say)
+    /// the playlist playing has its own on.
+    fn on(&self, playlist_on: bool) -> bool {
+        self.session.unwrap_or(playlist_on)
+    }
+
+    /// A playlist's switch turned. The session's switch, when it says, still outranks it.
+    fn set_playlist(&mut self, id: &str, on: bool) {
+        self.playlists.insert(id.to_owned(), on);
+    }
+}
+
 impl App {
     /// Songs mix into each other now: the session's switch says so, or the playlist
     /// playing has its own on and the session's doesn't say otherwise.
     pub(super) fn dj_on(&self) -> bool {
-        !self.jam.guest() && self.dj.session.unwrap_or_else(|| self.dj_playlist_playing())
+        !self.jam.guest() && self.dj.on(self.dj_playlist_playing())
     }
 
     /// The playlist playing has its DJ switch on.
@@ -104,11 +133,7 @@ impl App {
         if let Err(e) = self.library_db.set_playlist_dj(id, on) {
             log::warn!("dj: couldn't keep playlist {id}'s switch: {e:#}");
         }
-        self.dj.playlists.insert(id.to_owned(), on);
-        // Turned on for the playlist playing: the session's "off" gives way to it.
-        if on && self.queue_source == Some(Target::Playlist(id.to_owned())) && self.dj.session == Some(false) {
-            self.dj.session = None;
-        }
+        self.dj.set_playlist(id, on);
     }
 
     /// The player bar's DJ button: mixing goes off for the session if it's on (whichever
@@ -132,7 +157,7 @@ impl App {
     pub(super) fn dj_open_panel(&mut self, pair: Option<(Track, Track)>) {
         let queue_was_open = self.dj.panel.as_ref().map_or(self.queue_open, |p| p.queue_was_open);
         self.dj_stop_preview();
-        self.dj.panel = Some(Panel { pair, spec: None, queue_was_open });
+        self.dj.panel = Some(Panel { pair, draft: None, queue_was_open });
         self.queue_open = true;
         if self.np_open {
             self.actions.push(Action::OpenNowPlaying(false));
@@ -219,15 +244,8 @@ impl App {
 
     /// How this pair mixes: as it's being edited, as saved, or Auto.
     fn dj_spec(&mut self, out_id: &str, in_id: &str) -> TransitionSpec {
-        let editing = self.dj.panel.as_ref().and_then(|p| p.spec.filter(|_| self.dj_panel_pair_is(p, out_id, in_id)));
+        let editing = self.dj.panel.as_ref().and_then(|p| p.draft_for(out_id, in_id));
         editing.or_else(|| self.dj_saved(out_id, in_id)).unwrap_or_default()
-    }
-
-    fn dj_panel_pair_is(&self, p: &Panel, out_id: &str, in_id: &str) -> bool {
-        match &p.pair {
-            Some((a, b)) => a.id == out_id && b.id == in_id,
-            None => self.current().is_some_and(|a| a.id == out_id) && self.queue.upcoming().is_some_and(|b| b.id == in_id),
-        }
     }
 
     /// The pair Edit transition shows.
@@ -245,8 +263,8 @@ impl App {
 
     /// The next song's asked for as playback `generation` after `out_gen`: the engine
     /// takes the armed transition into it if the song playing hands off to it.
-    pub(super) fn dj_incoming(&mut self, out_gen: u64, next: &Track, handoff: bool) {
-        self.audio.dj_incoming(out_gen, &next.id, self.generation, handoff && self.dj_on());
+    pub(super) fn dj_incoming(&mut self, out_gen: u64, next: &Track, generation: u64, handoff: bool) {
+        self.audio.dj_incoming(out_gen, &next.id, generation, handoff && self.dj_on());
         self.dj.armed = None;
     }
 
@@ -311,13 +329,19 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
             ctx.request_repaint();
         }
     }
-    // The panel's songs are analysed to be shown, whether or not they mix.
-    if let Some((a, b)) = app.dj_panel_pair() {
+    // The panel's songs are analysed to be shown, whether or not they mix. Moved on to
+    // other songs (Next, the queue changed), it lets go of what was changed for the last.
+    let pair = app.dj_panel_pair();
+    if let Some(p) = &mut app.dj.panel {
+        p.follow(pair.as_ref().map(|(a, b)| (a.id.as_str(), b.id.as_str())));
+    }
+    if let Some((a, b)) = pair {
         app.dj_analysis(&a, false);
         let next = app.queue.upcoming().is_some_and(|n| n.id == b.id);
         app.dj_analysis(&b, next);
     }
-    if !on {
+    // The next song's already asked for, to be mixed into: nothing's armed until it's heard.
+    if !on || app.mixing_in.is_some() {
         return;
     }
     let (Some(cur), next) = (app.current().cloned(), app.queue.upcoming().cloned()) else { return };
@@ -427,7 +451,7 @@ pub(super) fn panel(app: &mut App, ui: &mut Ui) {
         }
         None => (None, TransitionSpec::default(), None),
     };
-    let editing = app.dj.panel.as_ref().and_then(|p| p.spec);
+    let editing = app.dj.panel.as_ref().zip(pair.as_ref()).and_then(|(p, (a, b))| p.draft_for(&a.id, &b.id));
     let dirty = editing.is_some_and(|s| s != saved.unwrap_or_default() || saved.is_none() && s != TransitionSpec::default());
 
     // Heading: Edit transition, Save, Close.
@@ -459,7 +483,7 @@ pub(super) fn panel(app: &mut App, ui: &mut Ui) {
         }
         app.dj.saved.insert((a.id.clone(), b.id.clone()), Some(s));
         if let Some(p) = &mut app.dj.panel {
-            p.spec = None;
+            p.draft = None;
         }
         app.toast(crate::tr!("dj-saved"));
     }
@@ -500,7 +524,7 @@ pub(super) fn panel(app: &mut App, ui: &mut Ui) {
         if let Some(s) = new_spec {
             app.dj_stop_preview();
             if let Some(panel) = &mut app.dj.panel {
-                panel.spec = Some(s);
+                panel.draft = Some(((out.id.clone(), inn.id.clone()), s));
             }
         }
         // Reordering what's to come, for the playing song's transitions.
@@ -868,7 +892,52 @@ fn filter_name(v: FilterLane) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::camelot_color;
+    use super::*;
+
+    fn panel() -> Panel {
+        Panel { pair: None, draft: None, queue_was_open: false }
+    }
+
+    /// How the engine's asked to mix a pair: as `dj_spec` has it.
+    fn mixes(p: &Panel, saved: Option<TransitionSpec>, out_id: &str, in_id: &str) -> TransitionSpec {
+        p.draft_for(out_id, in_id).or(saved).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_change_left_unsaved_is_dropped_on_moving_to_the_next_pair() {
+        let mut p = panel();
+        let blend = TransitionSpec::preset(Preset::Blend, true);
+        // Blend picked for A into B, not saved.
+        p.follow(Some(("a", "b")));
+        p.draft = Some((("a".into(), "b".into()), blend));
+        p.follow(Some(("a", "b")));
+        assert_eq!(mixes(&p, None, "a", "b"), blend);
+        // Not for any other pair, even while the panel's still on A into B.
+        assert_eq!(mixes(&p, None, "b", "a"), TransitionSpec::default());
+        // Next: B into A. It mixes as Auto, and A into B's change is gone.
+        p.follow(Some(("b", "a")));
+        assert_eq!(mixes(&p, None, "b", "a").preset, Preset::Auto);
+        assert!(p.draft.is_none());
+        assert_eq!(mixes(&p, None, "a", "b"), TransitionSpec::default());
+        // Nothing next: gone too.
+        p.draft = Some((("b".into(), "a".into()), blend));
+        p.follow(None);
+        assert!(p.draft.is_none());
+    }
+
+    #[test]
+    fn turning_the_playing_playlists_switch_on_leaves_the_sessions_off() {
+        let mut dj = Dj::default();
+        dj.set_playlist("pl", false);
+        // The player bar's button turned mixing off for the session.
+        dj.session = Some(false);
+        dj.set_playlist("pl", true);
+        assert_eq!(dj.session, Some(false));
+        assert!(!dj.on(dj.playlists["pl"]));
+        // With the session not saying, the playlist's switch has it.
+        dj.session = None;
+        assert!(dj.on(dj.playlists["pl"]));
+    }
 
     #[test]
     fn camelot_neighbours_get_different_colours_and_rings_differ_in_lightness() {
