@@ -843,9 +843,7 @@ impl Transfer {
                     j.results[i] = Search::Found(hit.clone());
                     continue;
                 }
-                if let Some((hit, _)) = cands.rows.first()
-                    && j.results[i].track().is_none_or(|cur| score(hit, t) > score(cur, t))
-                {
+                if let Some(hit) = cands.default_pick(t, j.results[i].track()) {
                     j.results[i] = Search::Unsure(hit.clone());
                 }
                 let (candidates, videos) = cands.rows.into_iter().unzip();
@@ -1263,7 +1261,7 @@ async fn search_song(api: &Api, albums: &Albums, t: &Track) -> Result<Option<(Yt
             _ => Some((video.clone(), true)),
         }),
         [] => search_song_by_title(api, t).await,
-        [first, ..] => Ok(Some((first.clone(), false))),
+        _ => Ok(preferred_default(rows.iter(), t).map(|hit| (hit.clone(), false))),
     }
 }
 
@@ -1310,7 +1308,22 @@ struct ReviewCandidates {
     album_ambiguous: bool,
 }
 
+// Don't replace a plausible video with an unrelated song just because it is audio.
+fn default_rank(hit: &YtTrack, t: &Track) -> (bool, bool, (i32, bool, bool, i32, i32)) {
+    let score = score(hit, t);
+    (score.0 > 0, !hit.has_video(), score)
+}
+
+fn preferred_default<'a>(rows: impl DoubleEndedIterator<Item = &'a YtTrack>, t: &Track) -> Option<&'a YtTrack> {
+    rows.rev().max_by_key(|hit| default_rank(hit, t))
+}
+
 impl ReviewCandidates {
+    fn default_pick(&self, t: &Track, current: Option<&YtTrack>) -> Option<&YtTrack> {
+        preferred_default(self.rows.iter().map(|(hit, _)| hit), t)
+            .filter(|hit| current.is_none_or(|cur| default_rank(hit, t) > default_rank(cur, t)))
+    }
+
     fn automatic_pick(&self, t: &Track) -> Option<&YtTrack> {
         if self.album_ambiguous {
             return None;
@@ -1694,6 +1707,21 @@ mod tests {
         let choices = rank_candidates(vec![album.clone()], vec![song.clone(), song.clone(), other], vec![album], &t);
         assert_eq!(choices.automatic_pick(&t), Some(&song));
         assert_eq!(choices.rows.iter().map(|(h, video)| (h.id.as_str(), *video)).collect::<Vec<_>>(), [("album", true), ("song", false), ("other", false)]);
+    }
+
+    #[test]
+    fn ambiguous_album_default_prefers_a_song_without_reordering_review() {
+        let t = track_of("Cheap Hotel", &["FKA twigs"], 212);
+        let video = YtTrack { video: true, ..timed(hit("Cheap Hotel", "FKA twigs"), "a-video", 212) };
+        let song = timed(hit("Cheap Hotel", "FKA twigs"), "b-song", 213);
+        let wrong = timed(hit("Ultraviolet", "FKA twigs"), "c-wrong-title", 212);
+        assert_eq!(preferred_default([video.clone(), song.clone()].iter(), &t), Some(&song));
+        let choices = rank_candidates(vec![video.clone(), song.clone()], vec![wrong.clone()], vec![], &t);
+        assert_eq!(choices.rows[0].0, video);
+        assert!(choices.automatic_pick(&t).is_none());
+        assert_eq!(choices.default_pick(&t, Some(&video)), Some(&song));
+        let choices = rank_candidates(vec![video.clone()], vec![wrong], vec![], &t);
+        assert_eq!(choices.default_pick(&t, None), Some(&video));
     }
 
     #[test]
