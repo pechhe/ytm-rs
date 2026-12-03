@@ -57,6 +57,18 @@ pub struct Unliked {
     was: Vec<(String, Option<LikeEdit>)>,
 }
 
+impl Unliked {
+    pub fn take(&mut self, keep: &HashSet<String>) -> Self {
+        let mut rows: Vec<_> = self.rows.extract_if(.., |row| keep.contains(&row.track.id)).collect();
+        for row in &mut rows {
+            // If the anchor above this row is still out, its fallback position must
+            // account for the rows above it that haven't come back yet.
+            row.at -= self.rows.partition_point(|pending| pending.at < row.at);
+        }
+        Self { rows, was: self.was.extract_if(.., |(id, _)| keep.contains(id)).collect() }
+    }
+}
+
 /// An album or playlist page kept for going back to.
 pub struct Opened {
     pub c: Collection,
@@ -388,6 +400,7 @@ impl Lists {
         let rows = self.get(LIKED_MUSIC).map_or_else(Vec::new, |o| {
             let mut at: Vec<usize> = tracks.iter().filter_map(|t| o.c.tracks.iter().position(|x| x.id == t.id)).collect();
             at.sort_unstable();
+            at.dedup();
             taken(&o.c, &at)
         });
         Unliked { rows, was: tracks.iter().map(|t| (t.id.clone(), self.edits.likes.get(&t.id).cloned())).collect() }
@@ -837,6 +850,20 @@ mod tests {
         lists.collection_mut("PL1").unwrap().set_ids.insert(0, Some("set-a".into()));
         lists.put_back("PL1", gone);
         assert_eq!(ids(&lists, "PL1"), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_partial_unlike_undo_restores_only_its_row_at_the_right_position() {
+        let mut lists = Lists::default();
+        let load = start(&mut lists, LIKED_MUSIC);
+        lists.arrived(load, collection(LIKED_MUSIC, &["x", "b", "a", "y"]), false, &[]).unwrap();
+        let tracks = [track("b"), track("a")];
+        let mut was = lists.unliking(&tracks);
+        lists.set_liked(&tracks, false);
+        lists.unlike_undone(was.take(&["a".into()].into()));
+        assert_eq!(ids(&lists, LIKED_MUSIC), ["x", "a", "y"]);
+        lists.unlike_undone(was);
+        assert_eq!(ids(&lists, LIKED_MUSIC), ["x", "b", "a", "y"]);
     }
 
     #[test]

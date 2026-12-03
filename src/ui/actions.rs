@@ -34,7 +34,7 @@ impl App {
                 self.unlike_soon(vec![track], send);
             }
             Unlike::Versions(song, video) => self.unlike_versions(song, video),
-            Unlike::Selection(tracks) => self.set_many_likes(tracks, false),
+            Unlike::Selection(tracks) => self.unlike_selection(tracks),
             Unlike::Rating(track) => {
                 let send = Req::RemoveRating { video_id: track.id.clone(), was_disliked: false };
                 self.unlike_soon(vec![track], send);
@@ -47,28 +47,13 @@ impl App {
         self.unlike_soon(vec![song, video], send);
     }
 
-    fn set_many_likes(&mut self, tracks: Vec<Track>, like: bool) {
-        if !self.logged_in {
-            self.toast(crate::tr!("status-sign-in-like"));
-            return;
-        }
-        // Liking songs whose unlike waits: those stay liked, so it doesn't go.
-        if like && tracks.iter().any(|t| self.unliking_soon(&t.id)) {
-            self.like_again(&tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>());
-        }
-        let tracks: Vec<Track> = tracks.into_iter().filter(|t| self.liked.contains(&t.id) != like).collect();
+    fn unlike_selection(&mut self, tracks: Vec<Track>) {
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| self.liked.contains(&t.id)).collect();
         if tracks.is_empty() { return; }
-        let stand_ins = tracks.iter().filter(|_| !like).filter_map(|t| Some((t.id.clone(), t.stands_for.clone()?))).collect();
+        let stand_ins = tracks.iter().filter_map(|t| Some((t.id.clone(), t.stands_for.clone()?))).collect();
         let versions = UnlikeVersions { stand_ins, ..Default::default() };
-        let send = Req::LikeMany { video_ids: tracks.iter().map(|t| t.id.clone()).collect(), like, versions };
-        if !like {
-            return self.unlike_soon(tracks, send);
-        }
-        self.set_liked(&tracks, true);
-        if tracks.len() > 10 {
-            self.toast(crate::tr!("status-liking", count = tracks.len()));
-        }
-        self.backend.request(send);
+        let send = Req::LikeMany { video_ids: tracks.iter().map(|t| t.id.clone()).collect(), like: false, versions };
+        self.unlike_soon(tracks, send);
     }
 
     pub(super) fn apply(&mut self, a: Action) {
@@ -262,19 +247,7 @@ impl App {
                 self.audio.send(crate::audio::AudioCmd::ClearNext);
             }
             Action::Like(t, false) => self.request_unlike(Unlike::Track(t)),
-            Action::Like(t, true) => {
-                if !self.logged_in {
-                    self.toast(crate::tr!("status-sign-in-like"));
-                    return;
-                }
-                // Liked again while its unlike waits: that unlike just doesn't go.
-                if self.unliking_soon(&t.id) {
-                    return self.like_again(&[&t.id]);
-                }
-                // Optimistic: update the like state and the cached Liked songs list now.
-                self.set_liked(std::slice::from_ref(&t), true);
-                self.backend.request(Req::Like { video_id: t.id, like: true });
-            }
+            Action::Like(t, true) => { self.like_tracks(vec![t], None, false); }
             // The heart of what's playing stands for both a music video and the song version
             // standing in for it: taking it away takes both likes, whichever are there.
             Action::LikeHeard { like, video_id, generation } => {
@@ -283,24 +256,25 @@ impl App {
                 }
                 let Some(heard) = self.playing_track().cloned() else { return };
                 let video = self.playing_as().and(self.current()).cloned();
-                // Liked again while its unlike waits: both come back as they were.
-                let ids: Vec<&str> = [Some(&heard), video.as_ref()].into_iter().flatten().map(|t| t.id.as_str()).collect();
-                if like && ids.iter().any(|id| self.unliking_soon(id)) {
-                    return self.like_again(&ids);
+                if like {
+                    self.like_tracks(vec![heard], video.as_ref().map(|t| t.id.as_str()), false);
+                    return;
                 }
-                match video.filter(|_| !like) {
+                match video {
                     Some(video) => self.request_unlike(Unlike::Versions(heard, video)),
-                    _ => self.apply(Action::Like(heard, like)),
+                    None => self.request_unlike(Unlike::Track(heard)),
                 }
             }
             Action::LikeMany(tracks, false) => self.request_unlike(Unlike::Selection(tracks)),
-            Action::LikeMany(tracks, true) => self.set_many_likes(tracks, true),
+            Action::LikeMany(tracks, true) => { self.like_tracks(tracks, None, true); }
             Action::Dislike(t) => {
                 if !self.logged_in { self.toast(crate::tr!("status-sign-in-rate")); return; }
                 let id = Some(t.id.as_str());
                 let skip_generation = (!self.jam.guest() && (self.current_id() == id || self.playing_id() == id)).then_some(self.generation);
+                if let Err(e) = self.set_unliked(std::slice::from_ref(&t)) {
+                    return self.rating_db_error(e);
+                }
                 self.rating(|id| id == t.id);
-                self.set_liked(std::slice::from_ref(&t), false);
                 self.backend.request(Req::Dislike { video_id: t.id, skip_generation });
             }
             Action::RemoveDislike(video_id) => {
@@ -314,10 +288,12 @@ impl App {
                     self.toast(crate::tr!("status-sign-in-like"));
                     return;
                 }
-                if !self.liked.contains(&track.id) {
-                    self.apply(Action::Like(track.clone(), true));
+                if !self.liked.contains(&track.id) && !self.like_tracks(vec![track.clone()], None, false) {
+                    return;
                 }
-                self.loved.love(&self.library_db, &track);
+                if let Err(e) = self.loved.love(&self.library_db, &track) {
+                    return self.rating_db_error(e);
+                }
                 self.smart_ui.mark_dirty();
             }
             Action::LikeOnAdd(id, on) => {

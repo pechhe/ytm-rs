@@ -308,61 +308,46 @@ impl Loved {
         self.0.contains(id)
     }
 
-    pub fn love(&mut self, db: &LibraryDb, track: &Track) {
+    pub fn love(&mut self, db: &LibraryDb, track: &Track) -> anyhow::Result<()> {
         let input = crate::library_db::track_input(track, crate::ytm::uploaded(&track.id));
-        if let Err(e) = db.set_loved(&input, true) {
-            log::warn!("love {}: {e:#}", track.id);
-        }
+        db.set_loved(&input, true)?;
         std::sync::Arc::make_mut(&mut self.0).insert(track.id.clone());
-    }
-
-    /// Likes of `tracks` given (`like`) or taken away here, `liked` being the likes before.
-    /// Not liked is not loved either, and a song liked anew is liked, not loved: a love
-    /// left from a like taken away elsewhere doesn't come back with the next like.
-    /// Whether any love went.
-    pub fn follow_likes(&mut self, db: &LibraryDb, liked: &HashSet<String>, tracks: &[Track], like: bool) -> bool {
-        let ids: Vec<String> = tracks.iter().filter(|t| (!like || !liked.contains(&t.id)) && self.contains(&t.id)).map(|t| t.id.clone()).collect();
-        self.clear(db, &ids)
+        Ok(())
     }
 
     /// Not loved any more: whether any of `ids` were.
-    pub fn clear(&mut self, db: &LibraryDb, ids: &[String]) -> bool {
-        let ids: Vec<String> = ids.iter().filter(|id| self.contains(id)).cloned().collect();
+    pub fn clear<'a>(&mut self, db: &LibraryDb, ids: impl IntoIterator<Item = &'a str>) -> anyhow::Result<bool> {
+        let ids: Vec<_> = ids.into_iter().filter(|id| self.contains(id)).collect();
         if ids.is_empty() {
-            return false;
+            return Ok(false);
         }
-        if let Err(e) = db.clear_loved(&ids) {
-            log::warn!("unlove: {e:#}");
-        }
+        db.clear_loved(&ids)?;
         let loved = std::sync::Arc::make_mut(&mut self.0);
-        for id in &ids {
+        for id in ids {
             loved.remove(id);
         }
-        true
+        Ok(true)
     }
 
-    /// What an Undo needs to love `tracks` again as they were, dates and all.
-    pub fn saved(&self, db: &LibraryDb, tracks: &[Track]) -> Loves {
-        tracks
-            .iter()
-            .filter(|t| self.contains(&t.id))
-            .filter_map(|t| db.love_dates(&t.id).inspect_err(|e| log::warn!("save love for undo: {e:#}")).ok().flatten().map(|dates| (t.id.clone(), dates)))
-            .collect()
+    /// What an Undo needs to love `ids` again as they were, dates and all.
+    pub fn saved(&self, db: &LibraryDb, ids: &[String]) -> anyhow::Result<Loves> {
+        let mut loves = Vec::new();
+        for id in ids.iter().filter(|id| self.contains(id)) {
+            if let Some(dates) = db.love_dates(id)? {
+                loves.push((id.clone(), dates));
+            }
+        }
+        Ok(loves)
     }
 
     /// Whether any came back.
-    pub fn put_back(&mut self, db: &LibraryDb, loves: Loves) -> bool {
-        let mut any = false;
-        for (id, dates) in loves {
-            match db.restore_love_dates(&id, dates) {
-                Ok(()) => {
-                    std::sync::Arc::make_mut(&mut self.0).insert(id);
-                    any = true;
-                }
-                Err(e) => log::warn!("restore love: {e:#}"),
-            }
+    pub fn put_back(&mut self, db: &LibraryDb, loves: &Loves) -> anyhow::Result<bool> {
+        if loves.is_empty() {
+            return Ok(false);
         }
-        any
+        db.restore_love_dates(loves)?;
+        std::sync::Arc::make_mut(&mut self.0).extend(loves.iter().map(|(id, _)| id.clone()));
+        Ok(true)
     }
 }
 

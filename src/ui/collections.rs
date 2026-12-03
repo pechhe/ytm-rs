@@ -208,30 +208,6 @@ impl App {
         }
     }
 
-    /// Likes made here show at once, in the hearts and in Liked Music as kept. (A whole
-    /// reload asked for just before can still come back without them.)
-    pub(super) fn set_liked(&mut self, tracks: &[Track], like: bool) {
-        log::debug!("like={like}: {} songs, e.g. {:?}", tracks.len(), tracks.iter().take(3).map(|t| &t.id).collect::<Vec<_>>());
-        if like {
-            self.download_kept(LIKED_MUSIC, tracks);
-        }
-        if self.loved.follow_likes(&self.library_db, &self.liked, tracks, like) {
-            self.smart_ui.mark_dirty();
-        }
-        for t in tracks {
-            if like {
-                self.liked.insert(t.id.clone());
-            } else {
-                self.liked.remove(&t.id);
-            }
-        }
-        self.lists.set_liked(tracks, like);
-        // The rows moved: picks are by row number.
-        if self.page_list() == Some(LIKED_MUSIC) {
-            self.selection.clear();
-        }
-    }
-
     /// Play a kept album or playlist from the start; one still coming in fills the queue
     /// as the rest arrives.
     pub(super) fn play_opened(&mut self, id: String, shuffled: bool) {
@@ -436,7 +412,7 @@ impl App {
     }
 
     /// The backend checks its queue and the files before deciding what still needs to go.
-    fn download_kept(&mut self, id: &str, tracks: &[Track]) {
+    pub(super) fn download_kept(&mut self, id: &str, tracks: &[Track]) {
         if !self.wants_downloaded(id) {
             return;
         }

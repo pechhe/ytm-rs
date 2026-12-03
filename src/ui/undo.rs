@@ -4,18 +4,21 @@
 //! the toast goes, the next one comes or the app closes: until then it's all here, and
 //! Undo just puts it back as it was.
 
+use std::collections::HashSet;
+
 use crate::backend::{Req, UnlikeVersions};
+use crate::library_db::LibraryDb;
 use crate::model::{Card, Target, Track};
 
-use super::lists::{LIKED_MUSIC, Taken, Unliked};
-use super::ratings::Loves;
+use super::lists::{LIKED_MUSIC, Lists, Taken, Unliked};
+use super::ratings::{Loved, Loves};
 use super::{App, LibTab, Page, queue};
 
 
 pub enum Undo {
     Queue(queue::Saved),
     /// The exact uploads being unrated, their prior liked state and rows, and the request.
-    Unlike { targets: Vec<String>, liked: Vec<String>, loves: Loves, was: Unliked, send: Box<Req> },
+    Unlike(PendingUnlike),
     /// Rows taken out of a playlist.
     Removal { id: String, rows: Vec<Taken> },
     /// A playlist deleted, and its card with its place in the library.
@@ -27,18 +30,137 @@ impl Undo {
     fn into_req(self) -> Option<Req> {
         match self {
             Undo::Queue(_) => None,
-            Undo::Unlike { send, .. } => Some(*send),
+            Undo::Unlike(pending) => Some(pending.into_req()),
             Undo::Removal { id, rows } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }),
             Undo::Delete { id, .. } => Some(Req::DeletePlaylist(id)),
         }
     }
+}
 
-    /// A heart liked `ids` again while this unlike waits: it puts their likes back, not
-    /// their loves. A heart goes not liked -> liked, never straight back to loved.
-    fn liked_again(&mut self, ids: &[&str]) {
-        if let Undo::Unlike { loves, .. } = self {
-            loves.retain(|(id, _)| !ids.contains(&id.as_str()));
+pub struct PendingUnlike {
+    targets: Vec<String>,
+    liked: Vec<String>,
+    loves: Loves,
+    was: Unliked,
+    send: Box<Req>,
+    /// Fresh ratings must survive even if a remaining unlike finds them as counterparts.
+    keep: HashSet<String>,
+}
+
+impl PendingUnlike {
+    fn notice(&self) -> String {
+        if let Req::LikeMany { video_ids, .. } = &*self.send {
+            let count = video_ids.iter().filter(|id| self.targets.contains(id)).count().max(1);
+            tr!("likes-removed", count = count)
+        } else {
+            crate::tr!("status-removed-liked").to_owned()
         }
+    }
+
+    fn into_req(self) -> Req {
+        if self.keep.is_empty() || matches!(*self.send, Req::RemoveRating { .. })
+            || matches!(&*self.send, Req::UnlikeBoth { song, video } if !self.keep.contains(song) && !self.keep.contains(video))
+        {
+            return *self.send;
+        }
+        let (primary, mut versions) = match *self.send {
+            Req::LikeMany { video_ids, versions, .. } => (video_ids, versions),
+            Req::UnlikeBoth { song, video } => {
+                let stand_ins = [(song.clone(), video.clone()), (video, song)].into();
+                (Vec::new(), UnlikeVersions { stand_ins, ..Default::default() })
+            }
+            _ => (Vec::new(), UnlikeVersions::default()),
+        };
+        let mut video_ids = self.targets;
+        versions.stand_ins.retain(|song, _| video_ids.contains(song));
+        video_ids.retain(|id| primary.contains(id) || !versions.stand_ins.values().any(|video| video == id));
+        versions.keep.extend(self.keep);
+        Req::LikeMany { video_ids, like: false, versions }
+    }
+}
+
+/// The like transition shared by row, player, and selection actions. Only a real Undo
+/// restores loves, and a new like never takes back someone else's pending unlike.
+struct LikeState<'a> {
+    undo: &'a mut Option<Undo>,
+    liked: &'a mut HashSet<String>,
+    loved: &'a mut Loved,
+    lists: &'a mut Lists,
+    db: &'a LibraryDb,
+}
+
+impl LikeState<'_> {
+    fn snapshot(&self, tracks: &[Track], send: Req) -> anyhow::Result<PendingUnlike> {
+        let targets: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
+        Ok(PendingUnlike {
+            liked: targets.iter().filter(|id| self.liked.contains(*id)).cloned().collect(),
+            loves: self.loved.saved(self.db, &targets)?,
+            was: self.lists.unliking(tracks),
+            targets,
+            send: Box::new(send),
+            keep: HashSet::new(),
+        })
+    }
+
+    fn unlike(&mut self, tracks: &[Track]) -> anyhow::Result<bool> {
+        let changed = self.loved.clear(self.db, tracks.iter().map(|t| t.id.as_str()))?;
+        for t in tracks {
+            self.liked.remove(&t.id);
+        }
+        self.lists.set_liked(tracks, false);
+        Ok(changed)
+    }
+
+    fn undo_unlike(&mut self) -> anyhow::Result<bool> {
+        let Some(Undo::Unlike(pending)) = self.undo.as_ref() else { return Ok(false) };
+        let changed = self.loved.put_back(self.db, &pending.loves)?;
+        if let Some(Undo::Unlike(pending)) = self.undo.take() {
+            self.liked.extend(pending.liked);
+            self.lists.unlike_undone(pending.was);
+        }
+        Ok(changed)
+    }
+
+    fn like(&mut self, tracks: Vec<Track>, paired: Option<&str>, many: bool, mut send: impl FnMut(Req)) -> anyhow::Result<(Vec<Track>, bool)> {
+        let keep: HashSet<_> = tracks.iter().map(|t| t.id.clone()).chain(paired.map(str::to_owned)).collect();
+        // A player heart is empty only when neither version has a like. Starting a
+        // new like must remove stale love marks on both, not just the upload we write.
+        let changed = if let Some(pair) = paired {
+            if keep.iter().any(|id| self.liked.contains(id)) { false }
+            else { self.loved.clear(self.db, tracks.iter().map(|t| t.id.as_str()).chain([pair]))? }
+        } else {
+            self.loved.clear(self.db, tracks.iter().filter(|t| !self.liked.contains(&t.id)).map(|t| t.id.as_str()))?
+        };
+        let paired_restored = self.restore_reliked(keep, paired);
+        let mut seen = HashSet::new();
+        let tracks: Vec<_> = tracks.into_iter().filter(|t| !self.liked.contains(&t.id) && !paired_restored && seen.insert(t.id.clone())).collect();
+        if !tracks.is_empty() {
+            self.liked.extend(tracks.iter().map(|t| t.id.clone()));
+            self.lists.set_liked(&tracks, true);
+            send(if many {
+                Req::LikeMany { video_ids: tracks.iter().map(|t| t.id.clone()).collect(), like: true, versions: UnlikeVersions::default() }
+            } else {
+                Req::Like { video_id: tracks[0].id.clone(), like: true }
+            });
+        }
+        Ok((tracks, changed))
+    }
+
+    fn restore_reliked(&mut self, keep: HashSet<String>, paired: Option<&str>) -> bool {
+        let Some(Undo::Unlike(pending)) = self.undo.as_mut() else { return false };
+        pending.targets.retain(|id| !keep.contains(id));
+        pending.loves.retain(|(id, _)| !keep.contains(id));
+        let mut paired_restored = false;
+        for id in pending.liked.extract_if(.., |id| keep.contains(id)) {
+            paired_restored |= paired == Some(id.as_str());
+            self.liked.insert(id);
+        }
+        self.lists.unlike_undone(pending.was.take(&keep));
+        pending.keep.extend(keep);
+        if pending.targets.is_empty() {
+            *self.undo = None;
+        }
+        paired_restored
     }
 }
 
@@ -48,6 +170,48 @@ pub(super) fn items(rows: &[Taken]) -> Vec<(String, String)> {
 }
 
 impl App {
+    fn like_state(&mut self) -> LikeState<'_> {
+        LikeState { undo: &mut self.undo, liked: &mut self.liked, loved: &mut self.loved, lists: &mut self.lists, db: &self.library_db }
+    }
+
+    pub(super) fn rating_db_error(&mut self, e: anyhow::Error) {
+        log::warn!("saving song rating: {e:#}");
+        self.toast(crate::tr!("status-rating-save-failed"));
+    }
+
+    pub(super) fn like_tracks(&mut self, tracks: Vec<Track>, paired: Option<&str>, many: bool) -> bool {
+        if !self.logged_in {
+            self.toast(crate::tr!("status-sign-in-like"));
+            return false;
+        }
+        let before = self.pending_unlikes().len();
+        let backend = self.backend.clone();
+        let (tracks, changed) = match self.like_state().like(tracks, paired, many, |req| backend.request(req)) {
+            Ok(done) => done,
+            Err(e) => { self.rating_db_error(e); return false; }
+        };
+        if before != self.pending_unlikes().len() {
+            match (&self.undo, &mut self.toast) {
+                (Some(Undo::Unlike(pending)), Some((msg, _))) => *msg = pending.notice(),
+                (None, _) => self.toast = None,
+                _ => {},
+            }
+        }
+        if changed {
+            self.smart_ui.mark_dirty();
+        }
+        if before != self.pending_unlikes().len() || !tracks.is_empty() {
+            self.after_put_back(LIKED_MUSIC);
+        }
+        if !tracks.is_empty() {
+            self.download_kept(LIKED_MUSIC, &tracks);
+        }
+        if tracks.len() > 10 {
+            self.toast(crate::tr!("status-liking", count = tracks.len()));
+        }
+        true
+    }
+
     pub(super) fn toast_undo(&mut self, msg: impl Into<String>, undo: Undo) {
         self.toast = None;
         self.settle();
@@ -57,8 +221,8 @@ impl App {
 
     fn take_undo_request(&mut self) -> Option<Req> {
         let undo = self.undo.take()?;
-        if let Undo::Unlike { targets, .. } = &undo {
-            self.confirm_unliked(targets);
+        if let Undo::Unlike(pending) = &undo {
+            self.confirm_unliked(&pending.targets);
         }
         undo.into_req()
     }
@@ -87,30 +251,52 @@ impl App {
 
     /// Likes of `tracks` taken away here at once, and from YouTube Music (by `send`) once
     /// the Undo is gone.
-    pub(super) fn unlike_soon(&mut self, tracks: Vec<Track>, send: Req) {
-        let mut targets: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
+    pub(super) fn unlike_soon(&mut self, mut tracks: Vec<Track>, send: Req) {
+        let mut ids = HashSet::new();
+        tracks.retain(|t| ids.insert(t.id.clone()));
         if let Req::LikeMany { versions, .. } = &send {
-            targets.extend(versions.stand_ins.values().cloned());
+            for (song, video) in &versions.stand_ins {
+                if ids.insert(video.clone())
+                    && let Some(t) = tracks.iter().find(|t| &t.id == song)
+                {
+                    tracks.push(Track { id: video.clone(), video: true, stands_for: None, ..t.clone() });
+                }
+            }
         }
-        if targets.iter().all(|id| self.unliking_soon(id)) {
+        if ids.iter().all(|id| self.unliking_soon(id)) {
             return;
         }
-        self.rating(|id| targets.iter().any(|target| target == id));
-        if !self.rating_settings.unlike_notices || self.mini.busy() {
-            self.set_liked(&tracks, false);
-            self.confirm_unliked(&targets);
+        let notices = self.rating_settings.unlike_notices && !self.mini.busy();
+        if notices {
+            // Snapshot with the old edits still present. Do not replace the toast or
+            // send anything if we could not persist the removals.
+            let pending = match self.like_state().snapshot(&tracks, send) {
+                Ok(pending) => pending,
+                Err(e) => return self.rating_db_error(e),
+            };
+            if let Err(e) = self.set_unliked(&tracks) {
+                return self.rating_db_error(e);
+            }
+            self.rating(|id| ids.contains(id));
+            self.toast_undo(pending.notice(), Undo::Unlike(pending));
+        } else {
+            if let Err(e) = self.set_unliked(&tracks) {
+                return self.rating_db_error(e);
+            }
+            self.rating(|id| ids.contains(id));
+            self.confirm_unliked(&tracks.into_iter().map(|t| t.id).collect::<Vec<_>>());
             self.backend.request(send);
-            return;
         }
-        let liked = tracks.iter().filter(|t| self.liked.contains(&t.id)).map(|t| t.id.clone()).collect();
-        let loves = self.loved.saved(&self.library_db, &tracks);
-        let was = self.lists.unliking(&tracks);
-        self.set_liked(&tracks, false);
-        let msg = match send {
-            Req::LikeMany { .. } => tr!("likes-removed", count = tracks.len()),
-            _ => crate::tr!("status-removed-liked").to_owned(),
-        };
-        self.toast_undo(msg, Undo::Unlike { targets, liked, loves, was, send: Box::new(send) });
+    }
+
+    pub(super) fn set_unliked(&mut self, tracks: &[Track]) -> anyhow::Result<()> {
+        if self.like_state().unlike(tracks)? {
+            self.smart_ui.mark_dirty();
+        }
+        if self.page_list() == Some(LIKED_MUSIC) {
+            self.selection.clear();
+        }
+        Ok(())
     }
 
     fn confirm_unliked(&mut self, targets: &[String]) {
@@ -121,7 +307,7 @@ impl App {
 
     pub(super) fn pending_unlikes(&self) -> &[String] {
         match &self.undo {
-            Some(Undo::Unlike { targets, .. }) => targets,
+            Some(Undo::Unlike(pending)) => &pending.targets,
             _ => &[],
         }
     }
@@ -138,16 +324,17 @@ impl App {
         if !self.pending_unlikes().iter().any(|id| rated(id)) {
             return;
         }
-        let Some(Undo::Unlike { targets, .. }) = self.undo.take() else { return };
-        // Its toast's Undo has nothing left to take back.
+        let Some(Undo::Unlike(mut pending)) = self.undo.take() else { return };
         self.toast = None;
-        let (keep, rest): (Vec<_>, Vec<_>) = targets.into_iter().partition(|id| rated(id));
-        if rest.is_empty() {
-            return;
+        pending.targets.retain(|id| {
+            if !rated(id) { return true; }
+            pending.keep.insert(id.clone());
+            false
+        });
+        if !pending.targets.is_empty() {
+            self.confirm_unliked(&pending.targets);
+            self.backend.request(pending.into_req());
         }
-        self.confirm_unliked(&rest);
-        let versions = UnlikeVersions { keep: keep.into_iter().collect(), ..Default::default() };
-        self.backend.request(Req::LikeMany { video_ids: rest, like: false, versions });
     }
 
     /// Gone from here at once, and from YouTube Music once the Undo is: it can't bring
@@ -199,16 +386,18 @@ impl App {
         matches!(&self.undo, Some(Undo::Delete { id: d, .. }) if d == id)
     }
 
-    /// `ids` liked again by a heart (not the Undo) while their unlike waits: that unlike
-    /// doesn't go, and they come back liked.
-    pub(super) fn like_again(&mut self, ids: &[&str]) {
-        if let Some(undo) = &mut self.undo {
-            undo.liked_again(ids);
-        }
-        self.undo();
-    }
-
     pub(super) fn undo(&mut self) {
+        if matches!(self.undo, Some(Undo::Unlike(_))) {
+            match self.like_state().undo_unlike() {
+                Ok(changed) => {
+                    self.toast = None;
+                    if changed { self.smart_ui.mark_dirty(); }
+                    self.after_put_back(LIKED_MUSIC);
+                }
+                Err(e) => self.rating_db_error(e),
+            }
+            return;
+        }
         let Some(undo) = self.undo.take() else { return };
         match undo {
             Undo::Queue(_) if self.jam.guest() => self.toast(crate::tr!("jam-host-only-queue")),
@@ -230,15 +419,7 @@ impl App {
                     self.prefetch_next();
                 }
             }
-            Undo::Unlike { liked, loves, was, .. } => {
-                self.toast = None;
-                self.liked.extend(liked);
-                if self.loved.put_back(&self.library_db, loves) {
-                    self.smart_ui.mark_dirty();
-                }
-                self.lists.unlike_undone(was);
-                self.after_put_back(LIKED_MUSIC);
-            }
+            Undo::Unlike(_) => unreachable!(),
             Undo::Removal { id, rows } => {
                 self.toast = None;
                 // Unticked in the Add to playlist dialog, still open: ticked again.
@@ -278,25 +459,18 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::sync::Arc;
 
-    use super::super::Action;
-    use super::super::lists::Lists;
-    use super::super::ratings::{Heart, Loved};
+    use super::super::ratings::Heart;
     use super::*;
-    use crate::library_db::LibraryDb;
 
-    /// The hearts as the app keeps them: likes, loves (in library.db too) and an unlike
-    /// waiting for its Undo. `App` itself can't be built in a test (audio, the keychain),
-    /// so each step does what its `App` counterpart does with them.
     struct Hearts {
         db: Arc<LibraryDb>,
         liked: HashSet<String>,
         loved: Loved,
+        lists: Lists,
         undo: Option<Undo>,
-        /// Settings › Ratings' unlike notices: an unlike waits for its Undo.
-        notices: bool,
+        sent: Vec<Req>,
         dir: std::path::PathBuf,
     }
 
@@ -307,95 +481,50 @@ mod tests {
     }
 
     impl Hearts {
-        fn new(notices: bool) -> Self {
+        fn new() -> Self {
             static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!("ytm-rs-hearts-{}-{n}", std::process::id()));
             let db = LibraryDb::open(&dir).unwrap();
-            Self { loved: Loved::load(&db), db, liked: HashSet::new(), undo: None, notices, dir }
+            Self { loved: Loved::load(&db), db, liked: HashSet::new(), lists: Lists::default(), undo: None, sent: Vec::new(), dir }
         }
 
-        fn heart(&self, t: &Track) -> Heart {
-            Heart::of(self.liked.contains(&t.id), self.loved.contains(&t.id))
+        fn state(&mut self) -> LikeState<'_> {
+            LikeState { undo: &mut self.undo, liked: &mut self.liked, loved: &mut self.loved, lists: &mut self.lists, db: &self.db }
         }
 
-        /// The player's heart: what's heard, and the music video it stands in for.
-        fn player(&self, heard: &Track, video: &Track) -> Heart {
-            let ids = [&heard.id, &video.id];
+        fn like(&mut self, t: Track, paired: Option<&str>) {
+            let mut sent = Vec::new();
+            self.state().like(vec![t], paired, false, |req| sent.push(req)).unwrap();
+            self.sent.extend(sent);
+        }
+
+        fn love(&mut self, t: &Track) {
+            self.loved.love(&self.db, t).unwrap();
+            self.liked.insert(t.id.clone());
+        }
+
+        fn unlike(&mut self, tracks: &[Track], req: Req, notices: bool) {
+            let mut state = self.state();
+            let pending = notices.then(|| state.snapshot(tracks, req)).transpose().unwrap();
+            state.unlike(tracks).unwrap();
+            self.undo = pending.map(Undo::Unlike);
+        }
+
+        fn settle(&mut self) {
+            self.sent.extend(self.undo.take().and_then(Undo::into_req));
+        }
+
+        fn heart(&self, ids: &[&str]) -> Heart {
             Heart::of(ids.iter().any(|id| self.liked.contains(*id)), ids.iter().any(|id| self.loved.contains(id)))
         }
 
-        fn unliking_soon(&self, id: &str) -> bool {
-            matches!(&self.undo, Some(Undo::Unlike { targets, .. }) if targets.iter().any(|t| t == id))
-        }
-
-        /// `App::set_liked`.
-        fn set_liked(&mut self, tracks: &[Track], like: bool) {
-            self.loved.follow_likes(&self.db, &self.liked, tracks, like);
-            for t in tracks {
-                if like { self.liked.insert(t.id.clone()) } else { self.liked.remove(&t.id) };
+        fn assert_loved(&self, ids: &[&str]) {
+            let expected: HashSet<_> = ids.iter().map(|id| (*id).to_owned()).collect();
+            assert_eq!(self.db.loved_ids().unwrap(), expected);
+            for id in ["audio", "video", "a", "b"] {
+                assert_eq!(self.loved.contains(id), expected.contains(id), "{id}");
             }
-        }
-
-        /// `App::unlike_soon`.
-        fn unlike_soon(&mut self, tracks: Vec<Track>) {
-            if !self.notices {
-                return self.set_liked(&tracks, false);
-            }
-            let targets = tracks.iter().map(|t| t.id.clone()).collect();
-            let liked = tracks.iter().filter(|t| self.liked.contains(&t.id)).map(|t| t.id.clone()).collect();
-            let loves = self.loved.saved(&self.db, &tracks);
-            let was = Lists::default().unliking(&tracks);
-            self.set_liked(&tracks, false);
-            let send = Box::new(Req::Like { video_id: tracks[0].id.clone(), like: false });
-            self.undo = Some(Undo::Unlike { targets, liked, loves, was, send });
-        }
-
-        /// `App::like_again` and `App::undo`'s unlike.
-        fn like_again(&mut self, ids: &[&str]) {
-            if let Some(undo) = &mut self.undo {
-                undo.liked_again(ids);
-            }
-            self.undo();
-        }
-
-        fn undo(&mut self) {
-            if let Some(Undo::Unlike { liked, loves, .. }) = self.undo.take() {
-                self.liked.extend(liked);
-                self.loved.put_back(&self.db, loves);
-            }
-        }
-
-        /// `App::apply`, for what hearts and menus send.
-        fn apply(&mut self, action: Action) {
-            match action {
-                Action::Like(t, true) if self.unliking_soon(&t.id) => self.like_again(&[&t.id]),
-                Action::Like(t, true) => self.set_liked(&[t], true),
-                Action::Love(t) => {
-                    if !self.liked.contains(&t.id) {
-                        self.apply(Action::Like(t.clone(), true));
-                    }
-                    self.loved.love(&self.db, &t);
-                }
-                Action::Like(t, false) | Action::RemoveLike(t) => self.unlike_soon(vec![t]),
-                Action::LikeMany(tracks, false) => self.unlike_soon(tracks),
-                _ => unreachable!(),
-            }
-        }
-
-        /// The player's heart clicked (`player_heart`, then `Action::LikeHeard`).
-        fn click_player(&mut self, heard: &Track, video: &Track) {
-            match self.player(heard, video) {
-                Heart::None if self.unliking_soon(&heard.id) || self.unliking_soon(&video.id) => self.like_again(&[&heard.id, &video.id]),
-                Heart::None => self.set_liked(std::slice::from_ref(heard), true),
-                Heart::Liked => self.apply(Action::Love(heard.clone())),
-                // `Unlike::Versions`: both likes go.
-                Heart::Loved => self.unlike_soon(vec![heard.clone(), video.clone()]),
-            }
-        }
-
-        fn loved_in_db(&self, id: &str) -> bool {
-            self.db.loved_ids().unwrap().contains(id)
         }
     }
 
@@ -403,66 +532,116 @@ mod tests {
         Track { id: id.into(), title: id.into(), ..Default::default() }
     }
 
-    #[test]
-    fn a_heart_goes_liked_loved_unliked_then_liked_again_not_loved() {
-        use Heart::{Liked, Loved};
-
-        for notices in [true, false] {
-            // A row's heart, its next click each time; then a menu's Remove from liked
-            // songs takes a love away the same way.
-            let mut h = Hearts::new(notices);
-            let t = song("row");
-            let menu = Some(Action::Like(t.clone(), false));
-            for (want, unlike) in [(Liked, None), (Loved, None), (Heart::None, None), (Liked, None), (Loved, None), (Heart::None, menu), (Liked, None)] {
-                let action = unlike.unwrap_or_else(|| h.heart(&t).next(t.clone()));
-                h.apply(action);
-                assert_eq!(h.heart(&t), want, "notices {notices}");
-                assert_eq!(h.loved_in_db(&t.id), want == Loved, "notices {notices}");
-            }
-
-            // The player's heart, for a song version standing in for a music video.
-            let (heard, video) = (song("audio"), song("video"));
-            for want in [Liked, Loved, Heart::None, Liked, Loved, Heart::None, Liked] {
-                h.click_player(&heard, &video);
-                assert_eq!(h.player(&heard, &video), want, "notices {notices}");
-                assert_eq!(h.loved_in_db(&heard.id), want == Loved, "notices {notices}");
-            }
-        }
+    fn batch(ids: &[&str], versions: UnlikeVersions) -> Req {
+        Req::LikeMany { video_ids: ids.iter().map(|id| (*id).to_owned()).collect(), like: false, versions }
     }
 
     #[test]
-    fn the_undo_puts_a_love_back_and_a_heart_only_the_like() {
-        use Heart::{Liked, Loved, None};
-
-        let mut h = Hearts::new(true);
+    fn reliking_a_song_keeps_the_rest_pending_and_sends_it_once() {
+        let mut h = Hearts::new();
         let (a, b) = (song("a"), song("b"));
-        for t in [&a, &b] {
-            h.apply(Action::Love(t.clone()));
-        }
-        // Taken out of Liked Music together, then the Undo: both loved, as they were.
-        h.apply(Action::LikeMany(vec![a.clone(), b.clone()], false));
-        assert_eq!((h.heart(&a), h.heart(&b)), (None, None));
-        assert!(!h.loved_in_db("a") && !h.loved_in_db("b"));
-        h.undo();
-        assert_eq!((h.heart(&a), h.heart(&b)), (Loved, Loved));
-        assert!(h.loved_in_db("a") && h.loved_in_db("b"));
-        // Again, then one's heart: that one's liked, the other back as it was.
-        h.apply(Action::LikeMany(vec![a.clone(), b.clone()], false));
-        h.apply(h.heart(&a).next(a.clone()));
-        assert_eq!((h.heart(&a), h.heart(&b)), (Liked, Loved));
-        assert!(!h.loved_in_db("a") && h.loved_in_db("b"));
+        h.love(&a);
+        h.love(&b);
+        // B's unlike is also allowed to look for its counterpart, but must not touch A.
+        let versions = UnlikeVersions { stand_ins: [("b".into(), "a".into())].into(), ..Default::default() };
+        h.unlike(&[a.clone(), b], batch(&["a", "b"], versions), true);
+        h.like(a, None);
+        assert_eq!(h.heart(&["a"]), Heart::Liked);
+        assert_eq!(h.heart(&["b"]), Heart::None);
+        h.assert_loved(&[]);
+        assert!(h.sent.is_empty(), "the remaining unlike still has its Undo");
+        h.settle();
+        h.settle();
+        let [Req::LikeMany { video_ids, like: false, versions }] = &h.sent[..] else { panic!("expected exactly one unlike request") };
+        assert_eq!(video_ids, &["b"]);
+        assert!(versions.keep.contains("a"));
+        assert_eq!(versions.stand_ins.get("b").map(String::as_str), Some("a"));
     }
 
     #[test]
-    fn a_love_left_by_a_like_taken_away_elsewhere_does_not_come_back() {
-        let mut h = Hearts::new(true);
-        let t = song("song");
-        h.apply(Action::Love(t.clone()));
-        // Liked Music came in without it: unliked on another device.
-        h.liked.clear();
-        assert_eq!(h.heart(&t), Heart::None);
-        h.apply(h.heart(&t).next(t.clone()));
-        assert_eq!(h.heart(&t), Heart::Liked);
-        assert!(!h.loved_in_db("song"));
+    fn undo_restores_only_the_loves_still_pending_after_a_relike() {
+        let mut h = Hearts::new();
+        let (a, b) = (song("a"), song("b"));
+        h.love(&a);
+        h.love(&b);
+        let before = h.db.love_dates("b").unwrap();
+        h.unlike(&[a.clone(), b], batch(&["a", "b"], Default::default()), true);
+        h.like(a, None);
+        assert!(h.state().undo_unlike().unwrap());
+        h.settle();
+        assert!(h.sent.is_empty());
+        assert_eq!(h.heart(&["a"]), Heart::Liked);
+        assert_eq!(h.heart(&["b"]), Heart::Loved);
+        assert_eq!(h.db.love_dates("b").unwrap(), before);
+        h.assert_loved(&["b"]);
+    }
+
+    #[test]
+    fn a_fresh_player_like_clears_stale_love_on_both_uploads() {
+        let mut h = Hearts::new();
+        let (audio, video) = (song("audio"), song("video"));
+        h.love(&audio);
+        h.love(&video);
+        h.liked.clear(); // Liked Music was loaded after the likes were removed elsewhere.
+        h.like(audio, Some("video"));
+        let [Req::Like { video_id, like: true }] = &h.sent[..] else { panic!("expected one like for the heard version") };
+        assert_eq!(video_id, "audio");
+        assert_eq!(h.heart(&["audio", "video"]), Heart::Liked);
+        h.assert_loved(&[]);
+    }
+
+    #[test]
+    fn paired_player_relike_restores_a_like_while_the_unlike_waits() {
+        for notices in [false, true] {
+            let mut h = Hearts::new();
+            let (audio, video) = (song("audio"), song("video"));
+            h.love(&video);
+            h.unlike(&[audio.clone(), video], Req::UnlikeBoth { song: "audio".into(), video: "video".into() }, notices);
+            h.like(audio, Some("video"));
+            assert_eq!(h.heart(&["audio", "video"]), Heart::Liked);
+            h.assert_loved(&[]);
+            assert_eq!(h.sent.len(), usize::from(!notices));
+            assert!(h.undo.is_none());
+        }
+    }
+
+    #[test]
+    fn failed_love_and_failed_batch_leave_disk_and_memory_unchanged() {
+        let mut h = Hearts::new();
+        let (audio, a, b) = (song("audio"), song("a"), song("b"));
+        h.love(&a);
+        h.love(&b);
+        let conn = rusqlite::Connection::open(h.dir.join("library.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_love BEFORE UPDATE OF loved_at ON tracks
+             WHEN NEW.video_id IN ('audio', 'b') BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        ).unwrap();
+
+        assert!(h.loved.love(&h.db, &audio).is_err());
+        let inserted: u32 = conn.query_row("SELECT count(*) FROM tracks WHERE video_id = 'audio'", [], |r| r.get(0)).unwrap();
+        assert_eq!(inserted, 0, "the track upsert must roll back too");
+        assert!(h.state().unlike(&[a, b]).is_err());
+        assert_eq!(h.liked, ["a".into(), "b".into()].into());
+        h.assert_loved(&["a", "b"]);
+    }
+
+    #[test]
+    fn failed_batch_undo_does_not_restore_a_subset_or_consume_undo() {
+        let mut h = Hearts::new();
+        let (a, b) = (song("a"), song("b"));
+        h.love(&a);
+        h.love(&b);
+        h.unlike(&[a, b], batch(&["a", "b"], Default::default()), true);
+        let conn = rusqlite::Connection::open(h.dir.join("library.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_restore BEFORE UPDATE OF loved_at ON tracks
+             WHEN NEW.video_id = 'b' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        ).unwrap();
+        assert!(h.state().undo_unlike().is_err());
+        assert!(h.liked.is_empty());
+        h.assert_loved(&[]);
+        conn.execute_batch("DROP TRIGGER fail_restore").unwrap();
+        assert!(h.state().undo_unlike().unwrap());
+        h.assert_loved(&["a", "b"]);
     }
 }

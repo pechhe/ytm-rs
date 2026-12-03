@@ -353,12 +353,15 @@ impl LibraryDb {
     /// Upsert a track seen in YouTube Music (Liked Music, Uploads, playback, etc.).
     /// Never overwrites an existing richer liked_at, play_count, bpm, or spotify_uri.
     pub fn upsert_track(&self, track: &TrackInput, liked: Option<bool>) -> Result<()> {
+        Self::upsert_track_on(&self.conn.lock().unwrap(), track, liked)
+    }
+
+    fn upsert_track_on(conn: &Connection, track: &TrackInput, liked: Option<bool>) -> Result<()> {
         let now = now_unix();
         let liked_at = match liked {
             Some(true) => Some(now),
             _ => None,
         };
-        let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO tracks (
                 video_id, title, artist, album, duration_secs, art_url,
@@ -478,23 +481,27 @@ impl LibraryDb {
 
     /// Love a song (which likes it here too), or stop loving it (it stays liked).
     pub fn set_loved(&self, track: &TrackInput, loved: bool) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         if loved {
-            self.upsert_track(track, Some(true))?;
+            Self::upsert_track_on(&tx, track, Some(true))?;
         }
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        tx.execute(
             "UPDATE tracks SET loved_at = CASE WHEN ?2 = 1 THEN COALESCE(loved_at, ?3) ELSE NULL END WHERE video_id = ?1",
             params![track.video_id, loved as i32, now_unix()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Stop loving songs by id (their like went, wherever from).
-    pub fn clear_loved(&self, video_ids: &[String]) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+    pub fn clear_loved(&self, video_ids: &[&str]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         for id in video_ids {
-            conn.execute("UPDATE tracks SET loved_at = NULL WHERE video_id = ?1", params![id])?;
+            tx.execute("UPDATE tracks SET loved_at = NULL WHERE video_id = ?1", params![id])?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -504,8 +511,14 @@ impl LibraryDb {
         Ok(conn.query_row("SELECT liked_at, loved_at FROM tracks WHERE video_id = ?1 AND loved_at IS NOT NULL", params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
-    pub fn restore_love_dates(&self, id: &str, dates: (Option<i64>, i64)) -> Result<()> {
-        self.conn.lock().unwrap().execute("UPDATE tracks SET liked_at = ?2, loved_at = ?3 WHERE video_id = ?1", params![id, dates.0, dates.1])?;
+    pub fn restore_love_dates(&self, loves: &[(String, (Option<i64>, i64))]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (id, (liked, loved)) in loves {
+            let found = tx.execute("UPDATE tracks SET liked_at = ?2, loved_at = ?3 WHERE video_id = ?1", params![id, liked, loved])?;
+            anyhow::ensure!(found == 1, "cannot restore a love for missing track {id}");
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1505,12 +1518,12 @@ mod tests {
         let db = LibraryDb::open_in_memory().unwrap();
         let t = TrackInput { video_id: "love".into(), ..Default::default() };
         db.set_loved(&t, true).unwrap();
-        db.restore_love_dates("love", (Some(10), 20)).unwrap();
+        db.restore_love_dates(&[("love".into(), (Some(10), 20))]).unwrap();
         let dates = db.love_dates("love").unwrap().unwrap();
         db.record_like_input(&t, false).unwrap();
         assert!(!db.loved_ids().unwrap().contains("love"));
         assert!(db.all_tracks().unwrap()[0].liked_at.is_none());
-        db.restore_love_dates("love", dates).unwrap();
+        db.restore_love_dates(&[("love".into(), dates)]).unwrap();
         assert_eq!(db.love_dates("love").unwrap(), Some((Some(10), 20)));
         assert!(db.loved_ids().unwrap().contains("love"));
     }

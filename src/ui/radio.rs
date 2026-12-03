@@ -376,8 +376,11 @@ fn captures(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         app.play_list(vec![t], 0);
     }
     if let Some(t) = like {
-        app.set_liked(&[t], true);
-        app.toast(crate::tr!("radio-liked"));
+        let id = t.id.clone();
+        app.apply(Action::Like(t, true));
+        if app.liked.contains(&id) {
+            app.toast(crate::tr!("radio-liked"));
+        }
     }
     if let Some(q) = search {
         app.actions.push(Action::Go(Page::Search(q)));

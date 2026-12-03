@@ -225,7 +225,14 @@ impl App {
     }
 
     fn on_resp(&mut self, r: Resp, now: f64) {
+        let r = if let Resp::RatingWrite { stamp, response } = r {
+            let Some(current) = self.backend.current_rating_response(stamp, *response) else { return };
+            current
+        } else {
+            r
+        };
         match r {
+            Resp::RatingWrite { .. } => unreachable!(),
             Resp::Home(page) => self.on_home(page),
             Resp::HomeMore(page) => {
                 if let Some(h) = &mut self.home {
@@ -562,19 +569,21 @@ impl App {
                     self.queue_tracks(tracks, next);
                 }
             }
-            Resp::Liked { video_id, like, other } => {
-                self.ratings.invalidate(&video_id);
-                if !self.unliking_soon(&video_id) {
+            Resp::Liked { video_ids, like, others } => {
+                for video_id in video_ids.into_iter().filter(|id| !self.pending_unlikes().contains(id)).collect::<Vec<_>>() {
+                    self.ratings.invalidate(&video_id);
                     self.lists.edits.confirm_likes(std::slice::from_ref(&video_id), &[]);
-                    if let Some(cur) = self.current().filter(|t| t.id == video_id).cloned() {
-                        let _ = self.library_db.record_like_state(&cur, like);
-                        self.smart_ui.mark_dirty();
+                    if let Some(cur) = self.current().filter(|t| t.id == video_id) {
+                        match self.library_db.record_like_state(cur, like) {
+                            Ok(()) => self.smart_ui.mark_dirty(),
+                            Err(e) => self.rating_db_error(e),
+                        }
                     }
                     if like {
                         self.liked.insert(video_id);
                     }
                 }
-                self.other_half_unliked(other);
+                self.other_half_unliked(others);
             }
             Resp::Disliked { video_id, skip_generation, ok } => {
                 let id = std::slice::from_ref(&video_id);
@@ -653,11 +662,15 @@ impl App {
                     self.toast(note);
                 }
             }
-            Resp::LikedMany { video_ids, failed, like, others } => {
+            Resp::LikedMany { mut video_ids, mut failed, like, others } => {
+                video_ids.retain(|id| !self.unliking_soon(id));
+                failed.retain(|id| !self.unliking_soon(id));
                 for id in &video_ids {
                     self.ratings.invalidate(id);
                 }
-                self.on_liked_many(video_ids, failed, like);
+                if !video_ids.is_empty() || !failed.is_empty() {
+                    self.on_liked_many(video_ids, failed, like);
+                }
                 self.other_half_unliked(others);
             }
             Resp::PlaylistCreated { id, added, add_error } => {
@@ -907,18 +920,21 @@ impl App {
     }
 
     /// Songs whose likes went along with their other versions': not liked here either.
-    fn other_half_unliked(&mut self, ids: impl IntoIterator<Item = String>) {
+    fn other_half_unliked(&mut self, mut ids: Vec<String>) {
+        ids.retain(|id| !self.unliking_soon(id));
+        match self.loved.clear(&self.library_db, ids.iter().map(String::as_str)) {
+            Ok(true) => self.smart_ui.mark_dirty(),
+            Ok(false) => {},
+            Err(e) => return self.rating_db_error(e),
+        }
         for id in ids {
             self.ratings.invalidate(&id);
-            if self.loved.clear(&self.library_db, std::slice::from_ref(&id)) {
-                self.smart_ui.mark_dirty();
-            }
             self.liked.remove(&id);
             let listed = self.opened(super::LIKED_MUSIC).and_then(|o| o.c.tracks.iter().find(|t| t.id == id).cloned());
             if let Some(t) = listed {
-                self.set_liked(&[t], false);
-                self.lists.edits.confirm_likes(std::slice::from_ref(&id), &[]);
+                self.lists.set_liked(&[t], false);
             }
+            self.lists.edits.confirm_likes(std::slice::from_ref(&id), &[]);
         }
     }
 
