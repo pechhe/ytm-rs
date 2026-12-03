@@ -289,9 +289,8 @@ impl App {
         if self.undo.is_some() {
             self.toast = None;
         }
-        if let Some(req) = self.take_undo_request() {
-            self.backend.request_now(req);
-        }
+        let req = self.take_undo_request();
+        self.backend.settle_now(req);
     }
 
     /// Likes of `tracks` taken away here at once, and from YouTube Music (by `send`) once

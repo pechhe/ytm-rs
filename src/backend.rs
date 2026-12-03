@@ -83,10 +83,12 @@ struct RatingTurn {
     done: watch::Sender<()>,
 }
 
+const RATING_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn request_now_wait(req: &Req) -> std::time::Duration {
     match req {
         Req::Like { like: false, .. } | Req::LikeMany { like: false, .. }
-        | Req::UnlikeBoth { .. } | Req::RemoveRating { was_disliked: false, .. } => std::time::Duration::from_secs(10),
+        | Req::UnlikeBoth { .. } | Req::RemoveRating { was_disliked: false, .. } => RATING_DRAIN_WAIT,
         _ => std::time::Duration::from_secs(3),
     }
 }
@@ -97,7 +99,25 @@ async fn wait_for_rating_writes(waits: Vec<watch::Receiver<()>>) {
     }
 }
 
+/// Returns the IDs whose writes are still queued or in flight at the deadline.
+async fn drain_rating_writes(pending: Vec<(HashSet<String>, watch::Receiver<()>)>) -> Vec<String> {
+    let waits = pending.iter().map(|(_, done)| done.clone()).collect();
+    if tokio::time::timeout(RATING_DRAIN_WAIT, wait_for_rating_writes(waits)).await.is_ok() {
+        return Vec::new();
+    }
+    let mut ids: Vec<_> = pending.into_iter().filter(|(_, done)| done.has_changed().is_ok())
+        .flat_map(|(ids, _)| ids).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 impl RatingWrites {
+    fn pending(&self) -> Vec<(HashSet<String>, watch::Receiver<()>)> {
+        self.active.iter().filter(|(_, done)| done.has_changed().is_ok())
+            .map(|(targets, done)| (targets.ids.clone(), done.clone())).collect()
+    }
+
     fn reserve(&mut self, targets: RatingTargets, epoch: u64) -> RatingTurn {
         if self.epoch != epoch {
             self.epoch = epoch;
@@ -1597,16 +1617,34 @@ impl Backend {
         }
     }
 
-    /// A request answered before this returns (or given up on after a few seconds), its
-    /// answer dropped: for the app closing, which can't wait for one.
-    pub fn request_now(&self, req: Req) {
+    /// Before quit or an account change, give outstanding ratings one bounded window,
+    /// including any request whose undo notice has already disappeared.
+    pub fn settle_now(&self, req: Option<Req>) {
+        let pending = self.rating_writes.lock().unwrap().pending();
+        self.rt.block_on(async {
+            let queued = async {
+                let unsent = drain_rating_writes(pending).await;
+                if !unsent.is_empty() {
+                    log::warn!("ratings not confirmed at the {RATING_DRAIN_WAIT:?} closing deadline: {unsent:?}");
+                }
+            };
+            let undo = async {
+                if let Some(req) = req {
+                    self.request_now(req).await;
+                }
+            };
+            tokio::join!(queued, undo);
+        });
+    }
+
+    /// Finish the last undoable change inside the same closing window.
+    async fn request_now(&self, req: Req) {
         let what = req.name();
         let epoch = self.api.epoch();
         let wait = request_now_wait(&req);
         let targets = RatingTargets::of(&req);
         let turn = self.rating_turn(&req, epoch);
         let mut started = false;
-        // In the runtime: a timeout made outside it panics.
         let run = async {
             if let Some(turn) = turn {
                 wait_for_rating_writes(turn.waits).await;
@@ -1621,7 +1659,7 @@ impl Backend {
                 self.handle(req, None).await;
             }
         };
-        if self.rt.block_on(async { tokio::time::timeout(wait, run).await }).is_err() {
+        if tokio::time::timeout(wait, run).await.is_err() {
             if let Some(targets) = targets {
                 let status = if started { "not all confirmed" } else { "unsent" };
                 log::warn!("{what}: ratings {status} at the {wait:?} deadline: {:?}", targets.ids);
@@ -3618,6 +3656,22 @@ mod rating_write_tests {
             assert!(wait > request_now_wait(&like("song", true)));
             assert!(wait <= std::time::Duration::from_secs(10));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_without_an_undo_waits_for_already_queued_unlikes() {
+        let mut writes = RatingWrites::default();
+        let active = reserve(&mut writes, like("other", true), 1);
+        let expired = reserve(&mut writes, like("song", false), 1);
+        let pending = writes.pending();
+        let mut drain = std::pin::pin!(drain_rating_writes(pending));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(drain.as_mut().poll(&mut cx).is_pending(), "closing must wait even without an undo request");
+        drop(active.done);
+        assert!(drain.as_mut().poll(&mut cx).is_pending(), "the queued write still has time to finish");
+        assert_eq!(drain.await, ["song"], "only the unfinished write is reported at the deadline");
+        drop(expired.done);
+        assert!(drain_rating_writes(writes.pending()).await.is_empty());
     }
 
     #[test]
