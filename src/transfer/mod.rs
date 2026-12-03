@@ -899,7 +899,7 @@ impl Transfer {
                 .filter_map(|(sp, res)| res.track().map(|yt| (sp.clone(), yt.clone())))
                 .collect()
         });
-        self.persist_spotify_metadata(&pairs, is_liked, &skipped_ratings);
+        self.persist_spotify_metadata(&pairs, is_liked, ratings, &skipped_ratings);
 
         // ---- Persist imported Spotify folder hierarchy and assign created YTM playlists
         if !dry && !playlists.is_empty() {
@@ -1049,9 +1049,13 @@ impl Transfer {
         Ok(self.with_job(|j| j.created.clone()))
     }
 
-    fn persist_spotify_metadata(&self, pairs: &[(Track, YtTrack)], is_liked: bool, skipped_ratings: &HashSet<String>) {
+    fn persist_spotify_metadata(
+        &self, pairs: &[(Track, YtTrack)], is_liked: bool,
+        ratings: &crate::backend::TransferRatings, skipped_ratings: &HashSet<String>,
+    ) {
         for (sp, yt) in pairs {
-            let liked_at = if skipped_ratings.contains(&yt.id) {
+            // Even an ID that never needed a like may have been in a stale Liked Music read.
+            let liked_at = if skipped_ratings.contains(&yt.id) || ratings.user_changed(&yt.id) {
                 None
             } else {
                 sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp)
@@ -1609,7 +1613,57 @@ mod tests {
         transfer.db.upsert_ytm_track(&yt, false, Some(true)).unwrap();
         transfer.db.upsert_ytm_track(&yt, false, Some(false)).unwrap();
         let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() };
-        transfer.persist_spotify_metadata(&[(sp, yt)], true, &skipped);
+        transfer.persist_spotify_metadata(&[(sp, yt)], true, &ratings, &skipped);
+        let tracks = transfer.db.all_tracks().unwrap();
+        assert_eq!(tracks[0].liked_at, None);
+        assert_eq!(crate::smart_playlist::LikeLevel::of(&tracks[0]), crate::smart_playlist::LikeLevel::NotLiked);
+        assert_eq!(tracks[0].release_year, Some(2023));
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_liked_music_does_not_restore_a_local_unlike_on_import() {
+        let _serial = LIKES_TEST.lock().await;
+        let transfer = test_transfer();
+        let song = YtTrack { id: "song".into(), title: "Song".into(), ..Default::default() };
+        transfer.db.upsert_ytm_track(&song, false, Some(true)).unwrap();
+        transfer.with_job(|j| {
+            j.tracks = vec![Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() }];
+            j.results = vec![Search::Found(song.clone())];
+        });
+        transfer.save();
+
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_read = Arc::new(tokio::sync::Notify::new());
+        let api = Arc::new(Api::mocked({
+            let (reads, first_read) = (reads.clone(), first_read.clone());
+            move |endpoint, body, _| match endpoint {
+                "browse" => {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    first_read.notify_one();
+                    Ok(liked_page(["song"]))
+                }
+                "like/removelike" => {
+                    assert_eq!(body["target"]["videoId"], "song");
+                    Ok(json!({"status": "STATUS_SUCCEEDED"}))
+                }
+                _ => panic!("unexpected request: {endpoint}"),
+            }
+        }));
+        api.switch_mock_account("A");
+        let ratings = crate::backend::TransferRatings::mocked(api.epoch());
+        let http = reqwest::Client::new();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(transfer.run(&api, &http, &ratings), async {
+                first_read.notified().await;
+                let unlike = ratings.mock_unlike("song");
+                ytm::set_like(&api, ratings.epoch(), "song", false).await.unwrap();
+                transfer.db.upsert_ytm_track(&song, false, Some(false)).unwrap();
+                drop(unlike);
+            })
+        }).await.expect("the transfer and unlike must finish");
+        result.unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 2, "both Liked Music reads were stale");
         let tracks = transfer.db.all_tracks().unwrap();
         assert_eq!(tracks[0].liked_at, None);
         assert_eq!(crate::smart_playlist::LikeLevel::of(&tracks[0]), crate::smart_playlist::LikeLevel::NotLiked);

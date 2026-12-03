@@ -102,6 +102,10 @@ impl TransferRatings {
         self.baseline.epoch
     }
 
+    pub(crate) fn user_changed(&self, id: &str) -> bool {
+        self.writes.lock().unwrap().user_changed(self.baseline, id)
+    }
+
     pub(crate) fn try_like(&self, id: &str) -> TransferLike {
         self.writes.lock().unwrap().reserve_transfer_like(self.baseline, id)
     }
@@ -205,11 +209,14 @@ impl RatingWrites {
         RatingTurn { stamp, waits, done }
     }
 
-    fn reserve_transfer_like(&mut self, baseline: RatingStamp, id: &str) -> TransferLike {
+    fn user_changed(&self, baseline: RatingStamp, id: &str) -> bool {
         let (pending_epoch, pending) = &self.pending_unlikes;
-        let blocked = (*pending_epoch == baseline.epoch && pending.contains(id))
-            || (self.epoch == baseline.epoch && self.latest.get(id).is_some_and(|serial| *serial > baseline.serial));
-        if blocked {
+        (*pending_epoch == baseline.epoch && pending.contains(id))
+            || (self.epoch == baseline.epoch && self.latest.get(id).is_some_and(|serial| *serial > baseline.serial))
+    }
+
+    fn reserve_transfer_like(&mut self, baseline: RatingStamp, id: &str) -> TransferLike {
+        if self.user_changed(baseline, id) {
             return TransferLike::Skip;
         }
         self.active.retain(|(_, end)| end.has_changed().is_ok());
