@@ -139,7 +139,11 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                     links: &[],
                     album: None,
                 };
-                let caption = format!("{}  ·  {}", clock(c.heard_at_ms), c.station);
+                let caption = if snap.identified.as_deref() == Some(c.id.as_str()) {
+                    crate::tr!("radio-just-identified").to_owned()
+                } else {
+                    format!("{}  ·  {}", clock(c.heard_at_ms), c.station)
+                };
                 let query = || format!("{} {}", c.title, c.artist);
                 let open = || capture_card_open(track, query);
                 let mut menu = |ui: &mut Ui| {
