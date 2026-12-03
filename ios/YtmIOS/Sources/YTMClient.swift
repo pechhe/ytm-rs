@@ -56,6 +56,7 @@ public struct PlaylistOrigin: Hashable {
 @MainActor
 public final class YTMClient: ObservableObject {
     @Published public private(set) var isSignedIn: Bool = false
+    @Published public private(set) var smartPlaylistAccountScope: String?
     @Published public private(set) var isSyncing: Bool = false
     /// The library's playlists, and each one's entries, in order.
     @Published public private(set) var playlists: [YtmPlaylistSummary] = []
@@ -92,10 +93,17 @@ public final class YTMClient: ObservableObject {
             .appendingPathComponent("playlists.json")
     }
 
+    private static let smartPlaylistScopeKey = "smartPlaylistSignInScope"
+
     public init() {
         let saved = KeychainCookieStore.load().flatMap { $0.isEmpty ? nil : $0 }
         api = YTMAPI(cookie: saved)
         isSignedIn = saved != nil
+        if isSignedIn {
+            smartPlaylistAccountScope = UserDefaults.standard.string(forKey: Self.smartPlaylistScopeKey) ?? Self.newSmartPlaylistScope()
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.smartPlaylistScopeKey)
+        }
         // Google replaces some cookies as they're used; the saved copy must keep up.
         api.onCookiesChanged = { KeychainCookieStore.save($0) }
         if let data = try? Data(contentsOf: Self.cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
@@ -113,8 +121,18 @@ public final class YTMClient: ObservableObject {
         }
     }
 
+    // Keep the namespace across app launches and cookie refreshes, but never reuse it
+    // for a new explicit sign-in (the web view may have switched Google accounts).
+    private static func newSmartPlaylistScope() -> String {
+        let scope = "ios-sign-in:\(UUID().uuidString)"
+        UserDefaults.standard.set(scope, forKey: smartPlaylistScopeKey)
+        return scope
+    }
+
     public func setCookies(_ header: String) {
         let clean = YTMAPI.youtubeOnly(header)
+        guard !clean.isEmpty else { signOut(); return }
+        smartPlaylistAccountScope = Self.newSmartPlaylistScope()
         KeychainCookieStore.save(clean)
         api.setCookie(clean)
         isSignedIn = !clean.isEmpty
@@ -124,6 +142,8 @@ public final class YTMClient: ObservableObject {
         KeychainCookieStore.clear()
         api.setCookie(nil)
         isSignedIn = false
+        smartPlaylistAccountScope = nil
+        UserDefaults.standard.removeObject(forKey: Self.smartPlaylistScopeKey)
         playlists = []
         playlistEntries = [:]
         recentEdits = []

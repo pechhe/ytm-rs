@@ -250,11 +250,16 @@ public final class YtmCoreStore: ObservableObject {
         refresh()
     }
 
-    public func evaluateSmartPlaylist(_ sp: SmartPlaylistDTO, djOrder: Bool) -> [TrackRecordDTO] {
+    public func evaluateSmartPlaylist(_ sp: SmartPlaylistDTO, djOrder: Bool, accountScope: String?) -> [TrackRecordDTO] {
         guard let handle,
               let data = try? encoder.encode(sp),
               let json = String(data: data, encoding: .utf8),
-              let out = json.withCString({ takeString(ytm_core_evaluate_smart_playlist_json(handle, $0, djOrder)) }),
+              let out = json.withCString({ playlist in
+                  if let accountScope {
+                      return accountScope.withCString { takeString(ytm_core_evaluate_smart_playlist_json(handle, playlist, djOrder, $0)) }
+                  }
+                  return takeString(ytm_core_evaluate_smart_playlist_json(handle, playlist, djOrder, nil))
+              }),
               let outData = out.data(using: .utf8),
               let decoded = try? decoder.decode([TrackRecordDTO].self, from: outData)
         else { return [] }

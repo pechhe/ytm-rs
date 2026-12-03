@@ -20,6 +20,7 @@ struct JsonSyncDocument: FileDocument {
 }
 
 struct SmartPlaylistsView: View {
+    @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var player: DjAudioEngine
 
@@ -42,7 +43,7 @@ struct SmartPlaylistsView: View {
 
                 Section("Smart Playlists") {
                     ForEach(store.smartPlaylists) { sp in
-                        let matches = store.evaluateSmartPlaylist(sp, djOrder: false)
+                        let matches = store.evaluateSmartPlaylist(sp, djOrder: false, accountScope: client.smartPlaylistAccountScope)
                         NavigationLink {
                             SmartPlaylistDetailView(playlist: sp)
                         } label: {
@@ -145,12 +146,13 @@ struct SmartPlaylistsView: View {
 }
 
 struct SmartPlaylistDetailView: View {
+    @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var player: DjAudioEngine
     let playlist: SmartPlaylistDTO
 
     var body: some View {
-        let matches = store.evaluateSmartPlaylist(playlist, djOrder: false)
+        let matches = store.evaluateSmartPlaylist(playlist, djOrder: false, accountScope: client.smartPlaylistAccountScope)
         List {
             Section {
                 if !matches.isEmpty {
