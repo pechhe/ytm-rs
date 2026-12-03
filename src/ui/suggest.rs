@@ -47,6 +47,14 @@ impl Read {
         }
     }
 
+    fn failed_and_wake(self, ctx: &egui::Context, now: f64) -> Self {
+        let failed = self.failed(now);
+        if let Some(wait) = failed.retry_in(now) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        failed
+    }
+
     /// How long until it's tried again by itself; `None` when it won't be.
     fn retry_in(self, now: f64) -> Option<f64> {
         match self {
@@ -380,7 +388,14 @@ pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
     }
-    if app.suggest.targets.is_empty() || now - app.suggest.looked < 1.0 {
+    if app.suggest.targets.is_empty() {
+        return;
+    }
+    if now - app.suggest.looked < 1.0 {
+        if !app.suggest.reads.is_empty() {
+            // The reply may be the last repaint before this scan runs again.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 - (now - app.suggest.looked)));
+        }
         return;
     }
     app.suggest.looked = now;
@@ -398,7 +413,7 @@ pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
             None => match app.suggest.reads.get(&id).copied() {
                 // Its load ended, and the list isn't here whole: it failed.
                 Some(r @ Read::Reading { .. }) if !app.lists.loading(&id) => {
-                    app.suggest.reads.insert(id, r.failed(now));
+                    app.suggest.reads.insert(id, r.failed_and_wake(ctx, now));
                 }
                 Some(r) => match r.retry_in(now) {
                     Some(wait) if wait <= 0.0 => app.retry_read(&id, true),
@@ -818,6 +833,18 @@ mod tests {
         let rows = s.keep_adding(rows, vec![row("a"), row("c")], 101.5);
         assert_eq!(ids(&rows), ["a", "c"]);
         assert!(s.added.is_empty());
+    }
+
+    #[test]
+    fn failing_a_read_wakes_an_idle_app_once() {
+        let ctx = egui::Context::default();
+        let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = delays.clone();
+        ctx.set_request_repaint_callback(move |request| received.lock().unwrap().push(request.delay));
+        Read::ASKED.failed_and_wake(&ctx, 100.0);
+        assert_eq!(*delays.lock().unwrap(), [std::time::Duration::from_secs(30)]);
+        Read::ASKED.failed(100.0).retry(true).failed_and_wake(&ctx, 140.0);
+        assert_eq!(delays.lock().unwrap().len(), 1);
     }
 
     #[test]
