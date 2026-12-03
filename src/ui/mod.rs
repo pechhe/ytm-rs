@@ -903,7 +903,7 @@ pub struct App {
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
     /// Songs loved (the heart's second click): liked, and marked here.
-    pub(super) loved: Arc<HashSet<String>>,
+    pub(super) loved: ratings::Loved,
     /// Albums' star ratings (1-5), by browse id.
     pub(super) album_stars: HashMap<String, u8>,
     /// Playlists adding to which doesn't like the songs (it does, unless turned off).
@@ -1426,7 +1426,7 @@ impl App {
             record_angle: 0.0,
             logged_in,
             signing_in: Default::default(),
-            loved: Arc::new(library_db.loved_ids().unwrap_or_default()),
+            loved: ratings::Loved::load(&library_db),
             album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
             like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
             smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),

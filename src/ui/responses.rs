@@ -910,6 +910,9 @@ impl App {
     fn other_half_unliked(&mut self, ids: impl IntoIterator<Item = String>) {
         for id in ids {
             self.ratings.invalidate(&id);
+            if self.loved.clear(&self.library_db, std::slice::from_ref(&id)) {
+                self.smart_ui.mark_dirty();
+            }
             self.liked.remove(&id);
             let listed = self.opened(super::LIKED_MUSIC).and_then(|o| o.c.tracks.iter().find(|t| t.id == id).cloned());
             if let Some(t) = listed {

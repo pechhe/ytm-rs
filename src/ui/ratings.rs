@@ -6,6 +6,7 @@ use std::time::Duration;
 use egui::{Color32, Context, Id, Key, LayerId, Order, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 
 use crate::backend::{Backend, Req};
+use crate::library_db::LibraryDb;
 use crate::model::Track;
 use crate::theme;
 use crate::ytm::SongRating;
@@ -292,6 +293,79 @@ impl Heart {
     }
 }
 
+/// Loves an unlike took away, with their dates, for its Undo to put back.
+pub(super) type Loves = Vec<(String, (Option<i64>, i64))>;
+
+/// The songs loved here: liked, and marked in library.db. Every change goes to both.
+pub struct Loved(std::sync::Arc<HashSet<String>>);
+
+impl Loved {
+    pub fn load(db: &LibraryDb) -> Self {
+        Self(std::sync::Arc::new(db.loved_ids().unwrap_or_default()))
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+
+    pub fn love(&mut self, db: &LibraryDb, track: &Track) {
+        let input = crate::library_db::track_input(track, crate::ytm::uploaded(&track.id));
+        if let Err(e) = db.set_loved(&input, true) {
+            log::warn!("love {}: {e:#}", track.id);
+        }
+        std::sync::Arc::make_mut(&mut self.0).insert(track.id.clone());
+    }
+
+    /// Likes of `tracks` given (`like`) or taken away here, `liked` being the likes before.
+    /// Not liked is not loved either, and a song liked anew is liked, not loved: a love
+    /// left from a like taken away elsewhere doesn't come back with the next like.
+    /// Whether any love went.
+    pub fn follow_likes(&mut self, db: &LibraryDb, liked: &HashSet<String>, tracks: &[Track], like: bool) -> bool {
+        let ids: Vec<String> = tracks.iter().filter(|t| (!like || !liked.contains(&t.id)) && self.contains(&t.id)).map(|t| t.id.clone()).collect();
+        self.clear(db, &ids)
+    }
+
+    /// Not loved any more: whether any of `ids` were.
+    pub fn clear(&mut self, db: &LibraryDb, ids: &[String]) -> bool {
+        let ids: Vec<String> = ids.iter().filter(|id| self.contains(id)).cloned().collect();
+        if ids.is_empty() {
+            return false;
+        }
+        if let Err(e) = db.clear_loved(&ids) {
+            log::warn!("unlove: {e:#}");
+        }
+        let loved = std::sync::Arc::make_mut(&mut self.0);
+        for id in &ids {
+            loved.remove(id);
+        }
+        true
+    }
+
+    /// What an Undo needs to love `tracks` again as they were, dates and all.
+    pub fn saved(&self, db: &LibraryDb, tracks: &[Track]) -> Loves {
+        tracks
+            .iter()
+            .filter(|t| self.contains(&t.id))
+            .filter_map(|t| db.love_dates(&t.id).inspect_err(|e| log::warn!("save love for undo: {e:#}")).ok().flatten().map(|dates| (t.id.clone(), dates)))
+            .collect()
+    }
+
+    /// Whether any came back.
+    pub fn put_back(&mut self, db: &LibraryDb, loves: Loves) -> bool {
+        let mut any = false;
+        for (id, dates) in loves {
+            match db.restore_love_dates(&id, dates) {
+                Ok(()) => {
+                    std::sync::Arc::make_mut(&mut self.0).insert(id);
+                    any = true;
+                }
+                Err(e) => log::warn!("restore love: {e:#}"),
+            }
+        }
+        any
+    }
+}
+
 /// Whether a song's loved, for widgets that only have the `Ui`: `App::publish_loved`
 /// leaves the loved songs where this finds them.
 pub(super) fn is_loved(ui: &Ui, id: &str) -> bool {
@@ -565,7 +639,7 @@ impl App {
 
     /// Leave the loved songs where widgets find them ([`is_loved`]).
     pub(super) fn publish_loved(&self, ctx: &Context) {
-        ctx.data_mut(|d| d.insert_temp(loved_id(), self.loved.clone()));
+        ctx.data_mut(|d| d.insert_temp(loved_id(), self.loved.0.clone()));
     }
 
     // Run during painting, so a logic-only tick cannot consume the visible

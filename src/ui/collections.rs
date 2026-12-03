@@ -215,24 +215,15 @@ impl App {
         if like {
             self.download_kept(LIKED_MUSIC, tracks);
         }
+        if self.loved.follow_likes(&self.library_db, &self.liked, tracks, like) {
+            self.smart_ui.mark_dirty();
+        }
         for t in tracks {
             if like {
                 self.liked.insert(t.id.clone());
             } else {
                 self.liked.remove(&t.id);
             }
-        }
-        // Not liked is not loved either.
-        let unloved: Vec<String> = tracks.iter().filter(|t| !like && self.loved.contains(&t.id)).map(|t| t.id.clone()).collect();
-        if !unloved.is_empty() {
-            if let Err(e) = self.library_db.clear_loved(&unloved) {
-                log::warn!("unlove: {e:#}");
-            }
-            let loved = std::sync::Arc::make_mut(&mut self.loved);
-            for id in &unloved {
-                loved.remove(id);
-            }
-            self.smart_ui.mark_dirty();
         }
         self.lists.set_liked(tracks, like);
         // The rows moved: picks are by row number.

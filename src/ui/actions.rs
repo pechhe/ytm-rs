@@ -54,7 +54,7 @@ impl App {
         }
         // Liking songs whose unlike waits: those stay liked, so it doesn't go.
         if like && tracks.iter().any(|t| self.unliking_soon(&t.id)) {
-            self.undo();
+            self.like_again(&tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>());
         }
         let tracks: Vec<Track> = tracks.into_iter().filter(|t| self.liked.contains(&t.id) != like).collect();
         if tracks.is_empty() { return; }
@@ -269,7 +269,7 @@ impl App {
                 }
                 // Liked again while its unlike waits: that unlike just doesn't go.
                 if self.unliking_soon(&t.id) {
-                    return self.undo();
+                    return self.like_again(&[&t.id]);
                 }
                 // Optimistic: update the like state and the cached Liked songs list now.
                 self.set_liked(std::slice::from_ref(&t), true);
@@ -284,8 +284,9 @@ impl App {
                 let Some(heard) = self.playing_track().cloned() else { return };
                 let video = self.playing_as().and(self.current()).cloned();
                 // Liked again while its unlike waits: both come back as they were.
-                if like && [Some(&heard), video.as_ref()].into_iter().flatten().any(|t| self.unliking_soon(&t.id)) {
-                    return self.undo();
+                let ids: Vec<&str> = [Some(&heard), video.as_ref()].into_iter().flatten().map(|t| t.id.as_str()).collect();
+                if like && ids.iter().any(|id| self.unliking_soon(id)) {
+                    return self.like_again(&ids);
                 }
                 match video.filter(|_| !like) {
                     Some(video) => self.request_unlike(Unlike::Versions(heard, video)),
@@ -316,11 +317,7 @@ impl App {
                 if !self.liked.contains(&track.id) {
                     self.apply(Action::Like(track.clone(), true));
                 }
-                let input = crate::library_db::track_input(&track, crate::ytm::uploaded(&track.id));
-                if let Err(e) = self.library_db.set_loved(&input, true) {
-                    log::warn!("love {}: {e:#}", track.id);
-                }
-                std::sync::Arc::make_mut(&mut self.loved).insert(track.id);
+                self.loved.love(&self.library_db, &track);
                 self.smart_ui.mark_dirty();
             }
             Action::LikeOnAdd(id, on) => {
