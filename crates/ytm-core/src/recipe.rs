@@ -317,13 +317,24 @@ fn requests_series(prompt: &str) -> bool {
     {
         return false;
     }
-    prompt.split(['.', ';', '!', '?', ',', '\n']).any(|clause| {
-        let words: Vec<_> = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-        words.split(|w| *w == "but").any(|words| {
-            // Don't take cadence or named windows from the action being rejected.
-            let end = words.iter().position(|w| matches!(*w, "not" | "never" | "no" | "without" | "avoid" | "t")).unwrap_or(words.len());
-            affirmative_series(&words[..end])
-        })
+    prompt.split(['.', ';', '!', '?', '\n']).any(|sentence| {
+        let mut affirmative = Vec::new();
+        for clause in sentence.split(',') {
+            let words: Vec<_> = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+            for (i, words) in words.split(|w| *w == "but").enumerate() {
+                if i > 0 { affirmative.clear(); }
+                // An alternative introduced by “instead of” is also being rejected.
+                let end = words.iter().position(|w| matches!(*w, "not" | "never" | "no" | "without" | "avoid" | "t"))
+                    .into_iter().chain(words.windows(2).position(|w| w == ["instead", "of"]))
+                    .min().unwrap_or(words.len());
+                if requests_cadence(&words[..end]) { return true; }
+                // A named second playlist can continue the same request after a comma.
+                affirmative.extend_from_slice(&words[..end]);
+                if requests_named_windows(&affirmative) { return true; }
+                if end != words.len() { affirmative.clear(); }
+            }
+        }
+        false
     })
 }
 
@@ -331,7 +342,7 @@ fn cadence(word: &str) -> bool {
     matches!(word, "daily" | "weekly" | "monthly" | "quarterly" | "seasonal" | "yearly" | "annual")
 }
 
-fn affirmative_series(words: &[&str]) -> bool {
+fn requests_cadence(words: &[&str]) -> bool {
     let playlist = |w| matches!(w, "playlist" | "playlists");
     let period = |w: &str| WindowUnit::from_key(w).is_some() || matches!(w.trim_end_matches('s'), "season" | "quarter" | "decade" | "period" | "spring" | "summer" | "fall" | "autumn" | "winter");
     let per_period = |tail: &[&str]| {
@@ -354,9 +365,14 @@ fn affirmative_series(words: &[&str]) -> bool {
     {
         return !words.windows(2).any(|p| matches!(p, ["one" | "only", "playlist"]));
     }
-    // Distinct named windows can ask for another playlist without saying “each”.
-    words.iter().any(|w| playlist(*w)) && named_windows(&words.join(" ")).len() > 1
+    false
+}
+
+/// Distinct named windows can ask for another playlist without saying “each”.
+fn requests_named_windows(words: &[&str]) -> bool {
+    words.iter().any(|w| matches!(*w, "playlist" | "playlists"))
         && words.windows(2).any(|pair| matches!(pair, ["new", "one" | "playlist"]))
+        && named_windows(&words.join(" ")).len() > 1
 }
 
 /// The windows a description names, a word and a year ("winter 2026"), lowercase; not
@@ -698,6 +714,8 @@ mod tests {
             "Do not create separate playlists per month",
             "Don't make separate monthly playlists",
             "Do not create playlists for each month; I only want one playlist",
+            "Instead of creating playlists for each month, I only want one playlist",
+            "Make a playlist for winter 2026, but not a new one for spring 2026",
             "Don't make one playlist per week. Put the songs in one list.",
             "Please avoid generating yearly playlists; use one playlist instead.",
         ] {
@@ -722,6 +740,8 @@ mod tests {
         assert!(recipe.grounded("create one playlist per 3 months", &lib).series.is_some());
         assert!(recipe.grounded("make a playlist for every calendar month", &lib).series.is_some());
         assert!(recipe.grounded("a playlist for winter 2026 and a new one for spring 2026", &lib).series.is_some());
+        assert!(recipe.grounded("Make a playlist for winter 2026, and a new one for spring 2026", &lib).series.is_some());
+        assert!(recipe.grounded("Instead of making one playlist, make a new playlist for each month", &lib).series.is_some());
         recipe.rules[0].group = 2;
         assert!(recipe.grounded("a playlist for every month", &lib).build("sp-1", now).is_err());
         recipe.rules[0].group = 1;
