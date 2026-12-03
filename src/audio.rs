@@ -630,6 +630,11 @@ pub struct AudioHandle {
 }
 
 impl AudioHandle {
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self { tx: crossbeam_channel::unbounded().0, status: Default::default() }
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }

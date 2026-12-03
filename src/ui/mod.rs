@@ -899,6 +899,8 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
+    /// Account and channel whose ratings the UI is currently showing.
+    rating_epoch: u64,
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
@@ -1073,6 +1075,7 @@ impl App {
         );
         crate::lastfm::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
+        let rating_epoch = backend.api().epoch();
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
@@ -1425,6 +1428,7 @@ impl App {
             lyric_clock: Default::default(),
             record_angle: 0.0,
             logged_in,
+            rating_epoch,
             signing_in: Default::default(),
             loved: ratings::Loved::load(&library_db),
             album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),

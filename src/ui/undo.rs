@@ -27,12 +27,15 @@ pub enum Undo {
 
 impl Undo {
     /// What tells YouTube Music, now that it stands.
-    fn into_req(self) -> Option<Req> {
+    fn into_req(self) -> Option<(Req, Option<u64>)> {
         match self {
             Undo::Queue(_) => None,
-            Undo::Unlike(pending) => Some(pending.into_req()),
-            Undo::Removal { id, rows } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }),
-            Undo::Delete { id, .. } => Some(Req::DeletePlaylist(id)),
+            Undo::Unlike(pending) => {
+                let epoch = pending.epoch;
+                Some((pending.into_req(), Some(epoch)))
+            }
+            Undo::Removal { id, rows } => Some((Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }, None)),
+            Undo::Delete { id, .. } => Some((Req::DeletePlaylist(id), None)),
         }
     }
 }
@@ -43,6 +46,7 @@ enum UnlikeWrite {
 }
 
 pub struct PendingUnlike {
+    epoch: u64,
     targets: Vec<String>,
     liked: Vec<String>,
     loves: Loves,
@@ -95,9 +99,10 @@ struct LikeState<'a> {
 }
 
 impl LikeState<'_> {
-    fn snapshot(&self, tracks: &[Track], send: Req) -> anyhow::Result<PendingUnlike> {
+    fn snapshot(&self, tracks: &[Track], send: Req, epoch: u64) -> anyhow::Result<PendingUnlike> {
         let targets: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
         Ok(PendingUnlike {
+            epoch,
             liked: targets.iter().filter(|id| self.liked.contains(*id)).cloned().collect(),
             loves: self.loved.saved(self.db, &targets)?,
             was: self.lists.unliking(tracks),
@@ -107,10 +112,10 @@ impl LikeState<'_> {
         })
     }
 
-    fn begin_unlike(&mut self, tracks: &[Track], send: Req, notices: bool) -> anyhow::Result<(UnlikeWrite, bool)> {
+    fn begin_unlike(&mut self, tracks: &[Track], send: Req, notices: bool, epoch: u64) -> anyhow::Result<(UnlikeWrite, bool)> {
         let write = if notices {
             // Snapshot the old edits before replacing the toast or changing the lists.
-            UnlikeWrite::AfterNotice(self.snapshot(tracks, send)?)
+            UnlikeWrite::AfterNotice(self.snapshot(tracks, send, epoch)?)
         } else {
             UnlikeWrite::Now(send)
         };
@@ -215,8 +220,8 @@ impl App {
             return;
         }
         let before = self.pending_unlikes().len();
-        let backend = self.backend.clone();
-        match self.like_state().like(tracks, paired, many, |req| backend.request(req)) {
+        let (backend, epoch) = (self.backend.clone(), self.rating_epoch);
+        match self.like_state().like(tracks, paired, many, |req| backend.request_at(req, epoch)) {
             Ok((tracks, changed)) => self.after_liking(before, &tracks, changed),
             Err(e) => self.rating_db_error(e),
         }
@@ -228,8 +233,8 @@ impl App {
             return;
         }
         let before = self.pending_unlikes().len();
-        let backend = self.backend.clone();
-        match self.like_state().love(track, |req| backend.request(req)) {
+        let (backend, epoch) = (self.backend.clone(), self.rating_epoch);
+        match self.like_state().love(track, |req| backend.request_at(req, epoch)) {
             Ok(track) => self.after_liking(before, track.as_slice(), true),
             Err(e) => self.rating_db_error(e),
         }
@@ -237,7 +242,7 @@ impl App {
 
     fn after_liking(&mut self, before: usize, tracks: &[Track], loves_changed: bool) {
         if before != self.pending_unlikes().len() {
-            self.backend.set_pending_unlikes(self.pending_unlikes());
+            self.sync_pending_unlikes();
             match (&self.undo, &mut self.toast) {
                 (Some(Undo::Unlike(pending)), Some((msg, _))) => *msg = pending.notice(),
                 (None, _) => self.toast = None,
@@ -263,10 +268,18 @@ impl App {
         self.settle();
         self.toast = Some((msg.into(), -1.0));
         self.undo = Some(undo);
-        self.backend.set_pending_unlikes(self.pending_unlikes());
+        self.sync_pending_unlikes();
     }
 
-    fn take_undo_request(&mut self) -> Option<Req> {
+    fn sync_pending_unlikes(&self) {
+        let epoch = match &self.undo {
+            Some(Undo::Unlike(pending)) => pending.epoch,
+            _ => self.rating_epoch,
+        };
+        self.backend.set_pending_unlikes(epoch, self.pending_unlikes());
+    }
+
+    fn take_undo_request(&mut self) -> Option<(Req, Option<u64>)> {
         let undo = self.undo.take()?;
         if let Undo::Unlike(pending) = &undo {
             self.confirm_unliked(&pending.targets);
@@ -277,13 +290,17 @@ impl App {
     /// The toast's Undo is gone (or about to be): what it could take back stands, and
     /// YouTube Music is told.
     pub(super) fn settle(&mut self) {
-        let Some(req) = self.take_undo_request() else { return };
+        let Some((req, epoch)) = self.take_undo_request() else { return };
         // Hidden through loads until YouTube Music lists them gone: it's only told now.
         if let Req::RemoveFromPlaylist { playlist_id, items } = &req {
             self.lists.edits.remove(playlist_id, items);
         }
-        self.backend.request(req);
-        self.backend.set_pending_unlikes(&[]);
+        if let Some(epoch) = epoch {
+            self.backend.request_at(req, epoch);
+        } else {
+            self.backend.request(req);
+        }
+        self.sync_pending_unlikes();
     }
 
     /// The same, waited for: the app closing, or signing out or switching channel,
@@ -294,7 +311,7 @@ impl App {
         }
         let req = self.take_undo_request();
         self.backend.settle_now(req);
-        self.backend.set_pending_unlikes(&[]);
+        self.sync_pending_unlikes();
     }
 
     /// Likes of `tracks` taken away here at once, and from YouTube Music (by `send`) once
@@ -315,7 +332,8 @@ impl App {
             return;
         }
         let notices = self.rating_settings.unlike_notices && !self.mini.busy();
-        let (write, changed) = match self.like_state().begin_unlike(&tracks, send, notices) {
+        let epoch = self.rating_epoch;
+        let (write, changed) = match self.like_state().begin_unlike(&tracks, send, notices, epoch) {
             Ok(result) => result,
             Err(e) => return self.rating_db_error(e),
         };
@@ -325,7 +343,7 @@ impl App {
             UnlikeWrite::AfterNotice(pending) => self.toast_undo(pending.notice(), Undo::Unlike(pending)),
             UnlikeWrite::Now(send) => {
                 self.confirm_unliked(&tracks.into_iter().map(|t| t.id).collect::<Vec<_>>());
-                self.backend.request(send);
+                self.backend.request_at(send, epoch);
             }
         }
     }
@@ -379,9 +397,10 @@ impl App {
         });
         if !pending.targets.is_empty() {
             self.confirm_unliked(&pending.targets);
-            self.backend.request(pending.into_req());
+            let epoch = pending.epoch;
+            self.backend.request_at(pending.into_req(), epoch);
         }
-        self.backend.set_pending_unlikes(&[]);
+        self.sync_pending_unlikes();
     }
 
     /// Gone from here at once, and from YouTube Music once the Undo is: it can't bring
@@ -437,7 +456,7 @@ impl App {
         if matches!(self.undo, Some(Undo::Unlike(_))) {
             match self.like_state().undo_unlike() {
                 Ok(changed) => {
-                    self.backend.set_pending_unlikes(&[]);
+                    self.sync_pending_unlikes();
                     self.toast = None;
                     if changed { self.smart_ui.mark_dirty(); }
                     self.after_put_back(LIKED_MUSIC);
@@ -553,7 +572,7 @@ mod tests {
         }
 
         fn unlike(&mut self, tracks: &[Track], req: Req, notices: bool) {
-            match self.state().begin_unlike(tracks, req, notices).unwrap().0 {
+            match self.state().begin_unlike(tracks, req, notices, 1).unwrap().0 {
                 UnlikeWrite::AfterNotice(pending) => {
                     self.settle();
                     self.undo = Some(Undo::Unlike(pending));
@@ -563,7 +582,7 @@ mod tests {
         }
 
         fn settle(&mut self) {
-            self.sent.extend(self.undo.take().and_then(Undo::into_req));
+            self.sent.extend(self.undo.take().and_then(Undo::into_req).map(|(req, _)| req));
         }
 
         fn heart(&self, ids: &[&str]) -> Heart {
@@ -585,6 +604,37 @@ mod tests {
 
     fn batch(ids: &[&str], versions: UnlikeVersions) -> Req {
         Req::LikeMany { video_ids: ids.iter().map(|id| (*id).to_owned()).collect(), like: false, versions }
+    }
+
+    #[test]
+    fn quit_before_channel_response_does_not_send_the_previous_channels_unlike() {
+        let mut h = Hearts::new();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let api = crate::ytmapi::Api::mocked({
+            let sent = sent.clone();
+            move |endpoint, body, _| {
+                sent.lock().unwrap().push((endpoint.to_owned(), body["target"]["videoId"].as_str().unwrap().to_owned()));
+                Ok(serde_json::json!({"status": "STATUS_SUCCEEDED"}))
+            }
+        });
+        api.switch_mock_account("old-channel");
+        let epoch = api.epoch();
+        let backend = crate::backend::Backend::mocked(api, h.dir.clone());
+        let t = song("old-song");
+        h.like(t.clone(), None);
+        let req = Req::RemoveRating { video_id: t.id.clone(), was_disliked: false };
+        let UnlikeWrite::AfterNotice(pending) = h.state().begin_unlike(&[t], req, true, epoch).unwrap().0 else {
+            panic!("expected an undo notice");
+        };
+        h.undo = Some(Undo::Unlike(pending));
+        // The backend switched but the old rating UI and its notice are still visible.
+        backend.api().switch_mock_account("new-channel");
+        backend.settle_now(h.undo.take().and_then(Undo::into_req));
+        assert!(sent.lock().unwrap().is_empty());
+
+        let req = Req::RemoveRating { video_id: "new-song".into(), was_disliked: false };
+        backend.settle_now(Some((req, Some(backend.api().epoch()))));
+        assert_eq!(*sent.lock().unwrap(), [("like/removelike".into(), "new-song".into())]);
     }
 
     #[test]

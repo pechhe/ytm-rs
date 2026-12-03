@@ -307,12 +307,12 @@ impl App {
                     return self.rating_db_error(e);
                 }
                 self.rating(|id| id == t.id);
-                self.backend.request(Req::Dislike { video_id: t.id, skip_generation });
+                self.backend.request_at(Req::Dislike { video_id: t.id, skip_generation }, self.rating_epoch);
             }
             Action::RemoveDislike(video_id) => {
                 if !self.logged_in { self.toast(crate::tr!("status-sign-in-rate")); return; }
                 self.rating(|id| id == video_id);
-                self.backend.request(Req::RemoveRating { video_id, was_disliked: true });
+                self.backend.request_at(Req::RemoveRating { video_id, was_disliked: true }, self.rating_epoch);
             }
             Action::RemoveLike(track) => self.request_unlike(Unlike::Rating(track)),
             Action::Love(track) => self.love_track(track),

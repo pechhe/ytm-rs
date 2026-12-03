@@ -1398,19 +1398,29 @@ impl Backend {
         std::fs::create_dir_all(&storage)?;
         let data_dir = storage;
         ytdlp::remove_leftover_cookies(&data_dir);
-        let http = crate::proxy::http();
-        let lyrics = Arc::new(lyrics::Client::new(http.clone(), &data_dir));
-        let translate = Arc::new(crate::translate::Client::new(http, &data_dir));
-        let jsc = Arc::new(jsc::Solver::new(&data_dir));
-        let api = Arc::new(ytmapi::Api::new(&data_dir));
+        let api = ytmapi::Api::new(&data_dir);
         if crate::proxy::needs_relay()
             && let Err(e) = rt.block_on(crate::proxy::start_relay())
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default(), smart_mirrors: Default::default(), rating_writes: Default::default() };
+        let backend = Self::with_api(rt, api, data_dir, tx, audio, wake);
         backend.keep_signed_in();
         Ok(backend)
+    }
+
+    fn with_api(rt: Runtime, api: ytmapi::Api, data_dir: PathBuf, tx: Sender<Resp>, audio: AudioHandle, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let http = crate::proxy::http();
+        let lyrics = Arc::new(lyrics::Client::new(http.clone(), &data_dir));
+        let translate = Arc::new(crate::translate::Client::new(http, &data_dir));
+        let jsc = Arc::new(jsc::Solver::new(&data_dir));
+        Self { rt: Arc::new(rt), api: Arc::new(api), tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default(), smart_mirrors: Default::default(), rating_writes: Default::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mocked(api: ytmapi::Api, data_dir: PathBuf) -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        Self::with_api(rt, api, data_dir, crossbeam_channel::unbounded().0, AudioHandle::disconnected(), Arc::new(|| {}))
     }
 
     /// Refresh the session's cookies every few minutes, as an open YouTube tab does:
@@ -1536,8 +1546,18 @@ impl Backend {
         TransferRatings::new(self.rating_writes.clone(), self.api.epoch())
     }
 
-    pub fn set_pending_unlikes(&self, ids: &[String]) {
-        self.rating_writes.lock().unwrap().pending_unlikes = (self.api.epoch(), ids.iter().cloned().collect());
+    pub fn set_pending_unlikes(&self, epoch: u64, ids: &[String]) {
+        self.rating_writes.lock().unwrap().pending_unlikes = (epoch, ids.iter().cloned().collect());
+    }
+
+    /// A rating queued for a previous account or channel must not reserve a turn
+    /// or change the current account's generations.
+    fn stale_rating(&self, req: &Req, epoch: u64) -> bool {
+        if self.api.epoch() != epoch && let Some(targets) = RatingTargets::of(req) {
+            log::warn!("{}: account or channel changed before sending ratings for {:?}", req.name(), targets.ids);
+            return true;
+        }
+        false
     }
 
     pub fn current_rating_response(&self, stamp: RatingStamp, response: Resp) -> Option<Resp> {
@@ -1545,6 +1565,13 @@ impl Backend {
     }
 
     pub fn request(&self, req: Req) {
+        self.request_at(req, self.api.epoch());
+    }
+
+    pub fn request_at(&self, req: Req, epoch: u64) {
+        if self.stale_rating(&req, epoch) {
+            return;
+        }
         let (what, quiet) = (req.name(), req.quiet());
         let play_gen = match &req {
             Req::Play { generation, .. } => Some(*generation),
@@ -1578,14 +1605,13 @@ impl Backend {
         };
         let this = self.clone();
         let t0 = std::time::Instant::now();
-        let epoch = self.api.epoch();
         let (stamp, waits, done) = match self.rating_turn(&req, epoch) {
             Some(turn) => (Some(turn.stamp), turn.waits, Some(turn.done)),
             None => (None, Vec::new(), None),
         };
         let task = self.rt.spawn(async move {
             wait_for_rating_writes(waits).await;
-            if stamp.is_some() && this.api.epoch() != epoch {
+            if stamp.is_some() && this.stale_rating(&req, epoch) {
                 return None;
             }
             let r = this.handle(req, stamp).await;
@@ -1720,7 +1746,7 @@ impl Backend {
 
     /// Before quit or an account change, give outstanding ratings one bounded window,
     /// including any request whose undo notice has already disappeared.
-    pub fn settle_now(&self, req: Option<Req>) {
+    pub fn settle_now(&self, req: Option<(Req, Option<u64>)>) {
         let pending = self.rating_writes.lock().unwrap().pending();
         self.rt.block_on(async {
             let queued = async {
@@ -1730,8 +1756,8 @@ impl Backend {
                 }
             };
             let undo = async {
-                if let Some(req) = req {
-                    self.request_now(req).await;
+                if let Some((req, epoch)) = req {
+                    self.request_now(req, epoch).await;
                 }
             };
             tokio::join!(queued, undo);
@@ -1739,9 +1765,12 @@ impl Backend {
     }
 
     /// Finish the last undoable change inside the same closing window.
-    async fn request_now(&self, req: Req) {
+    async fn request_now(&self, req: Req, epoch: Option<u64>) {
         let what = req.name();
-        let epoch = self.api.epoch();
+        let epoch = epoch.unwrap_or_else(|| self.api.epoch());
+        if self.stale_rating(&req, epoch) {
+            return;
+        }
         let wait = request_now_wait(&req);
         let targets = RatingTargets::of(&req);
         let turn = self.rating_turn(&req, epoch);
@@ -1749,7 +1778,7 @@ impl Backend {
         let run = async {
             if let Some(turn) = turn {
                 wait_for_rating_writes(turn.waits).await;
-                if self.api.epoch() == epoch {
+                if !self.stale_rating(&req, epoch) {
                     started = true;
                     let response = self.handle(req, Some(turn.stamp)).await;
                     if let Some(response) = &response {
@@ -1758,8 +1787,6 @@ impl Backend {
                     report_closing_rating_failures(response, |failed| {
                         log::warn!("{what}: failed to save ratings before closing: {failed:?}");
                     });
-                } else if let Some(targets) = &targets {
-                    log::warn!("{what}: account changed before sending ratings for {:?}", targets.ids);
                 }
                 drop(turn.done);
             } else {

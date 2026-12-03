@@ -833,13 +833,13 @@ impl App {
                         // with the same channels: only which one is used changed.
                         let channels = self.channels.take().map(|c| crate::backend::Channels { current: page_id, epoch, ..c });
                         let asked = self.channels_asked;
-                        self.on_resp(Resp::LoggedIn(true), now);
+                        self.on_logged_in(true, epoch, now);
                         (self.channels, self.channels_asked) = (channels, asked);
                         self.toast(crate::tr!("status-switched-channel", name = name.as_str()));
                     }
                 }
             }
-            Resp::LoggedIn(v) => self.on_logged_in(v, now),
+            Resp::LoggedIn(v) => self.on_logged_in(v, self.backend.api().epoch(), now),
             // Only what the page was waiting for says why it failed, not some other request.
             Resp::Error(e) => {
                 if self.page_waiting() {
@@ -1125,9 +1125,13 @@ impl App {
 
     /// Signed in or out: what belonged to the last account goes, and the new one's home,
     /// library and likes load.
-    fn on_logged_in(&mut self, v: bool, now: f64) {
-        // An Undo made meanwhile was the last account's: it isn't sent as this one.
+    fn on_logged_in(&mut self, v: bool, epoch: u64, now: f64) {
+        // Report a late unlike as unsent rather than sending it to the new channel.
+        if self.rating_epoch != epoch && !self.pending_unlikes().is_empty() {
+            self.settle();
+        }
         self.undo = None;
+        self.rating_epoch = epoch;
         // So is a question about adding to its playlist.
         if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. })) {
             self.dialog = None;
