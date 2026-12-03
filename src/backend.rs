@@ -83,6 +83,14 @@ struct RatingTurn {
     done: watch::Sender<()>,
 }
 
+fn request_now_wait(req: &Req) -> std::time::Duration {
+    match req {
+        Req::Like { like: false, .. } | Req::LikeMany { like: false, .. }
+        | Req::UnlikeBoth { .. } | Req::RemoveRating { was_disliked: false, .. } => std::time::Duration::from_secs(10),
+        _ => std::time::Duration::from_secs(3),
+    }
+}
+
 async fn wait_for_rating_writes(waits: Vec<watch::Receiver<()>>) {
     for mut previous in waits {
         let _ = previous.changed().await;
@@ -1592,21 +1600,32 @@ impl Backend {
     pub fn request_now(&self, req: Req) {
         let what = req.name();
         let epoch = self.api.epoch();
+        let wait = request_now_wait(&req);
+        let targets = RatingTargets::of(&req);
         let turn = self.rating_turn(&req, epoch);
+        let mut started = false;
         // In the runtime: a timeout made outside it panics.
         let run = async {
             if let Some(turn) = turn {
                 wait_for_rating_writes(turn.waits).await;
                 if self.api.epoch() == epoch {
+                    started = true;
                     self.handle(req, Some(turn.stamp)).await;
+                } else if let Some(targets) = &targets {
+                    log::warn!("{what}: account changed before sending ratings for {:?}", targets.ids);
                 }
                 drop(turn.done);
             } else {
                 self.handle(req, None).await;
             }
         };
-        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), run).await }).is_err() {
-            log::warn!("{what}: no answer before closing");
+        if self.rt.block_on(async { tokio::time::timeout(wait, run).await }).is_err() {
+            if let Some(targets) = targets {
+                let status = if started { "not all confirmed" } else { "unsent" };
+                log::warn!("{what}: ratings {status} at the {wait:?} deadline: {:?}", targets.ids);
+            } else {
+                log::warn!("{what}: no answer before closing");
+            }
         }
     }
 
@@ -3585,6 +3604,16 @@ mod rating_write_tests {
 
     fn reserve(writes: &mut RatingWrites, req: Req, epoch: u64) -> RatingTurn {
         writes.reserve(RatingTargets::of(&req).unwrap(), epoch)
+    }
+
+    #[test]
+    fn settling_unlikes_gives_the_rating_queue_and_transport_a_longer_bounded_window() {
+        let batch = Req::LikeMany { video_ids: vec!["song".into()], like: false, versions: Default::default() };
+        for req in [batch, like("song", false), Req::UnlikeBoth { song: "song".into(), video: "video".into() }, Req::RemoveRating { video_id: "song".into(), was_disliked: false }] {
+            let wait = request_now_wait(&req);
+            assert!(wait > request_now_wait(&like("song", true)));
+            assert!(wait <= std::time::Duration::from_secs(10));
+        }
     }
 
     #[test]

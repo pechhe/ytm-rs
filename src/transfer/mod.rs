@@ -181,6 +181,15 @@ pub struct Job {
 }
 
 impl Job {
+    fn new(source: Source, dest: Dest) -> Self {
+        Self {
+            name: String::new(), source, dest, phase: Phase::Reading, read: (0, 0), read_secs: None,
+            tracks: Vec::new(), results: Vec::new(), not_songs: 0, search_started: None,
+            doubts: Vec::new(), saving: (0, 0), redo: None, waiting: false, summary: None,
+            paused: false, started: Instant::now(), created: Vec::new(), added: 0, liked: 0, reviewed: false,
+        }
+    }
+
     pub fn searched(&self) -> usize {
         self.results.iter().filter(|r| **r != Search::Pending).count()
     }
@@ -601,29 +610,7 @@ impl Transfer {
         self.cancel.store(false, Ordering::Relaxed);
         self.miss_uploads.lock().unwrap().clear();
         *self.resumable.lock().unwrap() = None;
-        *self.job.lock().unwrap() = Some(Job {
-            name: String::new(),
-            source: source.clone(),
-            dest,
-            phase: Phase::Reading,
-            read: (0, 0),
-            read_secs: None,
-            tracks: Vec::new(),
-            results: Vec::new(),
-            not_songs: 0,
-            search_started: None,
-            doubts: Vec::new(),
-            saving: (0, 0),
-            redo: None,
-            waiting: false,
-            summary: None,
-            paused: false,
-            started: Instant::now(),
-            created: Vec::new(),
-            added: 0,
-            liked: 0,
-            reviewed: false,
-        });
+        *self.job.lock().unwrap() = Some(Job::new(source, dest));
         let (this, api, http) = (self.clone(), rt.api(), rt.http());
         let rt_clone = rt.clone();
         *self.pinned.lock().unwrap() = Some((api.clone(), api.epoch()));
@@ -720,21 +707,23 @@ impl Transfer {
         f(self.job.lock().unwrap().as_mut().expect("transfer job"))
     }
 
+    fn paused(&self) -> Result<bool> {
+        if self.cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        // The rest would go to another account or channel than the part done.
+        if self.pinned.lock().unwrap().as_ref().is_some_and(|(api, epoch)| api.epoch() != *epoch) {
+            bail!(crate::tr!("transfer-error-account-changed"));
+        }
+        Ok(self.with_job(|j| j.paused))
+    }
+
     /// Cancelled: stop. Paused: wait here.
     async fn checkpoint(&self) -> Result<()> {
-        loop {
-            if self.cancel.load(Ordering::Relaxed) {
-                bail!("cancelled");
-            }
-            // The rest would go to another account or channel than the part done.
-            if self.pinned.lock().unwrap().as_ref().is_some_and(|(api, epoch)| api.epoch() != *epoch) {
-                bail!(crate::tr!("transfer-error-account-changed"));
-            }
-            if !self.with_job(|j| j.paused) {
-                return Ok(());
-            }
+        while self.paused()? {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+        Ok(())
     }
 
     async fn run(&self, api: &Arc<Api>, http: &reqwest::Client) -> Result<()> {
@@ -1071,21 +1060,36 @@ impl Transfer {
         Ok(self.with_job(|j| j.created.clone()))
     }
 
+    /// Don't overlap app batches while transferring likes, but let them run during a
+    /// pause. Recheck the pause/account after waiting for the lock as well.
+    async fn like_checkpoint(&self, turn: &mut Option<tokio::sync::MutexGuard<'static, ()>>) -> Result<()> {
+        loop {
+            if self.paused()? {
+                *turn = None;
+                self.checkpoint().await?;
+            }
+            if turn.is_some() {
+                return Ok(());
+            }
+            *turn = Some(match crate::backend::LIKES.try_lock() {
+                Ok(turn) => turn,
+                Err(_) => {
+                    self.with_job(|j| j.waiting = true);
+                    self.wake();
+                    let turn = crate::backend::LIKES.lock().await;
+                    self.with_job(|j| j.waiting = false);
+                    turn
+                }
+            });
+        }
+    }
+
     /// Like every song that isn't liked yet, oldest first, so Liked Music ends up in
     /// Spotify's order (newest at the top). Returns how many were liked before the
     /// transfer. Resuming skips what's liked by then, this transfer's likes included.
     async fn like_all(&self, api: &Api, ids: &[String]) -> Result<usize> {
-        // Not beside likes or unlikes of a selection in the app: they'd undo each other.
-        let _turn = match crate::backend::LIKES.try_lock() {
-            Ok(turn) => turn,
-            Err(_) => {
-                self.with_job(|j| j.waiting = true);
-                self.wake();
-                let turn = crate::backend::LIKES.lock().await;
-                self.with_job(|j| j.waiting = false);
-                turn
-            }
-        };
+        let mut turn = None;
+        self.like_checkpoint(&mut turn).await?;
         let read_liked = || async {
             let lm = retry(|| ytm::playlist(api, "LM", true, Some(20_000))).await.context(crate::tr!("transfer-error-read-liked"))?;
             anyhow::Ok(lm.tracks.into_iter().map(|t| t.id).collect::<HashSet<String>>())
@@ -1099,6 +1103,7 @@ impl Transfer {
         });
         let mut last_save = Instant::now();
         for id in &todo {
+            self.like_checkpoint(&mut turn).await?;
             self.like_one(api, id, true).await?;
             tokio::time::sleep(crate::backend::LIKE_GAP).await;
             if last_save.elapsed() > SAVE_EVERY {
@@ -1113,6 +1118,7 @@ impl Transfer {
         let (mut gone, mut before) = (0, usize::MAX);
         for round in 0..3 {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            self.like_checkpoint(&mut turn).await?;
             let now = read_liked().await?;
             let missing: Vec<&String> = ids.iter().rev().filter(|id| !now.contains(*id)).collect();
             if round == 0 {
@@ -1128,6 +1134,7 @@ impl Transfer {
             self.with_job(|j| j.redo = Some((0, missing.len())));
             self.wake();
             for (i, id) in missing.iter().enumerate() {
+                self.like_checkpoint(&mut turn).await?;
                 self.like_one(api, id, round == 0 && liked.contains(*id)).await?;
                 self.with_job(|j| j.redo = Some((i + 1, missing.len())));
                 tokio::time::sleep(crate::backend::LIKE_GAP).await;
@@ -1141,7 +1148,6 @@ impl Transfer {
     /// Like one song; `count`: it adds to the transfer's liked songs (not when it's one
     /// liked once already that YouTube Music dropped).
     async fn like_one(&self, api: &Api, id: &str, count: bool) -> Result<()> {
-        self.checkpoint().await?;
         let (mut tries, mut hung) = (0, 0);
         loop {
             // Refusals are held seconds before they're answered: send a slow one again
@@ -1432,6 +1438,23 @@ fn score(hit: &YtTrack, t: &Track) -> i32 {
 mod tests {
     use super::*;
     use crate::model::Link;
+
+    #[tokio::test]
+    async fn pausing_a_likes_transfer_yields_to_app_ratings() {
+        let dir = std::env::temp_dir().join(format!("ytm-transfer-pause-{}", std::process::id()));
+        {
+            let transfer = Transfer::new(&dir, Arc::new(|| {}), crate::library_db::LibraryDb::open(&dir).unwrap());
+            *transfer.job.lock().unwrap() = Some(Job::new(Source::Liked, Dest::Liked));
+            let mut turn = None;
+            transfer.like_checkpoint(&mut turn).await.unwrap();
+            transfer.with_job(|j| j.paused = true);
+            let mut paused = std::pin::pin!(transfer.like_checkpoint(&mut turn));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(paused.as_mut().poll(&mut cx).is_pending());
+            assert!(crate::backend::LIKES.try_lock().is_ok(), "ratings can take the lock while the transfer is parked");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn hit(title: &str, artists: &str) -> YtTrack {
         YtTrack {
