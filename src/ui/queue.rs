@@ -816,15 +816,15 @@ mod tests {
         let (backend_tx, backend_rx) = crossbeam_channel::unbounded();
         let (audio_tx, audio_rx) = crossbeam_channel::unbounded();
         backend_tx.send(Resp::PlayError { generation: 2, msg: "late error".into(), offer_backup_at: None }).unwrap();
-        audio_tx.send(AudioEvent::MixCanceled { generation: 2 }).unwrap();
+        audio_tx.send(AudioEvent::MixCanceled { generation: 2, exhausted: false }).unwrap();
 
         // The UI drains the backend before the pending audio event.
         let Resp::PlayError { generation, msg, .. } = backend_rx.try_recv().unwrap() else { unreachable!() };
         let mix = pending.as_mut().filter(|m| m.generation == generation).unwrap();
         assert!(mix.request_cancel(MixCancel::LoadFailed(msg)).is_none());
         assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
-        let AudioEvent::MixCanceled { generation } = audio_rx.try_recv().unwrap() else { unreachable!() };
-        assert!(MixingIn::finish_cancel(&mut pending, generation, &mut q).is_none());
+        let AudioEvent::MixCanceled { generation, exhausted } = audio_rx.try_recv().unwrap() else { unreachable!() };
+        assert!(MixingIn::finish_cancel(&mut pending, generation, exhausted, &mut q).is_none());
         assert!(pending.is_none());
         assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
         assert_eq!(ids(&q), ["a", "b", "c"]);
@@ -841,13 +841,34 @@ mod tests {
         assert!(matches!(pending.as_mut().unwrap().request_cancel(MixCancel::LoadFailed("failed".into())), Some(AudioCmd::CancelDjPreroll { generation: Some(2) })));
         assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
         assert_eq!(ids(&q), ["a", "b", "c", "b"]);
-        assert!(MixingIn::finish_cancel(&mut pending, 2, &mut q).is_some());
+        assert!(MixingIn::finish_cancel(&mut pending, 2, false, &mut q).is_some());
         assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
         assert_eq!(ids(&q), ["a", "c", "b"]);
         let next = q.upcoming_entry().unwrap().clone();
         assert_eq!(next.track.id, "c");
         q.heard_mix(next);
         assert_eq!(q.current().map(|t| t.id.as_str()), Some("c"));
+    }
+
+    #[test]
+    fn an_exhausted_unheard_deck_removes_only_its_entry_unless_canceled_by_the_listener() {
+        use super::super::MixingIn;
+        for requested in [false, true] {
+            let mut q = Queue::new(Repeat::Off);
+            q.replace(vec![track("a"), track("b"), track("c"), track("b")], 0, None);
+            let duplicate = q.entries[3].id;
+            let mut mix = MixingIn { generation: 2, entry: q.upcoming_entry().unwrap().clone(), cancel: None, playing_as: None };
+            if requested {
+                mix.mark_cancel_requested();
+            }
+            let mut pending = Some(mix);
+            assert!(MixingIn::finish_cancel(&mut pending, 3, true, &mut q).is_none(), "stale generation");
+            assert_eq!(MixingIn::finish_cancel(&mut pending, 2, true, &mut q).is_some(), !requested);
+            assert!(pending.is_none());
+            assert_eq!(q.current().unwrap().id, "a");
+            assert_eq!(q.upcoming().unwrap().id, if requested { "b" } else { "c" });
+            assert_eq!(q.entries.last().unwrap().id, duplicate);
+        }
     }
 
     #[test]

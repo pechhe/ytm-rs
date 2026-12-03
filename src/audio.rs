@@ -47,6 +47,8 @@ pub enum AudioCmd {
     /// A DJ handoff can be rolled back until the incoming deck is heard.
     DjHandoff(DjRequest),
     CancelDjPreroll { generation: Option<u64> },
+    /// Internal: B's decoder ended before the mixer heard it.
+    DjPrerollExhausted { generation: u64 },
     Seek(Duration),
     /// A song was asked for: open the device now, while its stream is still on the way.
     Warm,
@@ -97,7 +99,7 @@ pub enum AudioEvent {
     /// The incoming deck for `generation` rendered its first frame at nonzero gain.
     MixedIn { generation: u64 },
     /// The outgoing song kept playing; the incoming generation was never heard.
-    MixCanceled { generation: u64 },
+    MixCanceled { generation: u64, exhausted: bool },
     /// The song's download failed, so playback stopped at `at` (or a seek to `at`
     /// couldn't be served). Reopening the song there resolves a fresh stream.
     Interrupted { generation: u64, at: Duration, failure: stream::DownloadFailure },
@@ -2113,6 +2115,7 @@ fn run(
         let seeking = matches!(cmd, Ok(AudioCmd::Seek(_) | AudioCmd::SeekLive { .. }));
         let cancel = match &cmd {
             Ok(AudioCmd::CancelDjPreroll { generation }) => Some(*generation),
+            Ok(AudioCmd::DjPrerollExhausted { generation }) => Some(Some(*generation)),
             _ if seeking => Some(None),
             _ => None,
         };
@@ -2147,11 +2150,12 @@ fn run(
             quiet_from = None;
             show_norm(&status, shared.as_deref());
             status.set_position(song_pos(&song_ms).as_millis() as u64);
-            let _ = events.send(AudioEvent::MixCanceled { generation: p.request.in_gen });
+            let exhausted = matches!(cmd, Ok(AudioCmd::DjPrerollExhausted { .. }));
+            let _ = events.send(AudioEvent::MixCanceled { generation: p.request.in_gen, exhausted });
             wake();
         }
         match cmd {
-            Ok(AudioCmd::CancelDjPreroll { .. }) => {}
+            Ok(AudioCmd::CancelDjPreroll { .. } | AudioCmd::DjPrerollExhausted { .. }) => {}
             Ok(AudioCmd::Start { generation, mut decoder, shared: s, at }) => {
                 if generation != status.wanted_gen.load(Ordering::Relaxed) {
                     log::debug!("audio: dropping stale generation {generation}");
@@ -2491,7 +2495,7 @@ fn run(
                     }
                     ending_sent = false;
                     prepare_sent = false;
-                    let _ = events.send(AudioEvent::MixCanceled { generation });
+                    let _ = events.send(AudioEvent::MixCanceled { generation, exhausted: false });
                     wake();
                 }
             }
@@ -3023,7 +3027,7 @@ fn run(
             // the next one mustn't start playing.
             if player.empty() && seek_progress.pending.is_none() && !status.hushed.load(Ordering::Relaxed) {
                 if dj_preroll.as_ref().is_some_and(|p| !p.link.heard()) {
-                    let _ = tx.send(AudioCmd::CancelDjPreroll { generation: Some(current) });
+                    let _ = tx.send(AudioCmd::DjPrerollExhausted { generation: current });
                     continue;
                 }
                 clear_queued(&mut queued, &mut prepare_sent, true);

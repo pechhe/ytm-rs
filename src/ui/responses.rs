@@ -82,8 +82,8 @@ impl App {
                 AudioEvent::PrepareNext { generation } => self.stage_next(generation),
                 AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
                 AudioEvent::MixedIn { generation } => self.mixed_in(generation),
-                AudioEvent::MixCanceled { generation } => {
-                    if let Some((title, reason)) = MixingIn::finish_cancel(&mut self.mixing_in, generation, &mut self.queue) {
+                AudioEvent::MixCanceled { generation, exhausted } => {
+                    if let Some((title, reason)) = MixingIn::finish_cancel(&mut self.mixing_in, generation, exhausted, &mut self.queue) {
                         self.toast(crate::tr!("status-skipped-track", title = title.as_str(), reason = reason.as_str()));
                     }
                 }

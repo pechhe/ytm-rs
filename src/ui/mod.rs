@@ -2925,9 +2925,13 @@ impl MixingIn {
 
     /// Only a confirmed cancellation can remove a failed entry: B may have been
     /// heard while the request was in flight, in which case the engine adopts it.
-    fn finish_cancel(pending: &mut Option<Self>, generation: u64, queue: &mut Queue) -> Option<(String, String)> {
+    fn finish_cancel(pending: &mut Option<Self>, generation: u64, exhausted: bool, queue: &mut Queue) -> Option<(String, String)> {
         let mix = pending.take_if(|m| m.generation == generation)?;
-        let Some(MixCancel::LoadFailed(reason)) = mix.cancel else { return None };
+        let reason = match mix.cancel {
+            Some(MixCancel::LoadFailed(reason)) => reason,
+            None if exhausted => crate::tr!("status-dj-unheard-end").to_owned(),
+            _ => return None,
+        };
         let index = queue.entries.iter().position(|e| e.id == mix.entry.id)?;
         queue.remove(index)?;
         Some((mix.entry.track.title, reason))
