@@ -127,6 +127,7 @@ impl App {
     pub(super) fn already_in_playlist(&mut self, playlist_id: String, tracks: Vec<Track>) {
         let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
         self.lists.add_failed(&playlist_id, &video_ids);
+        self.suggest.not_added(&video_ids);
         self.sync_card_count(&playlist_id);
         // Which ones: one song is that song; of more, the ones a playlist kept whole here
         // lists (it may be out of date, so none found names none).

@@ -2,6 +2,7 @@
 suggest-to-sort = To sort
 suggest-add-song = Add “{ $song }” to
 suggest-not-now = Not now
+suggest-added = Added
 suggest-targets = Sort liked songs into
 suggest-targets-note = Liked songs are matched to these playlists by what's in them. A few words about one (“late-night, slow, warm”) help too.
 suggest-targets-empty = Pick playlists to sort liked songs into. When you like a song, the ones it fits are suggested, and nothing is added until you choose.

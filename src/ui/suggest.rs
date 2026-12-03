@@ -11,7 +11,7 @@ use egui::{Align2, Pos2, RichText, Sense, Ui, vec2};
 use ytm_core::suggest::{self, Liked, Profile, Reason, SongFacts, SortTarget, Suggestion};
 
 use super::pages::{Rows, divider, section_label, setting_row, setting_row_wide, settings_section, toggle};
-use super::widgets::{self, chip, named, pill};
+use super::widgets::{self, pill};
 use super::{Action, App};
 use crate::library_db::{TrackRecord, TrackRecordExt, track_input};
 use crate::model::{Target, Thumb, Track};
@@ -24,6 +24,8 @@ const PROMPT_SECS: f64 = 8.0;
 const RESYNC_SECS: i64 = 12 * 3600;
 /// A read of a target's songs that failed is tried again by itself this long after, once.
 const RETRY_SECS: f64 = 30.0;
+/// How long a playlist's button says Added before the offer closes or the To sort row leaves.
+const ADDED_SECS: f64 = 1.2;
 
 /// A read of a target's songs, from asking until all of them are here.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,6 +85,8 @@ pub struct Suggest {
     typing: HashMap<String, String>,
     /// When loaded lists were last looked at for targets' songs.
     looked: f64,
+    /// Songs just added from a suggestion this run: the playlist, and when.
+    added: HashMap<String, (String, f64)>,
 }
 
 struct Prompt {
@@ -132,6 +136,39 @@ impl Suggest {
     fn changed(&mut self) {
         self.stale = true;
         self.rows = None;
+    }
+
+    fn added(&mut self, video_id: &str, playlist_id: &str, now: f64) {
+        self.added.insert(video_id.to_owned(), (playlist_id.to_owned(), now));
+    }
+
+    /// The playlist a song was just added to, while its button still says Added.
+    fn adding(&self, video_id: &str, now: f64) -> Option<&str> {
+        self.added.get(video_id).filter(|(_, at)| now - at < ADDED_SECS).map(|(id, _)| id.as_str())
+    }
+
+    /// Added, and done saying so: out of To sort until YouTube Music says otherwise.
+    fn gone(&self, video_id: &str, now: f64) -> bool {
+        self.added.get(video_id).is_some_and(|(_, at)| now - at >= ADDED_SECS)
+    }
+
+    /// To sort worked out again: a song still saying Added keeps its place, though it's
+    /// sorted by now. Past that, what's worked out is what's so.
+    fn keep_adding(&mut self, old: Vec<Row>, mut rows: Vec<Row>, now: f64) -> Vec<Row> {
+        self.added.retain(|_, (_, at)| now - *at < ADDED_SECS);
+        for (i, r) in old.into_iter().enumerate() {
+            if self.added.contains_key(&r.track.id) && !rows.iter().any(|n| n.track.id == r.track.id) {
+                rows.insert(i.min(rows.len()), r);
+            }
+        }
+        rows
+    }
+
+    /// Songs YouTube Music didn't add after all: to sort again.
+    pub(super) fn not_added(&mut self, video_ids: &[String]) {
+        for id in video_ids {
+            self.added.remove(id);
+        }
     }
 }
 
@@ -256,14 +293,17 @@ impl App {
         }
     }
 
-    /// Add the song to a target, as Add to playlist does. Once YouTube Music takes it, it's
-    /// learned there (`sorted_into`).
-    fn sort_into(&mut self, playlist_id: String, track: Track) {
+    /// Add the song to a target, as Add to playlist does. Its button says Added for a
+    /// moment, then the offer closes and its To sort row leaves. Once YouTube Music takes
+    /// it, it's learned there (`sorted_into`).
+    fn sort_into(&mut self, playlist_id: String, track: Track, now: f64) {
         if !self.logged_in {
             return self.toast(crate::tr!("status-sign-in-edit"));
         }
-        if self.suggest.prompt.as_ref().is_some_and(|p| p.track.id == track.id) {
-            self.suggest.prompt = None;
+        self.suggest.added(&track.id, &playlist_id, now);
+        if let Some(p) = self.suggest.prompt.as_mut().filter(|p| p.track.id == track.id) {
+            // Its time runs out as Added does.
+            p.shown = now - (PROMPT_SECS - ADDED_SECS);
         }
         // Its answer says "Added to playlist", as Add to playlist's does.
         self.add_to_playlist(playlist_id, std::slice::from_ref(&track), Duplicates::Ask);
@@ -291,18 +331,19 @@ impl App {
     }
 
     /// The songs to sort, each with its suggestions.
-    fn rows_to_sort(&mut self) -> Vec<&Row> {
+    fn rows_to_sort(&mut self, now: f64) -> Vec<&Row> {
         if self.suggest.rows.is_none() || self.suggest.stale {
+            let old = self.suggest.rows.take().unwrap_or_default();
             let db = self.library_db.clone();
             let new = db.sort_likes().unwrap_or_default();
             let older = if self.suggest.include_older { db.older_likes().unwrap_or_default() } else { Vec::new() };
             let profiles = self.suggest.profiles(&db).to_vec();
             let liked = suggest::to_sort(new, older, self.suggest.enabled_at, &profiles, &self.suggest.dismissed, |_| true);
             let rows = liked.iter().map(|l| Row { track: track_of(l), suggestions: suggest::suggest(&profiles, &l.facts) }).collect();
-            self.suggest.rows = Some(rows);
+            self.suggest.rows = Some(self.suggest.keep_adding(old, rows, now));
         }
-        let liked = &self.liked;
-        self.suggest.rows.as_deref().unwrap_or_default().iter().filter(|r| liked.contains(&r.track.id)).collect()
+        let (liked, suggest) = (&self.liked, &self.suggest);
+        suggest.rows.as_deref().unwrap_or_default().iter().filter(|r| liked.contains(&r.track.id) && !suggest.gone(&r.track.id, now)).collect()
     }
 }
 
@@ -311,7 +352,7 @@ impl App {
 pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
     if let Some(p) = &mut app.suggest.prompt {
         let hovered = ctx.memory(|m| m.area_rect(prompt_id())).zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.contains(p));
-        if p.shown >= 0.0 && hovered {
+        if p.shown >= 0.0 && hovered && !app.suggest.added.contains_key(&p.track.id) {
             p.shown = p.shown.max(now - 1.0);
         }
         if p.generation != app.generation || (p.shown >= 0.0 && now - p.shown > PROMPT_SECS) {
@@ -377,6 +418,7 @@ pub(super) fn prompt(app: &mut App, ctx: &egui::Context, now: f64) {
     }
     let age = (now - p.shown) as f32;
     let (track, suggestions) = (p.track.clone(), p.suggestions.clone());
+    let adding = app.suggest.adding(&track.id, now).map(str::to_owned);
     let tl = app.look().app.toast_look.clone();
     let shown = if theme::anim_off() { 1.0 } else { theme::ease_out(age / theme::secs(0.25) as f32) };
     let t = shown * (1.0 - ((age - PROMPT_SECS as f32 + 0.4) / theme::secs(0.4) as f32).clamp(0.0, 1.0));
@@ -415,11 +457,9 @@ pub(super) fn prompt(app: &mut App, ctx: &egui::Context, now: f64) {
                                 ui.spacing_mut().item_spacing.x = 14.0;
                                 let lead = crate::tr!("suggest-add-song", song = widgets::song_name(&track.title, false).as_ref());
                                 ui.label(RichText::new(lead).font(theme::regular(14.0)).color(theme::text_dim()));
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 for (i, s) in suggestions.iter().enumerate() {
-                                    if i > 0 {
-                                        ui.label(RichText::new("·").font(theme::regular(14.0)).color(theme::text_faint()));
-                                    }
-                                    if link(ui, &s.title, &reasons(&s.reasons)) {
+                                    if add_button(ui, s, i == 0, adding.as_deref()) {
                                         picked = Some(s.playlist_id.clone());
                                     }
                                 }
@@ -433,7 +473,7 @@ pub(super) fn prompt(app: &mut App, ctx: &egui::Context, now: f64) {
                 });
         });
     if let Some(id) = picked {
-        app.sort_into(id, track);
+        app.sort_into(id, track, now);
     } else if dismissed {
         app.suggest.prompt = None;
     }
@@ -443,18 +483,15 @@ pub(super) fn prompt(app: &mut App, ctx: &egui::Context, now: f64) {
     }
 }
 
-/// A playlist to add to, in the toast's Undo look: its name, underlined under the pointer.
-fn link(ui: &mut Ui, label: &str, tip: &str) -> bool {
-    let color = theme::text();
-    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(14.0), color);
-    let (r, resp) = ui.allocate_exact_size(text.size(), Sense::click());
-    let resp = named(resp, label).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.hovered() {
-        ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, color));
+/// A playlist to add a song to: "+ Late Night", as a pill, the best one filled. Once
+/// it's added, "✓ Added" for a moment, and no more clicks.
+fn add_button(ui: &mut Ui, s: &Suggestion, best: bool, adding: Option<&str>) -> bool {
+    if adding == Some(s.playlist_id.as_str()) {
+        pill(ui, crate::tr!("suggest-added"), Some(icon::CHECK), best);
+        return false;
     }
-    widgets::focus_ring(ui, &resp, r.expand(3.0), 4.0);
-    ui.painter().galley(r.min, text, color);
-    resp.clicked()
+    let resp = pill(ui, &s.title, Some(icon::PLUS), best).on_hover_text(reasons(&s.reasons));
+    adding.is_none() && resp.clicked()
 }
 
 /// What a To sort row asked for.
@@ -469,7 +506,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
     targets(app, ui);
     let rows = Rows::new(app, now);
     let liked = app.liked.clone();
-    let list: Vec<(Track, Vec<Suggestion>)> = app.rows_to_sort().into_iter().map(|r| (r.track.clone(), r.suggestions.clone())).collect();
+    let list: Vec<(Track, Vec<Suggestion>)> = app.rows_to_sort(now).into_iter().map(|r| (r.track.clone(), r.suggestions.clone())).collect();
     if app.suggest.targets.is_empty() {
         return;
     }
@@ -481,7 +518,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     ui.add_space(10.0);
     let tracks: Vec<Track> = list.iter().map(|(t, _)| t.clone()).collect();
-    let h = widgets::row_height(ui) + 40.0;
+    let h = widgets::row_height(ui) + 50.0;
     let top = ui.cursor().top();
     let clip = ui.clip_rect();
     let first = (((clip.top() - top) / h).floor().max(0.0) as usize).min(list.len());
@@ -495,14 +532,15 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
                 app.actions.push(Action::Play(tracks.clone(), i));
             }
             // Under the song's name, past its cover.
-            let line = egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, rect.bottom() - 40.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 10.0));
+            let line = egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, rect.bottom() - 48.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0));
+            let adding = app.suggest.adding(&track.id, now);
             let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(line).layout(egui::Layout::left_to_right(egui::Align::Center)));
             sub.spacing_mut().item_spacing.x = 8.0;
             if suggestions.is_empty() {
                 sub.label(RichText::new(crate::tr!("suggest-no-match")).font(theme::regular(13.0)).color(theme::text_faint()));
             }
             for s in suggestions {
-                if chip(&mut sub, &s.title, false).on_hover_text(reasons(&s.reasons)).clicked() {
+                if add_button(&mut sub, s, false, adding) {
                     todo = Some(Do::Add(s.playlist_id.clone(), track.clone()));
                 }
             }
@@ -520,8 +558,12 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
         });
     }
     ui.add_space((list.len() - last) as f32 * h);
+    // The row leaves once Added has been seen.
+    if let Some(left) = app.suggest.added.values().map(|(_, at)| ADDED_SECS - (now - at)).filter(|l| *l > 0.0).reduce(f64::min) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
     match todo {
-        Some(Do::Add(id, track)) => app.sort_into(id, track),
+        Some(Do::Add(id, track)) => app.sort_into(id, track, now),
         Some(Do::Dismiss(id)) => app.dismiss_sort(&id),
         None => {}
     }
@@ -649,6 +691,38 @@ mod tests {
         assert_eq!(reasons(&[Reason::Artist { name: "Mira Vale".into(), songs: 1 }]), "A song by Mira Vale");
         assert_eq!(reasons(&[Reason::Words { word: "slow".into() }]), "Fits “slow”");
         assert_eq!(reasons(&[]), "");
+    }
+
+    #[test]
+    fn an_added_song_says_so_then_leaves_unless_it_wasnt_added() {
+        let mut s = Suggest::default();
+        s.added("v1", "PL1", 100.0);
+        // Its button says Added, and the row stays while it does.
+        assert_eq!(s.adding("v1", 100.5), Some("PL1"));
+        assert!(!s.gone("v1", 100.5));
+        assert_eq!(s.adding("v2", 100.5), None);
+        // Then the row leaves.
+        assert_eq!(s.adding("v1", 101.3), None);
+        assert!(s.gone("v1", 101.3));
+        // YouTube Music didn't add it: it's to sort again.
+        s.not_added(&["v1".to_owned()]);
+        assert!(!s.gone("v1", 101.3));
+        assert_eq!(s.adding("v1", 101.3), None);
+    }
+
+    #[test]
+    fn a_song_saying_added_keeps_its_row_when_to_sort_is_worked_out_again() {
+        let row = |id: &str| Row { track: Track { id: id.into(), ..Default::default() }, suggestions: Vec::new() };
+        let ids = |rows: &[Row]| rows.iter().map(|r| r.track.id.clone()).collect::<Vec<_>>();
+        let mut s = Suggest::default();
+        s.added("b", "PL1", 100.0);
+        // YouTube Music took it at once: it's sorted, but still says Added, in its place.
+        let rows = s.keep_adding(vec![row("a"), row("b"), row("c")], vec![row("a"), row("c")], 100.5);
+        assert_eq!(ids(&rows), ["a", "b", "c"]);
+        // Done saying so: worked out again, it's gone, and so is what was kept for it.
+        let rows = s.keep_adding(rows, vec![row("a"), row("c")], 101.5);
+        assert_eq!(ids(&rows), ["a", "c"]);
+        assert!(s.added.is_empty());
     }
 
     #[test]

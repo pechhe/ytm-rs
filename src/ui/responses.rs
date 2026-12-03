@@ -738,6 +738,7 @@ impl App {
                 }
                 // Shown as added: out again, and a reload makes sure of the rest.
                 self.lists.add_failed(&id, &video_ids);
+                self.suggest.not_added(&video_ids);
                 self.sync_card_count(&id);
                 if self.lists.get(&id).is_some() {
                     self.load_list(&id, false, true);

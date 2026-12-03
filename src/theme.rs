@@ -991,6 +991,7 @@ pub mod icon {
     pub const MUSIC: char = '\u{e122}';
     pub const SPARKLES: char = '\u{e412}';
     pub const CHECK: char = '\u{e06c}';
+    pub const PLUS: char = '\u{e13d}';
     pub const CIRCLE_USER: char = '\u{e461}';
     pub const EXPAND: char = '\u{e21a}';
     pub const SHRINK: char = '\u{e220}';
