@@ -73,9 +73,10 @@ pub struct Suggest {
     enabled_at: Option<i64>,
     include_older: bool,
     dismissed: HashSet<String>,
-    /// To sort as last worked out, before songs no longer liked are left out; `None` to
-    /// work it out again.
+    /// To sort as last worked out, before songs no longer liked are left out.
     rows: Option<Vec<Row>>,
+    /// Keep the old rows for Added feedback, even when the next view needs rebuilding.
+    rows_dirty: bool,
     prompt: Option<Prompt>,
     /// Each target's songs as last kept from its loaded list, so an unchanged load isn't kept again.
     kept: HashMap<String, u64>,
@@ -98,6 +99,12 @@ struct Prompt {
     generation: u64,
 }
 
+impl Prompt {
+    fn expires_at(&self, added_at: Option<f64>) -> Option<f64> {
+        added_at.map(|at| at + ADDED_SECS).or_else(|| (self.shown >= 0.0).then_some(self.shown + PROMPT_SECS))
+    }
+}
+
 pub(super) struct Row {
     track: Track,
     suggestions: Vec<Suggestion>,
@@ -115,8 +122,7 @@ impl Suggest {
         self.enabled_at = db.sort_enabled_at();
         self.include_older = db.sort_include_older();
         self.dismissed = db.sort_dismissed().unwrap_or_default();
-        self.stale = true;
-        self.rows = None;
+        self.changed();
     }
 
     pub fn is_target(&self, id: &str) -> bool {
@@ -128,14 +134,13 @@ impl Suggest {
         if self.stale {
             self.profiles = self.targets.iter().map(|t| Profile::learn(t, &db.sort_target_songs(&t.playlist_id).unwrap_or_default())).collect();
             self.stale = false;
-            self.rows = None;
         }
         &self.profiles
     }
 
     fn changed(&mut self) {
         self.stale = true;
-        self.rows = None;
+        self.rows_dirty = true;
     }
 
     fn added(&mut self, video_id: &str, playlist_id: &str, now: f64) {
@@ -155,13 +160,30 @@ impl Suggest {
     /// To sort worked out again: a song still saying Added keeps its place, though it's
     /// sorted by now. Past that, what's worked out is what's so.
     fn keep_adding(&mut self, old: Vec<Row>, mut rows: Vec<Row>, now: f64) -> Vec<Row> {
-        self.added.retain(|_, (_, at)| now - *at < ADDED_SECS);
+        self.added.retain(|id, (_, at)| now - *at < ADDED_SECS || rows.iter().any(|r| &r.track.id == id));
         for (i, r) in old.into_iter().enumerate() {
-            if self.added.contains_key(&r.track.id) && !rows.iter().any(|n| n.track.id == r.track.id) {
+            if self.adding(&r.track.id, now).is_some() {
+                if let Some(at) = rows.iter().position(|n| n.track.id == r.track.id) {
+                    rows.remove(at);
+                }
                 rows.insert(i.min(rows.len()), r);
             }
         }
         rows
+    }
+
+    fn update_rows(&mut self, db: &crate::library_db::LibraryDb, now: f64) {
+        if self.rows.is_some() && !self.rows_dirty {
+            return;
+        }
+        let old = self.rows.take().unwrap_or_default();
+        let new = db.sort_likes().unwrap_or_default();
+        let older = if self.include_older { db.older_likes().unwrap_or_default() } else { Vec::new() };
+        self.profiles(db);
+        let liked = suggest::to_sort(new, older, self.enabled_at, &self.profiles, &self.dismissed, |_| true);
+        let rows = liked.iter().map(|l| Row { track: track_of(l), suggestions: suggest::suggest(&self.profiles, &l.facts) }).collect();
+        self.rows = Some(self.keep_adding(old, rows, now));
+        self.rows_dirty = false;
     }
 
     /// Songs YouTube Music didn't add after all: to sort again.
@@ -272,7 +294,7 @@ impl App {
                 log::warn!("like to sort {}: {e:#}", t.id);
             }
         }
-        self.suggest.rows = None;
+        self.suggest.rows_dirty = true;
     }
 
     /// A song liked or loved by itself: offer the playlists it fits best, if any fit well.
@@ -301,10 +323,6 @@ impl App {
             return self.toast(crate::tr!("status-sign-in-edit"));
         }
         self.suggest.added(&track.id, &playlist_id, now);
-        if let Some(p) = self.suggest.prompt.as_mut().filter(|p| p.track.id == track.id) {
-            // Its time runs out as Added does.
-            p.shown = now - (PROMPT_SECS - ADDED_SECS);
-        }
         // Its answer says "Added to playlist", as Add to playlist's does.
         self.add_to_playlist(playlist_id, std::slice::from_ref(&track), Duplicates::Ask);
     }
@@ -327,21 +345,12 @@ impl App {
             log::warn!("dismiss {video_id}: {e:#}");
         }
         self.suggest.dismissed.insert(video_id.to_owned());
-        self.suggest.rows = None;
+        self.suggest.rows_dirty = true;
     }
 
     /// The songs to sort, each with its suggestions.
     fn rows_to_sort(&mut self, now: f64) -> Vec<&Row> {
-        if self.suggest.rows.is_none() || self.suggest.stale {
-            let old = self.suggest.rows.take().unwrap_or_default();
-            let db = self.library_db.clone();
-            let new = db.sort_likes().unwrap_or_default();
-            let older = if self.suggest.include_older { db.older_likes().unwrap_or_default() } else { Vec::new() };
-            let profiles = self.suggest.profiles(&db).to_vec();
-            let liked = suggest::to_sort(new, older, self.suggest.enabled_at, &profiles, &self.suggest.dismissed, |_| true);
-            let rows = liked.iter().map(|l| Row { track: track_of(l), suggestions: suggest::suggest(&profiles, &l.facts) }).collect();
-            self.suggest.rows = Some(self.suggest.keep_adding(old, rows, now));
-        }
+        self.suggest.update_rows(&self.library_db, now);
         let (liked, suggest) = (&self.liked, &self.suggest);
         suggest.rows.as_deref().unwrap_or_default().iter().filter(|r| liked.contains(&r.track.id) && !suggest.gone(&r.track.id, now)).collect()
     }
@@ -352,13 +361,15 @@ impl App {
 pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
     if let Some(p) = &mut app.suggest.prompt {
         let hovered = ctx.memory(|m| m.area_rect(prompt_id())).zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.contains(p));
-        if p.shown >= 0.0 && hovered && !app.suggest.added.contains_key(&p.track.id) {
+        let added_at = app.suggest.added.get(&p.track.id).map(|(_, at)| *at);
+        if p.shown >= 0.0 && hovered && added_at.is_none() {
             p.shown = p.shown.max(now - 1.0);
         }
-        if p.generation != app.generation || (p.shown >= 0.0 && now - p.shown > PROMPT_SECS) {
+        let left = p.expires_at(added_at).map(|end| end - now);
+        if p.generation != app.generation || left.is_some_and(|left| left <= 0.0) {
             app.suggest.prompt = None;
-        } else if p.shown >= 0.0 {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64((PROMPT_SECS - (now - p.shown)).max(0.05)));
+        } else if let Some(left) = left {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
     }
     if app.suggest.targets.is_empty() || now - app.suggest.looked < 1.0 {
@@ -421,7 +432,7 @@ pub(super) fn prompt(app: &mut App, ctx: &egui::Context, now: f64) {
     let adding = app.suggest.adding(&track.id, now).map(str::to_owned);
     let tl = app.look().app.toast_look.clone();
     let shown = if theme::anim_off() { 1.0 } else { theme::ease_out(age / theme::secs(0.25) as f32) };
-    let t = shown * (1.0 - ((age - PROMPT_SECS as f32 + 0.4) / theme::secs(0.4) as f32).clamp(0.0, 1.0));
+    let t = if adding.is_some() { 1.0 } else { shown * (1.0 - ((age - PROMPT_SECS as f32 + 0.4) / theme::secs(0.4) as f32).clamp(0.0, 1.0)) };
     let screen = ctx.content_rect();
     let toast = app.toast.as_ref().filter(|(_, s)| *s >= 0.0).and_then(|_| ctx.memory(|m| m.area_rect(egui::Id::unique("toast"))));
     let bottom = toast.map_or(screen.bottom() - 104.0, |r| r.top() - 10.0);
@@ -673,7 +684,7 @@ fn targets(app: &mut App, ui: &mut Ui) {
             log::warn!("include older likes: {e:#}");
         }
         app.suggest.include_older = older;
-        app.suggest.rows = None;
+        app.suggest.rows_dirty = true;
     }
 }
 
@@ -719,6 +730,35 @@ mod tests {
         s.not_added(&["v1".to_owned()]);
         assert!(!s.gone("v1", 101.3));
         assert_eq!(s.adding("v1", 101.3), None);
+    }
+
+    #[test]
+    fn prompt_added_time_is_measured_from_the_click_even_early_in_a_run() {
+        let prompt = Prompt { track: Track::default(), suggestions: vec![], shown: 0.5, generation: 1 };
+        assert_eq!(prompt.expires_at(None), Some(8.5));
+        assert_eq!(prompt.expires_at(Some(1.0)), Some(2.2));
+    }
+
+    #[test]
+    fn a_fast_confirmation_does_not_cut_short_added() {
+        let dir = std::env::temp_dir().join(format!("ytm-sort-{}", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        db.set_sort_target("PL1", "Late Night", true).unwrap();
+        let track = Track { id: "v".into(), title: "Song".into(), ..Default::default() };
+        let song = track_input(&track, false);
+        db.record_sort_like(&song, None, crate::library_db::now_unix()).unwrap();
+        let mut s = Suggest::new(&db);
+        s.update_rows(&db, 100.0);
+        assert_eq!(s.rows.as_ref().unwrap().len(), 1);
+        s.added("v", "PL1", 100.0);
+        db.add_sort_target_songs("PL1", &[song]).unwrap();
+        s.changed();
+        s.update_rows(&db, 100.2);
+        assert_eq!(s.rows.as_ref().unwrap()[0].track.id, "v");
+        assert_eq!(s.adding("v", 101.19), Some("PL1"));
+        assert!(s.gone("v", 101.21));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
