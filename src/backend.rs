@@ -1750,17 +1750,13 @@ impl Backend {
                 Req::CreatePlaylist { title, tracks } => {
                     let epoch = api.epoch();
                     let id = ytm::create_playlist(api, &title, None).await?;
-                    let mut added = Vec::new();
-                    let mut add_error = None;
-                    if !tracks.is_empty() && api.epoch() == epoch {
+                    let result = if !tracks.is_empty() && api.epoch() == epoch {
                         let video_ids: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
-                        match ytm::add_videos_confirmed_at(api, epoch, &id, &video_ids, ytm::Duplicates::Skip).await {
-                            Ok(Some(ids)) => added = confirmed_tracks(tracks, ids),
-                            Ok(None) => {}
-                            Err(e) => add_error = Some(crate::tr!("backend-error", operation = crate::tr!("ui-add-playlist"), error = e.to_string())),
-                        }
-                    }
-                    Resp::PlaylistCreated { id, added, add_error }
+                        ytm::add_videos_confirmed_at(api, epoch, &id, &video_ids, ytm::Duplicates::Skip).await
+                    } else {
+                        Ok(None)
+                    };
+                    playlist_created_answer(id, tracks, result)
                 }
                 Req::SyncSmartMirrors { db, epoch } => {
                     let view = crate::smart_mirror::update(&self.smart_mirrors, api, &db, epoch).await
@@ -3311,12 +3307,7 @@ fn playlist_add_answer(epoch: u64, id: String, tracks: Vec<Track>, kind: Playlis
         result => {
             let e = result.err().unwrap_or_else(|| anyhow::anyhow!("unexpected duplicate response"));
             log::warn!("{what} failed: {e:#}");
-            let error = if e.is::<ytm::UnconfirmedPlaylistAdd>() {
-                crate::tr!("backend-playlist-add-unconfirmed").to_owned()
-            } else {
-                e.to_string()
-            };
-            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added: Vec::new(), sorted: None, error: Some(crate::tr!("backend-error", operation = what, error = error)) }
+            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added: Vec::new(), sorted: None, error: Some(playlist_add_error(what, &e)) }
         }
     }
 }
@@ -3339,6 +3330,33 @@ fn playlist_add_toast_translates_an_unconfirmed_reply() {
     let answer = playlist_add_answer(0, "PL1".to_owned(), Vec::new(), PlaylistAdd::Manual(ytm::Duplicates::Skip), Err(ytm::UnconfirmedPlaylistAdd.into()), "add");
     let expected = crate::tr!("backend-error", operation = "add", error = crate::tr!("backend-playlist-add-unconfirmed"));
     assert!(matches!(answer, Resp::AddedToPlaylist { error: Some(error), .. } if error == expected));
+}
+
+fn playlist_created_answer(id: String, tracks: Vec<Track>, result: anyhow::Result<Option<HashSet<String>>>) -> Resp {
+    let (added, add_error) = match result {
+        Ok(Some(ids)) => (confirmed_tracks(tracks, ids), None),
+        Ok(None) => (Vec::new(), None),
+        Err(e) => (Vec::new(), Some(playlist_add_error(crate::tr!("ui-add-playlist"), &e))),
+    };
+    Resp::PlaylistCreated { id, added, add_error }
+}
+
+fn playlist_add_error(operation: &str, error: &anyhow::Error) -> String {
+    let error = if error.is::<ytm::UnconfirmedPlaylistAdd>() {
+        crate::tr!("backend-playlist-add-unconfirmed").to_owned()
+    } else {
+        error.to_string()
+    };
+    crate::tr!("backend-error", operation = operation, error = error)
+}
+
+#[cfg(test)]
+#[test]
+fn initial_playlist_add_toast_translates_an_unconfirmed_reply() {
+    let track = Track { id: "v".to_owned(), ..Default::default() };
+    let answer = playlist_created_answer("PLA".to_owned(), vec![track], Err(ytm::UnconfirmedPlaylistAdd.into()));
+    let expected = crate::tr!("backend-error", operation = crate::tr!("ui-add-playlist"), error = crate::tr!("backend-playlist-add-unconfirmed"));
+    assert!(matches!(answer, Resp::PlaylistCreated { id, added, add_error: Some(error) } if id == "PLA" && added.is_empty() && error == expected));
 }
 
 fn confirmed_tracks(tracks: Vec<Track>, mut added: HashSet<String>) -> Vec<Track> {
