@@ -811,6 +811,20 @@ type Prepared = Arc<std::sync::Mutex<Option<Receiver<anyhow::Result<TrackDecoder
 /// Build a decoder for `j` (it may wait for the download) and hand it to the audio thread.
 /// `pending`: the seek asked for since, if any.
 fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
+    if j.shared.seek_needs_fresh_stream() {
+        // At DJ EOF the retained buffer outlives the download. Opening a decoder
+        // over it can fail at the header, or appear to seek but run into a hole.
+        // Use the same fresh load as a playback interruption, at the seek target.
+        let SeekJob { shared, pos, live, generation, seek, .. } = j;
+        let at = live.map_or(pos, |(p, at)| p + at.elapsed());
+        let failure = shared.failure().unwrap_or_else(|| stream::DownloadFailure {
+            reason: "the retained stream window cannot be refilled".to_owned(),
+            offer_backup: false,
+        });
+        let event = AudioEvent::Interrupted { generation, at, failure };
+        let _ = tx.send(AudioCmd::SeekFailed { generation, seek, event });
+        return;
+    }
     let seekable = !j.pos.is_zero();
     let prepared = if seekable { j.prepared.lock().unwrap().take() } else { None };
     let decoder = prepared.and_then(|rx| rx.recv().ok()).unwrap_or_else(|| stream::decoder(j.shared.clone(), seekable));
@@ -2459,6 +2473,13 @@ fn run(
             Ok(AudioCmd::SeekFailed { generation, seek, event }) => {
                 if generation == current && seek_progress.accepts(seek) {
                     seek_progress.pending = None;
+                    if matches!(event, AudioEvent::Interrupted { .. }) && player.empty() {
+                        // The UI will reload this track. Do not emit Finished for
+                        // the exhausted decoder and advance the queue again.
+                        current = 0;
+                        shared = None;
+                        status.playing.store(false, Ordering::Relaxed);
+                    }
                     let _ = events.send(event);
                     wake();
                 }
@@ -3690,12 +3711,30 @@ mod tests {
 
     #[test]
     fn seeking_canceled_preroll_reopens_the_outgoing_song_even_after_eof() {
+        let shared = Shared::from_bytes(include_bytes!("testdata/opus.webm").to_vec(), 1_000, None);
+        let pos = Duration::from_millis(250);
+        let AudioCmd::Replace { generation: 1, at, mut decoder, .. } = seek_after_canceled_eof(shared, pos) else { panic!("seek must rebuild A's decoder") };
+        assert_eq!(at, pos);
+        assert!(decoder.next().is_some());
+    }
+
+    #[test]
+    fn seeking_canceled_preroll_with_an_evicted_window_reopens_a_at_the_target() {
+        let pos = Duration::from_millis(250);
+        assert!(matches!(
+            seek_after_canceled_eof(Shared::test_windowed_eof(), pos),
+            AudioCmd::SeekFailed { seek: 1, event: AudioEvent::Interrupted { generation: 1, at, failure }, .. }
+                if at == pos && !failure.offer_backup
+        ), "the normal recovery path must reload A at the target, not just report a seek error");
+    }
+
+    fn seek_after_canceled_eof(shared: Arc<Shared>, pos: Duration) -> AudioCmd {
         let status = AudioStatus::default();
         status.dj_mode.store(DjMode::Mix as u8, Ordering::Relaxed);
         status.wanted_gen.store(2, Ordering::Relaxed);
         let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(8_000));
         let end = Duration::from_secs(1);
-        let mut shared = Some(Shared::from_bytes(include_bytes!("testdata/opus.webm").to_vec(), 1_000, None));
+        let mut shared = Some(shared);
         let event = finish_track(&mut shared, 1, end, status.dj_mix());
         assert!(matches!(event, AudioEvent::Finished { generation: 1 }));
 
@@ -3712,12 +3751,9 @@ mod tests {
         let mut restored = p.cancel(None, &status, &mut fading).expect("B hasn't rendered");
         assert!(restored.player.empty());
         let shared = restored.shared.take().expect("the ended song still needs a source for seeking");
-        let pos = Duration::from_millis(250);
         let (tx, rx) = unbounded();
         build_seek(SeekJob { shared, prepared: p.prepared_seek, pos, live: None, generation: p.request.out_gen, seek: 1 }, &Default::default(), &tx);
-        let AudioCmd::Replace { generation: 1, at, mut decoder, .. } = rx.try_recv().unwrap() else { panic!("seek must rebuild A's decoder") };
-        assert_eq!(at, pos);
-        assert!(decoder.next().is_some());
+        rx.try_recv().unwrap()
     }
 
     #[test]

@@ -222,6 +222,23 @@ impl Shared {
         shared
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_windowed_eof() -> Arc<Self> {
+        let data = include_bytes!("testdata/opus.webm");
+        let s = Self::new(WINDOWED_FROM + BLOCK, 1_000, None, true, false);
+        let last = block_count(s.total) - 1;
+        s.put(0, Bytes::from_static(data));
+        s.put(last, Bytes::from_static(b"tail"));
+        let mut reader = StreamReader::new(s.clone());
+        assert_eq!(reader.block_at(0).unwrap(), &data[..]);
+        // Move the last reader to the end, so the next put evicts the head.
+        assert_eq!(reader.block_at(last).unwrap(), &b"tail"[..]);
+        s.put(last, Bytes::from_static(b"tail"));
+        assert!(s.inner.lock().unwrap().blocks[0].is_none());
+        drop(reader);
+        s
+    }
+
     /// The whole file, once every block has arrived (a download nobody's reading).
     pub fn bytes(&self) -> Option<Vec<u8>> {
         let inner = self.inner.lock().unwrap();
@@ -235,6 +252,12 @@ impl Shared {
     /// Every block is in memory: readers never wait and the buffer can be replayed.
     pub fn is_complete(&self) -> bool {
         self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
+    }
+
+    /// A windowed buffer whose workers stopped can't refill evicted blocks.
+    pub fn seek_needs_fresh_stream(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.cancelled && inner.windowed && inner.blocks.iter().any(Option::is_none)
     }
 
     /// How much of the song's start is in memory, unbroken: reading that far won't wait
