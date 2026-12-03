@@ -278,7 +278,6 @@ impl<S: rodio::Source> DjDeck<S> {
     /// Moved somewhere else in the song (a seek): the transition it was playing its part
     /// in no longer lines up, so it plays on as it is, at its own tempo.
     fn leave_transition(&mut self) {
-        self.took_slot = true;
         if let Some(run) = self.run.take() {
             if let Some(f) = &run.job.factor {
                 f.store(1f32.to_bits(), Ordering::Relaxed);
@@ -956,6 +955,22 @@ mod tests {
         assert!(after.iter().all(|&s| s == 0.5), "{:?}", &after[..8]);
         // Half a second on from there.
         assert!(d.in_ms.load(Ordering::Relaxed).abs_diff(5_500) < 20, "at {} ms", d.in_ms.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_in_place_seek_leaves_the_next_handoff_available() {
+        use rodio::Source;
+        let src = rodio::buffer::SamplesBuffer::new(rodio::nz!(1), rodio::nz!(48_000), vec![0.5; 48_000]);
+        let slot = DeckSlot::default();
+        let pos = Arc::new(AtomicU64::new(2_000));
+        let mut deck = DjDeck::new(src, pos, slot.clone());
+        deck.try_seek(Duration::from_millis(500)).unwrap();
+        let p = flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0);
+        let link = DjLink::new(&p, Arc::default(), Arc::default());
+        link.arm(p.mix_out_ms, p.len_ms);
+        slot.set(DeckJob { link: link.clone(), incoming: false, factor: None }).unwrap();
+        assert!(deck.next().is_some());
+        assert!(link.begun());
     }
 
     #[test]
