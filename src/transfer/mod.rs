@@ -1251,17 +1251,24 @@ fn plain_title(s: &str) -> &str {
 /// search. Signed-out results miss some major-label releases, so a song still not
 /// found surely gets one signed-in search before settling.
 async fn search_song(api: &Api, albums: &Albums, t: &Track) -> Result<Option<(YtTrack, bool)>> {
-    let rows = albums.find(api, t, false).await;
-    match rows.as_slice() {
-        [song] if !song.has_video() => Ok(Some((song.clone(), true))),
+    search_with_album(t, albums.find(api, t, false).await, search_song_by_title(api, t)).await
+}
+
+async fn search_with_album(
+    t: &Track,
+    album: albums::AlbumRows,
+    title_search: impl Future<Output = Result<Option<(YtTrack, bool)>>>,
+) -> Result<Option<(YtTrack, bool)>> {
+    match album.rows.as_slice() {
+        [song] if !album.incomplete && !song.has_video() => Ok(Some((song.clone(), true))),
         // An album can list the official video without its song. Give the song
         // search the chance to find that version before falling back to the video.
-        [video] => Ok(match search_song_by_title(api, t).await {
+        [video] if !album.incomplete => Ok(match title_search.await {
             Ok(Some((hit, true))) if !hit.has_video() => Some((hit, true)),
             _ => Some((video.clone(), true)),
         }),
-        [] => search_song_by_title(api, t).await,
-        _ => Ok(preferred_default(rows.iter(), t).map(|hit| (hit.clone(), false))),
+        [] => title_search.await.map(|found| found.map(|(hit, clean)| (hit, clean && !album.incomplete))),
+        rows => Ok(preferred_default(rows.iter(), t).map(|hit| (hit.clone(), false))),
     }
 }
 
@@ -1305,7 +1312,7 @@ fn best(hits: &[YtTrack], t: &Track) -> Option<(YtTrack, bool)> {
 #[derive(Default)]
 struct ReviewCandidates {
     rows: Vec<(YtTrack, bool)>,
-    album_ambiguous: bool,
+    album_uncertain: bool,
 }
 
 // Don't replace a plausible video with an unrelated song just because it is audio.
@@ -1325,7 +1332,7 @@ impl ReviewCandidates {
     }
 
     fn automatic_pick(&self, t: &Track) -> Option<&YtTrack> {
-        if self.album_ambiguous {
+        if self.album_uncertain {
             return None;
         }
         // Display order pins the album rows. Automatic picks still favor songs.
@@ -1339,7 +1346,7 @@ async fn candidates(api: &Api, albums: &Albums, t: &Track) -> ReviewCandidates {
     candidates_with(t, |wait| albums.find(api, t, wait), ytm::search_songs_in_english(api, &q, true), ytm::search_tracks_signed_in(api, &q, ytm::Filter::Videos)).await
 }
 
-async fn candidates_with<A: Future<Output = Vec<YtTrack>>>(
+async fn candidates_with<A: Future<Output = albums::AlbumRows>>(
     t: &Track,
     album: impl FnOnce(bool) -> A,
     songs: impl Future<Output = Result<Vec<YtTrack>>>,
@@ -1348,7 +1355,9 @@ async fn candidates_with<A: Future<Output = Vec<YtTrack>>>(
     // These tracks are already doubtful: give a transient album lookup its
     // single retry before committing them to review, alongside the searches.
     let (album, songs, videos) = tokio::join!(album(true), songs, videos);
-    rank_candidates(album, songs.unwrap_or_default(), videos.unwrap_or_default(), t)
+    let mut choices = rank_candidates(album.rows, songs.unwrap_or_default(), videos.unwrap_or_default(), t);
+    choices.album_uncertain |= album.incomplete;
+    choices
 }
 
 fn rank_candidates(album: Vec<YtTrack>, songs: Vec<YtTrack>, videos: Vec<YtTrack>, t: &Track) -> ReviewCandidates {
@@ -1374,7 +1383,7 @@ fn rank_candidates(album: Vec<YtTrack>, songs: Vec<YtTrack>, videos: Vec<YtTrack
     append(songs, 5, false);
     append(videos, 3, true);
     out[pinned..].sort_by_key(|(h, _)| Reverse(score(h, t)));
-    ReviewCandidates { rows: out, album_ambiguous: pinned > 1 }
+    ReviewCandidates { rows: out, album_uncertain: pinned > 1 }
 }
 
 /// Whether a result is surely the track: its title, recording, and artists (or, when
