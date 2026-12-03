@@ -245,6 +245,8 @@ pub(super) fn queue_float_layer() -> egui::LayerId {
 /// User intents collected while drawing; applied after the frame's UI pass.
 pub enum Action {
     Play(Vec<Track>, usize),
+    /// Play a captured song, handing off from the live station first.
+    PlayRadioCapture(Track),
     /// The songs a list was narrowed to: they stay the whole queue, however much more of
     /// the list comes in.
     PlayFound(Vec<Track>, usize),

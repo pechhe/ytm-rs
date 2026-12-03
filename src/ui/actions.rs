@@ -11,7 +11,7 @@ use crate::smart_playlist::is_smart_id;
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
-use super::{Action, App, Dialog, LibTab, NpTab, Page, SongCredits, Unlike, jam, palette, transfer};
+use super::{Action, App, Dialog, LibTab, NpTab, Page, SongCredits, Unlike, jam, palette, radio, transfer};
 
 impl App {
     pub(super) fn heard_like_action(&self, like: bool) -> Option<Action> {
@@ -104,6 +104,7 @@ impl App {
                 let fill = self.page_fill(&tracks);
                 self.play_shuffled(tracks, fill);
             }
+            Action::PlayRadioCapture(track) => radio::play_capture(self, track),
             Action::TogglePlay => self.toggle(),
             Action::TransferPick(t) => transfer::use_pick(self, t),
             // A smart playlist's songs are here: at once.

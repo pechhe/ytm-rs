@@ -99,6 +99,13 @@ fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color
     }
 }
 
+fn capture_card_open(track: Option<&Track>, query: impl FnOnce() -> String) -> Action {
+    match track {
+        Some(t) => Action::PlayRadioCapture(t.clone()),
+        None => Action::Go(Page::Search(query())),
+    }
+}
+
 /// Songs heard, using the library card with capture-specific metadata and actions.
 fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let rows = &app.radio_ui.history.rows;
@@ -134,10 +141,7 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                 };
                 let caption = format!("{}  ·  {}", clock(c.heard_at_ms), c.station);
                 let query = || format!("{} {}", c.title, c.artist);
-                let open = || match track {
-                    Some(t) => Action::Play(vec![t.clone()], 0),
-                    None => Action::Go(Page::Search(query())),
-                };
+                let open = || capture_card_open(track, query);
                 let mut menu = |ui: &mut Ui| {
                     let back = go_back_point(c.heard_at_ms);
                     if has_capture_point(snap, c, back) && widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("radio-go-back")) {
@@ -303,4 +307,16 @@ fn timeline(app: &mut App, ui: &mut Ui, r: Rect, snap: &Snapshot, accent: egui::
     ui.painter().galley(at, g, if behind < LIVE_MS { accent } else { theme::text_dim() });
     let held = crate::tr!("radio-held-short", length = length(live - from));
     widgets::text_at(ui, pos2(r.left(), r.bottom() - 16.0), &held, theme::regular(11.5), theme::text_dim(), r.width());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_card_opens_through_radio_when_matched_and_searches_when_unmatched() {
+        let track = Track { id: "identified-song".into(), ..Default::default() };
+        assert!(matches!(capture_card_open(Some(&track), || unreachable!()), Action::PlayRadioCapture(t) if t == track));
+        assert!(matches!(capture_card_open(None, || "Song Artist".into()), Action::Go(Page::Search(query)) if query == "Song Artist"));
+    }
 }
