@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct YtmCoreHandle YtmCoreHandle;
 typedef struct YtmDjFilterHandle YtmDjFilterHandle;
+typedef struct YtmQueueHandle YtmQueueHandle;
 
 void ytm_core_free_string(char *ptr);
 
@@ -68,6 +69,51 @@ char *ytm_core_import_takeout_history_json(const YtmCoreHandle *handle, const ch
 
 char *ytm_core_export_sync_json(const YtmCoreHandle *handle);
 int64_t ytm_core_merge_sync_json(const YtmCoreHandle *handle, const char *snapshot_json);
+
+/* Queue model (shared desktop / iOS playback queue) */
+YtmQueueHandle *ytm_core_queue_new(void);
+YtmQueueHandle *ytm_core_queue_from_json(const char *state_json);
+void ytm_core_queue_free(YtmQueueHandle *handle);
+char *ytm_core_queue_export_json(const YtmQueueHandle *handle);
+bool ytm_core_queue_import_json(YtmQueueHandle *handle, const char *state_json);
+
+char *ytm_core_queue_snapshot_json(const YtmQueueHandle *handle);
+char *ytm_core_queue_peek_next_json(const YtmQueueHandle *handle);
+bool ytm_core_queue_needs_choice(const YtmQueueHandle *handle);
+
+bool ytm_core_queue_add_to_queue_json(YtmQueueHandle *handle, const char *tracks_json);
+bool ytm_core_queue_play_next_json(YtmQueueHandle *handle, const char *tracks_json);
+/* Returns 0 = played, 1 = needs_choice (manual non-empty), 2 = empty, -1 = error. */
+int32_t ytm_core_queue_play_from_context_json(
+    YtmQueueHandle *handle,
+    const char *context_json,
+    const char *tracks_json,
+    size_t start_index
+);
+bool ytm_core_queue_play_now_json(
+    YtmQueueHandle *handle,
+    const char *context_json,
+    const char *tracks_json,
+    size_t start_index
+);
+
+char *ytm_core_queue_advance_json(YtmQueueHandle *handle);
+char *ytm_core_queue_next_json(YtmQueueHandle *handle);
+char *ytm_core_queue_previous_json(YtmQueueHandle *handle);
+
+bool ytm_core_queue_set_shuffle(YtmQueueHandle *handle, bool enabled);
+bool ytm_core_queue_toggle_shuffle(YtmQueueHandle *handle);
+/* repeat: 0 = off, 1 = all, 2 = one */
+bool ytm_core_queue_set_repeat(YtmQueueHandle *handle, uint8_t repeat);
+uint8_t ytm_core_queue_cycle_repeat(YtmQueueHandle *handle);
+
+bool ytm_core_queue_remove_manual(YtmQueueHandle *handle, size_t index);
+bool ytm_core_queue_remove_auto(YtmQueueHandle *handle, size_t index);
+bool ytm_core_queue_move_manual(YtmQueueHandle *handle, size_t from_index, size_t to_index);
+bool ytm_core_queue_move_auto_to_manual(YtmQueueHandle *handle, size_t auto_index, size_t manual_index);
+bool ytm_core_queue_clear_manual(YtmQueueHandle *handle);
+char *ytm_core_queue_jump_to_manual_json(YtmQueueHandle *handle, size_t index);
+char *ytm_core_queue_jump_to_auto_json(YtmQueueHandle *handle, size_t index);
 
 #ifdef __cplusplus
 }
