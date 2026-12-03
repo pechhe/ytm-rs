@@ -894,15 +894,50 @@ pub(super) fn card_height(width: f32) -> f32 {
     width + 58.0
 }
 
+/// The presentation of a card, including cards for items without a library target.
+#[derive(Clone, Copy)]
+pub(super) struct CardView<'a> {
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub thumbs: &'a [Thumb],
+    pub cover_kind: &'a CoverKind,
+    pub target: Option<&'a Target>,
+    pub round: bool,
+    pub links: &'a [Link],
+    pub album: Option<&'a str>,
+}
+
+impl<'a> From<&'a Card> for CardView<'a> {
+    fn from(c: &'a Card) -> Self {
+        Self {
+            title: &c.title, subtitle: &c.subtitle, thumbs: &c.thumbs, cover_kind: &c.cover_kind,
+            target: Some(&c.target), round: c.round, links: &c.links, album: c.album.as_deref(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CardExtras<'a> {
+    pub caption: Option<&'a str>,
+    /// Appended after any standard menu entries, for both ⋮ and right-click.
+    pub menu: Option<&'a mut dyn FnMut(&mut Ui)>,
+    /// What to open instead of the target. The active card's play button still toggles play.
+    pub open: Option<&'a dyn Fn() -> Action>,
+}
+
 /// Album/playlist/artist/song card with hover zoom, scrim and a play button. `pin`: see
 /// `card_menu_contents`.
 pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, acts: &mut Vec<Action>) {
-    let height = card_height(width);
+    card_with(ui, c.into(), width, liked, pin, acts, CardExtras::default());
+}
+
+pub(super) fn card_with(ui: &mut Ui, c: CardView<'_>, width: f32, liked: bool, pin: Option<bool>, acts: &mut Vec<Action>, mut extras: CardExtras<'_>) {
+    let height = card_height(width) + if extras.caption.is_some() { 20.0 } else { 0.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = named(resp, c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
     // `pointer_on`, not hovered: the play button on top takes the hover, and the
     // card must stay "hovered" while the pointer is on it or the button would vanish.
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), pointer_on(&resp), 0.22);
@@ -921,11 +956,11 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     if look.card_stroke > 0.0 {
         ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(look.card_stroke)), egui::StrokeKind::Inside);
     }
-    paint_card_cover(ui, img, c, radius, 1.0 + cl.image_zoom * h * theme::hover_k());
+    paint_cover_kind(ui, img, c.cover_kind, c.thumbs, radius, 1.0 + cl.image_zoom * h * theme::hover_k());
     if h > 0.0 && !c.round {
         ui.painter().rect_filled(img, radius, theme::shade(cl.image_dim * h));
     }
-    if let Target::Album(id) | Target::Playlist(id) = &c.target {
+    if let Some(Target::Album(id) | Target::Playlist(id)) = c.target {
         download_veil(ui, img, radius, id);
     }
     if cl.image_outline > 0.0 {
@@ -933,16 +968,16 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     }
     // Play button rises into the corner on hover; on the playing item it stays up
     // and shows pause.
-    let active = active_state(ui, &c.target);
+    let active = c.target.and_then(|target| active_state(ui, target));
     let h = if active.is_some() { 1.0 } else { h };
     let mut play_hit = false;
-    let series = matches!(c.target, Target::SmartSeries(_));
-    if h > 0.01 && !series {
+    let series = matches!(c.target, Some(Target::SmartSeries(_)));
+    if h > 0.01 && c.target.is_some() && !series {
         let center = if cl.play_center { img.center() } else { img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h)) };
         let prect = Rect::from_center_size(center, Vec2::splat(cl.play_px.max(32.0)));
         let p = ui.interact(prect, resp.id.with("play"), Sense::click());
         let playing = active == Some(true);
-        let label = if playing { crate::tr!("player-pause-item", title = c.title.as_str()) } else { crate::tr!("player-play-item", title = c.title.as_str()) };
+        let label = if playing { crate::tr!("player-pause-item", title = c.title) } else { crate::tr!("player-play-item", title = c.title) };
         let p = named(p, &label).on_hover_cursor(egui::CursorIcon::PointingHand);
         let ph = theme::anim_bool(ui.ctx(), p.id.with("h"), p.hovered(), 0.12);
         let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
@@ -964,39 +999,56 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
         play_hit = p.clicked();
     }
     let tcolor = theme::text();
-    let title = galley_wrapped(ui, &c.title, theme::weighted(cl.title_weight, cl.title_px), tcolor, width, 2);
+    let title = galley_wrapped(ui, c.title, theme::weighted(cl.title_weight, cl.title_px), tcolor, width, 2);
     let title_h = title.size().y;
     let title_pos = pos2(rect.left(), img.bottom() + 10.0);
-    galley_tipped(ui, title_pos, title, tcolor, &c.title);
+    galley_tipped(ui, title_pos, title, tcolor, c.title);
     let sub_y = img.bottom() + 14.0 + title_h;
     // A playlist kept downloaded is marked at the start of its subtitle.
-    let mark_w = if kept_downloaded(ui, &c.target) { DOWNLOAD_MARK_W } else { 0.0 };
+    let mark_w = if c.target.is_some_and(|target| kept_downloaded(ui, target)) { DOWNLOAD_MARK_W } else { 0.0 };
     if mark_w > 0.0 {
         download_mark(ui, rect.left(), sub_y + 8.0, 1.0);
     }
-    linked_text(ui, pos2(rect.left() + mark_w, sub_y), &c.subtitle, &c.links, theme::regular(13.0), theme::with_alpha(theme::text_dim(), cl.subtitle_alpha), width - 36.0 - mark_w, acts);
+    let secondary = theme::with_alpha(theme::text_dim(), cl.subtitle_alpha);
+    linked_text(ui, pos2(rect.left() + mark_w, sub_y), c.subtitle, c.links, theme::regular(13.0), secondary, width - 36.0 - mark_w, acts);
+    if let Some(caption) = extras.caption {
+        text_at(ui, pos2(rect.left(), sub_y + 18.0), caption, theme::regular(12.0), secondary, width);
+    }
     // On the subtitle line, whose width leaves room for it, so a two-line title never sits under it.
     let more_rect = Rect::from_center_size(pos2(rect.right() - 16.0, sub_y + 8.0), Vec2::splat(30.0));
-    let more_clicked = if series {
-        false
-    } else {
+    let more_clicked = if (!series && c.target.is_some()) || extras.menu.is_some() {
         let more = more_button(ui, more_rect, resp.id.with("more"), crate::tr!("ui-options"));
-        let behavior = if matches!(c.target, Target::Song(_)) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
-        menu_popup(&more).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+        let behavior = if matches!(c.target, Some(Target::Song(_))) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
+        let mut contents = |ui: &mut Ui| {
+            card_menu(ui, c, liked, pin, acts);
+            if let Some(extra) = extras.menu.as_mut() {
+                if c.target.is_some() {
+                    menu_divider(ui);
+                }
+                extra(ui);
+            }
+        };
+        menu_popup(&more).close_behavior(behavior).show(&mut contents);
         // Right-click anywhere on the card opens the same menu, even on the play button,
         // a linked name or ⋮, which take the click themselves.
-        right_click_menu(&resp).close_behavior(behavior).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+        right_click_menu(&resp).close_behavior(behavior).show(contents);
         more.clicked()
+    } else {
+        false
     };
 
-    if play_hit {
-        match &c.target {
-            _ if active.is_some() => acts.push(Action::TogglePlay),
-            Target::Song(t) => acts.push(Action::Open(Target::Song(t.clone()))),
-            t => acts.push(Action::PlayCollection(t.clone(), false)),
+    if play_hit && active.is_some() {
+        acts.push(Action::TogglePlay);
+    } else if play_hit || (resp.clicked() && !more_clicked) {
+        if let Some(open) = extras.open {
+            acts.push(open());
+        } else if let Some(target) = c.target {
+            acts.push(if play_hit && !matches!(target, Target::Song(_)) {
+                Action::PlayCollection(target.clone(), false)
+            } else {
+                Action::Open(target.clone())
+            });
         }
-    } else if resp.clicked() && !more_clicked {
-        acts.push(Action::Open(c.target.clone()));
     }
 }
 
@@ -1057,9 +1109,13 @@ pub fn download_veil(ui: &Ui, img: Rect, radius: f32, id: &str) {
 
 /// A card's menu. `pin`: whether the playlist is pinned, where pinning it is offered.
 pub fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option<bool>, acts: &mut Vec<Action>) {
-    match &c.target {
-        Target::Song(t) => song_menu(ui, t, c.album.as_deref(), liked, None, acts),
-        t => {
+    card_menu(ui, c.into(), liked, pin, acts);
+}
+
+fn card_menu(ui: &mut Ui, c: CardView<'_>, liked: bool, pin: Option<bool>, acts: &mut Vec<Action>) {
+    match c.target {
+        Some(Target::Song(t)) => song_menu(ui, t, c.album, liked, None, acts),
+        Some(t) => {
             menu_body(ui, crate::preset::active().app.menu_look.min_px);
             if menu_action(ui, Some(icon::PLAY), crate::tr!("ui-play")) {
                 acts.push(Action::PlayCollection(t.clone(), false));
@@ -1081,7 +1137,7 @@ pub fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option<bool>,
             // A smart playlist's songs are kept here: they're downloaded from its page's list.
             let smart = matches!(t, Target::Playlist(id) if crate::smart_playlist::is_smart_id(id));
             if matches!(t, Target::Album(_) | Target::Playlist(_)) && !smart && menu_action(ui, Some(icon::DOWNLOAD), crate::tr!("settings-download")) {
-                acts.push(Action::DownloadMany(Some(t.clone()), c.title.clone(), None));
+                acts.push(Action::DownloadMany(Some(t.clone()), c.title.to_owned(), None));
             }
             // Its songs aren't known here: shown when they went in its own folder.
             if let Target::Album(id) | Target::Playlist(id) = t
@@ -1102,6 +1158,7 @@ pub fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option<bool>,
                 }
             }
         }
+        None => menu_body(ui, crate::preset::active().app.menu_look.min_px),
     }
 }
 

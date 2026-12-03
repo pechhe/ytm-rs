@@ -99,89 +99,66 @@ fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color
     }
 }
 
-/// Songs heard, as cards: the cover plays it, with like and add on hover.
+/// Songs heard, using the library card with capture-specific metadata and actions.
 fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    if app.radio_ui.history.rows.is_empty() {
+    let rows = &app.radio_ui.history.rows;
+    if rows.is_empty() {
         dim(ui, crate::tr!("radio-captured-none"), 13.5);
         return;
     }
     let gap = 18.0;
     let (cols, tw) = grid_cols(ui.available_width(), 128.0, gap);
-    let mut acts = Vec::new();
-    let rows = &app.radio_ui.history.rows;
     let limit = rows.len().min(cols * 2);
-    let result = snap.identified.as_deref();
+    let mut radio_actions = Vec::new();
     for row in rows[..limit].chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for entry in row {
                 let c = &entry.raw;
-                let track = &entry.track;
-                let (rect, resp) = ui.allocate_exact_size(vec2(tw, tw + 64.0), Sense::click());
-                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
-                let art = Rect::from_min_size(rect.min, vec2(tw, tw));
-                match track {
-                    Some(t) => widgets::paint_cover(ui, art, &t.thumbs, theme::card_radius(), 1.0),
-                    None => {
-                        widgets::fill_rounded(ui, art, theme::card_radius(), theme::glass(0.06));
-                        widgets::icon_at(ui, art.center(), icon::MUSIC, 28.0, theme::text_dim());
-                    }
-                }
-                if result == Some(c.id.as_str()) {
-                    ui.painter().rect_stroke(art.expand(3.0), theme::card_radius() + 3.0, egui::Stroke::new(2.0, theme::text()), egui::StrokeKind::Inside);
-                }
-                if h > 0.0 {
-                    ui.painter().rect_filled(art, theme::card_radius(), theme::shade(0.35 * h));
-                    let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(art.left_bottom() - vec2(0.0, 48.0), art.right_bottom() - vec2(6.0, 4.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-                    tools.spacing_mut().item_spacing.x = 0.0;
-                    match track {
-                        Some(t) => {
-                            if widgets::icon_button(&mut tools, icon::LIST_PLUS, 16.0, crate::tr!("ui-add-playlist"), false).clicked() {
-                                acts.push(Act::AddTo(t.clone()));
-                            }
-                            if widgets::icon_button(&mut tools, icon::HEART, 16.0, crate::tr!("radio-like"), app.liked.contains(&t.id)).clicked() {
-                                acts.push(Act::Like(t.clone()));
-                            }
-                        }
-                        None => {
-                            if widgets::icon_button(&mut tools, icon::SEARCH, 16.0, crate::tr!("radio-search-song"), false).clicked() {
-                                acts.push(Act::Search(format!("{} {}", c.title, c.artist)));
-                            }
-                        }
-                    }
-                    if track.is_some() {
-                        let center = art.left_bottom() + vec2(28.0, -28.0);
-                        ui.painter().circle_filled(center, 18.0, theme::with_alpha(theme::text(), h));
-                        widgets::play_pause_glyph(ui, center, 6.5, theme::with_alpha(theme::on_text(), h), false);
-                    }
-                }
-                widgets::text_at(ui, pos2(rect.left() + 2.0, art.bottom() + 8.0), &c.title, theme::semibold(14.0), theme::text(), tw - 4.0);
-                let artist = if track.is_some() && !c.sure { format!("{} · {}", c.artist, crate::tr!("radio-unsure-match")) } else { c.artist.clone() };
-                widgets::text_at(ui, pos2(rect.left() + 2.0, art.bottom() + 27.0), &artist, theme::regular(12.5), theme::text_dim(), tw - 4.0);
-                let when = format!("{}  ·  {}", clock(c.heard_at_ms), c.station);
-                widgets::text_at(ui, pos2(rect.left() + 2.0, art.bottom() + 45.0), &when, theme::regular(12.0), theme::text_dim(), tw - 4.0);
-                if resp.clicked() && acts.is_empty() {
-                    match track {
-                        Some(t) => acts.push(Act::Play(t.clone())),
-                        None => acts.push(Act::Search(format!("{} {}", c.title, c.artist))),
-                    }
-                }
-                let back = go_back_point(c.heard_at_ms);
-                widgets::right_click_menu(&resp).show(|ui| {
-                    widgets::menu_body(ui, 180.0);
+                let track = entry.track.as_ref();
+                let target = track.cloned().map(crate::model::Target::Song);
+                let subtitle = if track.is_some() && !c.sure {
+                    format!("{} · {}", c.artist, crate::tr!("radio-unsure-match"))
+                } else {
+                    c.artist.clone()
+                };
+                let card = widgets::CardView {
+                    title: &c.title,
+                    subtitle: &subtitle,
+                    thumbs: track.map_or(&[], |t| t.thumbs.as_slice()),
+                    cover_kind: &crate::model::CoverKind::Image,
+                    target: target.as_ref(),
+                    round: false,
+                    links: &[],
+                    album: None,
+                };
+                let caption = format!("{}  ·  {}", clock(c.heard_at_ms), c.station);
+                let query = || format!("{} {}", c.title, c.artist);
+                let open = || match track {
+                    Some(t) => Action::Play(vec![t.clone()], 0),
+                    None => Action::Go(Page::Search(query())),
+                };
+                let mut menu = |ui: &mut Ui| {
+                    let back = go_back_point(c.heard_at_ms);
                     if has_capture_point(snap, c, back) && widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("radio-go-back")) {
-                        acts.push(Act::GoBack(back));
+                        radio_actions.push(Act::GoBack(back));
+                    }
+                    if widgets::menu_action(ui, Some(icon::SEARCH), crate::tr!("radio-search-song")) {
+                        radio_actions.push(Act::Search(query()));
                     }
                     if widgets::menu_action(ui, Some(icon::X), crate::tr!("radio-remove")) {
-                        acts.push(Act::Remove(c.id.clone()));
+                        radio_actions.push(Act::Remove(c.id.clone()));
                     }
-                });
+                };
+                let liked = track.is_some_and(|t| app.liked.contains(&t.id));
+                let extras = widgets::CardExtras { caption: Some(&caption), menu: Some(&mut menu), open: Some(&open) };
+                widgets::card_with(ui, card, tw, liked, None, &mut app.actions, extras);
             }
         });
         ui.add_space(16.0);
     }
-    for a in acts {
-        apply(app, a);
+    for action in radio_actions {
+        apply(app, action);
     }
     if app.radio_ui.history.rows.len() > limit {
         capture_list(app, ui, snap, limit);
