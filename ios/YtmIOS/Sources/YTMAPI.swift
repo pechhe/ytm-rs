@@ -93,19 +93,12 @@ public final class YTMAPI: @unchecked Sendable {
 
     /// Cookies are sent as given and never stored by the system: URLSession's own cookie
     /// handling would replace the signed-in Cookie header with its jar's.
-    private let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.httpShouldSetCookies = false
-        c.httpCookieAcceptPolicy = .never
-        c.httpCookieStorage = nil
-        c.urlCache = nil
-        c.timeoutIntervalForRequest = 20
-        return URLSession(configuration: c)
-    }()
+    private let session: URLSession
 
     private let lock = NSLock()
     /// The signed-in cookies, `name=value; …`, youtube.com's only.
     private var cookie: String?
+    private var signInGeneration: UInt64 = 0
     /// Which of the browser's signed-in accounts (`X-Goog-AuthUser`), and the brand
     /// channel acted as (`X-Goog-PageId`), read from the page.
     private var sessionIndex = 0
@@ -114,17 +107,31 @@ public final class YTMAPI: @unchecked Sendable {
     private var clientVersion = YTMAPI.fallbackVersion
     private var pageReadAt: Date?
     /// Called with the cookies when Google replaces some of them, to be saved: a copy that
-    /// never takes the new ones is treated as stolen.
+    /// never takes the new ones is treated as stolen. Called under the session lock;
+    /// the handler must not call back into the API.
     public var onCookiesChanged: ((String) -> Void)?
 
-    public init(cookie: String?) {
+    public convenience init(cookie: String?) {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpShouldSetCookies = false
+        c.httpCookieAcceptPolicy = .never
+        c.httpCookieStorage = nil
+        c.urlCache = nil
+        c.timeoutIntervalForRequest = 20
+        self.init(cookie: cookie, session: URLSession(configuration: c))
+    }
+
+    init(cookie: String?, session: URLSession) {
         self.cookie = cookie.map(Self.youtubeOnly)
+        self.session = session
     }
 
     public func setCookie(_ c: String?) {
         lock.withLock {
+            signInGeneration &+= 1
             cookie = c.map(Self.youtubeOnly)
             pageReadAt = nil
+            visitorData = nil
             pageId = nil
             sessionIndex = 0
         }
@@ -172,7 +179,7 @@ public final class YTMAPI: @unchecked Sendable {
     }
 
     /// Takes the cookies Google replaced in `response`.
-    private func keep(_ response: URLResponse) {
+    private func keep(_ response: URLResponse, generation: UInt64) {
         guard let http = response as? HTTPURLResponse, let url = http.url else { return }
         let fields = http.allHeaderFields.reduce(into: [String: String]()) { out, kv in
             if let k = kv.key as? String, let v = kv.value as? String { out[k] = v }
@@ -180,8 +187,8 @@ public final class YTMAPI: @unchecked Sendable {
         let set = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
             .filter { $0.domain.hasSuffix("youtube.com") && ($0.expiresDate.map { $0 > Date() } ?? true) && !$0.value.isEmpty }
         guard !set.isEmpty else { return }
-        let changed: String? = lock.withLock {
-            guard let old = cookie else { return nil }
+        lock.withLock {
+            guard signInGeneration == generation, let old = cookie else { return }
             var pairs = old.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
             var updated = false
             for c in set {
@@ -193,18 +200,18 @@ public final class YTMAPI: @unchecked Sendable {
                     updated = true
                 }
             }
-            guard updated else { return nil }
-            cookie = pairs.joined(separator: "; ")
-            return cookie
+            guard updated else { return }
+            let changed = pairs.joined(separator: "; ")
+            cookie = changed
+            onCookiesChanged?(changed)
         }
-        if let changed { onCookiesChanged?(changed) }
     }
 
     /// Reads music.youtube.com's page for the visitor ID, the web client's version and,
     /// signed in, which account and channel the cookies act as. True when it shows signed in.
     @discardableResult
     public func readPage(force: Bool = false) async throws -> Bool {
-        let (fresh, signedCookie) = lock.withLock { (pageReadAt.map { Date().timeIntervalSince($0) < 3600 } ?? false, cookie) }
+        let (fresh, signedCookie, generation) = lock.withLock { (pageReadAt.map { Date().timeIntervalSince($0) < 3600 } ?? false, cookie, signInGeneration) }
         if fresh && !force { return signedCookie != nil }
         var req = URLRequest(url: URL(string: Self.origin + "/")!)
         req.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
@@ -212,10 +219,11 @@ public final class YTMAPI: @unchecked Sendable {
         let consent = "SOCS=CAISAiAD"
         req.setValue(signedCookie.map { Self.value("SOCS", in: $0) == nil ? "\($0); \(consent)" : $0 } ?? consent, forHTTPHeaderField: "Cookie")
         let (data, resp) = try await session.data(for: req)
-        if signedCookie != nil { keep(resp) }
+        if signedCookie != nil { keep(resp, generation: generation) }
         let html = String(decoding: data, as: UTF8.self)
         let loggedIn = html.contains("\"LOGGED_IN\":true")
-        lock.withLock {
+        try lock.withLock {
+            guard generation == signInGeneration else { throw YTMError.signedOut }
             visitorData = Self.between(html, "\"VISITOR_DATA\":\"", "\"").flatMap { $0.isEmpty ? nil : $0 } ?? visitorData
             clientVersion = Self.between(html, "\"INNERTUBE_CLIENT_VERSION\":\"", "\"") ?? clientVersion
             sessionIndex = Self.between(html, "\"SESSION_INDEX\":\"", "\"").flatMap(Int.init) ?? 0
@@ -232,10 +240,17 @@ public final class YTMAPI: @unchecked Sendable {
     /// POSTs `body` to `/youtubei/v1/<endpoint>` as the web client, signed in when there
     /// are cookies.
     public func call(_ endpoint: String, _ body: [String: Any]) async throws -> [String: Any] {
+        try await call(endpoint, body, generation: lock.withLock { signInGeneration })
+    }
+
+    private func call(_ endpoint: String, _ body: [String: Any], generation: UInt64) async throws -> [String: Any] {
         if lock.withLock({ pageReadAt == nil }) {
             _ = try? await readPage()
         }
-        let (cookie, index, page, visitor, version) = lock.withLock { (cookie, sessionIndex, pageId, visitorData, clientVersion) }
+        let (cookie, index, page, visitor, version) = try lock.withLock {
+            guard generation == signInGeneration else { throw YTMError.signedOut }
+            return (cookie, sessionIndex, pageId, visitorData, clientVersion)
+        }
         var req = URLRequest(url: URL(string: "\(Self.origin)/youtubei/v1/\(endpoint)?prettyPrint=false")!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -262,7 +277,8 @@ public final class YTMAPI: @unchecked Sendable {
         payload["context"] = ["client": client]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, resp) = try await session.data(for: req)
-        if cookie != nil { keep(resp) }
+        if cookie != nil { keep(resp, generation: generation) }
+        guard lock.withLock({ generation == signInGeneration }) else { throw YTMError.signedOut }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else { throw YTMError.http(code) }
         let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
@@ -331,12 +347,13 @@ public final class YTMAPI: @unchecked Sendable {
 
     /// A list's first page as it came, and every row of it.
     private func browsePages(_ browseId: String, maxPages: Int = 100) async throws -> (first: [String: Any], rows: [Any]) {
-        let first = try await call("browse", ["browseId": browseId])
+        let generation = lock.withLock { signInGeneration }
+        let first = try await call("browse", ["browseId": browseId], generation: generation)
         var (rows, token) = Self.listPage(first)
         var seen = Set<String>()
         for _ in 1..<maxPages {
             guard let t = token, seen.insert(t).inserted else { break }
-            let next = Self.listPage(try await call("browse", ["continuation": t]))
+            let next = Self.listPage(try await call("browse", ["continuation": t], generation: generation))
             rows += next.rows
             token = next.token
         }

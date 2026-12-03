@@ -70,6 +70,8 @@ public final class YTMClient: ObservableObject {
     @Published public var notice: String?
 
     private let api: YTMAPI
+    private let cacheURL: URL?
+    private let persistSignIn: (String?, String?) -> Void
 
     /// The song menus' changes to playlists (Liked Music among them), each with when
     /// YouTube Music took it. A sync lays them over what it reads: one that began before
@@ -95,18 +97,26 @@ public final class YTMClient: ObservableObject {
 
     private static let smartPlaylistScopeKey = "smartPlaylistSignInScope"
 
-    public init() {
+    public convenience init() {
         let saved = KeychainCookieStore.load().flatMap { $0.isEmpty ? nil : $0 }
-        api = YTMAPI(cookie: saved)
-        isSignedIn = saved != nil
-        if isSignedIn {
-            smartPlaylistAccountScope = UserDefaults.standard.string(forKey: Self.smartPlaylistScopeKey) ?? Self.newSmartPlaylistScope()
-        } else {
-            UserDefaults.standard.removeObject(forKey: Self.smartPlaylistScopeKey)
-        }
+        let scope = saved.map { _ in UserDefaults.standard.string(forKey: Self.smartPlaylistScopeKey) ?? Self.newSmartPlaylistScope() }
+        UserDefaults.standard.set(scope, forKey: Self.smartPlaylistScopeKey)
+        let api = YTMAPI(cookie: saved)
         // Google replaces some cookies as they're used; the saved copy must keep up.
         api.onCookiesChanged = { KeychainCookieStore.save($0) }
-        if let data = try? Data(contentsOf: Self.cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
+        self.init(api: api, scope: scope, cacheURL: Self.cacheURL) { cookie, scope in
+            if let cookie { KeychainCookieStore.save(cookie) } else { KeychainCookieStore.clear() }
+            UserDefaults.standard.set(scope, forKey: Self.smartPlaylistScopeKey)
+        }
+    }
+
+    init(api: YTMAPI, scope: String?, cacheURL: URL? = nil, persistSignIn: @escaping (String?, String?) -> Void = { _, _ in }) {
+        self.api = api
+        self.cacheURL = cacheURL
+        self.persistSignIn = persistSignIn
+        isSignedIn = api.currentCookie != nil
+        smartPlaylistAccountScope = scope
+        if let cacheURL, let data = try? Data(contentsOf: cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
             playlists = cache.playlists
             playlistEntries = cache.entries
                 ?? (cache.trackIds ?? [:]).mapValues { $0.map { PlaylistEntry(videoId: $0, setVideoId: nil) } }
@@ -116,40 +126,45 @@ public final class YTMClient: ObservableObject {
 
     private func saveCache() {
         let cache = Cache(playlists: playlists, entries: playlistEntries, own: ownPlaylistIds.map { Array($0).sorted() })
-        if let data = try? JSONEncoder().encode(cache) {
-            try? data.write(to: Self.cacheURL, options: .atomic)
+        if let cacheURL, let data = try? JSONEncoder().encode(cache) {
+            try? data.write(to: cacheURL, options: .atomic)
         }
     }
 
     // Keep the namespace across app launches and cookie refreshes, but never reuse it
     // for a new explicit sign-in (the web view may have switched Google accounts).
     private static func newSmartPlaylistScope() -> String {
-        let scope = "ios-sign-in:\(UUID().uuidString)"
-        UserDefaults.standard.set(scope, forKey: smartPlaylistScopeKey)
-        return scope
+        "ios-sign-in:\(UUID().uuidString)"
     }
 
     public func setCookies(_ header: String) {
         let clean = YTMAPI.youtubeOnly(header)
         guard !clean.isEmpty else { signOut(); return }
         smartPlaylistAccountScope = Self.newSmartPlaylistScope()
-        KeychainCookieStore.save(clean)
         api.setCookie(clean)
-        isSignedIn = !clean.isEmpty
+        persistSignIn(clean, smartPlaylistAccountScope)
+        isSignedIn = true
+        resetLibraryCache()
     }
 
     public func signOut() {
-        KeychainCookieStore.clear()
         api.setCookie(nil)
         isSignedIn = false
         smartPlaylistAccountScope = nil
-        UserDefaults.standard.removeObject(forKey: Self.smartPlaylistScopeKey)
+        persistSignIn(nil, nil)
+        resetLibraryCache()
+    }
+
+    private func resetLibraryCache() {
+        isSyncing = false
         playlists = []
         playlistEntries = [:]
         recentEdits = []
         ownPlaylistIds = nil
+        searchResults = []
         lastStatus = nil
-        try? FileManager.default.removeItem(at: Self.cacheURL)
+        notice = nil
+        if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
     }
 
     /// youtube.com's cookies from the sign-in web view's store, when it has a sign-in.
@@ -167,17 +182,26 @@ public final class YTMClient: ObservableObject {
     /// Reads the library's playlists and every song in them, Liked Music, Library ›
     /// Songs and uploads, into the shared store.
     public func syncLibrary(into store: YtmCoreStore) async {
-        guard isSignedIn, !isSyncing else { return }
+        guard var scope = smartPlaylistAccountScope, !isSyncing else { return }
         let started = ContinuousClock.now
         isSyncing = true
-        defer { isSyncing = false }
+        defer { if scope == smartPlaylistAccountScope { isSyncing = false } }
         do {
             var signedIn = try await api.readPage(force: true)
+            guard scope == smartPlaylistAccountScope else { return }
             // Cookies saved by an earlier version mixed google.com's in under the same
             // names; the web view's store still has the sign-in as it should be.
-            if !signedIn, let fresh = await Self.webKitCookies(), fresh != api.currentCookie {
-                setCookies(fresh)
-                signedIn = try await api.readPage(force: true)
+            if !signedIn {
+                let fresh = await Self.webKitCookies()
+                guard scope == smartPlaylistAccountScope else { return }
+                if let fresh, fresh != api.currentCookie {
+                    setCookies(fresh)
+                    guard let replacement = smartPlaylistAccountScope else { return }
+                    scope = replacement
+                    isSyncing = true
+                    signedIn = try await api.readPage(force: true)
+                    guard scope == smartPlaylistAccountScope else { return }
+                }
             }
             guard signedIn else {
                 lastStatus = "YouTube Music says you're signed out. Sign out, then sign in again."
@@ -185,12 +209,14 @@ public final class YTMClient: ObservableObject {
             }
             lastStatus = "Reading your playlists…"
             let lists = try await api.libraryPlaylists()
+            guard scope == smartPlaylistAccountScope else { return }
             var entries: [String: [PlaylistEntry]] = [:]
             var own = Set<String>()
             var songs = Set<String>()
             for (i, p) in lists.enumerated() {
                 lastStatus = "Reading \(p.title) (\(i + 1) of \(lists.count))…"
                 let (tracks, isOwn) = try await api.playlistTracks(p.id)
+                guard scope == smartPlaylistAccountScope else { return }
                 let read = tracks.map { PlaylistEntry(videoId: $0.videoId, setVideoId: $0.setVideoId) }
                 if p.id == "LM" {
                     // A song un-liked here since stays un-liked.
@@ -206,8 +232,10 @@ public final class YTMClient: ObservableObject {
             }
             lastStatus = "Reading your library's songs and uploads…"
             let saved = YTMAPI.tracks(in: try await api.browseList("FEmusic_liked_videos"))
+            guard scope == smartPlaylistAccountScope else { return }
             store.upsertTracks(saved.map { Self.input($0) })
             let uploads = YTMAPI.tracks(in: try await api.browseList("FEmusic_library_privately_owned_tracks"))
+            guard scope == smartPlaylistAccountScope else { return }
             store.upsertTracks(uploads.map { Self.input($0, upload: true) })
             songs.formUnion(saved.map(\.videoId))
             songs.formUnion(uploads.map(\.videoId))
@@ -220,6 +248,7 @@ public final class YTMClient: ObservableObject {
             saveCache()
             lastStatus = "Synced \(lists.count) playlists, \(songs.count) songs"
         } catch {
+            guard scope == smartPlaylistAccountScope else { return }
             lastStatus = "Sync failed: \(error.localizedDescription)"
         }
     }
@@ -230,11 +259,14 @@ public final class YTMClient: ObservableObject {
             searchResults = []
             return
         }
+        let scope = smartPlaylistAccountScope
         do {
             // Songs only.
             let json = try await api.call("search", ["query": q, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"])
+            guard scope == smartPlaylistAccountScope else { return }
             searchResults = YTMAPI.tracks(in: json).map { Self.input($0) }
         } catch {
+            guard scope == smartPlaylistAccountScope else { return }
             lastStatus = "Search failed: \(error.localizedDescription)"
         }
     }
@@ -281,13 +313,16 @@ public final class YTMClient: ObservableObject {
 
     /// Likes or un-likes a song, here and on YouTube Music.
     public func setLiked(_ track: TrackInputDTO, _ like: Bool, store: YtmCoreStore) async {
+        guard let scope = smartPlaylistAccountScope else { return }
         do {
             try await api.setLike(videoId: track.video_id, like: like)
+            guard scope == smartPlaylistAccountScope else { return }
             store.upsertTrack(track, liked: like)
             let entry = PlaylistEntry(videoId: track.video_id, setVideoId: nil)
             record(like ? .added(entry, atStart: true) : .removed(entry), in: "LM")
             notice = like ? String(localized: "Added to Liked Music") : String(localized: "Removed from Liked Music")
         } catch {
+            guard scope == smartPlaylistAccountScope else { return }
             notice = like
                 ? String(localized: "Couldn't like \(track.title): \(error.localizedDescription)")
                 : String(localized: "Couldn't unlike \(track.title): \(error.localizedDescription)")
@@ -295,13 +330,16 @@ public final class YTMClient: ObservableObject {
     }
 
     public func add(_ track: TrackInputDTO, to playlist: YtmPlaylistSummary, store: YtmCoreStore) async {
+        guard let scope = smartPlaylistAccountScope else { return }
         do {
             let setVideoId = try await api.addToPlaylist(playlist.id, videoId: track.video_id)
+            guard scope == smartPlaylistAccountScope else { return }
             store.upsertTrack(track)
             // Without an entry named, the song was there already (or isn't told apart).
             record(.added(PlaylistEntry(videoId: track.video_id, setVideoId: setVideoId), atStart: false), in: playlist.id)
             notice = String(localized: "Added to \(playlist.title)")
         } catch {
+            guard scope == smartPlaylistAccountScope else { return }
             notice = String(localized: "Couldn't add to \(playlist.title): \(error.localizedDescription)")
         }
     }
@@ -310,14 +348,16 @@ public final class YTMClient: ObservableObject {
     /// Never without the entry's id: YouTube Music would take every copy of the song.
     @discardableResult
     public func remove(_ origin: PlaylistOrigin) async -> Bool {
-        guard let setVideoId = origin.entry.setVideoId else { return false }
+        guard let scope = smartPlaylistAccountScope, let setVideoId = origin.entry.setVideoId else { return false }
         let title = playlists.first { $0.id == origin.playlistId }?.title
         do {
             try await api.removeFromPlaylist(origin.playlistId, videoId: origin.entry.videoId, setVideoId: setVideoId)
+            guard scope == smartPlaylistAccountScope else { return false }
             record(.removed(origin.entry), in: origin.playlistId)
             notice = title.map { String(localized: "Removed from \($0)") } ?? String(localized: "Removed from the playlist")
             return true
         } catch {
+            guard scope == smartPlaylistAccountScope else { return false }
             notice = title.map { String(localized: "Couldn't remove from \($0): \(error.localizedDescription)") }
                 ?? String(localized: "Couldn't remove from the playlist: \(error.localizedDescription)")
             return false
@@ -342,6 +382,7 @@ public final class YTMClient: ObservableObject {
 
 // MARK: - Native WKWebView Google Sign-In Sheet
 
+#if os(iOS)
 public struct YTMWebAuthView: UIViewRepresentable {
     public let onCookiesCaptured: (String) -> Void
 
@@ -384,3 +425,4 @@ public struct YTMWebAuthView: UIViewRepresentable {
         }
     }
 }
+#endif
