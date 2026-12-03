@@ -165,9 +165,9 @@ pub struct AudioStatus {
     /// The armed transition once the next song's asked for (`in_gen` set): kept apart,
     /// as the UI arms the next one meanwhile.
     dj_handoff: std::sync::Mutex<Option<dj::Armed>>,
-    /// Two songs are mixing (a transition's under way): their peaks can add up past full
-    /// scale, so the limiter's on meanwhile.
-    dj_live: Arc<AtomicBool>,
+    /// The limiter stays on while any transition is active, since peaks can add up
+    /// past full scale while decks overlap.
+    dj_live: Arc<AtomicU32>,
     /// The sleep timer waits for the song's end: nothing runs into the next song (no
     /// crossfade's `Ending`), so it plays out and ends with `Finished`. Anything that would
     /// start the next song early has to check this.
@@ -1902,7 +1902,7 @@ struct Bridge {
     /// Last, after the volume, so it only acts on what would really clip.
     limiter: limiter::Limiter,
     /// Two songs are mixing: on meanwhile, whatever normalization says.
-    dj_live: Arc<AtomicBool>,
+    dj_live: Arc<AtomicU32>,
 }
 
 impl Bridge {
@@ -1926,7 +1926,7 @@ impl Iterator for Bridge {
             for (c, s) in self.frame.iter_mut().enumerate() {
                 *s = self.eq.process(self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0), c);
             }
-            if self.dj_live.load(Ordering::Relaxed) {
+            if self.dj_live.load(Ordering::Relaxed) != 0 {
                 self.limiter.boost();
             }
             // The room adds to the music's peaks.
