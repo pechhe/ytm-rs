@@ -37,6 +37,11 @@ impl Undo {
     }
 }
 
+enum UnlikeWrite {
+    Now(Req),
+    AfterNotice(PendingUnlike),
+}
+
 pub struct PendingUnlike {
     targets: Vec<String>,
     liked: Vec<String>,
@@ -100,6 +105,16 @@ impl LikeState<'_> {
             send: Box::new(send),
             keep: HashSet::new(),
         })
+    }
+
+    fn begin_unlike(&mut self, tracks: &[Track], send: Req, notices: bool) -> anyhow::Result<(UnlikeWrite, bool)> {
+        let write = if notices {
+            // Snapshot the old edits before replacing the toast or changing the lists.
+            UnlikeWrite::AfterNotice(self.snapshot(tracks, send)?)
+        } else {
+            UnlikeWrite::Now(send)
+        };
+        Ok((write, self.unlike(tracks)?))
     }
 
     fn unlike(&mut self, tracks: &[Track]) -> anyhow::Result<bool> {
@@ -297,36 +312,34 @@ impl App {
             return;
         }
         let notices = self.rating_settings.unlike_notices && !self.mini.busy();
-        if notices {
-            // Snapshot with the old edits still present. Do not replace the toast or
-            // send anything if we could not persist the removals.
-            let pending = match self.like_state().snapshot(&tracks, send) {
-                Ok(pending) => pending,
-                Err(e) => return self.rating_db_error(e),
-            };
-            if let Err(e) = self.set_unliked(&tracks) {
-                return self.rating_db_error(e);
+        let (write, changed) = match self.like_state().begin_unlike(&tracks, send, notices) {
+            Ok(result) => result,
+            Err(e) => return self.rating_db_error(e),
+        };
+        self.after_unliking(changed);
+        self.rating(|id| ids.contains(id));
+        match write {
+            UnlikeWrite::AfterNotice(pending) => self.toast_undo(pending.notice(), Undo::Unlike(pending)),
+            UnlikeWrite::Now(send) => {
+                self.confirm_unliked(&tracks.into_iter().map(|t| t.id).collect::<Vec<_>>());
+                self.backend.request(send);
             }
-            self.rating(|id| ids.contains(id));
-            self.toast_undo(pending.notice(), Undo::Unlike(pending));
-        } else {
-            if let Err(e) = self.set_unliked(&tracks) {
-                return self.rating_db_error(e);
-            }
-            self.rating(|id| ids.contains(id));
-            self.confirm_unliked(&tracks.into_iter().map(|t| t.id).collect::<Vec<_>>());
-            self.backend.request(send);
         }
     }
 
     pub(super) fn set_unliked(&mut self, tracks: &[Track]) -> anyhow::Result<()> {
-        if self.like_state().unlike(tracks)? {
+        let changed = self.like_state().unlike(tracks)?;
+        self.after_unliking(changed);
+        Ok(())
+    }
+
+    fn after_unliking(&mut self, changed: bool) {
+        if changed {
             self.smart_ui.mark_dirty();
         }
         if self.page_list() == Some(LIKED_MUSIC) {
             self.selection.clear();
         }
-        Ok(())
     }
 
     fn confirm_unliked(&mut self, targets: &[String]) {
@@ -535,10 +548,13 @@ mod tests {
         }
 
         fn unlike(&mut self, tracks: &[Track], req: Req, notices: bool) {
-            let mut state = self.state();
-            let pending = notices.then(|| state.snapshot(tracks, req)).transpose().unwrap();
-            state.unlike(tracks).unwrap();
-            self.undo = pending.map(Undo::Unlike);
+            match self.state().begin_unlike(tracks, req, notices).unwrap().0 {
+                UnlikeWrite::AfterNotice(pending) => {
+                    self.settle();
+                    self.undo = Some(Undo::Unlike(pending));
+                }
+                UnlikeWrite::Now(req) => self.sent.push(req),
+            }
         }
 
         fn settle(&mut self) {
@@ -564,6 +580,43 @@ mod tests {
 
     fn batch(ids: &[&str], versions: UnlikeVersions) -> Req {
         Req::LikeMany { video_ids: ids.iter().map(|id| (*id).to_owned()).collect(), like: false, versions }
+    }
+
+    #[test]
+    fn row_heart_cycles_through_love_and_both_removal_paths_with_or_without_notices() {
+        use Heart::{Liked, Loved};
+        for notices in [true, false] {
+            let mut h = Hearts::new();
+            let track = song("a");
+            for (step, want) in [Liked, Loved, Heart::None, Liked, Loved, Heart::None, Liked].into_iter().enumerate() {
+                let action = if step == 5 {
+                    // The song menu's Unlike entry, as opposed to the row heart's RemoveLike.
+                    Action::Like(track.clone(), false)
+                } else {
+                    h.heart(&[&track.id]).next(track.clone())
+                };
+                match action {
+                    Action::Like(t, true) => h.like(t, None),
+                    Action::Love(t) => {
+                        let mut sent = Vec::new();
+                        h.state().love(t, |req| sent.push(req)).unwrap();
+                        h.sent.extend(sent);
+                    }
+                    Action::RemoveLike(t) => h.unlike(&[t], Req::RemoveRating { video_id: track.id.clone(), was_disliked: false }, notices),
+                    Action::Like(t, false) => h.unlike(&[t], Req::Like { video_id: track.id.clone(), like: false }, notices),
+                    _ => panic!("unexpected row or menu action"),
+                }
+                assert_eq!(h.heart(&[&track.id]), want, "step {step}, notices {notices}");
+                assert_eq!(h.undo.is_some(), want == Heart::None && notices);
+                h.assert_loved(if want == Loved { &["a"] } else { &[] });
+            }
+            let removals: Vec<_> = h.sent.iter().filter(|req| matches!(req, Req::RemoveRating { .. } | Req::Like { like: false, .. })).collect();
+            if notices {
+                assert!(removals.is_empty(), "re-liking before settlement cancels both unlikes");
+            } else {
+                assert!(matches!(removals[..], [Req::RemoveRating { .. }, Req::Like { like: false, .. }]));
+            }
+        }
     }
 
     #[test]
@@ -647,7 +700,8 @@ mod tests {
             h.like(audio, Some("video"));
             assert_eq!(h.heart(&["audio", "video"]), Heart::Liked);
             h.assert_loved(&[]);
-            assert_eq!(h.sent.len(), usize::from(!notices));
+            assert_eq!(h.sent.iter().filter(|r| matches!(r, Req::Like { like: true, .. })).count(), usize::from(!notices));
+            assert_eq!(h.sent.iter().filter(|r| matches!(r, Req::UnlikeBoth { .. })).count(), usize::from(!notices));
             assert!(h.undo.is_none());
         }
     }
