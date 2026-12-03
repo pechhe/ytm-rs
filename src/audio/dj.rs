@@ -672,8 +672,8 @@ mod tests {
         let b = resample_stereo(&b, b_rate, rate);
         let dir = std::path::PathBuf::from(var("YTM_DJ_OUT"));
         let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), rate), analyze(&mono(&mut b.iter().copied(), 2), rate));
-        println!("A: {:.2} BPM {} anchor {:.0} ms, music {:.0}..{:.0}, intro to {:.0}, outro from {:.0}", aa.bpm, aa.key, aa.anchor_ms, aa.music_start_ms, aa.music_end_ms, aa.intro_end_ms, aa.outro_start_ms);
-        println!("B: {:.2} BPM {} anchor {:.0} ms, music {:.0}..{:.0}, intro to {:.0}, outro from {:.0}", ab.bpm, ab.key, ab.anchor_ms, ab.music_start_ms, ab.music_end_ms, ab.intro_end_ms, ab.outro_start_ms);
+        println!("A: {:.2} BPM {} anchor {:.0} ms, music {:.0}..{:.0}, intro to {:.0}, outro from {:.0}, grid confidence {:.2}", aa.bpm, aa.key, aa.anchor_ms, aa.music_start_ms, aa.music_end_ms, aa.intro_end_ms, aa.outro_start_ms, aa.grid_confidence);
+        println!("B: {:.2} BPM {} anchor {:.0} ms, music {:.0}..{:.0}, intro to {:.0}, outro from {:.0}, grid confidence {:.2}", ab.bpm, ab.key, ab.anchor_ms, ab.music_start_ms, ab.music_end_ms, ab.intro_end_ms, ab.outro_start_ms, ab.grid_confidence);
         println!("Auto picks {:?}", auto_spec(&aa, &ab));
         // Where each song's kicks fall against its own grid, over the whole song.
         for (name, pcm, an) in [("A", &a, &aa), ("B", &b, &ab)] {

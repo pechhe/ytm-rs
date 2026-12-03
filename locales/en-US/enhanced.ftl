@@ -90,6 +90,7 @@ dj-filter-both = Low-pass out, high-pass in
 dj-none = None
 dj-beatmatch = Beatmatching
 dj-beatmatch-far = The tempos are too far apart to match
+dj-grid-uncertain = The beat grid is uncertain for one of these songs, so the kicks may drift.
 dj-order-queue = Reorder queue for mixing
 dj-order-queue-tip = Puts what's to come in an order that flows by key and tempo
 dj-queue-reordered = Queue reordered for smooth BPM & harmonic DJ transitions

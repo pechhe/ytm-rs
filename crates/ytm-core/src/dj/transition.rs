@@ -108,11 +108,33 @@ impl TransitionSpec {
         };
         Self { preset, bars, volume, eq, filter, beatmatch }
     }
+
+    /// Both songs' beats play on top of each other somewhere in it (all but a cut).
+    pub fn overlaps(&self) -> bool {
+        self.volume != VolumeLane::Cut
+    }
+}
+
+/// A song's beat grid is trusted to line kicks up from this `grid_confidence` on.
+pub const MIN_GRID_CONFIDENCE: f32 = 0.6;
+
+/// Both songs' grids can be trusted to line their kicks up.
+pub fn grids_trusted(out: &TrackAnalysis, inn: &TrackAnalysis) -> bool {
+    out.grid_confidence >= MIN_GRID_CONFIDENCE && inn.grid_confidence >= MIN_GRID_CONFIDENCE
+}
+
+/// `plan` lays beats over each other on a grid that isn't trusted (only when it was
+/// picked by hand: Auto doesn't), so the kicks may drift apart.
+pub fn kicks_may_drift(plan: &Plan, out: &TrackAnalysis, inn: &TrackAnalysis) -> bool {
+    plan.spec.overlaps() && !grids_trusted(out, inn)
 }
 
 /// Why Auto picked what it did, for tests and the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoReason {
+    /// A song's beat grid can't be trusted: a quick cut on a phrase, filtered out
+    /// before it, with no beats on top of each other.
+    UncertainGrid,
     /// Tempos too far apart and keys that clash: a cut.
     FarAndClashing,
     /// Tempos too far apart: a short fade, without beatmatching.
@@ -168,6 +190,9 @@ pub fn auto_spec(out: &TrackAnalysis, inn: &TrackAnalysis) -> (TransitionSpec, A
     let breakdown = in_bass < BREAKDOWN_BASS && inn.intro_end_ms as f64 > in_from + inn.bar_ms() * 4.0;
 
     let spec = |bars, volume, eq, filter, beatmatch| TransitionSpec { preset: Preset::Auto, bars, volume, eq, filter, beatmatch };
+    if !grids_trusted(out, inn) {
+        return (spec(4, VolumeLane::Cut, EqLane::None, FilterLane::LowPassOut, false), AutoReason::UncertainGrid);
+    }
     if gap > FAR_TEMPO && !keys_ok {
         return (spec(4, VolumeLane::Cut, EqLane::None, FilterLane::None, false), AutoReason::FarAndClashing);
     }
@@ -239,6 +264,12 @@ impl Plan {
         self.ratio != 1.0
     }
 
+    /// The songs' tempos are too far apart for beatmatching to stretch one to the other.
+    pub fn tempos_too_far(&self) -> bool {
+        let bpm = |beat_ms: f64| (60_000.0 / beat_ms.max(1.0)) as f32;
+        (best_bpm_ratio(bpm(self.out_beat_ms), bpm(self.in_beat_ms)) as f64 - 1.0).abs() > MAX_STRETCH
+    }
+
     /// The outgoing song's next downbeat at or after `ms`.
     pub fn out_downbeat_after(&self, ms: f64) -> f64 {
         let bar = self.out_beat_ms * 4.0;
@@ -250,7 +281,9 @@ impl Plan {
 pub fn plan(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec) -> Plan {
     let spec = if spec.preset == Preset::Auto { TransitionSpec { beatmatch: spec.beatmatch && auto_spec(out, inn).0.beatmatch, ..auto_spec(out, inn).0 } } else { spec };
     let bars = if BAR_CHOICES.contains(&spec.bars) { spec.bars } else { 16 };
-    let mix_out_ms = pick_mix_out(out, bars);
+    // A cut lands on the phrase picked (the end of the one before), half way through.
+    let picked = pick_mix_out(out, bars);
+    let mix_out_ms = if spec.volume == VolumeLane::Cut { (picked - bars as f64 * out.bar_ms() / 2.0).max(0.0) } else { picked };
     // A song shorter than the transition has it cut to what's left.
     let len_ms = (bars as f64 * out.bar_ms()).min((out.music_end_ms as f64 - mix_out_ms).max(out.bar_ms()));
     let ratio = best_bpm_ratio(out.bpm, inn.bpm) as f64;
@@ -393,6 +426,7 @@ mod tests {
             music_end_ms: secs * 1000.0,
             intro_end_ms: intro_end * 1000.0,
             outro_start_ms: outro_start * 1000.0,
+            grid_confidence: 1.0,
         }
     }
 
@@ -434,6 +468,49 @@ mod tests {
         let (spec, why) = auto_spec(&a, &near_clash);
         assert_eq!(why, AutoReason::ClashingKeys);
         assert!(spec.bars <= 8 && spec.volume == VolumeLane::FadeOutIn);
+    }
+
+    #[test]
+    fn an_untrusted_grid_gets_a_cut_on_a_phrase_with_no_beats_on_top_of_each_other() {
+        let (a, mut b) = (club(124.0, "8A"), club(126.0, "9A"));
+        b.grid_confidence = MIN_GRID_CONFIDENCE - 0.01;
+        for (out, inn) in [(&a, &b), (&b, &a)] {
+            let (spec, why) = auto_spec(out, inn);
+            assert_eq!(why, AutoReason::UncertainGrid);
+            assert_eq!((spec.volume, spec.eq, spec.bars, spec.beatmatch), (VolumeLane::Cut, EqLane::None, 4, false));
+            assert!(!spec.overlaps());
+            // Auto, beatmatching asked for or not: unstretched, and cut on a phrase start.
+            let p = plan(out, inn, TransitionSpec::default());
+            assert_eq!(p.spec.volume, VolumeLane::Cut);
+            assert_eq!(p.ratio, 1.0);
+            let cut = p.mix_out_ms + p.len_ms / 2.0;
+            assert!(out.phrases.iter().any(|&ph| (ph as f64 - cut).abs() < 1.0), "cut at {cut}");
+            assert!(!kicks_may_drift(&p, out, inn));
+            // Unstretched because of the grid, not the tempos.
+            assert!(!p.tempos_too_far());
+            // Never both at once, but for the sixteenth of a beat the cut takes.
+            let after = 0.5 + 1.0 / (p.spec.bars as f32 * 4.0 * 16.0);
+            assert_eq!(deck_params(&p.spec, 0.499, true).gain, 0.0);
+            assert_eq!(deck_params(&p.spec, after, false).gain, 0.0);
+        }
+        // Just trusted: Auto mixes as before.
+        b.grid_confidence = MIN_GRID_CONFIDENCE;
+        assert_eq!(auto_spec(&a, &b).1, AutoReason::BothBassHeavy);
+    }
+
+    #[test]
+    fn an_overlap_picked_by_hand_on_an_untrusted_grid_is_kept_and_flagged() {
+        let (mut a, b) = (club(124.0, "8A"), club(126.0, "9A"));
+        a.grid_confidence = 0.2;
+        let p = plan(&a, &b, TransitionSpec::preset(Preset::Blend, true));
+        assert_eq!((p.spec.preset, p.spec.volume, p.spec.eq), (Preset::Blend, VolumeLane::Overlap, EqLane::BassSwap));
+        assert!(p.beatmatched());
+        assert!(kicks_may_drift(&p, &a, &b));
+        // A cut picked by hand has nothing to drift.
+        assert!(!kicks_may_drift(&plan(&a, &b, TransitionSpec::preset(Preset::Cut, true)), &a, &b));
+        // Trusted grids are never flagged.
+        a.grid_confidence = 1.0;
+        assert!(!kicks_may_drift(&p, &a, &b));
     }
 
     #[test]

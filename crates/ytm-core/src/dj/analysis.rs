@@ -12,7 +12,7 @@ use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the analysis changes enough that kept ones should be worked out again.
-pub const ANALYSIS_VERSION: u32 = 1;
+pub const ANALYSIS_VERSION: u32 = 2;
 
 /// Band envelopes are kept at this many values a second (one every 20 ms).
 pub const ENV_HZ: f32 = 50.0;
@@ -54,6 +54,9 @@ pub struct TrackAnalysis {
     /// Where the song's full body starts, and where it ends and the outro begins.
     pub intro_end_ms: f32,
     pub outro_start_ms: f32,
+    /// How far the beat grid can be trusted to line kicks up, 0..1 (see `grid_confidence`).
+    #[serde(default)]
+    pub grid_confidence: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +184,9 @@ pub fn analyze(mono: &[f32], sample_rate: u32) -> TrackAnalysis {
     let bands = band_envelopes(mono, sr);
     let (onsets, onset_hz) = onsets(mono, sample_rate);
     let (bpm, beat0) = beat_grid(&onsets, onset_hz);
-    let beat0 = on_the_kicks(mono, sample_rate, bpm as f64, beat0);
+    let (kicks, kick_hz) = self::onsets(&low_pass(mono, 100.0, sample_rate), sample_rate);
+    let snapped = on_the_kicks(&kicks, kick_hz, bpm as f64, beat0);
+    let beat0 = snapped.unwrap_or(beat0);
     let beat_ms = 60_000.0 / bpm as f64;
     let anchor = downbeat_anchor(&bands, beat0, beat_ms, duration_ms as f64);
     let key = estimate_camelot_key(mono, sample_rate);
@@ -194,6 +199,7 @@ pub fn analyze(mono: &[f32], sample_rate: u32) -> TrackAnalysis {
     let music_end_ms = total.iter().rposition(|&e| loud(e)).map_or(duration_ms, |i| (i + 1) as f32 * frame_ms);
 
     let sections = sections(&bands, anchor, beat_ms * 4.0, music_start_ms as f64, music_end_ms as f64);
+    let grid_confidence = grid_confidence(&kicks, kick_hz, beat_ms, anchor, (music_start_ms as f64, music_end_ms as f64), snapped.is_some());
 
     let to_u8 = |env: &[f32]| -> (Vec<u8>, f32) {
         let amps: Vec<f32> = env.iter().map(|e| e.sqrt()).collect();
@@ -222,6 +228,7 @@ pub fn analyze(mono: &[f32], sample_rate: u32) -> TrackAnalysis {
         music_end_ms,
         intro_end_ms: sections.intro_end,
         outro_start_ms: sections.outro_start,
+        grid_confidence,
     }
 }
 
@@ -495,25 +502,27 @@ fn refine_grid(onsets: &[f32], hz: f32, bpm: f64, beat0: f64) -> (f32, f64) {
 /// How far a low-passed onset lags the hit it comes from (ms): `on_the_kicks` takes it off.
 const KICK_LAG_MS: f64 = 3.0;
 
-/// The beat moved onto the kick drum: where the song's lows (under 100 Hz) hit, folded
-/// over a beat, if they pile up clearly (a four-on-the-floor kick) and within an eighth
-/// of a beat of it. Mixing lines two songs' beats up by their kicks, and the grid from
-/// all of the song can sit a few ms off them. Lows that pile up less are a bass line as
-/// much as a kick, and say nothing sure about where the beat is.
-fn on_the_kicks(mono: &[f32], sample_rate: u32, bpm: f64, beat0: f64) -> f64 {
-    let sr = sample_rate.max(8_000) as f32;
-    let k = 1.0 - (-2.0 * PI * 100.0 / sr).exp();
+/// Two-pole low-pass at `hz`.
+fn low_pass(v: &[f32], hz: f32, sample_rate: u32) -> Vec<f32> {
+    let k = 1.0 - (-2.0 * PI * hz / sample_rate.max(8_000) as f32).exp();
     let (mut l1, mut l2) = (0.0f32, 0.0f32);
-    let low: Vec<f32> = mono.iter().map(|&x| {
-        l1 += k * (x - l1);
-        l2 += k * (l1 - l2);
-        l2
-    }).collect();
-    let (o, hz) = onsets(&low, sample_rate);
-    let period = 60_000.0 / bpm;
+    v.iter()
+        .map(|&x| {
+            l1 += k * (x - l1);
+            l2 += k * (l1 - l2);
+            l2
+        })
+        .collect()
+}
+
+/// Where onsets at `hz` a second, from `from_ms` to `to_ms`, pile up folded over a beat
+/// of `period` ms: the peak (ms into the beat, between bins) and how many times the
+/// average it is.
+fn fold_peak(o: &[f32], hz: f32, period: f64, from_ms: f64, to_ms: f64) -> (f64, f64) {
     let bins = period.round().max(1.0) as usize;
     let mut fold = vec![0.0f64; bins];
-    for (i, &v) in o.iter().enumerate() {
+    let frame = |ms: f64| ((ms * hz as f64 / 1000.0).max(0.0) as usize).min(o.len());
+    for (i, &v) in o.iter().enumerate().take(frame(to_ms)).skip(frame(from_ms)) {
         if v > 0.0 {
             let t = (i as f64 + 0.5) / hz as f64 * 1000.0;
             fold[(t.rem_euclid(period) / period * bins as f64) as usize % bins] += v as f64;
@@ -524,18 +533,66 @@ fn on_the_kicks(mono: &[f32], sample_rate: u32, bpm: f64, beat0: f64) -> f64 {
         .collect();
     let peak = (0..bins).max_by(|&a, &b| smooth[a].total_cmp(&smooth[b])).unwrap_or(0);
     let mean = smooth.iter().sum::<f64>() / bins as f64;
-    if mean <= 0.0 || smooth[peak] < 2.5 * mean {
-        return beat0;
+    if mean <= 0.0 {
+        return (0.0, 0.0);
     }
     let (l, c, r) = (smooth[(peak + bins - 1) % bins], smooth[peak], smooth[(peak + 1) % bins]);
     let d = l - 2.0 * c + r;
     let at = (peak as f64 + if d.abs() > 1e-12 { 0.5 * (l - r) / d } else { 0.0 }) / bins as f64 * period;
+    (at, c / mean)
+}
+
+/// The beat moved onto the kick drum: where the song's lows (onsets of it under
+/// 100 Hz, `kicks` at `hz` a second) hit, folded over a beat, if they pile up clearly
+/// (a four-on-the-floor kick) and within an eighth of a beat of it. Mixing lines two
+/// songs' beats up by their kicks, and the grid from all of the song can sit a few ms
+/// off them. Lows that pile up less are a bass line as much as a kick, and say nothing
+/// sure about where the beat is: None.
+fn on_the_kicks(kicks: &[f32], hz: f32, bpm: f64, beat0: f64) -> Option<f64> {
+    let period = 60_000.0 / bpm;
+    let (at, clarity) = fold_peak(kicks, hz, period, 0.0, f64::MAX);
+    if clarity < 2.5 {
+        return None;
+    }
     let kick = (at - KICK_LAG_MS).rem_euclid(period);
-    let apart = |x: f64| {
-        let d = (x - kick).rem_euclid(period);
-        d.min(period - d)
-    };
-    if apart(beat0) <= period / 8.0 { kick } else { beat0 }
+    let d = (beat0 - kick).rem_euclid(period);
+    (d.min(period - d) <= period / 8.0).then_some(kick)
+}
+
+/// Sections `grid_confidence` checks the grid over, in beats (8 bars).
+const CONFIDENCE_SECTION_BEATS: f64 = 32.0;
+/// A section's lows pulse when they pile up this many times their average on one point
+/// of the beat.
+const SECTION_PULSE: f64 = 2.0;
+/// A section's kicks are on the grid within this share of a beat (about 40 ms at 124 BPM).
+const ON_GRID: f64 = 1.0 / 12.0;
+
+/// How far the grid (`beat_ms`, a beat at `anchor` ms) can be trusted to line two
+/// songs' kicks up, 0..1: of the song's 8-bar sections whose lows pulse, the share whose
+/// pulse falls on the grid. A kick that wanders from the grid between sections (the
+/// tempo isn't steady, or the grid has caught a bass line or the off-beat) brings it
+/// down; so does a song too short or too quiet in its lows to tell. Halved when the
+/// grid couldn't be moved onto a kick (`snapped` false) at all.
+fn grid_confidence(kicks: &[f32], hz: f32, beat_ms: f64, anchor: f64, (start, end): (f64, f64), snapped: bool) -> f32 {
+    let section = beat_ms * CONFIDENCE_SECTION_BEATS;
+    let (mut pulsing, mut on) = (0usize, 0usize);
+    let mut from = start;
+    while from + section <= end {
+        let (at, clarity) = fold_peak(kicks, hz, beat_ms, from, from + section);
+        if clarity >= SECTION_PULSE {
+            pulsing += 1;
+            let off = (at - KICK_LAG_MS - anchor).rem_euclid(beat_ms);
+            if off.min(beat_ms - off) <= beat_ms * ON_GRID {
+                on += 1;
+            }
+        }
+        from += section;
+    }
+    if pulsing < 2 {
+        return 0.0;
+    }
+    let share = on as f32 / pulsing as f32;
+    if snapped { share } else { share * 0.5 }
 }
 
 /// Which of each four beats is the downbeat: where the song changes most (chords and
@@ -823,6 +880,64 @@ pub(crate) mod tests {
     fn finds_tempo_grid_downbeats_and_sections_of_a_synthetic_track() {
         for (bpm, lead, sr) in [(124.0, 0.37, 44_100), (98.0, 2.9, 48_000), (140.0, 1.234, 44_100), (172.0, 0.05, 48_000)] {
             check_synthetic(bpm, lead, sr);
+        }
+    }
+
+    /// Hats on every beat and a kick drum that sits `kick_at[i]` of a beat after it in
+    /// the i-th 8-bar section (round and round): a song whose kick wanders off any one grid.
+    fn wandering_kick(bpm: f32, sr: u32, sections: usize, kick_at: &[f32]) -> Vec<f32> {
+        let beat = 60.0 / bpm;
+        let beats = sections * 32;
+        let mut pcm = vec![0.0f32; ((beats as f32 * beat + 1.0) * sr as f32) as usize];
+        let mut add = |at: f32, dur: f32, f: &dyn Fn(f32) -> f32| {
+            let s0 = (at * sr as f32).round() as usize;
+            for i in 0..(dur * sr as f32) as usize {
+                if let Some(p) = pcm.get_mut(s0 + i) {
+                    *p += f(i as f32 / sr as f32);
+                }
+            }
+        };
+        for b in 0..beats {
+            let t = 0.2 + b as f32 * beat;
+            add(t, 0.05, &|x| 0.2 * (-x * 80.0).exp() * ((x * 91_000.0).sin() * (x * 73_000.0).cos()));
+            let off = kick_at[(b / 32) % kick_at.len()] * beat;
+            add(t + off, 0.25, &|x| 0.8 * (-x * 18.0).exp() * (2.0 * PI * (50.0 + 90.0 * (-x * 30.0).exp()) * x).sin());
+        }
+        pcm
+    }
+
+    #[test]
+    fn a_steady_kick_on_the_grid_is_trusted_and_a_wandering_one_is_not() {
+        let sr = 44_100;
+        let steady = analyze(&synth_track(124.0, sr, 0.37, 32, 55.0), sr);
+        assert!(steady.grid_confidence >= 0.9, "steady: {}", steady.grid_confidence);
+        let wandering = analyze(&wandering_kick(124.0, sr, 8, &[0.0, 0.35, 0.0, 0.6]), sr);
+        assert!(wandering.grid_confidence < 0.6, "wandering: {}", wandering.grid_confidence);
+        // Too short to tell: not trusted.
+        let short = analyze(&wandering_kick(124.0, sr, 1, &[0.0]), sr);
+        assert_eq!(short.grid_confidence, 0.0);
+    }
+
+    /// Each song's grid confidence and its sections' kick offsets: `YTM_DJ_RAW` is a
+    /// comma-separated list of mono 44.1 kHz f32le files.
+    #[test]
+    #[ignore]
+    fn grid_confidence_of_files() {
+        for path in std::env::var("YTM_DJ_RAW").expect("set YTM_DJ_RAW").split(',') {
+            let bytes = std::fs::read(path).unwrap();
+            let pcm: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let a = analyze(&pcm, 44_100);
+            let (kicks, hz) = onsets(&low_pass(&pcm, 100.0, 44_100), 44_100);
+            let beat = a.beat_ms();
+            let mut secs = Vec::new();
+            let mut from = a.music_start_ms as f64;
+            while from + beat * CONFIDENCE_SECTION_BEATS <= a.music_end_ms as f64 {
+                let (at, c) = fold_peak(&kicks, hz, beat, from, from + beat * CONFIDENCE_SECTION_BEATS);
+                let off = (at - KICK_LAG_MS - a.anchor_ms as f64 + beat / 2.0).rem_euclid(beat) - beat / 2.0;
+                secs.push(format!("{off:+.0}/{c:.1}"));
+                from += beat * CONFIDENCE_SECTION_BEATS;
+            }
+            println!("{path}: {:.2} BPM, confidence {:.2}; sections (ms off/clarity): {}", a.bpm, a.grid_confidence, secs.join(" "));
         }
     }
 

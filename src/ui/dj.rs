@@ -11,7 +11,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2
 use super::widgets::{self, icon_at, icon_button, named, text_at_elided};
 use super::{Action, App};
 use crate::audio::AudioCmd;
-use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, deck_params, plan};
+use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, deck_params, kicks_may_drift, plan};
 use crate::backend::Req;
 use crate::model::{Target, Track};
 use crate::theme::{self, icon};
@@ -483,6 +483,13 @@ pub(super) fn panel(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(8.0);
         song_row(ui, &inn, plan_now.as_ref().map(|(_, _, b)| &**b));
+        // Beats laid over each other (picked by hand) on a grid that isn't trusted.
+        if let Some((p, a, b)) = &plan_now
+            && kicks_may_drift(p, a, b)
+        {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(crate::tr!("dj-grid-uncertain")).font(theme::regular(13.0)).color(theme::text_dim()));
+        }
         ui.add_space(16.0);
         if let Some((p, ..)) = &plan_now
             && let Some(s) = controls(ui, w, p, spec)
@@ -768,7 +775,7 @@ fn controls(ui: &mut Ui, w: f32, p: &Plan, spec: TransitionSpec) -> Option<Trans
     let (r, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
     ui.painter().rect_filled(r, 10.0, theme::glass(0.06));
     let label = crate::tr!("dj-beatmatch");
-    let far = spec.beatmatch && !p.beatmatched();
+    let far = spec.beatmatch && p.tempos_too_far();
     let ly = if far { r.center().y - 8.0 } else { r.center().y };
     ui.painter().text(pos2(r.left() + 16.0, ly), Align2::LEFT_CENTER, label, theme::regular(14.5), theme::text());
     if far {

@@ -2114,7 +2114,7 @@ impl Backend {
                 Some(s) => tokio::task::spawn_blocking(move || crate::audio::dj::analyze_shared(s)).await.ok().flatten(),
                 None => None,
             };
-            log::info!("dj: analysed {listed}: {:?}", analysis.as_ref().map(|a| (a.bpm, a.key.clone())));
+            log::info!("dj: analysed {listed}: {:?}", analysis.as_ref().map(|a| (a.bpm, a.key.clone(), a.grid_confidence)));
             let _ = tx.send(Resp::DjAnalyzed { video_id: listed, analysis: analysis.map(Box::new) });
             wake();
         });
