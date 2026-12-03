@@ -18,6 +18,7 @@ REPLACEMENT = FIXTURES / "test-he.aac"
 class Handler(BaseHTTPRequestHandler):
     canceled = Queue()
     master_reads = 0
+    redirect_reads = 0
 
     def log_message(self, *_):
         pass
@@ -27,6 +28,20 @@ class Handler(BaseHTTPRequestHandler):
             Handler.master_reads += 1
             variant = "retry.m3u8" if Handler.master_reads == 1 else "replacement.m3u8"
             self.send_body(200, f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000\n{variant}\n".encode())
+        elif self.path == "/rotating.m3u8":
+            Handler.redirect_reads += 1
+            self.send_response(302)
+            self.send_header("Location", f"/rotating/media.m3u8?token={Handler.redirect_reads}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path in ("/rotating/media.m3u8?token=1", "/rotating/media.m3u8?token=2"):
+            playlist = (b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:100\n"
+                        b"#EXTINF:4,\n100.aac\n#EXTINF:4,\n101.aac\n#EXTINF:4,\n102.aac\n")
+            if self.path.endswith("token=2"):
+                playlist += b"#EXT-X-ENDLIST\n"
+            self.send_body(200, playlist)
+        elif self.path in ("/rotating/100.aac", "/rotating/101.aac", "/rotating/102.aac"):
+            self.send_body(200, SEGMENT.read_bytes())
         elif self.path == "/replacement.m3u8":
             self.send_body(200, b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:9\n"
                            b"#EXTINF:4,\n9.aac\n#EXTINF:4,\n10.aac\n#EXTINF:4,\n11.aac\n#EXTINF:4,\n12.aac\n"

@@ -41,6 +41,23 @@ struct StreamProbe {
         }
         print("PASS: reconnect buffered and decoded the replacement variant from its live edge")
 
+        do {
+            let ring = RadioRing()
+            var hlsCursor: RadioStream.HLSCursor?
+            try await RadioStream.run(url: base.appendingPathComponent("rotating.m3u8"), into: ring, hlsCursor: &hlsCursor)
+            precondition(bufferedAudio(ring) == segment + segment + segment,
+                         "Segments 100–102 must be buffered exactly once when the redirect token changes")
+            var sequence: UInt64 = 0
+            var previousLine: Int64?
+            while let block = ring.read(sequence) {
+                precondition(!block.needsDecoderReset(expecting: sequence, after: previousLine),
+                             "A refreshed redirect must not reset the decoder")
+                previousLine = block.line
+                sequence += 1
+            }
+        }
+        print("PASS: rotating redirects did not replay audio or reset the decoder")
+
         for path in ["large-playlist.m3u8", "declared-playlist.m3u8", "large-segment.m3u8", "declared-segment.m3u8"] {
             let ring = RadioRing()
             var hlsCursor: RadioStream.HLSCursor?

@@ -229,7 +229,7 @@ enum RadioStream {
             case .ended: throw URLError(.networkConnectionLost)
             case .playlist(let base, let text, let pls):
                 if text.contains("#EXT-X-") {
-                    try await hls(base, client: client, ring: ring, cursor: &hlsCursor)
+                    try await hls(next, client: client, ring: ring, cursor: &hlsCursor)
                     return
                 }
                 let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -271,8 +271,9 @@ enum RadioStream {
             }
             guard let first = pl.first, let segments = pl.segments, first <= UInt64.max - UInt64(segments.count) else { throw RadioError.unsupported }
             let latest = first + UInt64(segments.count)
-            // Media sequence numbers are scoped to the resolved media playlist.
-            let resume = cursor.flatMap { $0.playlist == base ? $0.sequence + 1 : nil }
+            // A redirect can refresh its token without changing the media playlist.
+            // The final response URL resolves relative paths, but the request URL scopes the cursor.
+            let resume = cursor.flatMap { $0.playlist == url ? $0.sequence + 1 : nil }
             let from = max(first, resume ?? (latest - UInt64(min(3, segments.count))))
             // Stamp this batch together, as the segments describe contiguous audio that
             // was already available when we read the playlist.
@@ -290,8 +291,8 @@ enum RadioStream {
                     let (bytes, _) = try await download(segment.url, client: client, limit: segmentLimit)
                     guard !bytes.isEmpty else { throw URLError(.zeroByteResource) }
                     try ring.push(bytes, at: arrival, segment: Int64((segment.seconds * 1_000).rounded()),
-                                  startsVariant: cursor.map { $0.playlist != base } ?? false)
-                    cursor = HLSCursor(playlist: base, sequence: first + UInt64(offset))
+                                  startsVariant: cursor.map { $0.playlist != url } ?? false)
+                    cursor = HLSCursor(playlist: url, sequence: first + UInt64(offset))
                 }
             }
             if pl.ended == true { return }
