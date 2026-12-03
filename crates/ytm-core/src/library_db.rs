@@ -339,14 +339,14 @@ impl LibraryDb {
             INSERT OR IGNORE INTO local_smart_mirror_ids (account, channel, playlist_id)
                 SELECT account, channel, playlist_id FROM local_smart_mirrors WHERE playlist_id IS NOT NULL;
 
-            -- Each play here, for plays within a stretch of time.
+            -- Each known play, including older history imported from Takeout.
             CREATE TABLE IF NOT EXISTS play_events (
                 id INTEGER PRIMARY KEY,
                 video_id TEXT NOT NULL,
                 at INTEGER NOT NULL,
                 import_key TEXT UNIQUE
             );
-            CREATE INDEX IF NOT EXISTS idx_play_events_at ON play_events(at);
+            CREATE INDEX IF NOT EXISTS idx_play_events_video_at ON play_events(video_id, at);
 
             -- Where songs came from besides their own record: the Spotify playlist an
             -- import was of, the station a capture was on.
@@ -416,14 +416,13 @@ impl LibraryDb {
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('play_events_v1')", [])? != 0 {
             // Recover partial upgrades too: these columns/tables may exist without their data.
             tx.execute_batch("UPDATE tracks SET first_played_at = last_played_at WHERE play_count = 1 AND first_played_at IS NULL;")?;
-            tx.execute("INSERT INTO play_events (video_id, at) SELECT video_id, last_played_at FROM tracks WHERE last_played_at >= ?1", [play_cutoff(now)])?;
+            tx.execute("INSERT INTO play_events (video_id, at) SELECT video_id, last_played_at FROM tracks WHERE last_played_at IS NOT NULL", [])?;
             if tx.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plays'")?.exists([])? {
                 tx.execute("INSERT INTO play_events (video_id, at) SELECT p.video_id, p.at FROM plays p
-                    LEFT JOIN tracks t USING(video_id) WHERE p.at >= ?1 AND p.at IS NOT t.last_played_at", [play_cutoff(now)])?;
+                    LEFT JOIN tracks t USING(video_id) WHERE p.at IS NOT t.last_played_at", [])?;
                 tx.execute_batch("DROP TABLE plays;")?;
             }
         }
-        Self::prune_plays(&tx, now)?;
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('capture_origins_v1')", [])? != 0 {
             for c in Self::read_radio_captures(&tx, i64::MAX)?.iter().rev() {
                 Self::index_capture(&tx, c)?;
@@ -441,11 +440,6 @@ impl LibraryDb {
         }
         tx.commit()?;
         Ok(Arc::new(Self { conn: Mutex::new(conn) }))
-    }
-
-    fn prune_plays(conn: &Connection, now: i64) -> Result<()> {
-        conn.execute("DELETE FROM play_events WHERE at < ?1", [play_cutoff(now)])?;
-        Ok(())
     }
 
     fn repair_spotify_matches(conn: &Connection) -> Result<()> {
@@ -575,7 +569,6 @@ impl LibraryDb {
             params![video_id, at],
         )?;
         tx.execute("INSERT INTO play_events (video_id, at) VALUES (?1, ?2)", params![video_id, at])?;
-        Self::prune_plays(&tx, now_unix())?;
         tx.commit()?;
         Ok(())
     }
@@ -841,8 +834,8 @@ impl LibraryDb {
         let (account, channel) = Self::library_scope(&tx, scope)?;
         lib.smart = Self::read_smart_playlists(&tx)?;
         {
-            let mut stmt = tx.prepare("SELECT video_id, at FROM play_events WHERE at >= ?1")?;
-            for row in stmt.query_map([play_cutoff(now)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let mut stmt = tx.prepare("SELECT video_id, at FROM play_events ORDER BY id")?;
+            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (id, at) = row?;
                 lib.plays.entry(id).or_default().push(at);
             }
@@ -1547,7 +1540,9 @@ impl LibraryDb {
                 stats.skipped += 1;
                 continue;
             }
-            let ts = entry["time"].as_str().and_then(parse_iso_timestamp).unwrap_or(now);
+            let time = entry["time"].as_str().unwrap_or("");
+            let recorded_at = parse_iso_timestamp(time);
+            let ts = recorded_at.unwrap_or(now);
             let title = entry["title"]
                 .as_str()
                 .unwrap_or("")
@@ -1562,13 +1557,10 @@ impl LibraryDb {
                 .map(|s| s.strip_suffix(" - Topic").unwrap_or(s).trim().to_owned())
                 .unwrap_or_default();
 
-            if ts >= play_cutoff(now) {
-                let time = entry["time"].as_str().unwrap_or("");
-                let occurrence = occurrences.entry((vid.clone(), time)).or_insert(0u32);
-                let key = serde_json::to_string(&(&vid, time, *occurrence))?;
-                *occurrence += 1;
-                events.push((vid.clone(), ts, key));
-            }
+            let occurrence = occurrences.entry((vid.clone(), time)).or_insert(0u32);
+            let key = serde_json::to_string(&(&vid, time, *occurrence))?;
+            *occurrence += 1;
+            events.push((vid.clone(), ts, recorded_at, key));
             counts
                 .entry(vid)
                 .and_modify(|e| {
@@ -1596,11 +1588,15 @@ impl LibraryDb {
                 params![vid, title, artist, now, count as i64, last_ts, first_ts],
             )?;
         }
-        // Each play, for plays within a stretch of time.
-        for (vid, ts, key) in events {
+        for (vid, ts, recorded_at, key) in events {
+            // Attach the key to one known play if possible. Each occurrence (even
+            // within the same second) claims a different row; repeated imports
+            // with an existing key cannot consume another unkeyed row.
+            tx.execute("UPDATE OR IGNORE play_events SET import_key = ?3 WHERE id = (
+                SELECT id FROM play_events WHERE video_id = ?1 AND at = ?2 AND import_key IS NULL ORDER BY id LIMIT 1
+            )", params![vid, recorded_at, key])?;
             tx.execute("INSERT OR IGNORE INTO play_events (video_id, at, import_key) VALUES (?1, ?2, ?3)", params![vid, ts, key])?;
         }
-        Self::prune_plays(&tx, now)?;
         tx.commit()?;
         Ok(stats)
     }
@@ -1734,10 +1730,6 @@ impl LibraryDb {
         }
         Ok(merged)
     }
-}
-
-fn play_cutoff(now: i64) -> i64 {
-    now.saturating_sub(2 * 365 * 86_400)
 }
 
 pub fn now_unix() -> i64 {
@@ -1987,16 +1979,43 @@ mod tests {
     }
 
     #[test]
-    fn plays_in_the_same_second_are_distinct_and_old_events_are_pruned() {
+    fn plays_in_the_same_second_are_distinct_and_old_events_are_retained() {
         let db = LibraryDb::open_in_memory().unwrap();
         let now = now_unix();
-        let old = play_cutoff(now) - 1;
+        let old = now - 731 * 86_400;
         db.upsert_track(&TrackInput { video_id: "v1".into(), ..Default::default() }, None).unwrap();
         for at in [old, now, now] { db.record_play_at("v1", at).unwrap(); }
-        assert_eq!(db.library(now).unwrap().plays["v1"], [now, now]);
+        let db = LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
+        assert_eq!(db.library(now).unwrap().plays["v1"], [old, now, now]);
         assert_eq!(db.all_tracks().unwrap()[0].play_count, 3);
-        let count: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM play_events", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn takeout_reimport_reconciles_migrated_plays_one_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("ytm-takeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.json");
+        let recent = now_unix() - 1;
+        let old = recent - 731 * 86_400;
+        let entries: Vec<_> = [old, recent, recent].into_iter().map(|at| serde_json::json!({
+            "header": "YouTube Music", "title": "Watched Track",
+            "titleUrl": "https://music.youtube.com/watch?v=v1",
+            "time": DateTime::from_timestamp(at, 0).unwrap().to_rfc3339(),
+        })).collect();
+        std::fs::write(&file, serde_json::to_vec(&entries).unwrap()).unwrap();
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.conn.lock().unwrap().execute_batch("DELETE FROM library_migrations WHERE name = 'play_events_v1';
+            CREATE TABLE plays (video_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(video_id, at));").unwrap();
+        db.conn.lock().unwrap().execute("INSERT INTO tracks (video_id, title, artist, first_seen_at, play_count, last_played_at)
+            VALUES ('v1', 'Track', '', 0, 2, ?1)", [recent]).unwrap();
+        db.conn.lock().unwrap().execute("INSERT INTO plays VALUES ('v1', ?1), ('v1', ?2)", [old, recent]).unwrap();
+        let db = LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
+        for _ in 0..2 { db.import_takeout_watch_history_json(&file).unwrap(); }
+        let mut plays = db.library(recent).unwrap().plays.remove("v1").unwrap();
+        plays.sort_unstable();
+        assert_eq!(plays, [old, recent, recent]);
+        assert_eq!(db.all_tracks().unwrap()[0].play_count, 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
