@@ -18,8 +18,8 @@ struct RadioFingerprint: Codable, Sendable {
         var lastSample: Int64?
         while let block = ring.read(cursor), block.line * 16 < end {
             try Task.checkCancellation()
-            if block.sequence != cursor || previous.map({ block.line - $0 > 1_000 }) == true {
-                decoder = nil
+            if block.needsDecoderReset(expecting: cursor, after: previous) { decoder = nil }
+            if block.followsGap(expecting: cursor, after: previous) {
                 // Never join two unrelated stretches of audio across a reconnect.
                 samples.removeAll(keepingCapacity: true)
                 lastSample = nil

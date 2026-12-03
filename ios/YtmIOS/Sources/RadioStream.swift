@@ -50,9 +50,20 @@ final class RadioRing: @unchecked Sendable {
         let at: Int64
         let line: Int64
         let codec: Int32
+        let startsVariant: Bool
+
+        func followsGap(expecting sequence: UInt64, after previousLine: Int64?) -> Bool {
+            self.sequence != sequence || previousLine.map { line - $0 > 1_000 } == true
+        }
+
+        func needsDecoderReset(expecting sequence: UInt64, after previousLine: Int64?) -> Bool {
+            startsVariant || followsGap(expecting: sequence, after: previousLine)
+        }
     }
 
     private let handle: OpaquePointer
+    private let variantLock = NSLock()
+    private var variantStarts: Set<UInt64> = []
     private let liveLock = NSLock()
     private var live = LiveEdge()
     struct LiveEdge {
@@ -83,8 +94,25 @@ final class RadioRing: @unchecked Sendable {
         _ = contentType.withCString { ytm_radio_start_body(handle, $0, max(0, interval)) }
     }
 
-    func push(_ data: Data, at arrival: Int64 = RadioRing.now, segment: Int64 = 0) throws {
+    func push(_ data: Data, at arrival: Int64 = RadioRing.now, segment: Int64 = 0, startsVariant: Bool = false) throws {
         guard !data.isEmpty else { return }
+        if startsVariant {
+            // Publish the boundary with the first block so readers never decode it
+            // with the previous variant's configuration, even without a time gap.
+            try variantLock.withLock {
+                let first = seek(.max).map { $0 + 1 } ?? 0
+                try append(data, at: arrival, segment: segment)
+                if let oldest = seek(.min) {
+                    variantStarts = variantStarts.filter { $0 >= oldest }
+                }
+                variantStarts.insert(first)
+            }
+        } else {
+            try append(data, at: arrival, segment: segment)
+        }
+    }
+
+    private func append(_ data: Data, at arrival: Int64, segment: Int64) throws {
         guard data.withUnsafeBytes({ ytm_radio_push(handle, $0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count, arrival, segment) }) else {
             throw RadioError.unsupported
         }
@@ -101,6 +129,10 @@ final class RadioRing: @unchecked Sendable {
     }
 
     func read(_ sequence: UInt64) -> Block? {
+        variantLock.withLock { readBlock(sequence) }
+    }
+
+    private func readBlock(_ sequence: UInt64) -> Block? {
         var info = YtmRadioBlock()
         let size = ytm_radio_read(handle, sequence, nil, 0, &info)
         guard size > 0 else { return nil }
@@ -111,7 +143,8 @@ final class RadioRing: @unchecked Sendable {
         // The oldest block can change between these calls if the buffer reaches its cap.
         guard actual > 0, actual <= size else { return nil }
         if actual < size { data.removeLast(size - actual) }
-        return Block(bytes: data, sequence: info.sequence, at: info.at_ms, line: info.line_ms, codec: info.codec)
+        return Block(bytes: data, sequence: info.sequence, at: info.at_ms, line: info.line_ms, codec: info.codec,
+                     startsVariant: variantStarts.contains(info.sequence))
     }
 
     static var now: Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
@@ -177,21 +210,26 @@ enum RadioStream {
         }
     }
 
-    static func run(url: URL, into ring: RadioRing, lastHLSSequence: inout UInt64?) async throws {
+    struct HLSCursor {
+        let playlist: URL
+        let sequence: UInt64
+    }
+
+    static func run(url: URL, into ring: RadioRing, hlsCursor: inout HLSCursor?) async throws {
         let client = URLSession(configuration: config)
         defer { client.invalidateAndCancel() }
         var next = url
         for _ in 0..<6 {
             guard supported(next) else { throw RadioError.unsupported }
             if next.pathExtension.lowercased() == "m3u8" {
-                try await hls(next, client: client, ring: ring, lastAppended: &lastHLSSequence)
+                try await hls(next, client: client, ring: ring, cursor: &hlsCursor)
                 return
             }
             switch try await Body(ring).run(next) {
             case .ended: throw URLError(.networkConnectionLost)
             case .playlist(let base, let text, let pls):
                 if text.contains("#EXT-X-") {
-                    try await hls(base, client: client, ring: ring, lastAppended: &lastHLSSequence)
+                    try await hls(base, client: client, ring: ring, cursor: &hlsCursor)
                     return
                 }
                 let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -213,7 +251,7 @@ enum RadioStream {
         let ended: Bool?
     }
 
-    private static func hls(_ start: URL, client: URLSession, ring: RadioRing, lastAppended: inout UInt64?) async throws {
+    private static func hls(_ start: URL, client: URLSession, ring: RadioRing, cursor: inout HLSCursor?) async throws {
         var url = start
         var variants = 0
         if ring.span() == nil { ring.hlsStarting() }
@@ -233,7 +271,9 @@ enum RadioStream {
             }
             guard let first = pl.first, let segments = pl.segments, first <= UInt64.max - UInt64(segments.count) else { throw RadioError.unsupported }
             let latest = first + UInt64(segments.count)
-            let from = max(first, lastAppended.map { $0 + 1 } ?? (latest - UInt64(min(3, segments.count))))
+            // Media sequence numbers are scoped to the resolved media playlist.
+            let resume = cursor.flatMap { $0.playlist == base ? $0.sequence + 1 : nil }
+            let from = max(first, resume ?? (latest - UInt64(min(3, segments.count))))
             // Stamp this batch together, as the segments describe contiguous audio that
             // was already available when we read the playlist.
             let arrival = RadioRing.now
@@ -249,8 +289,9 @@ enum RadioStream {
                     guard supported(segment.url), (0.001...600).contains(segment.seconds) else { throw RadioError.unsupported }
                     let (bytes, _) = try await download(segment.url, client: client, limit: segmentLimit)
                     guard !bytes.isEmpty else { throw URLError(.zeroByteResource) }
-                    try ring.push(bytes, at: arrival, segment: Int64((segment.seconds * 1_000).rounded()))
-                    lastAppended = first + UInt64(offset)
+                    try ring.push(bytes, at: arrival, segment: Int64((segment.seconds * 1_000).rounded()),
+                                  startsVariant: cursor.map { $0.playlist != base } ?? false)
+                    cursor = HLSCursor(playlist: base, sequence: first + UInt64(offset))
                 }
             }
             if pl.ended == true { return }

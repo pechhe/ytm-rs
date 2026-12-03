@@ -231,11 +231,11 @@ public final class RadioModel: ObservableObject {
 
     private func receive(_ url: URL, ring: RadioRing) async {
         var retry = RadioStream.Retry()
-        var lastHLSSequence: UInt64?
+        var hlsCursor: RadioStream.HLSCursor?
         while !Task.isCancelled {
             let before = ring.seek(.max)
             do {
-                try await RadioStream.run(url: url, into: ring, lastHLSSequence: &lastHLSSequence)
+                try await RadioStream.run(url: url, into: ring, hlsCursor: &hlsCursor)
                 if !Task.isCancelled { health = .ended }
                 return
             } catch {

@@ -79,7 +79,7 @@ final class RadioOutput {
             for _ in 0..<12 {
                 guard fifo.count < RadioOutput.rate, let seq = readSequence, let block = ring.read(seq) else { return }
                 do {
-                    if block.sequence != seq || lastLine.map({ block.line - $0 > 1_000 }) == true {
+                    if block.needsDecoderReset(expecting: seq, after: lastLine) {
                         decoder = nil
                     }
                     if decoder == nil { decoder = try RadioDecoder(codec: block.codec, output: RadioOutput.format) }

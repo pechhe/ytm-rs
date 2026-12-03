@@ -12,20 +12,32 @@ from threading import Thread
 FIXTURES = Path(__file__).resolve().parent
 ROOT = FIXTURES.parents[1]
 SEGMENT = FIXTURES / "test-lc.aac"
+REPLACEMENT = FIXTURES / "test-he.aac"
 
 
 class Handler(BaseHTTPRequestHandler):
     canceled = Queue()
+    master_reads = 0
 
     def log_message(self, *_):
         pass
 
     def do_GET(self):
-        if self.path == "/retry.m3u8":
+        if self.path == "/switch.m3u8":
+            Handler.master_reads += 1
+            variant = "retry.m3u8" if Handler.master_reads == 1 else "replacement.m3u8"
+            self.send_body(200, f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000\n{variant}\n".encode())
+        elif self.path == "/replacement.m3u8":
+            self.send_body(200, b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:9\n"
+                           b"#EXTINF:4,\n9.aac\n#EXTINF:4,\n10.aac\n#EXTINF:4,\n11.aac\n#EXTINF:4,\n12.aac\n"
+                           b"#EXT-X-ENDLIST\n")
+        elif self.path == "/retry.m3u8":
             self.send_body(200, b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:100\n"
                            b"#EXTINF:4,\n100.aac\n#EXTINF:4,\n101.aac\n#EXTINF:4,\n102.aac\n")
         elif self.path in ("/100.aac", "/101.aac"):
             self.send_body(200, SEGMENT.read_bytes())
+        elif self.path in ("/10.aac", "/11.aac", "/12.aac"):
+            self.send_body(200, REPLACEMENT.read_bytes())
         elif self.path == "/102.aac":
             self.send_body(503, b"")
         elif self.path in ("/large-segment.m3u8", "/declared-segment.m3u8"):
@@ -69,14 +81,15 @@ def main():
         binary = Path(scratch) / "probe"
         subprocess.run(["cargo", "build", "-p", "ytm-core", "--locked"], cwd=ROOT, check=True)
         core = ROOT / "crates/ytm-core/include"
-        stream = ROOT / "ios/YtmIOS/Sources/RadioStream.swift"
-        subprocess.run(["swiftc", "-I", core, stream, FIXTURES / "StreamProbe.swift",
+        sources = ROOT / "ios/YtmIOS/Sources"
+        subprocess.run(["swiftc", "-I", core, sources / "RadioStream.swift", sources / "RadioDecoder.swift",
+                        FIXTURES / "StreamProbe.swift",
                         target / "debug/libytm_core.a", "-framework", "CoreFoundation", "-o", binary], check=True)
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             thread = Thread(target=server.serve_forever)
             thread.start()
             try:
-                subprocess.run([binary, f"http://127.0.0.1:{server.server_port}", SEGMENT], check=True, timeout=20)
+                subprocess.run([binary, f"http://127.0.0.1:{server.server_port}", SEGMENT, REPLACEMENT], check=True, timeout=20)
                 for _ in range(4):
                     path, stopped = Handler.canceled.get(timeout=5)
                     assert stopped, f"Client waited for EOF: {path}"
