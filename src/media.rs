@@ -179,11 +179,17 @@ impl Media {
 
     fn show(&mut self) {
         if let Some(t) = &self.track {
+            let cover_url = t.cover.as_deref();
+            // Another download can remove the cached file before we resend metadata.
+            #[cfg(target_os = "macos")]
+            let cover_url = cover_url.filter(|url| {
+                url.strip_prefix("file://").is_none_or(|path| std::path::Path::new(path).is_file())
+            });
             let _ = self.controls.set_metadata(MediaMetadata {
                 title: Some(&t.title),
                 artist: Some(&t.artist),
                 album: t.album.as_deref(),
-                cover_url: t.cover.as_deref(),
+                cover_url,
                 duration: t.len,
             });
         }
