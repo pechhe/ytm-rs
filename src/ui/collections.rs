@@ -235,6 +235,11 @@ impl App {
             self.smart_ui.mark_dirty();
         }
         self.lists.set_liked(tracks, like);
+        if like {
+            self.note_likes(tracks);
+        } else {
+            self.unoffer(tracks);
+        }
         // The rows moved: picks are by row number.
         if self.page_list() == Some(LIKED_MUSIC) {
             self.selection.clear();

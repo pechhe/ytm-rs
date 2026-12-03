@@ -10,3 +10,4 @@ pub mod library_db;
 pub mod recipe;
 pub mod series;
 pub mod smart_playlist;
+pub mod suggest;

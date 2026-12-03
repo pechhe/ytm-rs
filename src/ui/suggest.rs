@@ -1,0 +1,594 @@
+//! Playlist suggestions for liked songs. The listener picks which of their playlists liked
+//! songs are sorted into (a playlist page's "Use for suggestions"); each is learned from
+//! the songs in it (`ytm_core::suggest`). Liking or loving a song then offers the best of
+//! them above the player bar for a few seconds, and Library › To sort keeps the liked songs
+//! in none of them, each with its suggestions. Nothing is ever added without a click.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use egui::{Align2, Pos2, RichText, Sense, Ui, vec2};
+use ytm_core::suggest::{self, Liked, Profile, Reason, SongFacts, SortTarget, Suggestion};
+
+use super::pages::{Rows, divider, section_label, setting_row, setting_row_wide, settings_section, toggle};
+use super::widgets::{self, chip, named, pill};
+use super::{Action, App};
+use crate::library_db::{TrackRecord, TrackRecordExt, track_input};
+use crate::model::{Target, Thumb, Track};
+use crate::theme::{self, icon};
+use crate::ytm::Duplicates;
+
+/// How long the offer stays after a like, unless the pointer is on it.
+const PROMPT_SECS: f64 = 8.0;
+/// A target's songs are read again at launch when last read longer ago than this.
+const RESYNC_SECS: i64 = 12 * 3600;
+
+#[derive(Default)]
+pub struct Suggest {
+    pub targets: Vec<SortTarget>,
+    profiles: Vec<Profile>,
+    /// The targets or their songs changed: learned again before they're next used.
+    stale: bool,
+    enabled_at: Option<i64>,
+    include_older: bool,
+    dismissed: HashSet<String>,
+    /// To sort as last worked out, before songs no longer liked are left out; `None` to
+    /// work it out again.
+    rows: Option<Vec<Row>>,
+    prompt: Option<Prompt>,
+    /// Each target's songs as last kept from its loaded list, so an unchanged load isn't kept again.
+    kept: HashMap<String, u64>,
+    /// Targets whose songs were asked for this run.
+    asked: HashSet<String>,
+    /// Descriptions as typed, kept once the box is left.
+    typing: HashMap<String, String>,
+    /// When loaded lists were last looked at for targets' songs.
+    looked: f64,
+}
+
+struct Prompt {
+    track: Track,
+    suggestions: Vec<Suggestion>,
+    /// When it was first drawn (`-1` until then); held while the pointer is on it.
+    shown: f64,
+    /// The song playing when it was liked: another song takes the offer away.
+    generation: u64,
+}
+
+pub(super) struct Row {
+    track: Track,
+    suggestions: Vec<Suggestion>,
+}
+
+impl Suggest {
+    pub fn new(db: &crate::library_db::LibraryDb) -> Self {
+        let mut s = Self { stale: true, ..Self::default() };
+        s.reload(db);
+        s
+    }
+
+    fn reload(&mut self, db: &crate::library_db::LibraryDb) {
+        self.targets = db.sort_targets().inspect_err(|e| log::warn!("sorting targets: {e:#}")).unwrap_or_default();
+        self.enabled_at = db.sort_enabled_at();
+        self.include_older = db.sort_include_older();
+        self.dismissed = db.sort_dismissed().unwrap_or_default();
+        self.stale = true;
+        self.rows = None;
+    }
+
+    pub fn is_target(&self, id: &str) -> bool {
+        self.targets.iter().any(|t| t.playlist_id == id)
+    }
+
+    /// The targets as learned now.
+    fn profiles(&mut self, db: &crate::library_db::LibraryDb) -> &[Profile] {
+        if self.stale {
+            self.profiles = self.targets.iter().map(|t| Profile::learn(t, &db.sort_target_songs(&t.playlist_id).unwrap_or_default())).collect();
+            self.stale = false;
+            self.rows = None;
+        }
+        &self.profiles
+    }
+
+    fn changed(&mut self) {
+        self.stale = true;
+        self.rows = None;
+    }
+}
+
+/// The reasons, in a line: "3 songs by Mira Vale, similar tempo (~92 BPM)".
+pub(super) fn reasons(reasons: &[Reason]) -> String {
+    // The three that say most: past those it's a paragraph.
+    let line = reasons
+        .iter()
+        .take(3)
+        .map(|r| match r {
+            Reason::Artist { name, songs } => crate::tr!("suggest-reason-artist", count = *songs, artist = name.as_str()),
+            Reason::Album { songs } => crate::tr!("suggest-reason-album", count = *songs),
+            Reason::Tempo { bpm } => crate::tr!("suggest-reason-tempo", bpm = *bpm),
+            Reason::Key { key } => crate::tr!("suggest-reason-key", key = key.as_str()),
+            Reason::Era { from, to } => crate::tr!("suggest-reason-era", from = from.to_string(), to = to.to_string()),
+            Reason::Words { word } => crate::tr!("suggest-reason-words", word = word.as_str()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut chars = line.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// A song as kept with a like: the track itself when it came with one, else rebuilt from
+/// what the library has of it.
+fn track_of(l: &Liked) -> Track {
+    if let Some(t) = l.track_json.as_deref().and_then(|j| serde_json::from_str::<Track>(j).ok()) {
+        return t;
+    }
+    let f = &l.facts;
+    let record = TrackRecord {
+        video_id: f.video_id.clone(),
+        title: f.title.clone(),
+        artist: f.artist.clone(),
+        album: f.album.clone(),
+        duration_secs: l.duration_secs,
+        art_url: l.art_url.clone(),
+        is_upload: false,
+        liked_at: Some(l.liked_at),
+        loved_at: None,
+        first_seen_at: l.liked_at,
+        play_count: 0,
+        skip_count: 0,
+        last_played_at: None,
+        release_year: f.year,
+        bpm: f.bpm,
+        musical_key: f.key.clone(),
+        beat_offset_ms: None,
+        outro_cue_ms: None,
+        intro_cue_ms: None,
+        source: String::new(),
+        spotify_uri: None,
+    };
+    let mut t = record.to_track();
+    if t.thumbs.is_empty() {
+        t.thumbs = l.art_url.iter().map(|u| Thumb { url: u.clone(), width: 226, height: 226 }).collect();
+    }
+    t
+}
+
+fn fingerprint(tracks: &[Track]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tracks.iter().for_each(|t| t.id.hash(&mut h));
+    h.finish()
+}
+
+impl App {
+    /// Sort liked songs into this playlist, or stop. Its songs are learned from the list
+    /// when it's here whole, and asked for otherwise.
+    pub(super) fn set_sort_target(&mut self, id: String, title: String, on: bool) {
+        if let Err(e) = self.library_db.set_sort_target(&id, &title, on) {
+            log::warn!("sorting target {id}: {e:#}");
+            return;
+        }
+        self.suggest.kept.remove(&id);
+        self.suggest.reload(&self.library_db);
+        if on && !self.lists.get(&id).is_some_and(|o| o.complete) {
+            self.suggest.asked.insert(id.clone());
+            self.load_list(&id, false, false);
+        }
+    }
+
+    /// Liked songs to sort, once there's somewhere to sort them.
+    pub(super) fn note_likes(&mut self, tracks: &[Track]) {
+        if self.suggest.targets.is_empty() {
+            return;
+        }
+        let now = crate::library_db::now_unix();
+        for t in tracks {
+            let json = serde_json::to_string(t).ok();
+            if let Err(e) = self.library_db.record_sort_like(&track_input(t, crate::ytm::uploaded(&t.id)), json.as_deref(), now) {
+                log::warn!("like to sort {}: {e:#}", t.id);
+            }
+        }
+        self.suggest.rows = None;
+    }
+
+    /// A song liked or loved by itself: offer the playlists it fits best, if any fit well.
+    pub(super) fn offer_targets(&mut self, track: &Track) {
+        if self.suggest.targets.is_empty() {
+            return;
+        }
+        let input = track_input(track, crate::ytm::uploaded(&track.id));
+        let facts = self.library_db.song_facts(&input).unwrap_or_else(|_| SongFacts { video_id: input.video_id.clone(), title: input.title.clone(), artist: input.artist.clone(), album: input.album.clone(), ..Default::default() });
+        let suggestions = suggest::suggest(self.suggest.profiles(&self.library_db), &facts);
+        self.suggest.prompt = (!suggestions.is_empty()).then(|| Prompt { track: track.clone(), suggestions, shown: -1.0, generation: self.generation });
+    }
+
+    /// Songs no longer liked: no offer for them.
+    pub(super) fn unoffer(&mut self, tracks: &[Track]) {
+        if self.suggest.prompt.as_ref().is_some_and(|p| tracks.iter().any(|t| t.id == p.track.id)) {
+            self.suggest.prompt = None;
+        }
+    }
+
+    /// Add the song to a target, as Add to playlist does. Once YouTube Music takes it, it's
+    /// learned there (`sorted_into`).
+    fn sort_into(&mut self, playlist_id: String, track: Track) {
+        if !self.logged_in {
+            return self.toast(crate::tr!("status-sign-in-edit"));
+        }
+        if self.suggest.prompt.as_ref().is_some_and(|p| p.track.id == track.id) {
+            self.suggest.prompt = None;
+        }
+        // Its answer says "Added to playlist", as Add to playlist's does.
+        self.add_to_playlist(playlist_id, std::slice::from_ref(&track), Duplicates::Ask);
+    }
+
+    /// Songs YouTube Music took into a playlist, from here or anywhere else in the app: in
+    /// a target, they're sorted, and it's learned with them at once.
+    pub(super) fn sorted_into(&mut self, playlist_id: &str, tracks: &[Track]) {
+        if !self.suggest.is_target(playlist_id) {
+            return;
+        }
+        let songs: Vec<_> = tracks.iter().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
+        if let Err(e) = self.library_db.add_sort_target_songs(playlist_id, &songs) {
+            log::warn!("sorting target {playlist_id}: {e:#}");
+        }
+        self.suggest.changed();
+    }
+
+    fn dismiss_sort(&mut self, video_id: &str) {
+        if let Err(e) = self.library_db.dismiss_sort(video_id) {
+            log::warn!("dismiss {video_id}: {e:#}");
+        }
+        self.suggest.dismissed.insert(video_id.to_owned());
+        self.suggest.rows = None;
+    }
+
+    /// The songs to sort, each with its suggestions.
+    fn rows_to_sort(&mut self) -> Vec<&Row> {
+        if self.suggest.rows.is_none() || self.suggest.stale {
+            let db = self.library_db.clone();
+            let new = db.sort_likes().unwrap_or_default();
+            let older = if self.suggest.include_older { db.older_likes().unwrap_or_default() } else { Vec::new() };
+            let profiles = self.suggest.profiles(&db).to_vec();
+            let liked = suggest::to_sort(new, older, self.suggest.enabled_at, &profiles, &self.suggest.dismissed, |_| true);
+            let rows = liked.iter().map(|l| Row { track: track_of(l), suggestions: suggest::suggest(&profiles, &l.facts) }).collect();
+            self.suggest.rows = Some(rows);
+        }
+        let liked = &self.liked;
+        self.suggest.rows.as_deref().unwrap_or_default().iter().filter(|r| liked.contains(&r.track.id)).collect()
+    }
+}
+
+/// Each frame: the offer goes with the next song or once it's been up long enough, and
+/// targets' songs are kept as their lists come in.
+pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
+    if let Some(p) = &mut app.suggest.prompt {
+        let hovered = ctx.memory(|m| m.area_rect(prompt_id())).zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.contains(p));
+        if p.shown >= 0.0 && hovered {
+            p.shown = p.shown.max(now - 1.0);
+        }
+        if p.generation != app.generation || (p.shown >= 0.0 && now - p.shown > PROMPT_SECS) {
+            app.suggest.prompt = None;
+        } else if p.shown >= 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((PROMPT_SECS - (now - p.shown)).max(0.05)));
+        }
+    }
+    if app.suggest.targets.is_empty() || now - app.suggest.looked < 1.0 {
+        return;
+    }
+    app.suggest.looked = now;
+    let ids: Vec<(String, Option<i64>)> = app.suggest.targets.iter().map(|t| (t.playlist_id.clone(), t.synced_at)).collect();
+    let mut changed = false;
+    for (id, synced) in ids {
+        match app.lists.get(&id).filter(|o| o.complete && !app.lists.loading(&id)) {
+            Some(o) => {
+                let seen = fingerprint(&o.c.tracks);
+                if app.suggest.kept.get(&id) != Some(&seen) {
+                    let songs: Vec<_> = o.c.tracks.iter().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
+                    match app.library_db.set_sort_target_songs(&id, &songs) {
+                        Ok(()) => changed = true,
+                        Err(e) => log::warn!("sorting target {id}: {e:#}"),
+                    }
+                    app.suggest.kept.insert(id, seen);
+                }
+            }
+            // Read again once a run, when it's been a while: never on a like.
+            None if app.logged_in && !app.suggest.asked.contains(&id) && synced.is_none_or(|at| crate::library_db::now_unix() - at > RESYNC_SECS) => {
+                app.suggest.asked.insert(id.clone());
+                app.load_list(&id, false, false);
+            }
+            None => {}
+        }
+    }
+    if changed {
+        app.suggest.reload(&app.library_db);
+    }
+}
+
+fn prompt_id() -> egui::Id {
+    egui::Id::unique("sort-offer")
+}
+
+/// The offer after a like: where the toast shows, above the player bar (over the toast
+/// when there's one), in the toast's own look.
+pub(super) fn prompt(app: &mut App, ctx: &egui::Context, now: f64) {
+    let Some(p) = &mut app.suggest.prompt else { return };
+    if p.shown < 0.0 {
+        p.shown = now;
+    }
+    let age = (now - p.shown) as f32;
+    let (track, suggestions) = (p.track.clone(), p.suggestions.clone());
+    let tl = app.look().app.toast_look.clone();
+    let shown = if theme::anim_off() { 1.0 } else { theme::ease_out(age / theme::secs(0.25) as f32) };
+    let t = shown * (1.0 - ((age - PROMPT_SECS as f32 + 0.4) / theme::secs(0.4) as f32).clamp(0.0, 1.0));
+    let screen = ctx.content_rect();
+    let toast = app.toast.as_ref().filter(|(_, s)| *s >= 0.0).and_then(|_| ctx.memory(|m| m.area_rect(egui::Id::unique("toast"))));
+    let bottom = toast.map_or(screen.bottom() - 104.0, |r| r.top() - 10.0);
+    let mut picked = None;
+    let mut dismissed = false;
+    egui::Area::new(prompt_id())
+        .order(egui::Order::Tooltip)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(Pos2::new(screen.center().x, bottom + 14.0 * (1.0 - t)))
+        .show(ctx, |ui| {
+            ui.set_opacity(t);
+            let radius = tl.radius.clamp(0.0, 40.0);
+            let glass = app.look().app.glass.toast.filter(|_| crate::shader::glass_ready());
+            if let (Some(g), Some(last)) = (glass, ctx.memory(|m| m.area_rect(prompt_id()))) {
+                crate::shader::frost(ui.painter(), last, crate::shader::Frost { look: g, radius, opacity: t, fade: 0.0 });
+            }
+            egui::Frame::new()
+                .fill(match glass {
+                    Some(_) => theme::menu_fill(),
+                    None => theme::menu_fill_solid(),
+                })
+                .stroke(egui::Stroke::new(tl.border[1], theme::glass(tl.border[0])))
+                .corner_radius(radius as u8)
+                .inner_margin(egui::Margin { left: 18, right: 8, top: 10, bottom: 10 })
+                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
+                .show(ui, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 14.0;
+                                let lead = crate::tr!("suggest-add-song", song = widgets::song_name(&track.title, false).as_ref());
+                                ui.label(RichText::new(lead).font(theme::regular(14.0)).color(theme::text_dim()));
+                                for (i, s) in suggestions.iter().enumerate() {
+                                    if i > 0 {
+                                        ui.label(RichText::new("·").font(theme::regular(14.0)).color(theme::text_faint()));
+                                    }
+                                    if link(ui, &s.title, &reasons(&s.reasons)) {
+                                        picked = Some(s.playlist_id.clone());
+                                    }
+                                }
+                            });
+                            if let Some(best) = suggestions.first() {
+                                ui.label(RichText::new(reasons(&best.reasons)).font(theme::regular(12.5)).color(theme::text_faint()));
+                            }
+                        });
+                        dismissed = widgets::icon_button(ui, icon::X, 14.0, crate::tr!("suggest-not-now"), false).clicked();
+                    });
+                });
+        });
+    if let Some(id) = picked {
+        app.sort_into(id, track);
+    } else if dismissed {
+        app.suggest.prompt = None;
+    }
+    // Frames only while it fades in or out.
+    if age < theme::secs(0.25) as f32 || age > PROMPT_SECS as f32 - 0.4 {
+        ctx.request_repaint();
+    }
+}
+
+/// A playlist to add to, in the toast's Undo look: its name, underlined under the pointer.
+fn link(ui: &mut Ui, label: &str, tip: &str) -> bool {
+    let color = theme::text();
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(14.0), color);
+    let (r, resp) = ui.allocate_exact_size(text.size(), Sense::click());
+    let resp = named(resp, label).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, color));
+    }
+    widgets::focus_ring(ui, &resp, r.expand(3.0), 4.0);
+    ui.painter().galley(r.min, text, color);
+    resp.clicked()
+}
+
+/// What a To sort row asked for.
+enum Do {
+    Add(String, Track),
+    Dismiss(String),
+}
+
+/// Library › To sort: the playlists songs are sorted into, then the liked songs in none of them.
+pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
+    let mut todo = None;
+    targets(app, ui);
+    let rows = Rows::new(app, now);
+    let liked = app.liked.clone();
+    let list: Vec<(Track, Vec<Suggestion>)> = app.rows_to_sort().into_iter().map(|r| (r.track.clone(), r.suggestions.clone())).collect();
+    if app.suggest.targets.is_empty() {
+        return;
+    }
+    let count = crate::tr!("smart-matched-count", count = list.len());
+    section_label(ui, crate::tr!("suggest-to-sort"), Some(&count));
+    if list.is_empty() {
+        widgets::note(ui, crate::tr!("suggest-nothing-to-sort"), theme::regular(14.0), theme::text_dim());
+        return;
+    }
+    ui.add_space(10.0);
+    let tracks: Vec<Track> = list.iter().map(|(t, _)| t.clone()).collect();
+    let h = widgets::row_height(ui) + 40.0;
+    let top = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let first = (((clip.top() - top) / h).floor().max(0.0) as usize).min(list.len());
+    let last = ((((clip.bottom() - top) / h).ceil().max(0.0)) as usize + 1).clamp(first, list.len());
+    ui.add_space(first as f32 * h);
+    for (i, (track, suggestions)) in list.iter().enumerate().take(last).skip(first) {
+        ui.push_id(&track.id, |ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            if widgets::track_row(&mut row, track, &rows.opts(&liked, track, None, true), &mut app.actions).clicked() {
+                app.actions.push(Action::Play(tracks.clone(), i));
+            }
+            // Under the song's name, past its cover.
+            let line = egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, rect.bottom() - 40.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 10.0));
+            let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(line).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            sub.spacing_mut().item_spacing.x = 8.0;
+            if suggestions.is_empty() {
+                sub.label(RichText::new(crate::tr!("suggest-no-match")).font(theme::regular(13.0)).color(theme::text_faint()));
+            }
+            for s in suggestions {
+                if chip(&mut sub, &s.title, false).on_hover_text(reasons(&s.reasons)).clicked() {
+                    todo = Some(Do::Add(s.playlist_id.clone(), track.clone()));
+                }
+            }
+            if let Some(best) = suggestions.first() {
+                sub.add_space(4.0);
+                let w = (sub.available_width() - 44.0).max(0.0);
+                let g = widgets::galley(&sub, &reasons(&best.reasons), theme::regular(13.0), theme::text_faint(), w);
+                sub.label(g);
+            }
+            sub.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::icon_button(ui, icon::X, 14.0, crate::tr!("suggest-dismiss"), false).clicked() {
+                    todo = Some(Do::Dismiss(track.id.clone()));
+                }
+            });
+        });
+    }
+    ui.add_space((list.len() - last) as f32 * h);
+    match todo {
+        Some(Do::Add(id, track)) => app.sort_into(id, track),
+        Some(Do::Dismiss(id)) => app.dismiss_sort(&id),
+        None => {}
+    }
+}
+
+/// The playlists songs are sorted into, each with its description, and adding another.
+fn targets(app: &mut App, ui: &mut Ui) {
+    let mut removed = None;
+    let mut older = app.suggest.include_older;
+    let candidates: Vec<(String, String)> = app
+        .playlists_to_add_to("")
+        .into_iter()
+        .filter_map(|c| match c.target {
+            Target::Playlist(id) if !app.suggest.is_target(&id) => Some((id, c.title)),
+            _ => None,
+        })
+        .collect();
+    let mut added = None;
+    let note = if app.suggest.targets.is_empty() { crate::tr!("suggest-targets-empty") } else { crate::tr!("suggest-targets-note") };
+    settings_section(ui, crate::tr!("suggest-targets"), None, Some(note), |ui| {
+        for (i, t) in app.suggest.targets.clone().iter().enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            ui.push_id(&t.playlist_id, |ui| {
+                let songs = app.suggest.profiles.iter().find(|p| p.playlist_id == t.playlist_id).map_or(0, |p| p.songs);
+                let desc = if t.synced_at.is_none() && songs == 0 { crate::tr!("suggest-learning").to_owned() } else { crate::tr!("suggest-learned", count = songs) };
+                setting_row_wide(ui, &t.title, Some(desc.as_str()), 360.0, |ui| {
+                    // Right to left: the X at the end, the description before it.
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if widgets::icon_button(ui, icon::X, 14.0, crate::tr!("suggest-stop-using"), false).clicked() {
+                        removed = Some((t.playlist_id.clone(), t.title.clone()));
+                    }
+                    let text = app.suggest.typing.entry(t.playlist_id.clone()).or_insert_with(|| t.description.clone());
+                    let (field, _) = ui.allocate_exact_size(vec2(300.0, 34.0), Sense::hover());
+                    let bg = ui.painter().add(egui::Shape::Noop);
+                    let edit = ui.put(
+                        field.shrink2(vec2(12.0, 4.0)),
+                        egui::TextEdit::singleline(text)
+                            .hint_text(RichText::new(crate::tr!("suggest-describe-hint")).color(theme::text_faint()))
+                            .font(theme::regular(13.5))
+                            .frame(egui::Frame::NONE)
+                            .align(Align2::LEFT_CENTER)
+                            .desired_width(field.width() - 24.0),
+                    );
+                    // As Settings' text boxes: a little brighter, and outlined, while typed in.
+                    let focus = theme::anim_bool(ui.ctx(), edit.id.with("focus"), edit.has_focus(), 0.15);
+                    ui.painter().set(bg, egui::Shape::Vec(vec![
+                        egui::Shape::rect_filled(field, 10.0, theme::glass(0.08 + 0.03 * focus)),
+                        egui::Shape::rect_stroke(field, 10.0, egui::Stroke::new(1.0, theme::glass(0.06 + 0.18 * focus)), egui::StrokeKind::Inside),
+                    ]));
+                    if edit.lost_focus() && text.trim() != t.description {
+                        if let Err(e) = app.library_db.set_sort_target_description(&t.playlist_id, text) {
+                            log::warn!("describe {}: {e:#}", t.playlist_id);
+                        }
+                        app.suggest.reload(&app.library_db);
+                    }
+                });
+            });
+        }
+        if !app.suggest.targets.is_empty() {
+            divider(ui);
+            setting_row(ui, crate::tr!("suggest-include-older"), Some(crate::tr!("suggest-include-older-desc")), |ui| {
+                toggle(ui, &mut older, crate::tr!("suggest-include-older"));
+            });
+        }
+    });
+    ui.add_space(12.0);
+    if !candidates.is_empty() {
+        let add = pill(ui, crate::tr!("suggest-add-target"), Some(icon::LIST_PLUS), false);
+        widgets::menu_popup(&add).show(|ui| {
+            widgets::menu_body(ui, 240.0);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (id, title) in &candidates {
+                    if widgets::menu_action(ui, Some(icon::LIST_MUSIC), title) {
+                        added = Some((id.clone(), title.clone()));
+                    }
+                }
+            });
+        });
+    }
+    if let Some((id, title)) = removed {
+        app.suggest.typing.remove(&id);
+        app.set_sort_target(id, title, false);
+    }
+    if let Some((id, title)) = added {
+        app.set_sort_target(id, title, true);
+    }
+    if older != app.suggest.include_older {
+        if let Err(e) = app.library_db.set_sort_include_older(older) {
+            log::warn!("include older likes: {e:#}");
+        }
+        app.suggest.include_older = older;
+        app.suggest.rows = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Link;
+
+    #[test]
+    fn reasons_read_as_one_line() {
+        let line = reasons(&[Reason::Artist { name: "Mira Vale".into(), songs: 3 }, Reason::Tempo { bpm: 92 }, Reason::Key { key: "8A".into() }, Reason::Era { from: 2019, to: 2021 }]);
+        assert_eq!(line, "3 songs by Mira Vale, similar tempo (~92 BPM), key fits (8A)");
+        assert_eq!(reasons(&[Reason::Artist { name: "Mira Vale".into(), songs: 1 }]), "A song by Mira Vale");
+        assert_eq!(reasons(&[Reason::Words { word: "slow".into() }]), "Fits “slow”");
+        assert_eq!(reasons(&[]), "");
+    }
+
+    #[test]
+    fn a_like_kept_without_its_track_is_rebuilt_from_the_library() {
+        let liked = Liked {
+            facts: SongFacts { video_id: "v".into(), title: "Low Light".into(), artist: "Mira Vale, Red Atlas".into(), album: Some("Umber".into()), ..Default::default() },
+            liked_at: 5,
+            track_json: None,
+            art_url: Some("https://example.com/a.jpg".into()),
+            duration_secs: Some(187),
+        };
+        let t = track_of(&liked);
+        assert_eq!((t.id.as_str(), t.title.as_str(), t.artist_line(), t.duration), ("v", "Low Light", "Mira Vale, Red Atlas".to_owned(), Some(187)));
+        assert_eq!(t.album.map(|a| a.name), Some("Umber".into()));
+        assert_eq!(t.thumbs.len(), 1);
+        // Kept with its track, that's the one used.
+        let kept = Track { id: "v".into(), title: "Kept".into(), artists: vec![Link { name: "X".into(), id: Some("UC1".into()) }], ..Default::default() };
+        let t = track_of(&Liked { track_json: serde_json::to_string(&kept).ok(), ..liked });
+        assert_eq!(t, kept);
+    }
+}

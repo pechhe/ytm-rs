@@ -161,7 +161,7 @@ pub struct SmartMirror {
 }
 
 pub struct LibraryDb {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl LibraryDb {
@@ -330,6 +330,7 @@ impl LibraryDb {
         if !has_loved {
             conn.execute_batch("ALTER TABLE tracks ADD COLUMN loved_at INTEGER; CREATE INDEX IF NOT EXISTS idx_tracks_loved_at ON tracks(loved_at);")?;
         }
+        crate::suggest::migrate(&conn)?;
 
         let db = Arc::new(Self { conn: Mutex::new(conn) });
         db.seed_default_smart_playlists()?;
