@@ -299,6 +299,13 @@ impl LibraryDb {
                 like_on_add INTEGER NOT NULL DEFAULT 1
             );
 
+            CREATE TABLE IF NOT EXISTS rotating_smart_mirror_opt_ins (
+                account TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                smart_id TEXT NOT NULL REFERENCES smart_playlists(id) ON DELETE CASCADE,
+                PRIMARY KEY (account, channel, smart_id)
+            );
+
             -- Bindings to copies created on YouTube Music. The obsolete marker column
             -- is retained so databases from before the nonce ledger can be migrated.
             CREATE TABLE IF NOT EXISTS local_smart_mirrors (
@@ -911,6 +918,25 @@ impl LibraryDb {
         let Some(input) = c.track_json.as_deref().filter(|_| c.sure).and_then(capture_input) else { return Ok(()) };
         Self::write_track(conn, &input, None)?;
         conn.execute("INSERT OR IGNORE INTO track_origins (video_id, source, name, at) VALUES (?1, 'radio', ?2, ?3)", params![input.video_id, c.station.trim(), c.heard_at_ms / 1000])?;
+        Ok(())
+    }
+
+    pub fn rotating_mirrors_enabled(&self, scope: &(String, String)) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT smart_id FROM rotating_smart_mirror_opt_ins WHERE account = ?1 AND channel = ?2")?;
+        Ok(stmt.query_map(params![scope.0, scope.1], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn rotating_mirror_enabled(&self, scope: &(String, String), id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.prepare("SELECT 1 FROM rotating_smart_mirror_opt_ins WHERE account = ?1 AND channel = ?2 AND smart_id = ?3")?.exists(params![scope.0, scope.1, id])?)
+    }
+
+    pub fn set_rotating_mirror(&self, scope: &(String, String), id: &str, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if enabled { "INSERT OR IGNORE INTO rotating_smart_mirror_opt_ins VALUES (?1, ?2, ?3)" }
+            else { "DELETE FROM rotating_smart_mirror_opt_ins WHERE account = ?1 AND channel = ?2 AND smart_id = ?3" };
+        conn.execute(sql, params![scope.0, scope.1, id])?;
         Ok(())
     }
 

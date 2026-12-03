@@ -38,6 +38,14 @@ pub struct SmartPlaylist {
     pub updated_at: i64,
 }
 
+impl SmartPlaylist {
+    pub fn rotates_daily(&self) -> bool {
+        self.output.refresh == Refresh::Daily
+            || self.sort_by == SortBy::Shuffle
+                && (self.limit.is_some() || self.output.max_minutes.is_some() || self.output.per_artist.is_some())
+    }
+}
+
 /// One entry of a group: a rule, or a group of its own.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]

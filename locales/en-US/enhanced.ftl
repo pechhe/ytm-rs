@@ -70,6 +70,9 @@ smart-extra-track-count = { $count ->
 }
 smart-add-blocked = Can't add songs to a smart playlist copy.
 smart-copying = Syncing to YouTube Music…
+smart-rotating-mirror = Mirror to YouTube Music
+smart-rotating-mirror-desc = Replaces the YouTube Music copy’s songs every day.
+smart-rotating-mirror-error = Couldn’t save the YouTube Music mirror setting.
 smart-local = Kept on this Mac
 smart-delete-series = Delete series
 smart-ai-platform = Describing a playlist needs macOS 26 or later.

@@ -121,6 +121,12 @@ impl Sync {
                 self.resume = Some(p.id.clone());
                 break;
             }
+            let rotation_scope = p.rotates_daily().then_some(&cache_scope);
+            if !rotation_allowed(db, &p.id, rotation_scope)? {
+                self.inspected.remove(&p.id);
+                self.retry_at.remove(&p.id);
+                continue;
+            }
             if self.retry_at.get(&p.id).is_some_and(|at| now < *at) { continue; }
             let title = playlist_title(&p.name);
             let ids = match video_ids(p, &mut evaluator) {
@@ -134,7 +140,8 @@ impl Sync {
             let hash = hash(&title, &ids);
             if self.inspected.get(&p.id) == Some(&(hash, day)) { continue; }
             used += 1;
-            match sync(remote, db, scope, &p.id, bindings.remove(&p.id).as_ref(), &title, &ids).await {
+            let plan = Plan { title: &title, ids: &ids, rotation_scope };
+            match sync(remote, db, scope, &p.id, bindings.remove(&p.id).as_ref(), plan).await {
                 Ok(Progress::Synced) => { self.inspected.insert(p.id.clone(), (hash, day)); self.retry_at.remove(&p.id); }
                 Ok(Progress::Created) => {
                     self.inspected.remove(&p.id);
@@ -142,6 +149,7 @@ impl Sync {
                     more = true;
                 }
                 Ok(Progress::Waiting) => { self.retry_at.insert(p.id.clone(), now + RETRY); }
+                Ok(Progress::Disabled) => { self.inspected.remove(&p.id); }
                 Err(e) => {
                     log::warn!("smart playlist {} mirror: {e:#}", p.id);
                     self.retry_at.insert(p.id.clone(), now + RETRY);
@@ -286,9 +294,21 @@ async fn delete_duplicates(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(
 }
 
 #[derive(Debug, PartialEq)]
-enum Progress { Synced, Created, Waiting }
+enum Progress { Synced, Created, Waiting, Disabled }
 
-async fn sync(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), smart: &str, bound: Option<&SmartMirror>, title: &str, ids: &[String]) -> Result<Progress> {
+struct Plan<'a> {
+    title: &'a str,
+    ids: &'a [String],
+    rotation_scope: Option<&'a (String, String)>,
+}
+
+fn rotation_allowed(db: &LibraryDb, smart: &str, rotation_scope: Option<&(String, String)>) -> Result<bool> {
+    rotation_scope.map_or(Ok(true), |scope| db.rotating_mirror_enabled(scope, smart))
+}
+
+async fn sync(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), smart: &str, bound: Option<&SmartMirror>, plan: Plan<'_>) -> Result<Progress> {
+    let Plan { title, ids, rotation_scope } = plan;
+    if !rotation_allowed(db, smart, rotation_scope)? { return Ok(Progress::Disabled); }
     if let Some(m) = bound {
         let id = &m.playlist_id;
         match remote.inspect(id).await? {
@@ -300,10 +320,11 @@ async fn sync(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, Strin
                 let gone = entries.iter().filter(|(t, _)| !wanted.contains(t.as_str())).map(|(t, set)| {
                     Ok((t.clone(), set.clone().context("missing mirror playlist entry ID")?))
                 }).collect::<Result<Vec<_>>>()?;
-                anyhow::ensure!(!mass_removal(gone.len(), entries.len()), "skipping mass removal of {} of {} entries", gone.len(), entries.len());
+                anyhow::ensure!(rotation_scope.is_some() || !mass_removal(gone.len(), entries.len()), "skipping mass removal of {} of {} entries", gone.len(), entries.len());
                 let have: HashSet<_> = entries.iter().map(|(t, _)| t.as_str()).collect();
                 let mut seen = HashSet::new();
                 let new: Vec<_> = ids.iter().filter(|v| !have.contains(v.as_str()) && seen.insert(v.as_str())).cloned().collect();
+                if !rotation_allowed(db, smart, rotation_scope)? { return Ok(Progress::Disabled); }
                 remote.edit(id, &description, new_title, &gone, &new).await?;
                 return Ok(Progress::Synced);
             }
@@ -311,6 +332,7 @@ async fn sync(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, Strin
             _ => return Ok(Progress::Waiting),
         }
     }
+    if !rotation_allowed(db, smart, rotation_scope)? { return Ok(Progress::Disabled); }
     let marker = new_marker();
     // A lost reply can leave a copy even though no receipt was recorded.
     db.record_mirror_nonce(scope, smart, &marker)?;
@@ -341,6 +363,8 @@ mod tests {
         failed_read: Cell<bool>,
         failed_list: Cell<bool>,
         continued_entries: Cell<Option<usize>>,
+        entries_with_ids: Cell<bool>,
+        last_edit_counts: Cell<(usize, usize)>,
         failed_entries: Cell<bool>,
         scans: Cell<usize>,
         add_lock: Option<&'a Mutex<Sync>>,
@@ -382,7 +406,7 @@ mod tests {
         async fn entries(&self, _: Collection, _: Option<String>) -> Result<Vec<(String, Option<String>)>> {
             self.check_add_lock();
             anyhow::ensure!(!self.failed_entries.get(), "playlist entries unavailable");
-            Ok((0..self.continued_entries.get().unwrap_or_default()).map(|i| (i.to_string(), None)).collect())
+            Ok((0..self.continued_entries.get().unwrap_or_default()).map(|i| (i.to_string(), self.entries_with_ids.get().then(|| format!("set-{i}")))).collect())
         }
 
         async fn create(&self, _: &str, marker: &str) -> Result<String> {
@@ -393,8 +417,9 @@ mod tests {
             Ok(id)
         }
 
-        async fn edit(&self, id: &str, _: &str, _: Option<&str>, _: &[(String, String)], _: &[String]) -> Result<()> {
+        async fn edit(&self, id: &str, _: &str, _: Option<&str>, removed: &[(String, String)], added: &[String]) -> Result<()> {
             self.edited.borrow_mut().push(id.to_owned());
+            self.last_edit_counts.set((removed.len(), added.len()));
             Ok(())
         }
 
@@ -424,7 +449,7 @@ mod tests {
     async fn sync_one(remote: &MockRemote<'_>, db: &LibraryDb, smart: &str) -> Result<Progress> {
         let s = scope();
         let bound = db.smart_mirrors(&s)?.into_iter().find(|m| m.smart_id == smart);
-        sync(remote, db, &s, smart, bound.as_ref(), "Renamed", &["wanted".into()]).await
+        sync(remote, db, &s, smart, bound.as_ref(), Plan { title: "Renamed", ids: &["wanted".into()], rotation_scope: None }).await
     }
 
     #[tokio::test]
@@ -632,6 +657,42 @@ mod tests {
         delete_duplicates(&remote, &db, &s, &smart, &["PLcreated1".into(), "PLselected".into()]).await.unwrap();
         assert_eq!(*remote.deleted.borrow(), ["PLselected"]);
         assert_eq!(db.mirror_duplicates(&s).unwrap()[0].1, "PLunselected");
+    }
+
+    #[tokio::test]
+    async fn only_opted_in_rotating_lists_can_replace_all_songs() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let mut p = db.list_smart_playlists().unwrap().remove(0);
+        p.sort_by = crate::smart_playlist::SortBy::Shuffle;
+        p.limit = Some(30);
+        db.upsert_smart_playlist(&p).unwrap();
+        assert!(p.rotates_daily());
+        let s = scope();
+        let remote = MockRemote::default();
+        let ids: Vec<_> = (30..60).map(|i| i.to_string()).collect();
+        let rotating = || Plan { title: "Daily", ids: &ids, rotation_scope: Some(&s) };
+        assert_eq!(sync(&remote, &db, &s, &p.id, None, rotating()).await.unwrap(), Progress::Disabled);
+        assert!(remote.created.borrow().is_empty());
+        db.record_mirror_create(&s, &p.id, "PLold").unwrap();
+        let bound = db.smart_mirrors(&s).unwrap().remove(0);
+        remote.add("PLold", Some("copy"));
+        remote.continued_entries.set(Some(30));
+        remote.entries_with_ids.set(true);
+        assert_eq!(sync(&remote, &db, &s, &p.id, Some(&bound), rotating()).await.unwrap(), Progress::Disabled);
+        assert!(remote.inspected.borrow().is_empty());
+        db.set_rotating_mirror(&s, &p.id, true).unwrap();
+        assert!(!db.rotating_mirror_enabled(&(s.0.clone(), "different-channel".into()), &p.id).unwrap());
+        assert_eq!(sync(&remote, &db, &s, &p.id, Some(&bound), rotating()).await.unwrap(), Progress::Synced);
+        assert_eq!(remote.last_edit_counts.get(), (30, 30));
+        let non_rotating = Plan { rotation_scope: None, ..rotating() };
+        let error = sync(&remote, &db, &s, &p.id, Some(&bound), non_rotating).await.unwrap_err();
+        assert!(error.to_string().contains("mass removal"));
+        db.set_rotating_mirror(&s, &p.id, false).unwrap();
+        assert_eq!(sync(&remote, &db, &s, &p.id, Some(&bound), rotating()).await.unwrap(), Progress::Disabled);
+        assert_eq!(remote.edited.borrow().len(), 1);
+        assert!(remote.deleted.borrow().is_empty());
+        assert_eq!(db.smart_mirrors(&s).unwrap()[0].playlist_id, "PLold");
     }
 
     #[test]
