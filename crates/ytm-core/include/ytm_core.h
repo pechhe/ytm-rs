@@ -83,7 +83,7 @@ bool ytm_core_queue_needs_choice(const YtmQueueHandle *handle);
 
 bool ytm_core_queue_add_to_queue_json(YtmQueueHandle *handle, const char *tracks_json);
 bool ytm_core_queue_play_next_json(YtmQueueHandle *handle, const char *tracks_json);
-/* Returns 0 = played, 1 = needs_choice (manual non-empty), 2 = empty, -1 = error. */
+/* Returns 0 = played, 1 = needs_choice (manual non-empty), 2 = empty, -1 = error (including out-of-range start_index). */
 int32_t ytm_core_queue_play_from_context_json(
     YtmQueueHandle *handle,
     const char *context_json,
@@ -95,6 +95,11 @@ bool ytm_core_queue_play_now_json(
     const char *context_json,
     const char *tracks_json,
     size_t start_index
+);
+bool ytm_core_queue_append_to_context_json(
+    YtmQueueHandle *handle,
+    const char *context_id,
+    const char *tracks_json
 );
 
 char *ytm_core_queue_advance_json(YtmQueueHandle *handle);

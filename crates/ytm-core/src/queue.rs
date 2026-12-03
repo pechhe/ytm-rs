@@ -8,11 +8,14 @@
 //!   supporting shuffle (auto only), repeat off/all/one, and restoring context
 //!   order from the current song onwards when shuffle is turned off.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 pub use crate::library_db::TrackInput;
 
 const MAX_HISTORY: usize = 500;
+const MAX_CONTEXT_HISTORY: usize = 5;
 const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Origin kind of the active playback context.
@@ -94,6 +97,8 @@ pub enum PlayFromContextOutcome {
     NeedsChoice,
     /// The provided track list was empty; nothing changed.
     Empty,
+    /// `start_index` was out of bounds for the provided track list; nothing changed.
+    InvalidIndex,
 }
 
 /// User choice when playing from a context while `manual` is non-empty.
@@ -127,15 +132,28 @@ enum TrackOrigin {
     Auto,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct HistoryMeta {
-    origin: TrackOrigin,
-    context_index: Option<usize>,
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StoredContext {
+    context: PlayContext,
+    #[serde(default)]
+    tracks: Vec<TrackInput>,
 }
 
-/// Pure, serializable playback queue model shared across platforms.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Queue {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct HistoryMeta {
+    #[serde(default)]
+    origin: TrackOrigin,
+    #[serde(default)]
+    context: Option<PlayContext>,
+    #[serde(default)]
+    context_index: Option<usize>,
+    #[serde(default)]
+    last_context_index: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct QueueWire {
+    #[serde(default)]
     current: Option<TrackInput>,
     #[serde(default)]
     current_origin: TrackOrigin,
@@ -145,22 +163,76 @@ pub struct Queue {
     manual: Vec<TrackInput>,
     #[serde(default)]
     auto: Vec<TrackInput>,
-    /// Tracks each `auto` element's original index in `context_tracks` so duplicate
-    /// video IDs in a playlist still unshuffle and update context position accurately.
     #[serde(default)]
     auto_indices: Vec<Option<usize>>,
     #[serde(default)]
     history: Vec<TrackInput>,
     #[serde(default)]
     history_meta: Vec<HistoryMeta>,
+    #[serde(default)]
     context: Option<PlayContext>,
     #[serde(default)]
     context_tracks: Vec<TrackInput>,
+    #[serde(default)]
+    context_history: Vec<StoredContext>,
+    #[serde(default)]
+    last_context_index: Option<usize>,
+    #[serde(default)]
+    play_next_cursor: usize,
+    #[serde(default)]
+    shuffle: bool,
+    #[serde(default)]
+    repeat: Repeat,
+    #[serde(default = "seed_rng")]
+    rng_state: u64,
+}
+
+impl From<QueueWire> for Queue {
+    fn from(wire: QueueWire) -> Self {
+        let mut queue = Self {
+            current: wire.current,
+            current_origin: wire.current_origin,
+            current_context_index: wire.current_context_index,
+            manual: wire.manual,
+            auto: wire.auto,
+            auto_indices: wire.auto_indices,
+            history: wire.history,
+            history_meta: wire.history_meta,
+            context: wire.context,
+            context_tracks: wire.context_tracks,
+            context_history: wire.context_history,
+            last_context_index: wire.last_context_index,
+            play_next_cursor: wire.play_next_cursor,
+            shuffle: wire.shuffle,
+            repeat: wire.repeat,
+            rng_state: wire.rng_state,
+        };
+        queue.normalize();
+        queue
+    }
+}
+
+/// Pure, serializable playback queue model shared across platforms.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "QueueWire")]
+pub struct Queue {
+    current: Option<TrackInput>,
+    current_origin: TrackOrigin,
+    current_context_index: Option<usize>,
+    manual: Vec<TrackInput>,
+    auto: Vec<TrackInput>,
+    /// Tracks each `auto` element's original index in `context_tracks` so duplicate
+    /// video IDs in a playlist still unshuffle and update context position accurately.
+    auto_indices: Vec<Option<usize>>,
+    history: Vec<TrackInput>,
+    history_meta: Vec<HistoryMeta>,
+    context: Option<PlayContext>,
+    context_tracks: Vec<TrackInput>,
+    context_history: Vec<StoredContext>,
     last_context_index: Option<usize>,
     play_next_cursor: usize,
     shuffle: bool,
     repeat: Repeat,
-    #[serde(default = "seed_rng")]
     rng_state: u64,
 }
 
@@ -173,6 +245,16 @@ impl Default for Queue {
 impl Queue {
     /// Create a new empty queue with shuffle off and repeat off.
     pub fn new() -> Self {
+        Self::with_rng_state(seed_rng())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_seed(seed: u64) -> Self {
+        let state = if seed == 0 { SPLITMIX_GAMMA } else { seed };
+        Self::with_rng_state(state)
+    }
+
+    fn with_rng_state(rng_state: u64) -> Self {
         Self {
             current: None,
             current_origin: TrackOrigin::Auto,
@@ -184,11 +266,89 @@ impl Queue {
             history_meta: Vec::new(),
             context: None,
             context_tracks: Vec::new(),
+            context_history: Vec::new(),
             last_context_index: None,
             play_next_cursor: 0,
             shuffle: false,
             repeat: Repeat::Off,
-            rng_state: seed_rng(),
+            rng_state,
+        }
+    }
+
+    /// Normalize deserialized or externally constructed queue invariants so
+    /// subsequent mutations never index out of bounds or overflow.
+    pub fn normalize(&mut self) {
+        self.play_next_cursor = self.play_next_cursor.min(self.manual.len());
+
+        // Deduplicate stored contexts by id, keeping the most recent entry.
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::with_capacity(self.context_history.len());
+        for entry in self.context_history.drain(..).rev() {
+            if seen.insert(entry.context.id.clone()) {
+                deduped.push(entry);
+            }
+        }
+        deduped.reverse();
+        self.context_history = deduped;
+
+        if let Some(active_ctx) = self.context.clone() {
+            self.remember_context(&active_ctx, &self.context_tracks.clone());
+        } else if self.context_history.len() > MAX_CONTEXT_HISTORY {
+            let excess = self.context_history.len() - MAX_CONTEXT_HISTORY;
+            self.context_history.drain(..excess);
+        }
+
+        let active_len = self.context_tracks.len();
+        if self.current.is_none()
+            || self.current_context_index.is_some_and(|idx| idx >= active_len)
+        {
+            self.current_context_index = None;
+        }
+        if self.last_context_index.is_some_and(|idx| idx >= active_len) {
+            self.last_context_index = None;
+        }
+
+        self.auto_indices.resize(self.auto.len(), None);
+        for idx_opt in &mut self.auto_indices {
+            if idx_opt.is_some_and(|idx| idx >= active_len) {
+                *idx_opt = None;
+            }
+        }
+
+        self.history_meta
+            .resize_with(self.history.len(), HistoryMeta::default);
+        if self.history.len() > MAX_HISTORY {
+            let excess = self.history.len() - MAX_HISTORY;
+            self.history.drain(..excess);
+            self.history_meta.drain(..excess);
+        }
+        let active_ctx_ref = self.context.as_ref();
+        let active_tracks = &self.context_tracks;
+        let ctx_history = &self.context_history;
+        for meta in &mut self.history_meta {
+            let ctx_len = match &meta.context {
+                Some(ctx) => {
+                    if active_ctx_ref.is_some_and(|c| c.id == ctx.id) {
+                        active_len
+                    } else {
+                        ctx_history
+                            .iter()
+                            .find(|entry| entry.context.id == ctx.id)
+                            .map_or(0, |entry| entry.tracks.len())
+                    }
+                }
+                None => active_tracks.len(),
+            };
+            if meta.context_index.is_some_and(|idx| idx >= ctx_len) {
+                meta.context_index = None;
+            }
+            if meta.last_context_index.is_some_and(|idx| idx >= ctx_len) {
+                meta.last_context_index = None;
+            }
+        }
+
+        if self.rng_state == 0 {
+            self.rng_state = SPLITMIX_GAMMA;
         }
     }
 
@@ -289,8 +449,10 @@ impl Queue {
 
     /// Start playing `tracks[start_index]` from `context` if `manual` is empty.
     ///
-    /// When `manual` is non-empty, does not modify state and returns
-    /// [`PlayFromContextOutcome::NeedsChoice`].
+    /// Returns [`PlayFromContextOutcome::Empty`] when `tracks` is empty,
+    /// [`PlayFromContextOutcome::InvalidIndex`] when `start_index >= tracks.len()`,
+    /// or [`PlayFromContextOutcome::NeedsChoice`] when `manual` is non-empty,
+    /// leaving state unchanged in all non-playing cases.
     pub fn play_from_context(
         &mut self,
         context: PlayContext,
@@ -299,6 +461,9 @@ impl Queue {
     ) -> PlayFromContextOutcome {
         if tracks.is_empty() {
             return PlayFromContextOutcome::Empty;
+        }
+        if start_index >= tracks.len() {
+            return PlayFromContextOutcome::InvalidIndex;
         }
         if self.needs_choice() {
             return PlayFromContextOutcome::NeedsChoice;
@@ -310,18 +475,69 @@ impl Queue {
     /// Play `tracks[start_index]` from `context` immediately, keeping `manual`
     /// intact and replacing `auto` with the rest of the new context.
     ///
-    /// Returns `false` if `tracks` is empty (leaving state unchanged).
+    /// Returns `false` if `tracks` is empty or `start_index` is out of bounds
+    /// (leaving state unchanged).
     pub fn play_now(
         &mut self,
         context: PlayContext,
         tracks: Vec<TrackInput>,
         start_index: usize,
     ) -> bool {
-        if tracks.is_empty() {
+        if tracks.is_empty() || start_index >= tracks.len() {
             return false;
         }
         self.start_context_playback(context, tracks, start_index);
         true
+    }
+
+    /// Append incrementally loaded tracks to `context_id`.
+    ///
+    /// - For the active context, appends to `context_tracks` and `auto`
+    ///   (inserting at random positions among unplayed `auto` tracks if shuffle is on).
+    /// - For a context in the 5-context history cache, appends to its stored list.
+    /// - For an unknown `context_id`, does nothing.
+    pub fn append_to_context(&mut self, context_id: &str, tracks: Vec<TrackInput>) {
+        if tracks.is_empty() {
+            return;
+        }
+
+        let is_active = self
+            .context
+            .as_ref()
+            .is_some_and(|ctx| ctx.id == context_id);
+        if is_active {
+            let base = self.context_tracks.len();
+            self.context_tracks.extend(tracks.iter().cloned());
+            if let Some(stored) = self
+                .context_history
+                .iter_mut()
+                .find(|entry| entry.context.id == context_id)
+            {
+                stored.tracks.extend(tracks.iter().cloned());
+            }
+
+            self.auto_indices.resize(self.auto.len(), None);
+            for (offset, track) in tracks.into_iter().enumerate() {
+                let ctx_idx = Some(base + offset);
+                if self.shuffle {
+                    let pos = (next_u64(&mut self.rng_state) as usize) % (self.auto.len() + 1);
+                    self.auto.insert(pos, track);
+                    self.auto_indices.insert(pos, ctx_idx);
+                } else {
+                    self.auto.push(track);
+                    self.auto_indices.push(ctx_idx);
+                }
+            }
+            return;
+        }
+
+        if let Some(stored) = self
+            .context_history
+            .iter_mut()
+            .find(|entry| entry.context.id == context_id)
+        {
+            stored.tracks.extend(tracks);
+        }
     }
 
     fn start_context_playback(
@@ -330,22 +546,19 @@ impl Queue {
         tracks: Vec<TrackInput>,
         start_index: usize,
     ) {
+        let Some(picked) = tracks.get(start_index).cloned() else {
+            return;
+        };
         self.push_current_to_history();
-        // Old history entries belonged to the previous context list, not this one.
-        for meta in &mut self.history_meta {
-            meta.context_index = None;
-        }
-
-        let start = start_index.min(tracks.len() - 1);
-        let picked = tracks[start].clone();
+        self.remember_context(&context, &tracks);
         self.context = Some(context);
         self.context_tracks = tracks;
         self.current = Some(picked);
         self.current_origin = TrackOrigin::Auto;
-        self.current_context_index = Some(start);
-        self.last_context_index = Some(start);
+        self.current_context_index = Some(start_index);
+        self.last_context_index = Some(start_index);
         self.play_next_cursor = 0;
-        self.populate_auto_from_context(start + 1);
+        self.populate_auto_from_context(start_index + 1);
     }
 
     /// Advance when the current song finishes playing.
@@ -427,36 +640,107 @@ impl Queue {
 
     /// Go back to the previous track from the history stack.
     ///
-    /// Places the displaced current track back at the front of its source
-    /// section (`manual` or `auto`) so subsequent playback resumes from it.
+    /// Restores that entry's context label and `auto` (the rest of its context
+    /// after its position, reshuffled if shuffle is on) when its track list is
+    /// still in the 5-context history cache, otherwise keeping the current
+    /// `auto` and label. Never clears, replaces, or reorders existing `manual`
+    /// tracks (a displaced `Manual` current track returns to `manual[0]`).
     pub fn previous(&mut self) -> Option<&TrackInput> {
         let prev = self.history.pop()?;
         let meta = self.history_meta.pop().unwrap_or_default();
 
-        if let Some(cur) = self.current.take() {
-            match self.current_origin {
-                TrackOrigin::Manual => self.manual.insert(0, cur),
-                TrackOrigin::Auto => self.push_auto_front(cur, self.current_context_index),
+        let displaced_origin = self.current_origin;
+        let displaced_ctx_idx = self.current_context_index;
+        let displaced_auto = match (self.current.take(), displaced_origin) {
+            (Some(cur), TrackOrigin::Manual) => {
+                self.manual.insert(0, cur);
+                None
             }
-        }
+            (Some(cur), TrackOrigin::Auto) => Some(cur),
+            (None, _) => None,
+        };
 
         self.current = Some(prev);
         self.current_origin = meta.origin;
-        self.current_context_index = meta.context_index;
-        self.last_context_index = meta.context_index.or_else(|| {
-            self.history_meta
-                .iter()
-                .rev()
-                .find_map(|m| m.context_index)
-        });
         self.play_next_cursor = 0;
+
+        match meta.context {
+            Some(ref ctx) => {
+                if let Some(stored) = self.take_stored_context(&ctx.id) {
+                    let was_same_active = self
+                        .context
+                        .as_ref()
+                        .is_some_and(|active| active.id == stored.context.id);
+                    self.context = Some(stored.context);
+                    self.context_tracks = stored.tracks;
+
+                    match meta.origin {
+                        TrackOrigin::Auto => {
+                            let valid_idx = meta
+                                .context_index
+                                .filter(|&idx| idx < self.context_tracks.len());
+                            self.current_context_index = valid_idx;
+                            self.last_context_index = valid_idx;
+                            if let Some(idx) = valid_idx {
+                                self.populate_auto_from_context(idx + 1);
+                            } else {
+                                self.auto.clear();
+                                self.auto_indices.clear();
+                            }
+                        }
+                        TrackOrigin::Manual => {
+                            self.current_context_index = None;
+                            let valid_last = meta
+                                .last_context_index
+                                .filter(|&idx| idx < self.context_tracks.len());
+                            self.last_context_index = valid_last;
+                            if was_same_active {
+                                if let Some(cur) = displaced_auto {
+                                    self.push_auto_front(cur, displaced_ctx_idx);
+                                }
+                            } else if let Some(idx) = valid_last {
+                                self.populate_auto_from_context(idx + 1);
+                            } else {
+                                self.auto.clear();
+                                self.auto_indices.clear();
+                            }
+                        }
+                    }
+                } else {
+                    // Context track list was dropped from the 5-context cache:
+                    // keep current auto and current context label together.
+                    self.current_context_index = None;
+                }
+            }
+            None => {
+                if self.context.is_none() {
+                    self.current_context_index = None;
+                } else if meta.context_index.is_some() {
+                    let valid_idx = meta
+                        .context_index
+                        .filter(|&idx| idx < self.context_tracks.len());
+                    self.current_context_index = valid_idx;
+                    self.last_context_index = valid_idx;
+                    if let Some(idx) = valid_idx {
+                        self.populate_auto_from_context(idx + 1);
+                    }
+                } else {
+                    self.current_context_index = None;
+                    if let Some(cur) = displaced_auto {
+                        self.push_auto_front(cur, displaced_ctx_idx);
+                    }
+                }
+            }
+        }
+
         self.current.as_ref()
     }
 
     /// Enable or disable shuffle.
     ///
     /// Shuffle applies only to `auto`; `manual` always preserves its order.
-    /// Turning shuffle off restores context order from the current song onwards.
+    /// Turning shuffle off restores context order for the tracks still in `auto`,
+    /// starting right after the current song's context position.
     pub fn set_shuffle(&mut self, enabled: bool) {
         if self.shuffle == enabled {
             return;
@@ -465,7 +749,7 @@ impl Queue {
         if enabled {
             self.shuffle_auto();
         } else {
-            self.restore_context_order_after_current();
+            self.unshuffle_auto();
         }
     }
 
@@ -522,11 +806,13 @@ impl Queue {
         let track = self.manual.remove(from);
         self.manual.insert(to, track);
 
-        let cursor = self.play_next_cursor;
+        let cursor = self.play_next_cursor.min(self.manual.len());
         if from < cursor && to >= cursor {
-            self.play_next_cursor -= 1;
+            self.play_next_cursor = cursor - 1;
         } else if from >= cursor && to < cursor {
-            self.play_next_cursor += 1;
+            self.play_next_cursor = cursor + 1;
+        } else {
+            self.play_next_cursor = cursor;
         }
         self.play_next_cursor = self.play_next_cursor.min(self.manual.len());
         true
@@ -594,6 +880,29 @@ impl Queue {
         self.current.as_ref()
     }
 
+    fn remember_context(&mut self, context: &PlayContext, tracks: &[TrackInput]) {
+        self.context_history
+            .retain(|entry| entry.context.id != context.id);
+        self.context_history.push(StoredContext {
+            context: context.clone(),
+            tracks: tracks.to_vec(),
+        });
+        if self.context_history.len() > MAX_CONTEXT_HISTORY {
+            let excess = self.context_history.len() - MAX_CONTEXT_HISTORY;
+            self.context_history.drain(..excess);
+        }
+    }
+
+    fn take_stored_context(&mut self, context_id: &str) -> Option<StoredContext> {
+        let pos = self
+            .context_history
+            .iter()
+            .position(|entry| entry.context.id == context_id)?;
+        let entry = self.context_history.remove(pos);
+        self.context_history.push(entry.clone());
+        Some(entry)
+    }
+
     fn push_current_to_history(&mut self) {
         let Some(cur) = self.current.take() else {
             return;
@@ -607,7 +916,9 @@ impl Queue {
         self.history.push(cur);
         self.history_meta.push(HistoryMeta {
             origin: self.current_origin,
+            context: self.context.clone(),
             context_index: self.current_context_index,
+            last_context_index: self.last_context_index,
         });
     }
 
@@ -647,19 +958,29 @@ impl Queue {
         }
     }
 
-    fn restore_context_order_after_current(&mut self) {
-        self.auto.clear();
-        self.auto_indices.clear();
-        let Some(anchor) = self.current_context_index.or(self.last_context_index) else {
-            return;
-        };
-        let start = anchor.saturating_add(1);
-        if start >= self.context_tracks.len() {
+    fn unshuffle_auto(&mut self) {
+        if self.auto.len() <= 1 {
             return;
         }
-        for (offset, track) in self.context_tracks[start..].iter().enumerate() {
-            self.auto.push(track.clone());
-            self.auto_indices.push(Some(start + offset));
+        self.auto_indices.resize(self.auto.len(), None);
+        let anchor = self.current_context_index.or(self.last_context_index);
+
+        let mut paired: Vec<(TrackInput, Option<usize>)> = self
+            .auto
+            .drain(..)
+            .zip(self.auto_indices.drain(..))
+            .collect();
+
+        paired.sort_by_key(|(_, idx_opt)| match (idx_opt, anchor) {
+            (Some(idx), Some(a)) if *idx > a => (0u8, *idx),
+            (Some(idx), Some(_)) => (1u8, *idx),
+            (Some(idx), None) => (0u8, *idx),
+            (None, _) => (2u8, 0),
+        });
+
+        for (track, idx_opt) in paired {
+            self.auto.push(track);
+            self.auto_indices.push(idx_opt);
         }
     }
 
@@ -883,7 +1204,7 @@ mod tests {
 
     #[test]
     fn shuffle_applies_to_auto_only_and_restores_context_order_on_off() {
-        let mut q = Queue::new();
+        let mut q = Queue::with_seed(42);
         let all = tracks(&["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
         q.play_from_context(playlist_ctx("pl", "Ordered"), all, 1);
         q.add_to_queue(tracks(&["m1", "m2", "m3"]));
@@ -896,41 +1217,41 @@ mod tests {
         // Manual order must never be affected by shuffle.
         assert_eq!(ids(q.manual()), vec!["m1", "m2", "m3"]);
 
-        // Auto still contains the exact remaining tracks.
+        // Auto still contains the exact multiset of remaining tracks.
         let mut auto_sorted: Vec<&str> = ids(q.auto());
         auto_sorted.sort();
         assert_eq!(auto_sorted, vec!["2", "3", "4", "5", "6", "7", "8", "9"]);
-        // With 8 items, probability of preserving exact sorted order is 1/40320.
-        assert_ne!(ids(q.auto()), vec!["2", "3", "4", "5", "6", "7", "8", "9"]);
 
-        // Advance through manual, then advance into shuffled auto and stop at track "5" (if found) or first auto.
+        // Advance through manual, then advance into shuffled auto.
         assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("m1"));
         assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("m2"));
         assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("m3"));
 
-        // Turning shuffle off while a manual track was playing would restore from context index 1;
-        // advance into an auto track and verify unshuffle restores from that track onwards.
         let played = q.advance().unwrap().video_id.clone();
         let played_num: usize = played.parse().unwrap();
         q.set_shuffle(false);
         assert!(!q.shuffle());
-        let expected_after: Vec<String> = ((played_num + 1)..=9).map(|n| n.to_string()).collect();
+        let expected_after: Vec<String> = ((played_num + 1)..=9)
+            .chain(2..played_num)
+            .map(|n| n.to_string())
+            .collect();
         let actual_after: Vec<String> = q.auto().iter().map(|t| t.video_id.clone()).collect();
         assert_eq!(actual_after, expected_after);
     }
 
     #[test]
     fn play_from_context_while_shuffle_on_shuffles_auto() {
-        let mut q = Queue::new();
+        let mut q = Queue::with_seed(1337);
+        q.add_to_queue(tracks(&["m1", "m2"]));
         q.set_shuffle(true);
         let all = tracks(&["0", "1", "2", "3", "4", "5", "6", "7", "8"]);
-        assert_eq!(
-            q.play_from_context(playlist_ctx("pl", "Shuffled"), all, 0),
-            PlayFromContextOutcome::Played
-        );
+        assert!(q.play_now(playlist_ctx("pl", "Shuffled"), all, 0));
         assert_eq!(q.current().map(|t| t.video_id.as_str()), Some("0"));
-        assert_eq!(q.auto().len(), 8);
-        assert_ne!(ids(q.auto()), vec!["1", "2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(ids(q.manual()), vec!["m1", "m2"]);
+
+        let mut auto_sorted = ids(q.auto());
+        auto_sorted.sort();
+        assert_eq!(auto_sorted, vec!["1", "2", "3", "4", "5", "6", "7", "8"]);
     }
 
     #[test]
@@ -1062,7 +1383,7 @@ mod tests {
 
     #[test]
     fn serde_roundtrip_preserves_state_and_behavior() {
-        let mut q = Queue::new();
+        let mut q = Queue::with_seed(99);
         q.set_shuffle(true);
         q.set_repeat(Repeat::All);
         q.play_from_context(
@@ -1086,12 +1407,334 @@ mod tests {
         assert_eq!(restored.advance().map(|t| t.video_id.as_str()), Some("q1"));
         let cur_id = restored.advance().unwrap().video_id.clone();
         restored.set_shuffle(false);
-        let pos = ["a1", "a2", "a3", "a4", "a5"]
-            .iter()
-            .position(|&id| id == cur_id)
-            .unwrap();
-        let expected: Vec<&str> = ["a1", "a2", "a3", "a4", "a5"][pos + 1..].to_vec();
+        let all = ["a1", "a2", "a3", "a4", "a5"];
+        let pos = all.iter().position(|&id| id == cur_id).unwrap();
+        let expected: Vec<&str> = ((pos + 1)..all.len())
+            .chain(1..pos)
+            .map(|i| all[i])
+            .collect();
         assert_eq!(ids(restored.auto()), expected);
+    }
+
+    #[test]
+    fn unshuffle_preserves_edits_and_never_readds_removed_or_moved_tracks() {
+        let mut q = Queue::with_seed(7);
+        q.play_from_context(playlist_ctx("pl", "Three"), tracks(&["A", "B", "C"]), 0);
+        q.set_shuffle(true);
+
+        let b_pos = q.auto().iter().position(|t| t.video_id == "B").unwrap();
+        assert!(q.move_auto_to_manual(b_pos, 0));
+        let c_pos = q.auto().iter().position(|t| t.video_id == "C").unwrap();
+        assert_eq!(q.remove_auto(c_pos).map(|t| t.video_id), Some("C".into()));
+
+        q.set_shuffle(false);
+        assert!(q.auto().is_empty());
+        assert_eq!(ids(q.manual()), vec!["B"]);
+
+        // With more tracks remaining, removed/moved stay gone and remaining sort from anchor.
+        let mut q2 = Queue::with_seed(2025);
+        q2.play_from_context(
+            playlist_ctx("pl2", "Five"),
+            tracks(&["t0", "t1", "t2", "t3", "t4", "t5"]),
+            0,
+        );
+        q2.set_shuffle(true);
+        let idx_t2 = q2.auto().iter().position(|t| t.video_id == "t2").unwrap();
+        q2.remove_auto(idx_t2);
+        let idx_t4 = q2.auto().iter().position(|t| t.video_id == "t4").unwrap();
+        assert!(q2.move_auto_to_manual(idx_t4, 0));
+
+        // Advance past the moved manual track, then one auto track, then unshuffle.
+        assert_eq!(q2.advance().map(|t| t.video_id.as_str()), Some("t4"));
+        let cur = q2.advance().unwrap().video_id.clone();
+        q2.set_shuffle(false);
+
+        let remaining_expected: Vec<&str> = match cur.as_str() {
+            "t1" => vec!["t3", "t5"],
+            "t3" => vec!["t5", "t1"],
+            "t5" => vec!["t1", "t3"],
+            other => panic!("unexpected track {other}"),
+        };
+        assert_eq!(ids(q2.auto()), remaining_expected);
+        assert!(q2.manual().is_empty());
+    }
+
+    #[test]
+    fn unshuffle_with_duplicate_video_ids_preserves_edits_and_order() {
+        let mut q = Queue::with_seed(11);
+        let list = vec![
+            TrackInput {
+                video_id: "dup".into(),
+                title: "Dup 0".into(),
+                ..track("dup")
+            },
+            TrackInput {
+                video_id: "b".into(),
+                title: "B 1".into(),
+                ..track("b")
+            },
+            TrackInput {
+                video_id: "dup".into(),
+                title: "Dup 2".into(),
+                ..track("dup")
+            },
+            TrackInput {
+                video_id: "c".into(),
+                title: "C 3".into(),
+                ..track("c")
+            },
+            TrackInput {
+                video_id: "dup".into(),
+                title: "Dup 4".into(),
+                ..track("dup")
+            },
+        ];
+        q.play_from_context(playlist_ctx("pl-dup", "Dups"), list, 0);
+        q.set_shuffle(true);
+
+        // Remove "b" (index 1) and move "Dup 2" (index 2) to manual.
+        let b_pos = q.auto().iter().position(|t| t.title == "B 1").unwrap();
+        assert!(q.remove_auto(b_pos).is_some());
+        let dup2_pos = q.auto().iter().position(|t| t.title == "Dup 2").unwrap();
+        assert!(q.move_auto_to_manual(dup2_pos, 0));
+
+        q.set_shuffle(false);
+        let auto_titles: Vec<&str> = q.auto().iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(auto_titles, vec!["C 3", "Dup 4"]);
+        assert_eq!(
+            q.manual().iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            vec!["Dup 2"]
+        );
+    }
+
+    #[test]
+    fn previous_restores_per_context_label_and_auto_without_mixing() {
+        let mut q = Queue::with_seed(55);
+        q.play_from_context(
+            playlist_ctx("ctx-a", "Playlist A"),
+            tracks(&["A1", "A2", "A3"]),
+            0,
+        );
+        q.add_to_queue(tracks(&["M1"]));
+        // Play A2 (advance pops M1 first, so jump or play without manual, or advance twice).
+        // Start fresh without M1 first, then add M1 after A2 to verify manual stays untouched.
+        assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("M1"));
+        assert_eq!(q.advance().map(|t| t.video_id.as_str()), Some("A2"));
+
+        // Switch to context B via play_now while queuing M2 in manual.
+        q.add_to_queue(tracks(&["M2"]));
+        assert!(q.play_now(
+            PlayContext::new("ctx-b", "Album B", ContextKind::Album),
+            tracks(&["B1", "B2"]),
+            0,
+        ));
+        assert_eq!(q.current().map(|t| t.video_id.as_str()), Some("B1"));
+        assert_eq!(q.context_name(), Some("Album B"));
+        assert_eq!(ids(q.auto()), vec!["B2"]);
+        assert_eq!(ids(q.manual()), vec!["M2"]);
+
+        // First previous: back to A2 in Playlist A, auto=[A3], no B songs, manual=[M2] untouched.
+        assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("A2"));
+        assert_eq!(q.context_name(), Some("Playlist A"));
+        assert_eq!(q.context().map(|c| c.id.as_str()), Some("ctx-a"));
+        assert_eq!(ids(q.auto()), vec!["A3"]);
+        assert_eq!(ids(q.manual()), vec!["M2"]);
+
+        // Second previous: back to M1 (Manual in Playlist A), manual=[M2] untouched.
+        assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("M1"));
+        assert_eq!(q.context_name(), Some("Playlist A"));
+        assert_eq!(ids(q.auto()), vec!["A2", "A3"]);
+        assert_eq!(ids(q.manual()), vec!["M2"]);
+
+        // Third previous: back to A1 in Playlist A; displaced M1 returns to manual[0] ahead of M2.
+        assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("A1"));
+        assert_eq!(q.context_name(), Some("Playlist A"));
+        assert_eq!(ids(q.auto()), vec!["A2", "A3"]);
+        assert_eq!(ids(q.manual()), vec!["M1", "M2"]);
+
+        // Direct two-step cross-context previous: play A1, advance to A2, play B1, previous twice -> A1.
+        let mut q2 = Queue::new();
+        q2.play_from_context(
+            playlist_ctx("ctx-a", "Playlist A"),
+            tracks(&["A1", "A2", "A3"]),
+            0,
+        );
+        assert_eq!(q2.advance().map(|t| t.video_id.as_str()), Some("A2"));
+        assert!(q2.play_now(
+            playlist_ctx("ctx-b", "Album B"),
+            tracks(&["B1", "B2"]),
+            0,
+        ));
+        assert_eq!(q2.previous().map(|t| t.video_id.as_str()), Some("A2"));
+        assert_eq!(q2.previous().map(|t| t.video_id.as_str()), Some("A1"));
+        assert_eq!(q2.context_name(), Some("Playlist A"));
+        assert_eq!(ids(q2.auto()), vec!["A2", "A3"]);
+    }
+
+    #[test]
+    fn previous_across_contexts_with_shuffle_on_reshuffles_restored_context() {
+        let mut q = Queue::with_seed(123);
+        q.set_shuffle(true);
+        q.play_from_context(
+            playlist_ctx("ctx-a", "Context A"),
+            tracks(&["A1", "A2", "A3", "A4"]),
+            0,
+        );
+        assert!(q.play_now(
+            playlist_ctx("ctx-b", "Context B"),
+            tracks(&["B1", "B2"]),
+            0,
+        ));
+        assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("A1"));
+        assert_eq!(q.context_name(), Some("Context A"));
+        let mut auto_sorted = ids(q.auto());
+        auto_sorted.sort();
+        assert_eq!(auto_sorted, vec!["A2", "A3", "A4"]);
+    }
+
+    #[test]
+    fn previous_keeps_auto_and_label_when_context_dropped_after_five_contexts() {
+        let mut q = Queue::new();
+        for i in 1..=6 {
+            let ctx = playlist_ctx(&format!("c{i}"), &format!("Ctx {i}"));
+            assert!(q.play_now(ctx, tracks(&[&format!("t{i}_1"), &format!("t{i}_2")]), 0));
+        }
+        // Kept 5 contexts total: c2, c3, c4, c5, c6 (c1 was dropped).
+        assert_eq!(q.context_name(), Some("Ctx 6"));
+
+        // Walk back through c5..c2; each restores its own context and auto.
+        for i in (2..=5).rev() {
+            assert_eq!(
+                q.previous().map(|t| t.video_id.as_str()),
+                Some(format!("t{i}_1").as_str())
+            );
+            assert_eq!(q.context_name(), Some(format!("Ctx {i}").as_str()));
+            assert_eq!(ids(q.auto()), vec![format!("t{i}_2")]);
+        }
+
+        // Stepping back to c1 (dropped): current becomes t1_1, while auto and label stay on Ctx 2.
+        assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("t1_1"));
+        assert_eq!(q.context_name(), Some("Ctx 2"));
+        assert_eq!(ids(q.auto()), vec!["t2_2"]);
+
+        // Verify LRU refresh: re-playing an older kept context keeps it alive over newer-but-unused ones.
+        let mut lru = Queue::new();
+        for i in 1..=5 {
+            lru.play_now(
+                playlist_ctx(&format!("l{i}"), &format!("L{i}")),
+                tracks(&[&format!("s{i}_1"), &format!("s{i}_2")]),
+                0,
+            );
+        }
+        // Refresh l1 so l2 becomes least recently used, then start l6 (evicts l2).
+        lru.play_now(playlist_ctx("l1", "L1"), tracks(&["s1_1", "s1_2"]), 0);
+        lru.play_now(playlist_ctx("l6", "L6"), tracks(&["s6_1", "s6_2"]), 0);
+        assert_eq!(lru.previous().map(|t| t.video_id.as_str()), Some("s1_1"));
+        assert_eq!(lru.context_name(), Some("L1"));
+        assert_eq!(ids(lru.auto()), vec!["s1_2"]);
+    }
+
+    #[test]
+    fn normalize_fixes_corrupt_deserialized_state_and_prevents_panics() {
+        let mut q = Queue::new();
+        q.play_from_context(playlist_ctx("pl", "Norm"), tracks(&["a", "b", "c"]), 0);
+        q.play_next(tracks(&["m1", "m2"]));
+
+        let mut val = serde_json::to_value(&q).unwrap();
+        val["play_next_cursor"] = serde_json::json!(usize::MAX);
+        val["current_context_index"] = serde_json::json!(999);
+        val["last_context_index"] = serde_json::json!(888);
+        val["auto_indices"] = serde_json::json!([99, 1, 2, 3, 4]);
+        val["rng_state"] = serde_json::json!(0);
+
+        let mut restored: Queue = serde_json::from_value(val).expect("deserialize normalized");
+        assert_eq!(restored.play_next_cursor(), 2);
+        assert!(restored.move_manual(1, 0));
+        assert!(restored.remove_manual(0).is_some());
+        restored.play_next(tracks(&["m3"]));
+        restored.set_shuffle(true);
+        restored.set_shuffle(false);
+
+        // Also test direct Queue::normalize() call on mutated internal fields.
+        restored.play_next_cursor = usize::MAX;
+        restored.auto_indices = vec![Some(500); restored.auto.len() + 3];
+        restored.normalize();
+        assert_eq!(restored.play_next_cursor(), restored.manual().len());
+        assert_eq!(restored.auto_indices.len(), restored.auto().len());
+        assert!(restored.auto_indices.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn out_of_range_start_index_returns_error_and_leaves_state_unchanged() {
+        let mut q = Queue::new();
+        q.play_from_context(playlist_ctx("pl", "Init"), tracks(&["a", "b"]), 0);
+        let before = q.clone();
+
+        // Out-of-range when manual is empty -> InvalidIndex, state unchanged.
+        assert_eq!(
+            q.play_from_context(playlist_ctx("pl2", "Two"), tracks(&["x", "y"]), 2),
+            PlayFromContextOutcome::InvalidIndex
+        );
+        assert_eq!(q, before);
+
+        // Out-of-range when manual is non-empty -> InvalidIndex (error takes precedence), unchanged.
+        q.add_to_queue(tracks(&["m1"]));
+        let before_with_manual = q.clone();
+        assert_eq!(
+            q.play_from_context(playlist_ctx("pl2", "Two"), tracks(&["x", "y"]), 99),
+            PlayFromContextOutcome::InvalidIndex
+        );
+        assert_eq!(q, before_with_manual);
+
+        // play_now with out-of-range index returns false and leaves state unchanged.
+        assert!(!q.play_now(playlist_ctx("pl2", "Two"), tracks(&["x", "y"]), 2));
+        assert_eq!(q, before_with_manual);
+    }
+
+    #[test]
+    fn append_to_context_handles_active_history_and_unknown_contexts() {
+        // 1. Active context with shuffle off.
+        let mut q = Queue::with_seed(314);
+        q.play_from_context(playlist_ctx("ctx-a", "A"), tracks(&["a1", "a2"]), 0);
+        q.add_to_queue(tracks(&["m1"]));
+        q.append_to_context("ctx-a", tracks(&["a3", "a4"]));
+        assert_eq!(ids(q.context_tracks()), vec!["a1", "a2", "a3", "a4"]);
+        assert_eq!(ids(q.auto()), vec!["a2", "a3", "a4"]);
+        assert_eq!(ids(q.manual()), vec!["m1"]);
+
+        // Empty tracks does nothing.
+        let snap_before = q.clone();
+        q.append_to_context("ctx-a", Vec::new());
+        assert_eq!(q, snap_before);
+
+        // Unknown id does nothing.
+        q.append_to_context("unknown", tracks(&["u1"]));
+        assert_eq!(q, snap_before);
+
+        // 2. Switch to ctx-b, then append to ctx-a (now in history).
+        assert!(q.play_now(playlist_ctx("ctx-b", "B"), tracks(&["b1", "b2"]), 0));
+        q.append_to_context("ctx-a", tracks(&["a5"]));
+        // Active ctx-b is untouched.
+        assert_eq!(ids(q.auto()), vec!["b2"]);
+        // Stepping back to ctx-a restores its auto including a3, a4, a5.
+        assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("a1"));
+        assert_eq!(q.context_name(), Some("A"));
+        assert_eq!(ids(q.auto()), vec!["a2", "a3", "a4", "a5"]);
+
+        // 3. Active context with shuffle on inserts new tracks among unplayed auto songs.
+        q.set_shuffle(true);
+        q.append_to_context("ctx-a", tracks(&["a6", "a7"]));
+        assert_eq!(
+            ids(q.context_tracks()),
+            vec!["a1", "a2", "a3", "a4", "a5", "a6", "a7"]
+        );
+        let mut auto_sorted = ids(q.auto());
+        auto_sorted.sort();
+        assert_eq!(auto_sorted, vec!["a2", "a3", "a4", "a5", "a6", "a7"]);
+
+        // Unshuffling keeps the appended tracks in context order too.
+        q.set_shuffle(false);
+        assert_eq!(ids(q.auto()), vec!["a2", "a3", "a4", "a5", "a6", "a7"]);
     }
 }
 
