@@ -485,6 +485,20 @@ impl LibraryDb {
         self.upsert_track(track, Some(liked))
     }
 
+    /// Clear both rating dates for confirmed unlikes, without adding unknown tracks.
+    pub fn clear_likes(&self, video_ids: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut clear = tx.prepare("UPDATE tracks SET liked_at = NULL, loved_at = NULL WHERE video_id = ?1")?;
+            for id in video_ids {
+                clear.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Love a song (which likes it here too), or stop loving it (it stays liked).
     pub fn set_loved(&self, track: &TrackInput, loved: bool) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();

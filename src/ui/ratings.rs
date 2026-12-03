@@ -337,6 +337,17 @@ impl Loved {
         Ok(true)
     }
 
+    pub fn confirm_unliked(&mut self, db: &LibraryDb, ids: &[String]) -> anyhow::Result<()> {
+        db.clear_likes(ids)?;
+        if ids.iter().any(|id| self.contains(id)) {
+            let loved = std::sync::Arc::make_mut(&mut self.0);
+            for id in ids {
+                loved.remove(id);
+            }
+        }
+        Ok(())
+    }
+
     /// What an Undo needs to love `ids` again as they were, dates and all.
     pub fn saved(&self, db: &LibraryDb, ids: &[String]) -> anyhow::Result<Loves> {
         let mut loves = Vec::new();

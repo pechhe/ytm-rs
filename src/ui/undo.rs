@@ -310,7 +310,7 @@ impl App {
             self.toast = None;
         }
         let req = self.take_undo_request();
-        self.backend.settle_now(req);
+        self.backend.settle_now(req, &self.library_db);
         self.sync_pending_unlikes();
     }
 
@@ -540,6 +540,23 @@ mod tests {
         dir: std::path::PathBuf,
     }
 
+    #[test]
+    fn confirmed_non_playing_unlike_clears_the_smart_playlist_rating() {
+        use crate::smart_playlist::LikeLevel;
+
+        let mut hearts = Hearts::new();
+        let song = Track { id: "song".into(), title: "Song".into(), ..Default::default() };
+        hearts.love(&song);
+        let req = Req::Like { video_id: song.id.clone(), like: false };
+        hearts.state().begin_unlike(std::slice::from_ref(&song), req, false, 1).unwrap();
+        assert_eq!(LikeLevel::of(&hearts.db.all_tracks().unwrap()[0]), LikeLevel::Liked);
+
+        hearts.loved.confirm_unliked(&hearts.db, std::slice::from_ref(&song.id)).unwrap();
+        let tracks = hearts.db.all_tracks().unwrap();
+        assert_eq!(LikeLevel::of(&tracks[0]), LikeLevel::NotLiked);
+        assert_eq!(tracks[0].title, "Song");
+    }
+
     impl Drop for Hearts {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -628,12 +645,37 @@ mod tests {
         h.undo = Some(Undo::Unlike(pending));
         // The backend switched but the old rating UI and its notice are still visible.
         backend.api().switch_mock_account("new-channel");
-        backend.settle_now(h.undo.take().and_then(Undo::into_req));
+        backend.settle_now(h.undo.take().and_then(Undo::into_req), &h.db);
         assert!(sent.lock().unwrap().is_empty());
 
         let req = Req::RemoveRating { video_id: "new-song".into(), was_disliked: false };
-        backend.settle_now(Some((req, Some(backend.api().epoch()))));
+        backend.settle_now(Some((req, Some(backend.api().epoch()))), &h.db);
         assert_eq!(*sent.lock().unwrap(), [("like/removelike".into(), "new-song".into())]);
+    }
+
+    #[test]
+    fn unlike_settled_during_closing_clears_the_smart_playlist_rating() {
+        use crate::smart_playlist::LikeLevel;
+
+        let mut h = Hearts::new();
+        let api = crate::ytmapi::Api::mocked(|endpoint, body, _| {
+            assert_eq!(endpoint, "like/removelike");
+            assert_eq!(body["target"]["videoId"], "song");
+            Ok(serde_json::json!({"status": "STATUS_SUCCEEDED"}))
+        });
+        api.switch_mock_account("channel");
+        let epoch = api.epoch();
+        let backend = crate::backend::Backend::mocked(api, h.dir.clone());
+        let track = song("song");
+        h.love(&track);
+        let req = Req::RemoveRating { video_id: track.id.clone(), was_disliked: false };
+        let UnlikeWrite::AfterNotice(pending) = h.state().begin_unlike(&[track], req, true, epoch).unwrap().0 else {
+            panic!("expected an undo notice");
+        };
+        assert_eq!(LikeLevel::of(&h.db.all_tracks().unwrap()[0]), LikeLevel::Liked);
+
+        backend.settle_now(Undo::Unlike(pending).into_req(), &h.db);
+        assert_eq!(LikeLevel::of(&h.db.all_tracks().unwrap()[0]), LikeLevel::NotLiked);
     }
 
     #[test]

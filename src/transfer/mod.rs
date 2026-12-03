@@ -36,6 +36,13 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// The credential the Spotify sign-in (`sp_dc` cookie) is saved under.
 const VAULT: &str = "spotify sp_dc";
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetadataWriteStage {
+    BeforeWrite,
+    AfterBaselineCheck,
+}
+
 /// How a song came out of the search.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Search {
@@ -903,7 +910,7 @@ impl Transfer {
         self.persist_spotify_metadata(
             &pairs, is_liked, ratings, &skipped_ratings,
             #[cfg(test)]
-            || {},
+            |_| {},
         );
 
         // ---- Persist imported Spotify folder hierarchy and assign created YTM playlists
@@ -1058,7 +1065,7 @@ impl Transfer {
     fn persist_spotify_metadata(
         &self, pairs: &[(Track, YtTrack)], is_liked: bool,
         ratings: &crate::backend::TransferRatings, skipped_ratings: &HashSet<String>,
-        #[cfg(test)] mut before_write: impl FnMut(),
+        #[cfg(test)] mut on_stage: impl FnMut(MetadataWriteStage),
     ) {
         for (sp, yt) in pairs {
             let imported_at = sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp);
@@ -1066,7 +1073,7 @@ impl Transfer {
             let album = sp.album.as_deref().or_else(|| yt.album.as_ref().map(|a| a.name.as_str()));
             let art_url = yt.thumbs.last().map(|t| t.url.as_str()).or(sp.art.as_deref());
             #[cfg(test)]
-            before_write();
+            on_stage(MetadataWriteStage::BeforeWrite);
             let _ = self.db.record_spotify_import(
                 &yt.id,
                 &yt.title,
@@ -1075,7 +1082,12 @@ impl Transfer {
                 yt.duration.or(sp.duration),
                 art_url,
                 // Even an ID that never needed a like may have been in a stale Liked Music read.
-                || imported_at.filter(|_| !skipped_ratings.contains(&yt.id) && !ratings.user_changed(&yt.id)),
+                || {
+                    let liked_at = imported_at.filter(|_| !skipped_ratings.contains(&yt.id) && !ratings.user_changed(&yt.id));
+                    #[cfg(test)]
+                    on_stage(MetadataWriteStage::AfterBaselineCheck);
+                    liked_at
+                },
                 sp.release_year,
                 sp.uri.as_deref(),
                 is_liked,
@@ -1699,7 +1711,7 @@ mod tests {
         transfer.db.upsert_ytm_track(&yt, false, Some(true)).unwrap();
         transfer.db.upsert_ytm_track(&yt, false, Some(false)).unwrap();
         let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() };
-        transfer.persist_spotify_metadata(&[(sp, yt)], true, &ratings, &skipped, || {});
+        transfer.persist_spotify_metadata(&[(sp, yt)], true, &ratings, &skipped, |_| {});
         let tracks = transfer.db.all_tracks().unwrap();
         assert_eq!(tracks[0].liked_at, None);
         assert_eq!(crate::smart_playlist::LikeLevel::of(&tracks[0]), crate::smart_playlist::LikeLevel::NotLiked);
@@ -1714,12 +1726,40 @@ mod tests {
         let song = YtTrack { id: "song".into(), title: "Song".into(), ..Default::default() };
         let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() };
         transfer.db.upsert_ytm_track(&song, false, Some(true)).unwrap();
-        transfer.persist_spotify_metadata(&[(sp, song.clone())], true, &ratings, &HashSet::new(), || {
-            let _turn = ratings.try_mock_unlike(&song.id).expect("ratings must remain reservable before SQLite");
-            transfer.db.record_like_state(&song, false).unwrap();
+        let mut loved = crate::ui::Loved::load(&transfer.db);
+        transfer.persist_spotify_metadata(&[(sp, song.clone())], true, &ratings, &HashSet::new(), |stage| {
+            if stage == MetadataWriteStage::BeforeWrite {
+                let _turn = ratings.try_mock_unlike(&song.id).expect("ratings must remain reservable before SQLite");
+                loved.confirm_unliked(&transfer.db, std::slice::from_ref(&song.id)).unwrap();
+            }
         });
         let tracks = transfer.db.all_tracks().unwrap();
         assert_eq!(tracks[0].liked_at, None, "Spotify metadata must not put the like back");
+        assert_eq!(tracks[0].release_year, Some(2023));
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
+
+    #[test]
+    fn non_playing_unlike_reserved_after_the_spotify_baseline_check_clears_the_imported_like() {
+        use crate::smart_playlist::LikeLevel;
+
+        let transfer = test_transfer();
+        let ratings = crate::backend::TransferRatings::mocked(1);
+        let song = YtTrack { id: "song".into(), title: "Song".into(), ..Default::default() };
+        let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() };
+        let mut unlike = None;
+        transfer.persist_spotify_metadata(&[(sp, song.clone())], true, &ratings, &HashSet::new(), |stage| {
+            if stage == MetadataWriteStage::AfterBaselineCheck {
+                unlike = Some(ratings.try_mock_unlike(&song.id).expect("ratings must remain reservable during SQLite writes"));
+            }
+        });
+        let _turn = unlike.expect("the unlike must be reserved before the import commits");
+        assert_eq!(LikeLevel::of(&transfer.db.all_tracks().unwrap()[0]), LikeLevel::Liked);
+
+        let mut loved = crate::ui::Loved::load(&transfer.db);
+        loved.confirm_unliked(&transfer.db, std::slice::from_ref(&song.id)).unwrap();
+        let tracks = transfer.db.all_tracks().unwrap();
+        assert_eq!(LikeLevel::of(&tracks[0]), LikeLevel::NotLiked);
         assert_eq!(tracks[0].release_year, Some(2023));
         std::fs::remove_dir_all(&transfer.data_dir).unwrap();
     }
@@ -1741,7 +1781,11 @@ mod tests {
             let (reserve, reserved) = mpsc::channel();
             let (transfer, ratings) = (&transfer, &ratings);
             scope.spawn(move || {
-                transfer.persist_spotify_metadata(&[(sp, song)], true, ratings, &HashSet::new(), || writing.send(()).unwrap());
+                transfer.persist_spotify_metadata(&[(sp, song)], true, ratings, &HashSet::new(), |stage| {
+                    if stage == MetadataWriteStage::BeforeWrite {
+                        writing.send(()).unwrap();
+                    }
+                });
             });
             at_write.recv().unwrap();
             scope.spawn(move || {

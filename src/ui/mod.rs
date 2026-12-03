@@ -33,6 +33,8 @@ mod palette;
 mod playback;
 mod queue;
 mod ratings;
+#[cfg(test)]
+pub(crate) use ratings::Loved;
 mod responses;
 mod resume;
 mod row_drag;

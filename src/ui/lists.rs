@@ -507,6 +507,10 @@ impl RecentEdits {
         self.likes.insert(id.to_owned(), (like, track, EditAge::new()));
     }
 
+    pub fn like_track(&self, id: &str) -> Option<&Track> {
+        self.likes.get(id).and_then(|(_, track, _)| track.as_ref())
+    }
+
     pub fn confirm_likes(&mut self, done: &[String], refused: &[String]) {
         for id in done {
             if let Some((_, _, age)) = self.likes.get_mut(id) {

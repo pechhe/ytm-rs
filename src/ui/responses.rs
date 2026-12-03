@@ -571,24 +571,21 @@ impl App {
                 }
             }
             Resp::Liked { video_ids, like, others } => {
-                for video_id in video_ids.into_iter().filter(|id| !self.pending_unlikes().contains(id)).collect::<Vec<_>>() {
-                    self.ratings.invalidate(&video_id);
-                    self.lists.edits.confirm_likes(std::slice::from_ref(&video_id), &[]);
-                    if let Some(cur) = self.current().filter(|t| t.id == video_id) {
-                        match self.library_db.record_like_state(cur, like) {
-                            Ok(()) => self.smart_ui.mark_dirty(),
-                            Err(e) => self.rating_db_error(e),
-                        }
-                    }
-                    if like {
-                        self.liked.insert(video_id);
-                    }
+                let video_ids: Vec<_> = video_ids.into_iter().filter(|id| !self.unliking_soon(id)).collect();
+                self.persist_confirmed_likes(&video_ids, like);
+                for id in &video_ids {
+                    self.ratings.invalidate(id);
+                }
+                self.lists.edits.confirm_likes(&video_ids, &[]);
+                if like {
+                    self.liked.extend(video_ids);
                 }
                 self.other_half_unliked(others);
             }
             Resp::Disliked { video_id, skip_generation, ok } => {
                 let id = std::slice::from_ref(&video_id);
                 if ok {
+                    self.persist_confirmed_likes(id, false);
                     self.ratings.confirm(&video_id, crate::ytm::SongRating::Dislike);
                     self.lists.edits.confirm_likes(id, &[]);
                     if self.rating_settings.dislike_notices {
@@ -615,6 +612,7 @@ impl App {
                             self.toast(crate::tr!("status-undisliked"));
                         }
                     } else {
+                        self.persist_confirmed_likes(std::slice::from_ref(&video_id), false);
                         self.liked.remove(&video_id);
                         self.lists.edits.forget_like_edit(&video_id);
                         // YouTube Music may list a video like under its matched audio track.
@@ -666,6 +664,7 @@ impl App {
             Resp::LikedMany { mut video_ids, mut failed, like, others } => {
                 video_ids.retain(|id| !self.unliking_soon(id));
                 failed.retain(|id| !self.unliking_soon(id));
+                self.persist_confirmed_likes(&video_ids, like);
                 for id in &video_ids {
                     self.ratings.invalidate(id);
                 }
@@ -920,14 +919,34 @@ impl App {
         }
     }
 
+    fn persist_confirmed_likes(&mut self, ids: &[String], like: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let result = if like {
+            ids.iter().try_for_each(|id| {
+                let fallback;
+                let track = if let Some(track) = self.lists.edits.like_track(id) {
+                    track
+                } else {
+                    fallback = Track { id: id.clone(), ..Default::default() };
+                    &fallback
+                };
+                self.library_db.record_like_state(track, true)
+            })
+        } else {
+            self.loved.confirm_unliked(&self.library_db, ids)
+        };
+        self.smart_ui.mark_dirty();
+        if let Err(e) = result {
+            self.rating_db_error(e);
+        }
+    }
+
     /// Songs whose likes went along with their other versions': not liked here either.
     fn other_half_unliked(&mut self, mut ids: Vec<String>) {
         ids.retain(|id| !self.unliking_soon(id));
-        match self.loved.clear(&self.library_db, ids.iter().map(String::as_str)) {
-            Ok(true) => self.smart_ui.mark_dirty(),
-            Ok(false) => {},
-            Err(e) => return self.rating_db_error(e),
-        }
+        self.persist_confirmed_likes(&ids, false);
         for id in ids {
             self.ratings.invalidate(&id);
             self.liked.remove(&id);

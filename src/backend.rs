@@ -186,8 +186,8 @@ fn rating_failures(response: Option<&Resp>) -> &[String] {
     }
 }
 
-fn report_closing_rating_failures(response: Option<Resp>, warn: impl FnOnce(&[String])) {
-    let failed = rating_failures(response.as_ref());
+fn report_closing_rating_failures(response: Option<&Resp>, warn: impl FnOnce(&[String])) {
+    let failed = rating_failures(response);
     if !failed.is_empty() {
         warn(failed);
     }
@@ -1790,7 +1790,7 @@ impl Backend {
 
     /// Before quit or an account change, give outstanding ratings one bounded window,
     /// including any request whose undo notice has already disappeared.
-    pub fn settle_now(&self, req: Option<(Req, Option<u64>)>) {
+    pub fn settle_now(&self, req: Option<(Req, Option<u64>)>, db: &crate::library_db::LibraryDb) {
         let pending = self.rating_writes.lock().unwrap().pending();
         self.rt.block_on(async {
             let queued = async {
@@ -1801,7 +1801,7 @@ impl Backend {
             };
             let undo = async {
                 if let Some((req, epoch)) = req {
-                    self.request_now(req, epoch).await;
+                    self.request_now(req, epoch, db).await;
                 }
             };
             tokio::join!(queued, undo);
@@ -1809,7 +1809,7 @@ impl Backend {
     }
 
     /// Finish the last undoable change inside the same closing window.
-    async fn request_now(&self, req: Req, epoch: Option<u64>) {
+    async fn request_now(&self, req: Req, epoch: Option<u64>, db: &crate::library_db::LibraryDb) {
         let what = req.name();
         let epoch = epoch.unwrap_or_else(|| self.api.epoch());
         if self.stale_rating(&req, epoch) {
@@ -1828,9 +1828,26 @@ impl Backend {
                     if let Some(response) = &response {
                         self.rating_writes.lock().unwrap().remember_counterparts(turn.stamp, response);
                     }
-                    report_closing_rating_failures(response, |failed| {
+                    report_closing_rating_failures(response.as_ref(), |failed| {
                         log::warn!("{what}: failed to save ratings before closing: {failed:?}");
                     });
+                    // An undo settled here has no UI success handler to update SQLite.
+                    if let Some(response) = response.and_then(|r| self.current_rating_response(turn.stamp, r)) {
+                        let saved = match response {
+                            Resp::Liked { mut video_ids, like: false, others }
+                            | Resp::LikedMany { mut video_ids, like: false, others, .. } => {
+                                video_ids.extend(others);
+                                db.clear_likes(&video_ids)
+                            }
+                            Resp::RatingRemoved { video_id, was_disliked: false, ok: true } => {
+                                db.clear_likes(&[video_id])
+                            }
+                            _ => Ok(()),
+                        };
+                        if let Err(e) = saved {
+                            log::warn!("{what}: saving song ratings before closing: {e:#}");
+                        }
+                    }
                 }
                 drop(turn.done);
             } else {
@@ -3885,9 +3902,9 @@ mod rating_write_tests {
             video_ids: vec!["saved".into()], failed, like: false, others: Vec::new(),
         });
         let mut warned = Vec::new();
-        report_closing_rating_failures(response(vec!["refused".into(), "also-refused".into()]), |ids| warned.extend_from_slice(ids));
+        report_closing_rating_failures(response(vec!["refused".into(), "also-refused".into()]).as_ref(), |ids| warned.extend_from_slice(ids));
         assert_eq!(warned, ["refused", "also-refused"]);
-        report_closing_rating_failures(response(Vec::new()), |_| panic!("successful batch must not warn"));
+        report_closing_rating_failures(response(Vec::new()).as_ref(), |_| panic!("successful batch must not warn"));
     }
 
     #[test]
