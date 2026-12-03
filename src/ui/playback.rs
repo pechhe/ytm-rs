@@ -611,18 +611,15 @@ impl App {
     /// Mixing into the next queue entry: it's asked for now, to start under the song
     /// playing, which hands off to it. Until it's heard (see `mixed_in`), the song playing
     /// is still the one shown, and the queue stays on it.
-    fn mix_into(&mut self, entry: super::queue::Entry) -> bool {
+    fn mix_into(&mut self, entry: super::queue::Entry) {
         let track = &entry.track;
         let generation = self.alloc_generation();
-        if !self.start_dj_handoff(track, generation) {
-            return false;
-        }
+        self.start_dj_handoff(track, generation);
         self.clear_staged();
         self.audio.send(AudioCmd::Warm);
         let song_of = self.song_of(track);
         self.backend.request(Req::Play { video_id: track.id.clone(), generation, at: Duration::ZERO, report: true, song_of, song: None });
         self.mixing_in = Some(MixingIn { generation, entry, playing_as: None, cancel: None });
-        true
     }
 
     /// The disc or a queue edit can still call off a mix that hasn't been heard.
@@ -1094,11 +1091,14 @@ impl App {
                 self.smart_ui.mark_dirty();
             }
         }
-        // Mixing, a skip mixes too (over a few bars) into the song it's worked out for.
-        if self.dj_on()
+        // In DJ mode, even a cut waits for the next deck to render before adoption.
+        if self.mixing_in.is_some() {
+            return;
+        }
+        if self.dj_on() && self.audio.status.has_started(self.generation)
             && let Some(next) = self.queue.upcoming_entry().cloned()
-            && self.mix_into(next)
         {
+            self.mix_into(next);
             self.recoveries = 0;
             return;
         }
@@ -1120,7 +1120,7 @@ impl App {
         if self.queue.repeat != Repeat::All || self.queue.entries.len() > 1 || self.queue.fill.is_some() {
             self.next();
         }
-        if self.generation == generation {
+        if self.generation == generation && self.mixing_in.is_none() {
             // Nothing to advance to yet. Cancel a buffered play too, and carry on
             // if more of the playlist or an autoplay queue arrives.
             self.note_where_left();

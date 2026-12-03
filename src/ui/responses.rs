@@ -51,7 +51,9 @@ impl App {
                     if self.repeats_one() {
                         self.play_current();
                     } else {
+                        self.handoff = self.dj_on();
                         self.next();
+                        self.handoff = false;
                         // The last song ran out: radio's next songs carry on when they come.
                         self.ended = self.queue.at_end() && !self.buffering;
                         if self.ended {

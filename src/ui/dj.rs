@@ -256,14 +256,10 @@ impl App {
         }
     }
 
-    /// Take the matching armed plan, if there is one, without falling back to an
-    /// ordinary handoff after the UI has committed to prerolling.
-    pub(super) fn start_dj_handoff(&mut self, next: &Track, generation: u64) -> bool {
-        if !self.audio.start_dj_handoff(self.generation, &next.id, generation) {
-            return false;
-        }
+    /// Use the matching armed plan if there is one; otherwise preroll a cut.
+    pub(super) fn start_dj_handoff(&mut self, next: &Track, generation: u64) {
+        self.audio.start_dj_handoff(self.generation, &next.id, generation, self.handoff);
         self.dj.armed = None;
-        true
     }
 
     /// The next song's asked for as playback `generation` after `out_gen`: the engine

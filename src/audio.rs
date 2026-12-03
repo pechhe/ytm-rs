@@ -44,7 +44,7 @@ pub enum AudioCmd {
     /// stopping it, and fade the next one in when it starts.
     Handoff,
     /// A DJ handoff can be rolled back until the incoming deck is heard.
-    DjHandoff { armed: dj::Armed },
+    DjHandoff(DjRequest),
     CancelDjPreroll { generation: Option<u64> },
     Seek(Duration),
     /// A song was asked for: open the device now, while its stream is still on the way.
@@ -252,7 +252,12 @@ impl AudioStatus {
     /// Whether the song asked for as `generation` is playing, not the one before it still
     /// going until the engine gets to the new one.
     pub fn started(&self, generation: u64) -> bool {
-        self.started_gen.load(Ordering::Acquire) == generation && self.playing.load(Ordering::Relaxed)
+        self.has_started(generation) && self.playing.load(Ordering::Relaxed)
+    }
+
+    /// Includes the most recently heard song when paused or just ended.
+    pub fn has_started(&self, generation: u64) -> bool {
+        generation != 0 && self.started_gen.load(Ordering::Acquire) == generation
     }
 
     /// The length the song asked for as `generation` has by its stream, once started.
@@ -691,11 +696,12 @@ impl AudioHandle {
         *self.status.dj_handoff.lock().unwrap() = armed.map(|a| dj::Armed { in_gen: generation, ..a });
     }
 
-    pub fn start_dj_handoff(&self, out_gen: u64, in_id: &str, in_gen: u64) -> bool {
-        let Some(armed) = self.status.dj_armed.lock().unwrap().take_if(|a| a.out_gen == out_gen && a.in_id == in_id) else { return false };
+    pub fn start_dj_handoff(&self, out_gen: u64, in_id: &str, in_gen: u64, automatic: bool) {
+        let armed = self.status.dj_armed.lock().unwrap().take()
+            .filter(|a| a.out_gen == out_gen && a.in_id == in_id)
+            .map(|a| dj::Armed { in_gen, ..a });
         self.status.wanted_gen.store(in_gen, Ordering::Relaxed);
-        self.send(AudioCmd::DjHandoff { armed: dj::Armed { in_gen, ..armed } });
-        true
+        self.send(AudioCmd::DjHandoff(DjRequest { out_gen, in_gen, armed, automatic }));
     }
 
     /// Whether consecutive songs chain sample-accurately without a pause between them.
@@ -833,10 +839,25 @@ struct Fading {
     song_ms: Option<Arc<AtomicU64>>,
 }
 
+/// A DJ handoff always prerolls, even without a beat-aligned plan.
+pub struct DjRequest {
+    out_gen: u64,
+    in_gen: u64,
+    armed: Option<dj::Armed>,
+    automatic: bool,
+}
+
+impl DjRequest {
+    fn arm_cut(&self, link: &dj::DjLink, len_ms: f64) {
+        // An automatic cut waits for A to run out; a skip starts as soon as B is ready.
+        link.arm_cut(if self.automatic { f64::INFINITY } else { 0.0 }, len_ms);
+    }
+}
+
 /// The outgoing player stays in `fading` while its decoder/clock metadata is kept
 /// here, so a canceled preroll can return that same player to the foreground.
 struct DjPreroll {
-    armed: dj::Armed,
+    request: DjRequest,
     link: Arc<dj::DjLink>,
     slot: dj::DeckSlot,
     length: Option<Duration>,
@@ -848,7 +869,7 @@ struct DjPreroll {
 
 impl DjPreroll {
     fn cancel(&self, generation: Option<u64>, status: &AudioStatus, fading: &mut Vec<Fading>) -> Option<Fading> {
-        if generation.is_some_and(|g| g != self.armed.in_gen) || status.wanted_gen.load(Ordering::Relaxed) != self.armed.in_gen {
+        if generation.is_some_and(|g| g != self.request.in_gen) || status.wanted_gen.load(Ordering::Relaxed) != self.request.in_gen {
             return None;
         }
         let index = fading.iter().position(|f| f.dj.as_ref().is_some_and(|l| Arc::ptr_eq(l, &self.link)))?;
@@ -859,8 +880,8 @@ impl DjPreroll {
     }
 
     fn rearm_after_seek(&self, status: &AudioStatus) {
-        if status.dj_mix() {
-            *status.dj_armed.lock().unwrap() = Some(dj::Armed { in_gen: 0, ..self.armed.clone() });
+        if status.dj_mix() && let Some(armed) = &self.request.armed {
+            *status.dj_armed.lock().unwrap() = Some(dj::Armed { in_gen: 0, ..armed.clone() });
         }
     }
 }
@@ -2070,7 +2091,7 @@ fn run(
             }
             dj_waiting = None;
             *status.dj_handoff.lock().unwrap() = None;
-            let _ = status.wanted_gen.compare_exchange(p.armed.in_gen, p.armed.out_gen, Ordering::Relaxed, Ordering::Relaxed);
+            let _ = status.wanted_gen.compare_exchange(p.request.in_gen, p.request.out_gen, Ordering::Relaxed, Ordering::Relaxed);
             player = std::mem::replace(&mut old.player, Player::connect_new(&output.mixer));
             if let Some(incoming) = std::mem::replace(&mut shared, old.shared.take())
                 && shared.as_ref().is_none_or(|s| !Arc::ptr_eq(s, &incoming))
@@ -2086,13 +2107,13 @@ fn run(
             tail = p.tail;
             seekable = p.seekable;
             prepared_seek = p.prepared_seek;
-            current = p.armed.out_gen;
+            current = p.request.out_gen;
             ending_sent = false;
             prepare_sent = false;
             quiet_from = None;
             show_norm(&status, shared.as_deref());
             status.set_position(song_pos(&song_ms).as_millis() as u64);
-            let _ = events.send(AudioEvent::MixCanceled { generation: p.armed.in_gen });
+            let _ = events.send(AudioEvent::MixCanceled { generation: p.request.in_gen });
             wake();
         }
         match cmd {
@@ -2114,9 +2135,14 @@ fn run(
                 }
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 clear(&mut player, &output);
-                let preroll = dj_preroll.as_ref().filter(|p| p.armed.in_gen == generation);
-                if start_lifts_pause(preroll.is_some(), &mut pause_at, &status) {
-                    fading.clear();
+                let preroll = dj_preroll.as_ref().filter(|p| p.request.in_gen == generation);
+                if start_lifts_pause(preroll.is_some_and(|p| p.request.automatic), &mut pause_at, &status) {
+                    if let Some(p) = preroll {
+                        // An explicit skip resumes both decks; keep A available for cancellation.
+                        fading.iter().filter(|f| f.dj.as_ref().is_some_and(|l| Arc::ptr_eq(l, &p.link))).for_each(|f| f.player.play());
+                    } else {
+                        fading.clear();
+                    }
                 }
                 if preroll.is_none() {
                     if std::mem::take(&mut held) {
@@ -2145,7 +2171,7 @@ fn run(
                 // memory (a prefetched song's is): this thread mustn't wait on the download.
                 // Mixed into from the song before: from its first downbeat, in step with it.
                 let (ch, rate) = (rodio::Source::channels(&decoder).get() as usize, rodio::Source::sample_rate(&decoder).get());
-                let dj = if at.is_zero() { dj_start(&status, preroll.map(|p| p.armed.clone()), generation, &mut fading, &mut decoder, s.head_in_memory(), s.feed, ch, rate) } else { None };
+                let dj = if at.is_zero() { dj_start(&status, preroll.and_then(|p| p.request.armed.clone()), generation, &mut fading, &mut decoder, s.head_in_memory(), s.feed, ch, rate) } else { None };
                 let (mut mix, cut) = match dj {
                     Some(DjStart::Mix { from, job }) => (Some((from, job)), None),
                     Some(DjStart::Cut(ms)) => (None, Some(ms)),
@@ -2165,7 +2191,7 @@ fn run(
                             f.waiting = None;
                         }
                     }
-                    pending.link.arm_cut(ms as f64 * status.speed() as f64);
+                    pending.request.arm_cut(&pending.link, ms as f64 * status.speed() as f64);
                     mix = Some((at + lead, dj::DeckJob { link: pending.link.clone(), incoming: true, factor: None }));
                 }
                 // Not mixed: what was handed off to mix into it fades out, and nothing waits
@@ -2406,9 +2432,9 @@ fn run(
                     wake();
                 }
             }
-            Ok(AudioCmd::DjHandoff { armed }) if status.wanted_gen.load(Ordering::Relaxed) != armed.in_gen => {}
-            Ok(AudioCmd::DjHandoff { armed }) if !status.dj_mix() || armed.out_gen != current => {
-                let generation = armed.in_gen;
+            Ok(AudioCmd::DjHandoff(ref request)) if status.wanted_gen.load(Ordering::Relaxed) != request.in_gen => {}
+            Ok(AudioCmd::DjHandoff(request)) if !status.dj_mix() || (request.out_gen != current && !(current == 0 && status.has_started(request.out_gen))) => {
+                let generation = request.in_gen;
                 // A stale DJ request must not turn into an ordinary Start and report
                 // B heard before it renders. Keep the current player untouched.
                 if status.wanted_gen.compare_exchange(generation, current, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
@@ -2418,8 +2444,8 @@ fn run(
                     wake();
                 }
             }
-            Ok(cmd @ (AudioCmd::Handoff | AudioCmd::DjHandoff { .. }))
-                if matches!(cmd, AudioCmd::DjHandoff { .. })
+            Ok(cmd @ (AudioCmd::Handoff | AudioCmd::DjHandoff(_)))
+                if matches!(cmd, AudioCmd::DjHandoff(_))
                     || (status.effective_crossfade_ms() > 0 && current != 0 && !player.is_paused() && !player.empty() && fading.iter().all(|f| f.player.empty())) =>
             {
                 // A skip during the previous overlap still has just one outgoing DJ
@@ -2439,18 +2465,17 @@ fn run(
                 log::debug!("audio: handing off from generation {current}, {left:?} left (ends {known:?}, in its outro: {outro})");
                 // Mixing into the next song: its deck is told its part, which it plays once
                 // the next one's in place (see `Start`).
-                let armed = match &cmd {
-                    AudioCmd::DjHandoff { armed } => Some(armed.clone()),
-                    _ => status.dj_handoff.lock().unwrap().clone(),
+                let link = if let AudioCmd::DjHandoff(request) = cmd {
+                    let link = dj::DjLink::for_plan(request.armed.as_ref().map(|a| &a.plan), status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+                    dj_preroll = Some(DjPreroll { request, link: link.clone(), slot: deck_slot.clone(), length, tail: tail.clone(), position_start, seekable, prepared_seek: prepared_seek.clone() });
+                    Some(link)
+                } else {
+                    status.dj_handoff.lock().unwrap().as_ref().filter(|a| a.out_gen == current)
+                        .map(|a| dj::DjLink::new(&a.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone()))
                 };
-                let link = armed.filter(|a| a.out_gen == current).map(|armed| {
-                    let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+                if let Some(link) = &link {
                     let _ = deck_slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None });
-                    if matches!(cmd, AudioCmd::DjHandoff { .. }) {
-                        dj_preroll = Some(DjPreroll { armed, link: link.clone(), slot: deck_slot.clone(), length, tail: tail.clone(), position_start, seekable, prepared_seek: prepared_seek.clone() });
-                    }
-                    link
-                });
+                }
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                 // Mixing, it's what's heard (and shown) until the transition begins.
                 let mixing = link.is_some();
@@ -2462,7 +2487,8 @@ fn run(
                     status.set_position(0);
                 }
             }
-            Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff | AudioCmd::DjHandoff { .. })) => {
+            Ok(AudioCmd::DjHandoff(_)) => unreachable!("DJ handoffs always preroll or are rejected above"),
+            Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
                 if let Some(pending) = dj_preroll.take() {
                     pending.link.cancel();
                 }
@@ -2887,7 +2913,20 @@ fn run(
                 wake();
             }
             if !ending_sent
+                && dj_preroll.is_none()
                 && armed.is_none()
+                && status.dj_mix()
+                && !status.hushed.load(Ordering::Relaxed)
+                && !status.stop_at_end.load(Ordering::Relaxed)
+                && shared.as_ref().is_some_and(|s| s.error().is_none())
+                && length.is_some_and(|end| pos + dj::LEAD.mul_f32(status.speed()) >= end)
+            {
+                ending_sent = true;
+                let _ = events.send(AudioEvent::Ending { generation: current });
+                wake();
+            }
+            if !ending_sent
+                && !status.dj_mix()
                 && fades
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
@@ -3602,7 +3641,8 @@ mod tests {
             let mut b = dj::DjDeck::new(sample(0.25), Arc::default(), dj::DeckSlot::default()).incoming(dj::DeckJob { link: link.clone(), incoming: true, factor: None });
             slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None }).unwrap();
             link.arm(60_000.0, 0.0);
-            let preroll = DjPreroll { armed, link: link.clone(), slot, length: Some(Duration::from_secs(200)), tail: None, position_start: Duration::ZERO, seekable: false, prepared_seek: Prepared::default() };
+            let request = DjRequest { out_gen: 1, in_gen: 2, armed: Some(armed), automatic: true };
+            let preroll = DjPreroll { request, link: link.clone(), slot, length: Some(Duration::from_secs(200)), tail: None, position_start: Duration::ZERO, seekable: false, prepared_seek: Prepared::default() };
             assert_eq!(a.next(), Some(0.5));
             assert_eq!(b.next(), Some(0.0));
             // A has reached the mix point, but B's first frame still has zero gain.
@@ -3633,6 +3673,50 @@ mod tests {
     }
 
     #[test]
+    fn an_unplanned_handoff_waits_for_a_to_end_or_a_manual_skip_and_commits_only_when_rendered() {
+        let (tx, rx) = unbounded();
+        let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
+        audio.status.dj_mix.store(true, Ordering::Relaxed);
+        let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
+        for (automatic, cancel) in [(true, true), (true, false), (false, false)] {
+            audio.start_dj_handoff(1, "b", 2, automatic);
+            let AudioCmd::DjHandoff(request) = rx.try_recv().expect("missing analysis must still preroll") else { panic!("not a DJ handoff") };
+            assert!(request.armed.is_none());
+            let status = &audio.status;
+            let link = dj::DjLink::for_plan(None, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+            let mut fading = vec![mixing_out_at(&mixer, &link, 58_000)];
+            let slot = dj::DeckSlot::default();
+            let sample = |val| rodio::buffer::SamplesBuffer::new(rodio::nz!(1), rodio::nz!(48_000), vec![val; 512]);
+            let mut a = dj::DjDeck::new(sample(0.5), Arc::default(), slot.clone());
+            slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None }).unwrap();
+            let mut b = dj::DjDeck::new(sample(0.25), Arc::default(), dj::DeckSlot::default()).incoming(dj::DeckJob { link: link.clone(), incoming: true, factor: None });
+            request.arm_cut(&link, 120.0);
+            let preroll = DjPreroll { request, link: link.clone(), slot, length: None, tail: None, position_start: Duration::ZERO, seekable: false, prepared_seek: Prepared::default() };
+            assert_eq!(a.next(), Some(0.5));
+            if automatic {
+                assert!(!link.begun());
+                assert!((0..512).all(|_| b.next() == Some(0.0)));
+                if cancel {
+                    assert!(preroll.cancel(Some(2), status, &mut fading).is_some());
+                    assert_eq!(a.next(), Some(0.5));
+                    assert_eq!(b.next(), None);
+                    assert!(!link.heard());
+                    continue;
+                }
+                fading[0].player = Player::connect_new(&mixer);
+                release_lonely_dj_deck(&link, &fading);
+            }
+            assert!(link.begun());
+            assert!(!link.heard());
+            assert_eq!(b.next(), Some(0.0));
+            assert!(!link.heard());
+            assert!((0..128).any(|_| b.next().is_some_and(|s| s > 0.0)));
+            assert!(link.heard());
+            assert!(preroll.cancel(Some(2), status, &mut fading).is_none());
+        }
+    }
+
+    #[test]
     fn automatic_start_during_pause_fade_preserves_pause_even_if_a_ends() {
         let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
         let status = AudioStatus::default();
@@ -3646,7 +3730,7 @@ mod tests {
         assert_eq!(pause_at, Some(deadline));
         assert!(status.hushed.load(Ordering::Relaxed));
         // Even a fallback Cut (A already ran out) is not heard just by starting.
-        link.arm_cut(120.0);
+        link.arm_cut(0.0, 120.0);
         fading[0].player = Player::connect_new(&mixer);
         release_lonely_dj_deck(&link, &fading);
         assert!(link.begun());
@@ -3673,7 +3757,8 @@ mod tests {
         let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
         let slot = dj::DeckSlot::default();
         let mut fading = vec![mixing_out_at(&mixer, &link, 58_000)];
-        let preroll = DjPreroll { armed, link, slot, length: None, tail: None, position_start: Duration::ZERO, seekable: true, prepared_seek: Prepared::default() };
+        let request = DjRequest { out_gen: 1, in_gen: 2, armed: Some(armed), automatic: true };
+        let preroll = DjPreroll { request, link, slot, length: None, tail: None, position_start: Duration::ZERO, seekable: true, prepared_seek: Prepared::default() };
         let a = preroll.cancel(None, &status, &mut fading).unwrap();
         preroll.rearm_after_seek(&status);
         let pos = a.song_ms.as_ref().unwrap();

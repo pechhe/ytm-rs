@@ -177,17 +177,21 @@ impl DjLink {
     const CANCELED: u8 = 2;
 
     pub fn new(plan: &Plan, live: Arc<AtomicBool>, speed: Arc<tempo::Speed>, hushed: Arc<AtomicBool>) -> Arc<Self> {
+        Self::for_plan(Some(plan), live, speed, hushed)
+    }
+
+    pub(super) fn for_plan(plan: Option<&Plan>, live: Arc<AtomicBool>, speed: Arc<tempo::Speed>, hushed: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
-            spec: plan.spec,
-            start_ms: AtomicU64::new(plan.mix_out_ms.to_bits()),
-            len_ms: AtomicU64::new(plan.len_ms.to_bits()),
+            spec: plan.map_or_else(TransitionSpec::default, |p| p.spec),
+            start_ms: AtomicU64::new(plan.map_or(0.0, |p| p.mix_out_ms).to_bits()),
+            len_ms: AtomicU64::new(plan.map_or(0.0, |p| p.len_ms).to_bits()),
             ready: AtomicBool::new(false),
             begun: AtomicBool::new(false),
             state: AtomicU8::new(Self::PENDING),
             cut: AtomicBool::new(false),
             hushed,
-            ratio: plan.ratio,
-            ease_ms: plan.out_beat_ms * 4.0 * EASE_BARS,
+            ratio: plan.map_or(1.0, |p| p.ratio),
+            ease_ms: plan.map_or(0.0, |p| p.out_beat_ms * 4.0 * EASE_BARS),
             live,
             speed,
         })
@@ -200,10 +204,10 @@ impl DjLink {
         self.ready.store(true, Ordering::Release);
     }
 
-    /// A short fade from the current position when a beat-aligned mix can't be had.
-    pub fn arm_cut(&self, len_ms: f64) {
+    /// Use a short gain ramp instead of the beat-aligned mix and tempo match.
+    pub fn arm_cut(&self, start_ms: f64, len_ms: f64) {
         self.cut.store(true, Ordering::Relaxed);
-        self.arm(0.0, len_ms);
+        self.arm(start_ms, len_ms);
     }
 
     /// Start the DSP clock, including when A runs out before the planned start.
