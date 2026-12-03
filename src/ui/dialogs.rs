@@ -137,9 +137,12 @@ impl App {
                 egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     for copy in copies {
                         ui.horizontal_wrapped(|ui| {
-                            ui.hyperlink_to(&copy.title, format!("https://music.youtube.com/playlist?list={}", copy.id));
+                            ui.label(&copy.title);
                             ui.add_space(8.0);
                             ui.label(egui::RichText::new(crate::tr!("smart-extra-track-count", count = copy.count)).color(theme::text_dim()));
+                            ui.add_space(10.0);
+                            let link = egui::RichText::new(crate::tr!("smart-extra-open")).underline();
+                            ui.hyperlink_to(link, format!("https://music.youtube.com/playlist?list={}", copy.id));
                         });
                         ui.add_space(6.0);
                     }

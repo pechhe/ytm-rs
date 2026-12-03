@@ -174,8 +174,7 @@ pub enum Target {
 pub enum CoverKind {
     #[default]
     Image,
-    SmartMosaic(Vec<Thumb>),
-    SeriesMosaic(Vec<Vec<Thumb>>),
+    Mosaic(Vec<String>),
 }
 
 impl CoverKind {

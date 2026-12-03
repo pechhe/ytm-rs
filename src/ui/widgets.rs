@@ -781,35 +781,13 @@ pub(super) fn paint_card_cover(ui: &Ui, rect: Rect, card: &Card, radius: f32, zo
 
 pub(super) fn paint_cover_kind(ui: &Ui, rect: Rect, kind: &CoverKind, thumbs: &[Thumb], radius: f32, zoom: f32) {
     if !ui.is_rect_visible(rect) { return; }
-    let corners = CornerRadius::from(radius);
     match kind {
         CoverKind::Image => paint_cover(ui, rect, thumbs, radius, zoom),
-        CoverKind::SmartMosaic(arts) => smart_mosaic(ui, rect, corners, arts),
-        CoverKind::SeriesMosaic(members) => match members.as_slice() {
-            [] => smart_mosaic(ui, rect, corners, &[]),
-            [arts] => smart_mosaic(ui, rect, corners, arts),
-            _ => {
-                for ((tile, corners), arts) in mosaic_tiles(rect, corners, members.len()).zip(members) {
-                    smart_mosaic(ui, tile, corners, arts);
-                }
-            }
-        },
+        CoverKind::Mosaic(urls) => smart_mosaic(ui, rect, CornerRadius::from(radius), urls),
     }
 }
 
-fn mosaic_tiles(rect: Rect, corners: CornerRadius, count: usize) -> impl Iterator<Item = (Rect, CornerRadius)> {
-    let c = rect.center();
-    let [l, t, r, b] = [rect.left(), rect.top(), rect.right(), rect.bottom()];
-    let top_end = if count >= 3 { c.y } else { b };
-    [
-        (Rect::from_min_max(pos2(l, t), pos2(c.x, top_end)), CornerRadius { nw: corners.nw, sw: if count < 3 { corners.sw } else { 0 }, ..CornerRadius::ZERO }),
-        (Rect::from_min_max(pos2(c.x, t), pos2(r, top_end)), CornerRadius { ne: corners.ne, se: if count < 3 { corners.se } else { 0 }, ..CornerRadius::ZERO }),
-        (Rect::from_min_max(pos2(l, c.y), pos2(if count == 3 { r } else { c.x }, b)), CornerRadius { sw: corners.sw, se: if count == 3 { corners.se } else { 0 }, ..CornerRadius::ZERO }),
-        (Rect::from_min_max(c, pos2(r, b)), CornerRadius { se: corners.se, ..CornerRadius::ZERO }),
-    ].into_iter().take(count)
-}
-
-fn smart_mosaic(ui: &Ui, rect: Rect, corners: CornerRadius, arts: &[Thumb]) {
+fn smart_mosaic(ui: &Ui, rect: Rect, corners: CornerRadius, arts: &[String]) {
     if arts.is_empty() {
         let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
         ui.painter().rect_filled(rect, corners, theme::with_alpha(accent, 0.28));
@@ -817,12 +795,18 @@ fn smart_mosaic(ui: &Ui, rect: Rect, corners: CornerRadius, arts: &[Thumb]) {
         return;
     }
     let ppp = ui.ctx().pixels_per_point();
-    if arts.len() >= 4 {
-        for ((tile, corners), art) in mosaic_tiles(rect, corners, 4).zip(arts) {
-            paint_cover_corners(ui, tile, std::slice::from_ref(art), corners, (tile.size().max_elem() * ppp) as u32);
-        }
+    let paint_cell = |tile: Rect, corners, url: &String| {
+        let thumb = Thumb { url: url.clone(), width: 0, height: 0 };
+        paint_cover_corners(ui, tile, &[thumb], corners, (tile.width() * ppp) as u32);
+    };
+    if let [a, b, c, d, ..] = arts {
+        let mid = rect.center();
+        paint_cell(Rect::from_min_max(rect.min, mid), CornerRadius { nw: corners.nw, ..CornerRadius::ZERO }, a);
+        paint_cell(Rect::from_min_max(pos2(mid.x, rect.top()), pos2(rect.right(), mid.y)), CornerRadius { ne: corners.ne, ..CornerRadius::ZERO }, b);
+        paint_cell(Rect::from_min_max(pos2(rect.left(), mid.y), pos2(mid.x, rect.bottom())), CornerRadius { sw: corners.sw, ..CornerRadius::ZERO }, c);
+        paint_cell(Rect::from_min_max(mid, rect.max), CornerRadius { se: corners.se, ..CornerRadius::ZERO }, d);
     } else {
-        paint_cover_corners(ui, rect, &arts[..1], corners, (rect.size().max_elem() * ppp) as u32);
+        paint_cell(rect, corners, &arts[0]);
     }
     let size = (rect.size().min_elem() * 0.24).min(24.0);
     let at = rect.right_top() + vec2(-size * 0.8, size * 0.8);
@@ -845,10 +829,7 @@ pub fn paint_cover_corners(ui: &Ui, rect: Rect, thumbs: &[Thumb], corners: Corne
     let Some(t) = pick_thumb(thumbs, px.min(544)) else { return };
     let url = steady_url(ui.ctx(), &t.url, px);
     if let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), rect.size()) {
-        let uv = t.square_uv();
-        let ratio = rect.width() / rect.height().max(1.0);
-        let size = uv.size() * vec2(ratio.min(1.0), (1.0 / ratio).min(1.0));
-        egui::Image::from_texture(texture).uv(Rect::from_center_size(uv.center(), size)).corner_radius(corners).paint_at(ui, rect);
+        egui::Image::from_texture(texture).uv(t.square_uv()).corner_radius(corners).paint_at(ui, rect);
     }
 }
 

@@ -14,7 +14,7 @@ use super::widgets::{self, pill};
 use super::{App, Page};
 use crate::backend::Req;
 use crate::library_db::{TrackRecord, TrackRecordExt, now_unix};
-use crate::model::{Card, CoverKind, Target, Thumb, Track};
+use crate::model::{Card, CoverKind, Target, Track};
 use crate::smart_playlist::{LikeLevel, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, evaluate, format_date};
 use crate::theme::{self, icon};
 use ytm_core::recipe::{Built, Recipe};
@@ -129,14 +129,17 @@ impl SmartPlaylistsState {
 
     fn series_card(&self, id: &str) -> Card {
         let count = self.series_cards(id).count();
+        // A member's first four distinct images are sufficient: if it has more,
+        // those four already fill any slots left by the newer members.
+        let arts = self.series_cards(id).flat_map(|card| match &card.cover_kind {
+            CoverKind::Mosaic(arts) => arts.as_slice(),
+            CoverKind::Image => &[],
+        });
         Card {
             title: self.series_name(id).unwrap_or(id).to_owned(),
             subtitle: crate::tr!("smart-series-count", count = count),
             thumbs: Vec::new(),
-            cover_kind: CoverKind::SeriesMosaic(self.series_cards(id).take(4).filter_map(|c| match &c.cover_kind {
-                CoverKind::SmartMosaic(arts) => Some(arts.clone()),
-                _ => None,
-            }).collect()),
+            cover_kind: mosaic(arts.map(String::as_str)),
             target: Target::SmartSeries(id.to_owned()),
             round: false,
             links: Vec::new(),
@@ -187,8 +190,8 @@ fn mosaic<'a>(urls: impl IntoIterator<Item = &'a str>) -> CoverKind {
     let mut seen = HashSet::new();
     let arts = urls.into_iter().filter(|url| !url.is_empty())
         .filter(|url| seen.insert(crate::model::sized(url, 544))).take(4)
-        .map(|url| Thumb { url: url.to_owned(), width: 0, height: 0 }).collect();
-    CoverKind::SmartMosaic(arts)
+        .map(str::to_owned).collect();
+    CoverKind::Mosaic(arts)
 }
 
 /// A smart playlist's card, for the sidebar and Library.
@@ -999,8 +1002,7 @@ mod tests {
     fn mosaic_uses_the_first_four_distinct_arts() {
         let first = "https://lh3.googleusercontent.com/one=w120-h120";
         let duplicate = "https://lh3.googleusercontent.com/one=w226-h226";
-        let CoverKind::SmartMosaic(arts) = mosaic(["", first, duplicate, "two", "three", "four", "five"]) else { panic!("expected a mosaic") };
-        assert_eq!(arts.iter().map(|art| art.url.as_str()).collect::<Vec<_>>(), [first, "two", "three", "four"]);
+        assert_eq!(mosaic(["", first, duplicate, "two", "three", "four", "five"]), mosaic([first, "two", "three", "four"]));
     }
 
     #[test]
@@ -1017,11 +1019,15 @@ mod tests {
             ..Default::default()
         };
         s.rebuild_cards(0);
+        // The cached member cards are newest-first, even if an older one was saved first.
+        s.cards[0].cover_kind = mosaic(["loose"]);
+        s.cards[1].cover_kind = mosaic(["winter", "shared"]);
+        s.cards[2].cover_kind = mosaic(["shared", "fall", "spring", "extra"]);
         let cards = s.library_cards(&[playlist_card("LM"), playlist_card("PLmine")]);
         assert_eq!(cards.iter().map(|c| c.target.clone()).collect::<Vec<_>>(), [
             Target::Playlist("LM".into()), Target::Playlist("sp-a".into()), Target::SmartSeries("ss-x".into()), Target::Playlist("PLmine".into()),
         ]);
-        assert!(matches!(&cards[2].cover_kind, CoverKind::SeriesMosaic(members) if members.len() == 2));
+        assert_eq!(cards[2].cover_kind, mosaic(["winter", "shared", "fall", "spring"]));
         assert_eq!(s.series_cards("ss-x").map(|c| c.title.as_str()).collect::<Vec<_>>(), ["ss-x@2026-03-01", "ss-x@2025-12-01"]);
     }
 

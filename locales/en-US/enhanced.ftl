@@ -38,6 +38,7 @@ smart-extra-copies =
     }
 smart-delete-extra-title = Delete extra copies?
 smart-delete-extra-body = This permanently deletes these extra playlists from YouTube Music. Your smart playlist and its main copy are kept.
+smart-extra-open = Open
 smart-extra-track-count = { $count ->
     [one] 1 track
    *[other] { $count } tracks
