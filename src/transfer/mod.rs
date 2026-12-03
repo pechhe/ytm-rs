@@ -1065,24 +1065,21 @@ impl Transfer {
             let artist_str = if !yt.artist_line().is_empty() { yt.artist_line() } else { sp.artist_line() };
             let album = sp.album.as_deref().or_else(|| yt.album.as_ref().map(|a| a.name.as_str()));
             let art_url = yt.thumbs.last().map(|t| t.url.as_str()).or(sp.art.as_deref());
-            ratings.with_user_changed(&yt.id, |changed| {
+            #[cfg(test)]
+            before_write();
+            let _ = self.db.record_spotify_import(
+                &yt.id,
+                &yt.title,
+                &artist_str,
+                album,
+                yt.duration.or(sp.duration),
+                art_url,
                 // Even an ID that never needed a like may have been in a stale Liked Music read.
-                let liked_at = if changed || skipped_ratings.contains(&yt.id) { None } else { imported_at };
-                #[cfg(test)]
-                before_write();
-                let _ = self.db.record_spotify_import(
-                    &yt.id,
-                    &yt.title,
-                    &artist_str,
-                    album,
-                    yt.duration.or(sp.duration),
-                    art_url,
-                    liked_at,
-                    sp.release_year,
-                    sp.uri.as_deref(),
-                    is_liked,
-                );
-            });
+                || imported_at.filter(|_| !skipped_ratings.contains(&yt.id) && !ratings.user_changed(&yt.id)),
+                sp.release_year,
+                sp.uri.as_deref(),
+                is_liked,
+            );
         }
     }
 
@@ -1711,28 +1708,53 @@ mod tests {
     }
 
     #[test]
-    fn spotify_metadata_cannot_overwrite_an_unlike_committed_after_its_baseline_check() {
+    fn spotify_metadata_cannot_overwrite_an_unlike_committed_just_before_its_write() {
         let transfer = test_transfer();
         let ratings = crate::backend::TransferRatings::mocked(1);
         let song = YtTrack { id: "song".into(), title: "Song".into(), ..Default::default() };
         let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), release_year: Some(2023), ..Default::default() };
         transfer.db.upsert_ytm_track(&song, false, Some(true)).unwrap();
-        let commit_unlike = || transfer.db.record_like_state(&song, false).unwrap();
-        let mut committed = false;
         transfer.persist_spotify_metadata(&[(sp, song.clone())], true, &ratings, &HashSet::new(), || {
-            // Try to queue and commit the unlike exactly after the check, just before SQLite.
-            if let Some(_turn) = ratings.try_mock_unlike(&song.id) {
-                commit_unlike();
-                committed = true;
-            }
+            let _turn = ratings.try_mock_unlike(&song.id).expect("ratings must remain reservable before SQLite");
+            transfer.db.record_like_state(&song, false).unwrap();
         });
-        if !committed {
-            let _turn = ratings.mock_unlike(&song.id);
-            commit_unlike();
-        }
         let tracks = transfer.db.all_tracks().unwrap();
         assert_eq!(tracks[0].liked_at, None, "Spotify metadata must not put the like back");
         assert_eq!(tracks[0].release_year, Some(2023));
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
+
+    #[test]
+    fn spotify_metadata_contending_for_sqlite_does_not_block_rating_reservations() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let transfer = test_transfer();
+        let ratings = crate::backend::TransferRatings::mocked(1);
+        let song = YtTrack { id: "song".into(), title: "Song".into(), ..Default::default() };
+        let sp = Track { added_at: Some("2024-01-01T00:00:00Z".into()), ..Default::default() };
+        let mut conn = rusqlite::Connection::open(transfer.data_dir.join("library.db")).unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+
+        let reserved = std::thread::scope(|scope| {
+            let (writing, at_write) = mpsc::sync_channel(0);
+            let (reserve, reserved) = mpsc::channel();
+            let (transfer, ratings) = (&transfer, &ratings);
+            scope.spawn(move || {
+                transfer.persist_spotify_metadata(&[(sp, song)], true, ratings, &HashSet::new(), || writing.send(()).unwrap());
+            });
+            at_write.recv().unwrap();
+            scope.spawn(move || {
+                let _turn = ratings.mock_unlike("unrelated");
+                reserve.send(()).unwrap();
+            });
+            // The SQLite writer is still held, so progress here cannot depend on it.
+            let result = reserved.recv_timeout(Duration::from_secs(1));
+            tx.rollback().unwrap();
+            result
+        });
+        reserved.expect("rating reservation waited for the Spotify metadata write");
+        assert!(transfer.db.all_tracks().unwrap()[0].liked_at.is_some());
         std::fs::remove_dir_all(&transfer.data_dir).unwrap();
     }
 

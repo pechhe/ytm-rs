@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use chrono::DateTime;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::series::{self, SmartSeries};
@@ -402,6 +402,9 @@ impl LibraryDb {
     }
 
     /// Record rich metadata from a Spotify import (preserving Spotify's added_at as liked_at).
+    /// `liked_at` runs after SQLite grants the write transaction, so a concurrent
+    /// local rating write cannot commit between this check and the import. The
+    /// callback must not access this database.
     #[allow(clippy::too_many_arguments)]
     pub fn record_spotify_import(
         &self,
@@ -411,14 +414,16 @@ impl LibraryDb {
         album: Option<&str>,
         duration_secs: Option<u32>,
         art_url: Option<&str>,
-        liked_at: Option<i64>,
+        liked_at: impl FnOnce() -> Option<i64>,
         release_year: Option<i32>,
         spotify_uri: Option<&str>,
         is_upload: bool,
     ) -> Result<()> {
         let now = now_unix();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let liked_at = liked_at();
+        tx.execute(
             "INSERT INTO tracks (
                 video_id, title, artist, album, duration_secs, art_url,
                 is_upload, liked_at, first_seen_at, release_year, source, spotify_uri
@@ -451,6 +456,7 @@ impl LibraryDb {
                 spotify_uri,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1423,7 +1429,7 @@ mod tests {
             Some("Club EP"),
             Some(245),
             Some("https://example.com/art.jpg"),
-            Some(ts),
+            || Some(ts),
             Some(2025),
             Some("spotify:track:abc"),
             false,
