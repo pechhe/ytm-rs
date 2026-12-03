@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use souvlaki::MediaControlEvent;
 
-use crate::audio::{AudioCmd, AudioEvent};
+use crate::audio::{AudioCmd, AudioEvent, DjMode};
 use crate::backend::{LinkTo, LinkUse, PlaylistChange, Req, Resp, SearchSection};
 use crate::link::Link;
 use crate::library_db::LibraryDbDesktopExt;
@@ -51,7 +51,7 @@ impl App {
                     if self.repeats_one() {
                         self.play_current();
                     } else {
-                        self.handoff = self.dj_on();
+                        self.handoff = self.dj_mode() == DjMode::Mix;
                         self.next();
                         self.handoff = false;
                         // The last song ran out: radio's next songs carry on when they come.
@@ -68,8 +68,9 @@ impl App {
                 // Looping a stretch, `keep_looping` goes back at its end: a song whose music
                 // ends before its length asks for the next one before that end (and asks
                 // again after the seek back). Missed, `Finished` goes back.
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) && self.ab_stretch().is_some() => {}
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) => {
+                // Drop a queued Ending if Repeat One was switched on after it went out.
+                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd)
+                    && self.ab_stretch().is_none() && self.dj_mode() != DjMode::RepeatOne => {
                     self.handoff = true;
                     if self.repeats_one() {
                         self.play_current();

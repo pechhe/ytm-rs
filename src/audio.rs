@@ -25,6 +25,15 @@ pub mod spectrum;
 pub mod stereo;
 pub mod tempo;
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DjMode {
+    Off,
+    Mix,
+    /// DJ is on, but Repeat One plays the whole song without an early handoff.
+    RepeatOne,
+}
+
 pub enum AudioCmd {
     /// A decoder is ready for playback generation `generation`; stale generations are dropped.
     /// A decoder started mid-song (`at` > 0) is the seekable kind.
@@ -157,9 +166,7 @@ pub struct AudioStatus {
     remote: std::sync::Mutex<RemoteState>,
     /// Crossfade length in ms; 0 = off.
     crossfade_ms: AtomicU32,
-    /// Songs mix into each other (DJ mixing): each song's analysed, and one runs into
-    /// the next as `dj_armed` says, or crossfades while that isn't worked out.
-    dj_mix: AtomicBool,
+    dj_mode: AtomicU8,
     /// The transition worked out for the playing song into the next.
     dj_armed: std::sync::Mutex<Option<dj::Armed>>,
     /// The armed transition once the next song's asked for (`in_gen` set): kept apart,
@@ -216,8 +223,16 @@ impl AudioStatus {
         self.speed.clone()
     }
 
-    pub fn dj_mix(&self) -> bool {
-        self.dj_mix.load(Ordering::Relaxed)
+    pub fn dj_mode(&self) -> DjMode {
+        match self.dj_mode.load(Ordering::Relaxed) {
+            mode if mode == DjMode::Mix as u8 => DjMode::Mix,
+            mode if mode == DjMode::RepeatOne as u8 => DjMode::RepeatOne,
+            _ => DjMode::Off,
+        }
+    }
+
+    fn dj_mix(&self) -> bool {
+        self.dj_mode() == DjMode::Mix
     }
 
     /// The transition armed for playback `generation` going into the next song.
@@ -229,7 +244,11 @@ impl AudioStatus {
     /// worked out (a song not analysed yet) it cuts over in `DJ_FALLBACK_MS`, whatever
     /// the crossfade: a longer one would play two songs' beats on top of each other.
     pub fn effective_crossfade_ms(&self) -> u32 {
-        if self.dj_mix() { DJ_FALLBACK_MS } else { self.crossfade_ms.load(Ordering::Relaxed) }
+        match self.dj_mode() {
+            DjMode::Off => self.crossfade_ms.load(Ordering::Relaxed),
+            DjMode::Mix => DJ_FALLBACK_MS,
+            DjMode::RepeatOne => 0,
+        }
     }
 
     pub fn position(&self) -> Duration {
@@ -671,16 +690,18 @@ impl AudioHandle {
 
     /// Songs mix into each other (DJ mixing), or not. Off, nothing armed goes ahead: not
     /// even a transition the next song's already been asked for with.
-    pub fn set_dj_mix(&self, on: bool) {
-        let changed = self.status.dj_mix.swap(on, Ordering::Relaxed) != on;
-        if on && changed {
+    pub fn set_dj_mode(&self, mode: DjMode) {
+        let previous = self.status.dj_mode.swap(mode as u8, Ordering::Relaxed);
+        if previous == mode as u8 {
+            return;
+        }
+        if mode == DjMode::Mix {
             // A song chained behind for gapless would start without the transition.
             self.send(AudioCmd::ClearNext);
-        }
-        if !on {
+        } else {
             self.set_dj_armed(None);
             *self.status.dj_handoff.lock().unwrap() = None;
-            if changed {
+            if previous == DjMode::Mix as u8 {
                 self.send(AudioCmd::CancelDjPreroll { generation: None });
             }
         }
@@ -1514,8 +1535,8 @@ enum DjStart {
 /// A beat of the song mixing out cut over in this much of it, when it can't be mixed.
 const DJ_CUT_BEATS: f64 = 0.25;
 
-fn dj_ending_due(armed: Option<&dj::Armed>, pos: Duration, length: Option<Duration>, speed: f32, seek: &SeekProgress) -> bool {
-    if seek.pending.is_some() {
+fn dj_ending_due(mode: DjMode, armed: Option<&dj::Armed>, pos: Duration, length: Option<Duration>, speed: f32, seek: &SeekProgress) -> bool {
+    if mode != DjMode::Mix || seek.pending.is_some() {
         return false;
     }
     let at = pos + dj::LEAD.mul_f32(speed);
@@ -2504,7 +2525,7 @@ fn run(
                 || (request.out_gen != current && !(current == 0 && status.has_started(request.out_gen)))
                 // An Ending already queued for the UI can race with a seek too. Recheck
                 // it using the engine's clock, not the position that emitted the event.
-                || (request.automatic && current != 0 && !dj_ending_due(request.armed.as_ref(), song_pos(&song_ms), length, status.speed(), &seek_progress)) => {
+                || (request.automatic && current != 0 && !dj_ending_due(status.dj_mode(), request.armed.as_ref(), song_pos(&song_ms), length, status.speed(), &seek_progress)) => {
                 let generation = request.in_gen;
                 // A stale DJ request must not turn into an ordinary Start and report
                 // B heard before it renders. Keep the current player untouched.
@@ -2977,22 +2998,22 @@ fn run(
                 });
             }
             // Mixing into the next song: it's asked for a little before the transition.
-            let armed = if status.dj_mix() { status.dj_armed_for(current) } else { None };
-            if status.dj_mix()
-                && !ending_sent
+            let dj_mode = status.dj_mode();
+            let armed = if dj_mode == DjMode::Mix { status.dj_armed_for(current) } else { None };
+            if !ending_sent
                 && dj_preroll.is_none()
                 && fading.iter().all(|f| f.player.empty())
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
                 && shared.as_ref().is_some_and(|s| s.error().is_none())
-                && dj_ending_due(armed.as_ref(), pos, length, status.speed(), &seek_progress)
+                && dj_ending_due(dj_mode, armed.as_ref(), pos, length, status.speed(), &seek_progress)
             {
                 ending_sent = true;
                 let _ = events.send(AudioEvent::Ending { generation: current });
                 wake();
             }
             if !ending_sent
-                && !status.dj_mix()
+                && dj_mode == DjMode::Off
                 && fades
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
@@ -3026,7 +3047,8 @@ fn run(
             // Not once the next song chained behind it has started (the level and position
             // are still catching up to it), nor while a seek is on its way.
             let next_started = queued.as_ref().is_some_and(|q| q.started.load(Ordering::Acquire));
-            if status.skip_silence.load(Ordering::Relaxed)
+            if dj_mode != DjMode::RepeatOne
+                && status.skip_silence.load(Ordering::Relaxed)
                 && !status.hushed.load(Ordering::Relaxed)
                 && !next_started
                 && seek_progress.pending.is_none()
@@ -3620,6 +3642,28 @@ mod tests {
         assert_eq!(s.next(), Some(0.5));
     }
 
+    #[test]
+    fn repeat_one_never_triggers_a_planned_or_unplanned_dj_ending() {
+        let armed = dj_armed(2, 200_000.0);
+        let pos = Duration::from_secs(59);
+        let length = Some(Duration::from_secs(60));
+        for armed in [Some(&armed), None] {
+            let seek = SeekProgress::default();
+            assert!(dj_ending_due(DjMode::Mix, armed, pos, length, 1.0, &seek));
+            assert!(!dj_ending_due(DjMode::RepeatOne, armed, pos, length, 1.0, &seek));
+        }
+        let (tx, rx) = unbounded();
+        let audio = AudioHandle { tx, status: Arc::default() };
+        audio.status.crossfade_ms.store(5_000, Ordering::Relaxed);
+        audio.set_dj_mode(DjMode::Mix);
+        assert!(matches!(rx.try_recv(), Ok(AudioCmd::ClearNext)));
+        audio.set_dj_armed(Some(armed));
+        audio.set_dj_mode(DjMode::RepeatOne);
+        assert!(matches!(rx.try_recv(), Ok(AudioCmd::CancelDjPreroll { generation: None })));
+        assert!(audio.status.dj_armed_for(1).is_none());
+        assert_eq!(audio.status.effective_crossfade_ms(), 0);
+    }
+
     /// A Cut for `out` into the next song, from 60 s over 8 bars of 500 ms beats.
     fn dj_armed(in_gen: u64, out_end_ms: f64) -> dj::Armed {
         use crate::audio::dj::{Plan, Preset, TransitionSpec};
@@ -3638,7 +3682,7 @@ mod tests {
     #[test]
     fn seeking_canceled_preroll_reopens_the_outgoing_song_even_after_eof() {
         let status = AudioStatus::default();
-        status.dj_mix.store(true, Ordering::Relaxed);
+        status.dj_mode.store(DjMode::Mix as u8, Ordering::Relaxed);
         status.wanted_gen.store(2, Ordering::Relaxed);
         let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(8_000));
         let end = Duration::from_secs(1);
@@ -3672,7 +3716,7 @@ mod tests {
         use std::num::NonZero;
         let (mixer, _source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         let status = AudioStatus::default();
-        status.dj_mix.store(true, Ordering::Relaxed);
+        status.dj_mode.store(DjMode::Mix as u8, Ordering::Relaxed);
         let start = |status: &AudioStatus, armed: dj::Armed, pos_ms: u64, in_memory: Duration| {
             let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
             *status.dj_handoff.lock().unwrap() = Some(armed);
@@ -3697,7 +3741,7 @@ mod tests {
         // is set to: under a beat at any tempo.
         status.crossfade_ms.store(6_000, Ordering::Relaxed);
         assert!(status.effective_crossfade_ms() < 300);
-        status.dj_mix.store(false, Ordering::Relaxed);
+        status.dj_mode.store(DjMode::Off as u8, Ordering::Relaxed);
         assert_eq!(status.effective_crossfade_ms(), 6_000);
     }
 
@@ -3705,12 +3749,12 @@ mod tests {
     fn turning_mixing_off_calls_off_a_transition_already_handed_to_the_next_song() {
         let (tx, _rx) = unbounded();
         let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
-        audio.set_dj_mix(true);
+        audio.set_dj_mode(DjMode::Mix);
         audio.set_dj_armed(Some(dj_armed(0, 200_000.0)));
         // Song 1 hands off to "b", asked for as 2: the transition goes with it.
         audio.dj_incoming(1, "b", 2, true);
         assert!(audio.status.dj_handoff.lock().unwrap().as_ref().is_some_and(|a| a.in_gen == 2));
-        audio.set_dj_mix(false);
+        audio.set_dj_mode(DjMode::Off);
         assert!(audio.status.dj_handoff.lock().unwrap().is_none());
         assert!(audio.status.dj_armed.lock().unwrap().is_none());
     }
@@ -3721,7 +3765,7 @@ mod tests {
         let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
         let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
         for already_audible in [false, true] {
-            audio.set_dj_mix(true);
+            audio.set_dj_mode(DjMode::Mix);
             assert!(matches!(rx.try_recv().unwrap(), AudioCmd::ClearNext));
             audio.status.wanted_gen.store(2, Ordering::Relaxed);
             let armed = dj_armed(2, 200_000.0);
@@ -3748,7 +3792,7 @@ mod tests {
                 assert!((0..100).any(|_| b.next().is_some_and(|sample| sample != 0.0)));
                 assert!(link.heard());
             }
-            audio.set_dj_mix(false);
+            audio.set_dj_mode(DjMode::Off);
             let AudioCmd::CancelDjPreroll { generation } = rx.try_recv().unwrap() else { panic!("disc off must cancel preroll") };
             let restored = preroll.cancel(generation, &audio.status, &mut fading);
             if already_audible {
@@ -3769,7 +3813,7 @@ mod tests {
     fn an_unplanned_handoff_waits_for_a_to_end_or_a_manual_skip_and_commits_only_when_rendered() {
         let (tx, rx) = unbounded();
         let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
-        audio.status.dj_mix.store(true, Ordering::Relaxed);
+        audio.status.dj_mode.store(DjMode::Mix as u8, Ordering::Relaxed);
         let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
         for (automatic, cancel) in [(true, true), (true, false), (false, false)] {
             audio.start_dj_handoff(1, "b", 2, automatic);
@@ -3844,7 +3888,7 @@ mod tests {
     fn a_backward_seek_blocks_ending_until_the_engine_installs_the_new_clock() {
         let mut progress = SeekProgress::default();
         let armed = dj_armed(2, 200_000.0);
-        let due = |pos, progress: &SeekProgress| dj_ending_due(Some(&armed), Duration::from_secs(pos), None, 1.0, progress);
+        let due = |pos, progress: &SeekProgress| dj_ending_due(DjMode::Mix, Some(&armed), Duration::from_secs(pos), None, 1.0, progress);
         assert!(due(59, &progress));
         let superseded = progress.begin();
         let latest = progress.begin();
@@ -3863,7 +3907,7 @@ mod tests {
     fn seeking_during_preroll_restores_a_and_rearms_a_late_mix() {
         let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
         let status = AudioStatus::default();
-        status.dj_mix.store(true, Ordering::Relaxed);
+        status.dj_mode.store(DjMode::Mix as u8, Ordering::Relaxed);
         status.wanted_gen.store(2, Ordering::Relaxed);
         let armed = dj_armed(2, 200_000.0);
         let link = dj::DjLink::new(&armed.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());

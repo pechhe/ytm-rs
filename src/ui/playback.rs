@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::audio::AudioCmd;
+use crate::audio::{AudioCmd, DjMode};
 use crate::backend::{self, Req};
 use crate::link::Link;
 use crate::lyrics::Lyrics;
@@ -1095,7 +1095,7 @@ impl App {
         if self.mixing_in.is_some() {
             return;
         }
-        if self.dj_on() && self.audio.status.has_started(self.generation)
+        if self.dj_mode() == DjMode::Mix && self.audio.status.has_started(self.generation)
             && let Some(next) = self.queue.upcoming_entry().cloned()
         {
             self.mix_into(next);

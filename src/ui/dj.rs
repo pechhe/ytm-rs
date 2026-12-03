@@ -9,8 +9,8 @@ use std::sync::Arc;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 use super::widgets::{self, icon_at, icon_button, named, text_at_elided};
-use super::{Action, App};
-use crate::audio::AudioCmd;
+use super::{Action, App, Repeat};
+use crate::audio::{AudioCmd, DjMode};
 use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, deck_params, kicks_may_drift, plan};
 use crate::backend::Req;
 use crate::model::{Target, Track};
@@ -109,6 +109,16 @@ impl App {
     /// playing has its own on and the session's doesn't say otherwise.
     pub(super) fn dj_on(&self) -> bool {
         !self.jam.guest() && self.dj.on(self.dj_playlist_playing())
+    }
+
+    pub(super) fn dj_mode(&self) -> DjMode {
+        if !self.dj_on() {
+            DjMode::Off
+        } else if self.queue.repeat == Repeat::One {
+            DjMode::RepeatOne
+        } else {
+            DjMode::Mix
+        }
     }
 
     /// The playlist playing has its DJ switch on.
@@ -265,7 +275,7 @@ impl App {
     /// The next song's asked for as playback `generation` after `out_gen`: the engine
     /// takes the armed transition into it if the song playing hands off to it.
     pub(super) fn dj_incoming(&mut self, out_gen: u64, next: &Track, generation: u64, handoff: bool) {
-        self.audio.dj_incoming(out_gen, &next.id, generation, handoff && self.dj_on());
+        self.audio.dj_incoming(out_gen, &next.id, generation, handoff && self.dj_mode() == DjMode::Mix);
         self.dj.armed = None;
     }
 
@@ -314,15 +324,15 @@ pub(super) fn sync_mode(app: &mut App) -> bool {
     if let Some(Target::Playlist(id)) = app.queue_source.clone() {
         app.dj_playlist(&id);
     }
-    let on = app.dj_on();
-    if app.audio.status.dj_mix() != on {
-        if !on && let Some(mix) = &mut app.mixing_in {
+    let mode = app.dj_mode();
+    if app.audio.status.dj_mode() != mode {
+        if mode != DjMode::Mix && let Some(mix) = &mut app.mixing_in {
             mix.mark_cancel_requested();
         }
-        app.audio.set_dj_mix(on);
+        app.audio.set_dj_mode(mode);
         app.dj.armed = None;
     }
-    on
+    mode == DjMode::Mix
 }
 
 /// Each frame: the songs mixing needs analyzed and the transition into the next armed.
