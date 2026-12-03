@@ -21,8 +21,9 @@ use crate::backend::PlaylistAdd;
 const PROMPT_SECS: f64 = 8.0;
 /// A read of a target's songs that failed is tried again by itself this long after, once.
 const RETRY_SECS: f64 = 30.0;
-/// How long a playlist's button says Added before the offer closes or the To sort row leaves.
+/// How long Added holds before the offer starts fading or the To sort row leaves.
 const ADDED_SECS: f64 = 1.2;
+const PROMPT_FADE_SECS: f64 = 0.4;
 
 /// A read of a target's songs, from asking until all of them are here.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,12 +108,34 @@ struct Prompt {
     shown: f64,
     /// The song playing when it was liked: another song takes the offer away.
     generation: u64,
+    // The card can still be fading after the row's Added feedback has been cleared.
+    added: Option<(String, f64)>,
 }
 
 impl Prompt {
-    fn expires_at(&self, added_at: Option<f64>) -> Option<f64> {
-        added_at.map(|at| at + ADDED_SECS).or_else(|| (self.shown >= 0.0).then_some(self.shown + PROMPT_SECS))
+    fn fade_window(&self, duration: f64) -> Option<(f64, f64)> {
+        if let Some((_, at)) = self.added {
+            let start = at + ADDED_SECS;
+            Some((start, start + duration))
+        } else {
+            let end = self.shown + PROMPT_SECS;
+            (self.shown >= 0.0).then_some((end - duration, end))
+        }
     }
+
+    fn opacity(&self, now: f64, intro: f64, fade: f64) -> f32 {
+        let shown = if self.added.is_some() || intro == 0.0 { 1.0 } else { theme::ease_out(((now - self.shown) / intro) as f32) };
+        let remaining = match self.fade_window(fade) {
+            Some((_, end)) if now >= end => 0.0,
+            Some((start, end)) if now >= start => ((end - now) / fade) as f32,
+            _ => 1.0,
+        };
+        shown * remaining
+    }
+}
+
+fn prompt_fade_duration() -> f64 {
+    if theme::anim_off() { 0.0 } else { theme::secs(PROMPT_FADE_SECS) }
 }
 
 pub(super) struct Row {
@@ -172,6 +195,9 @@ impl Suggest {
 
     fn added(&mut self, video_id: &str, playlist_id: &str, now: f64) {
         self.added.insert(video_id.to_owned(), Added { playlist: playlist_id.to_owned(), at: now, missing_from_read: false });
+        if let Some(prompt) = self.prompt.as_mut().filter(|p| p.track.id == video_id) {
+            prompt.added = Some((playlist_id.to_owned(), now));
+        }
     }
 
     /// The playlist a song was just added to, while its button still says Added.
@@ -248,6 +274,9 @@ impl Suggest {
     pub(super) fn not_added(&mut self, video_ids: &[String]) {
         for id in video_ids {
             self.added.remove(id);
+        }
+        if let Some(prompt) = self.prompt.as_mut().filter(|p| video_ids.contains(&p.track.id)) {
+            prompt.added = None;
         }
     }
 }
@@ -394,7 +423,7 @@ impl App {
         let input = track_input(track, crate::ytm::uploaded(&track.id));
         let facts = self.library_db.song_facts(&input).unwrap_or_else(|_| SongFacts { video_id: input.video_id.clone(), title: input.title.clone(), artist: input.artist.clone(), album: input.album.clone(), ..Default::default() });
         let suggestions = suggest::suggest(self.suggest.profiles(&self.library_db), &facts);
-        self.suggest.prompt = (!suggestions.is_empty()).then(|| Prompt { track: track.clone(), suggestions, shown: -1.0, generation: self.generation });
+        self.suggest.prompt = (!suggestions.is_empty()).then(|| Prompt { track: track.clone(), suggestions, shown: -1.0, generation: self.generation, added: None });
     }
 
     /// Songs no longer liked: no offer for them.
@@ -459,15 +488,18 @@ impl App {
 pub(super) fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
     if let Some(p) = &mut app.suggest.prompt {
         let hovered = ctx.memory(|m| m.area_rect(prompt_id())).zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.contains(p));
-        let added_at = app.suggest.added.get(&p.track.id).map(|add| add.at);
-        if p.shown >= 0.0 && hovered && added_at.is_none() {
+        if p.shown >= 0.0 && hovered && p.added.is_none() {
             p.shown = p.shown.max(now - 1.0);
         }
-        let left = p.expires_at(added_at).map(|end| end - now);
-        if p.generation != app.generation || left.is_some_and(|left| left <= 0.0) {
+        let window = p.fade_window(prompt_fade_duration());
+        if p.generation != app.generation || window.is_some_and(|(_, end)| now >= end) {
             app.suggest.prompt = None;
-        } else if let Some(left) = left {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        } else if let Some((start, _)) = window {
+            if now >= start {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(start - now));
+            }
         }
     }
     if let Some(wait) = app.suggest.expire_missing_adds(now) {
@@ -502,15 +534,16 @@ fn prompt_id() -> egui::Id {
 /// when there's one), in the toast's own look.
 pub(super) fn prompt(app: &mut App, ctx: &egui::Context, now: f64) {
     let Some(p) = &mut app.suggest.prompt else { return };
-    if p.shown < 0.0 {
+    let first_draw = p.shown < 0.0;
+    if first_draw {
         p.shown = now;
     }
-    let age = (now - p.shown) as f32;
+    let age = now - p.shown;
     let (track, suggestions) = (p.track.clone(), p.suggestions.clone());
-    let adding = app.suggest.adding(&track.id, now).map(str::to_owned);
+    let adding = p.added.as_ref().map(|(id, _)| id.clone());
+    let intro = if theme::anim_off() { 0.0 } else { theme::secs(0.25) };
+    let t = p.opacity(now, intro, prompt_fade_duration());
     let tl = app.look().app.toast_look.clone();
-    let shown = if theme::anim_off() { 1.0 } else { theme::ease_out(age / theme::secs(0.25) as f32) };
-    let t = if adding.is_some() { 1.0 } else { shown * (1.0 - ((age - PROMPT_SECS as f32 + 0.4) / theme::secs(0.4) as f32).clamp(0.0, 1.0)) };
     let screen = ctx.content_rect();
     let toast = app.toast.as_ref().filter(|(_, s)| *s >= 0.0).and_then(|_| ctx.memory(|m| m.area_rect(egui::Id::unique("toast"))));
     let bottom = toast.map_or(screen.bottom() - 104.0, |r| r.top() - 10.0);
@@ -563,11 +596,12 @@ pub(super) fn prompt(app: &mut App, ctx: &egui::Context, now: f64) {
         });
     if let Some(id) = picked {
         app.sort_into(id, track, now);
+        ctx.request_repaint();
     } else if dismissed {
         app.suggest.prompt = None;
     }
-    // Frames only while it fades in or out.
-    if age < theme::secs(0.25) as f32 || age > PROMPT_SECS as f32 - 0.4 {
+    // Logic schedules the fade-out; the first draw also starts the intro.
+    if first_draw || age < intro {
         ctx.request_repaint();
     }
 }
@@ -814,10 +848,26 @@ mod tests {
     }
 
     #[test]
-    fn prompt_added_time_is_measured_from_the_click_even_early_in_a_run() {
-        let prompt = Prompt { track: Track::default(), suggestions: vec![], shown: 0.5, generation: 1 };
-        assert_eq!(prompt.expires_at(None), Some(8.5));
-        assert_eq!(prompt.expires_at(Some(1.0)), Some(2.2));
+    fn prompt_holds_added_then_fades_then_expires() {
+        let mut state = Suggest {
+            prompt: Some(Prompt { track: Track { id: "v".into(), ..Default::default() }, suggestions: vec![], shown: 0.5, generation: 1, added: None }),
+            ..Default::default()
+        };
+        let fade = PROMPT_FADE_SECS;
+        assert_eq!(state.prompt.as_ref().unwrap().fade_window(fade), Some((8.1, 8.5)));
+        state.added("v", "PL1", 1.0);
+        assert_eq!(state.adding("v", 2.19), Some("PL1"));
+        assert_eq!(state.prompt.as_ref().unwrap().opacity(2.19, 0.25, fade), 1.0);
+        // A quick confirmation may have removed the row without removing the card.
+        state.keep_adding(Vec::new(), Vec::new(), 2.4);
+        assert!(state.added.is_empty());
+        let prompt = state.prompt.as_ref().unwrap();
+        let (start, end) = prompt.fade_window(fade).unwrap();
+        assert_eq!(start, 2.2);
+        assert!((prompt.opacity(2.4, 0.25, fade) - 0.5).abs() < 1e-6);
+        assert!(2.4 < end);
+        assert_eq!(prompt.opacity(end, 0.25, fade), 0.0);
+        assert_eq!(prompt.fade_window(0.0), Some((2.2, 2.2)));
     }
 
     #[test]
@@ -829,7 +879,7 @@ mod tests {
         db.sorting("a:").set_sort_target("PL1", "A", true).unwrap();
         db.sorting("b:").set_sort_target("PL2", "B", true).unwrap();
         let mut state = Suggest::new(&db, Some(&scope_a));
-        state.prompt = Some(Prompt { track: Track::default(), suggestions: vec![], shown: 0.0, generation: 1 });
+        state.prompt = Some(Prompt { track: Track::default(), suggestions: vec![], shown: 0.0, generation: 1, added: None });
         state.added("v", "PL1", 0.0);
         state.reset_account(&db, Some(&scope_b));
         assert!(state.prompt.is_none() && state.added.is_empty());
