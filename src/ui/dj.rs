@@ -359,27 +359,28 @@ pub(super) fn edit_glyph(ui: &Ui, resp: &egui::Response, size: f32, active: bool
 
 // ------------------------------------------------------------------ playlist header
 
-/// The playlist header's DJ switch: a pill with a switch in it. True when it's clicked.
+/// The playlist header's DJ switch: a pill with the app's switch in it. True when it's
+/// clicked (anywhere on the pill).
 pub(super) fn playlist_switch(ui: &mut Ui, on: bool) -> bool {
     let label = crate::tr!("dj-playlist-switch");
     let text = widgets::galley(ui, label, theme::semibold(14.0), Color32::PLACEHOLDER, f32::INFINITY);
-    let (rect, resp) = ui.allocate_exact_size(vec2(18.0 + 24.0 + text.size().x + 10.0 + 30.0 + 14.0, 38.0), Sense::click());
+    // As wide as the switch `pages::toggle` draws.
+    let [tw, th] = crate::preset::active().app.toggle_look.size.unwrap_or([44.0, 26.0]);
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0 + 24.0 + text.size().x + 10.0 + tw + 8.0, 38.0), Sense::click());
     let resp = resp.on_hover_text(crate::tr!("dj-playlist-switch-tip")).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let t = theme::anim_bool(ui.ctx(), resp.id.with("t"), on, 0.16);
     let c = &crate::preset::active().app.controls;
-    ui.painter().rect_filled(rect, 19.0, theme::glass(c.button_fill + c.button_hover * h));
-    widgets::focus_ring(ui, &resp, rect, 19.0);
+    let r = widgets::pill_body(ui, &resp, rect, theme::glass(c.button_fill + c.button_hover * h), false, h);
     let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
-    icon_at(ui, pos2(rect.left() + 26.0, rect.center().y), icon::DISC_3, 17.0, theme::lerp_color(theme::text(), accent, t));
-    ui.painter().galley(pos2(rect.left() + 42.0, rect.center().y - text.size().y / 2.0), text, theme::text());
-    // The switch, small.
-    let sw = Rect::from_min_size(pos2(rect.right() - 14.0 - 30.0, rect.center().y - 9.0), vec2(30.0, 18.0));
-    ui.painter().rect_filled(sw, 9.0, theme::lerp_color(theme::glass(0.18 + 0.06 * h), accent, t));
-    let knob = pos2(egui::lerp(sw.left() + 9.0..=sw.right() - 9.0, t), sw.center().y);
-    ui.painter().circle_filled(knob, 7.0, Color32::WHITE);
-    resp.clicked()
+    icon_at(ui, pos2(r.left() + 26.0, r.center().y), icon::DISC_3, 17.0, theme::lerp_color(theme::text(), accent, t));
+    ui.painter().galley(pos2(r.left() + 42.0, r.center().y - text.size().y / 2.0), text, theme::text());
+    let sw = Rect::from_center_size(pos2(rect.right() - 8.0 - tw / 2.0, rect.center().y), vec2(tw, th));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(sw));
+    let mut flipped = on;
+    let switched = super::pages::toggle(&mut child, &mut flipped, label).changed();
+    resp.clicked() || switched
 }
 
 // ------------------------------------------------------------------ Up next

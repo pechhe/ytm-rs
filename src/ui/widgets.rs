@@ -579,19 +579,7 @@ fn pill_button(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool, lab
     } else {
         (theme::glass(c.button_fill + c.button_hover * h), theme::text())
     };
-    let r = rect.shrink(if resp.is_pointer_button_down_on() { (1.0 - c.press_scale) * 10.0 } else { 0.0 });
-    if let Some([y, blur, a]) = c.shadow {
-        soft_shadow(ui, r.translate(vec2(0.0, y)), 19.0, blur, a);
-    }
-    ui.painter().rect_filled(r, 19.0, fill);
-    if c.press_fill > 0.0 && !primary && resp.is_pointer_button_down_on() {
-        ui.painter().rect_filled(r, 19.0, theme::glass(c.press_fill));
-    }
-    let edge = c.ghost_outline + c.hover_border * h;
-    if edge > 0.0 && !primary {
-        ui.painter().rect_stroke(r, 19.0, egui::Stroke::new(1.0, theme::glass(edge)), egui::StrokeKind::Inside);
-    }
-    focus_ring(ui, &resp, r, 19.0);
+    let r = pill_body(ui, &resp, rect, fill, primary, h);
     let mut x = r.left() + 18.0;
     if let Some(gesture) = &gesture {
         let center = if labelled { pos2(x + 8.0, r.center().y) } else { r.center() };
@@ -609,6 +597,26 @@ fn pill_button(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool, lab
     }
     let activated = gesture.map_or_else(|| resp.clicked(), |gesture| gesture.activate);
     (resp, activated)
+}
+
+/// A [`pill`]'s body under what's in it, filled with `fill` (`h`: how hovered it is):
+/// the rect it's drawn in, a little smaller while pressed.
+pub fn pill_body(ui: &Ui, resp: &Response, rect: Rect, fill: Color32, primary: bool, h: f32) -> Rect {
+    let c = &crate::preset::active().app.controls;
+    let r = rect.shrink(if resp.is_pointer_button_down_on() { (1.0 - c.press_scale) * 10.0 } else { 0.0 });
+    if let Some([y, blur, a]) = c.shadow {
+        soft_shadow(ui, r.translate(vec2(0.0, y)), 19.0, blur, a);
+    }
+    ui.painter().rect_filled(r, 19.0, fill);
+    if c.press_fill > 0.0 && !primary && resp.is_pointer_button_down_on() {
+        ui.painter().rect_filled(r, 19.0, theme::glass(c.press_fill));
+    }
+    let edge = c.ghost_outline + c.hover_border * h;
+    if edge > 0.0 && !primary {
+        ui.painter().rect_stroke(r, 19.0, egui::Stroke::new(1.0, theme::glass(edge)), egui::StrokeKind::Inside);
+    }
+    focus_ring(ui, resp, r, 19.0);
+    r
 }
 
 /// A round button the height of a [`pill`], for a menu of what doesn't need a button of its own.
