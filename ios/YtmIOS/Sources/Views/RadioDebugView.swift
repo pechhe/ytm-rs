@@ -16,16 +16,18 @@ struct RadioDebugView: View {
                     }
                 }
                 Section("Playback") {
-                    Text(radio.currentStation?.name ?? "—")
-                    Text(radio.nowPlaying ?? "—")
-                    Text(verbatim: "\(radio.health)")
-                    Text(verbatim: "\(radio.isPaused ? "paused" : radio.isLive ? "live" : "shifted") · \(seconds(radio.behindLive)) s behind")
+                    Text(verbatim: radio.currentStation?.name ?? String(localized: "No station selected"))
+                    Text(verbatim: radio.nowPlaying ?? String(localized: "No stream title"))
+                    Text(verbatim: healthDescription)
+                    Text("\(playbackStatus) · \(seconds(radio.behindLive)) s behind")
                     if let r = radio.bufferRange {
-                        Text(verbatim: "\(seconds(Double(r.upperBound - r.lowerBound) / 1_000)) s buffered")
+                        Text("\(seconds(Double(r.upperBound - r.lowerBound) / 1_000)) s buffered")
                     }
                     Button("Back 30 seconds") { radio.rewind() }
                     Button("Go Live") { radio.goLive() }
-                    Button(radio.isPaused ? "Play" : "Pause") { radio.isPaused ? radio.resume() : radio.pause() }
+                    Button(radio.isPaused ? String(localized: "Play") : String(localized: "Pause")) {
+                        radio.isPaused ? radio.resume() : radio.pause()
+                    }
                 }
                 Section("Capture") {
                     Button("What's This Song?") { radio.identify() }
@@ -46,22 +48,52 @@ struct RadioDebugView: View {
             if args.contains("--radio-fixtures") { fixtureProbe() }
             if args.contains("--radio-interruption-check") {
                 let passed = (try? radio.interruptionProbe()) == true
-                record(passed ? "PASS: interruption without resume preserved rewind" : "FAIL: interruption without resume")
+                if passed { record("PASS: An interruption without resume preserved the rewind position.") }
+                else { record("FAIL: An interruption without resume did not preserve paused playback.") }
             }
             if args.contains("--radio-live-check") { await liveProbe() }
         }
     }
 
-    private var captureDescription: String {
-        if case let .saved(c) = radio.captureState {
-            return "saved: \(c.title) — \(c.artist) [YTM match: \(c.track_json != nil)]"
+    private var healthDescription: String {
+        switch radio.health {
+        case .idle: String(localized: "Radio is idle")
+        case .connecting: String(localized: "Connecting to radio…")
+        case .ready: String(localized: "Radio is connected")
+        case .reconnecting(let message): String(localized: "Reconnecting to radio: \(message)")
+        case .failed(let message): String(localized: "Radio failed: \(message)")
+        case .ended: String(localized: "The radio stream ended.")
         }
-        return String(describing: radio.captureState)
     }
 
-    private func seconds(_ value: Double) -> String { String(format: "%.1f", value) }
+    private var playbackStatus: String {
+        if radio.isPaused { return String(localized: "Paused") }
+        if radio.isLive { return String(localized: "Live") }
+        return String(localized: "Behind live")
+    }
 
-    private func record(_ line: String) {
+    private var captureDescription: String {
+        switch radio.captureState {
+        case .idle: return String(localized: "Ready to identify a song")
+        case .listening: return String(localized: "Listening…")
+        case .identifying: return String(localized: "Identifying the song…")
+        case .matching: return String(localized: "Looking for a match on YouTube Music…")
+        case .noMatch: return String(localized: "No song was recognized.")
+        case .saved(let capture):
+            if capture.track_json != nil {
+                return String(localized: "Saved: \(capture.title) — \(capture.artist) (matched on YouTube Music)")
+            }
+            return String(localized: "Saved: \(capture.title) — \(capture.artist) (no YouTube Music match)")
+        case .failed(let message): return String(localized: "Capture failed: \(message)")
+        }
+    }
+
+    private func seconds(_ value: Double) -> String { value.formatted(.number.precision(.fractionLength(1))) }
+
+    private func result(_ success: Bool) -> String { success ? String(localized: "Yes") : String(localized: "No") }
+
+    private func record(_ message: LocalizedStringResource) {
+        let line = String(localized: message)
         FileHandle.standardOutput.write(Data("RADIO_PROBE \(line)\n".utf8))
         report.append(line)
     }
@@ -111,29 +143,34 @@ struct RadioDebugView: View {
         let names = ["Rinse FM", "NTS 1", "BBC Radio 6 Music"]
         for name in names {
             if Task.isCancelled { return }
-            guard let station = radio.stations.first(where: { $0.name == name }) else { record("FAIL: missing \(name)"); continue }
+            guard let station = radio.stations.first(where: { $0.name == name }) else {
+                record("FAIL: Station not found: \(name)")
+                continue
+            }
             radio.tune(station)
             _ = await wait(30) { radio.isLive || failed }
             guard let first = radio.position, radio.isLive, !failed else {
-                record("FAIL \(name): \(radio.health)")
+                record("FAIL \(name): \(healthDescription)")
                 continue
             }
             let start = ContinuousClock.now
             _ = await wait(75) { (radio.position ?? first) - first >= 58_000 || failed }
             let ms = (radio.position ?? first) - first
-            record("\(name): advanced \(ms) ms in \(start.duration(to: .now)); \(radio.health); metadata: \(radio.nowPlaying ?? "none")")
+            let elapsed = start.duration(to: .now).formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 1)))
+            let title = radio.nowPlaying ?? String(localized: "No stream title")
+            record("\(name): Advanced \(ms) ms in \(elapsed); \(healthDescription); stream title: \(title)")
             guard ms >= 58_000, !failed, let before = radio.position else { continue }
             radio.pause()
             let edge = radio.bufferRange?.upperBound ?? 0
             let grew = await wait(15) { (radio.bufferRange?.upperBound ?? 0) >= edge + 1_000 || failed }
-            record("\(name): paused buffer growth \(grew), playhead delta \((radio.position ?? before) - before) ms")
+            record("\(name): Buffer grew while paused: \(result(grew)); playhead changed by \((radio.position ?? before) - before) ms")
             radio.resume()
             radio.rewind()
             let rewound = await wait(5) { (radio.position ?? before) <= before - 27_000 }
-            record("\(name): rewound \(rewound), behind \(seconds(radio.behindLive)) s")
+            record("\(name): Rewound: \(result(rewound)); \(seconds(radio.behindLive)) s behind live")
             radio.goLive()
             let live = await wait(10) { radio.isLive }
-            record("\(name): go live \(live), behind \(seconds(radio.behindLive)) s")
+            record("\(name): Returned to live: \(result(live)); \(seconds(radio.behindLive)) s behind live")
             if radio.captures.isEmpty && name != "Rinse FM" {
                 radio.identify()
                 _ = await wait(30) {
