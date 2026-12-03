@@ -309,14 +309,6 @@ impl Recipe {
 /// A distinct playlist per period, not just a date filter on one playlist.
 fn requests_series(prompt: &str) -> bool {
     let words: Vec<_> = prompt.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let playlist = |w| matches!(w, "playlist" | "playlists");
-    let period = |w: &str| WindowUnit::from_key(w).is_some() || matches!(w.trim_end_matches('s'), "season" | "quarter" | "decade" | "period" | "spring" | "summer" | "fall" | "autumn" | "winter");
-    let cadence = |w| matches!(w, "daily" | "weekly" | "monthly" | "quarterly" | "seasonal" | "yearly" | "annual");
-    let per_period = |tail: &[&str]| {
-        let tail = if tail.first() == Some(&"for") { &tail[1..] } else { tail };
-        matches!(tail.first(), Some(&("each" | "every" | "per")))
-            && tail[1..].iter().copied().find(|w| *w != "calendar" && w.parse::<u32>().is_err()).is_some_and(period)
-    };
     // A qualified “one playlist per month” is a series; “one playlist of songs
     // I liked each month” is not. An explicit rejection overrides either signal.
     if words.contains(&"single")
@@ -325,6 +317,28 @@ fn requests_series(prompt: &str) -> bool {
     {
         return false;
     }
+    prompt.split(['.', ';', '!', '?', ',', '\n']).any(|clause| {
+        let words: Vec<_> = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        words.split(|w| *w == "but").any(|words| {
+            // Don't take cadence or named windows from the action being rejected.
+            let end = words.iter().position(|w| matches!(*w, "not" | "never" | "no" | "without" | "avoid" | "t")).unwrap_or(words.len());
+            affirmative_series(&words[..end])
+        })
+    })
+}
+
+fn cadence(word: &str) -> bool {
+    matches!(word, "daily" | "weekly" | "monthly" | "quarterly" | "seasonal" | "yearly" | "annual")
+}
+
+fn affirmative_series(words: &[&str]) -> bool {
+    let playlist = |w| matches!(w, "playlist" | "playlists");
+    let period = |w: &str| WindowUnit::from_key(w).is_some() || matches!(w.trim_end_matches('s'), "season" | "quarter" | "decade" | "period" | "spring" | "summer" | "fall" | "autumn" | "winter");
+    let per_period = |tail: &[&str]| {
+        let tail = if tail.first() == Some(&"for") { &tail[1..] } else { tail };
+        matches!(tail.first(), Some(&("each" | "every" | "per")))
+            && tail[1..].iter().copied().find(|w| *w != "calendar" && w.parse::<u32>().is_err()).is_some_and(period)
+    };
     if words.iter().enumerate().any(|(i, w)| {
         let tail = &words[i + 1..];
         let prefix = &words[i.saturating_sub(3)..i];
@@ -341,7 +355,7 @@ fn requests_series(prompt: &str) -> bool {
         return !words.windows(2).any(|p| matches!(p, ["one" | "only", "playlist"]));
     }
     // Distinct named windows can ask for another playlist without saying “each”.
-    words.iter().any(|w| playlist(*w)) && named_windows(prompt).len() > 1
+    words.iter().any(|w| playlist(*w)) && named_windows(&words.join(" ")).len() > 1
         && words.windows(2).any(|pair| matches!(pair, ["new", "one" | "playlist"]))
 }
 
@@ -683,6 +697,9 @@ mod tests {
             "Refresh a playlist every month",
             "Do not create separate playlists per month",
             "Don't make separate monthly playlists",
+            "Do not create playlists for each month; I only want one playlist",
+            "Don't make one playlist per week. Put the songs in one list.",
+            "Please avoid generating yearly playlists; use one playlist instead.",
         ] {
             assert!(recipe.grounded(prompt, &lib).series.is_none(), "{prompt}");
         }
