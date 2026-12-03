@@ -1925,6 +1925,8 @@ fn run(
     events: Sender<AudioEvent>,
     wake: impl Fn(),
 ) {
+    // Keep the handoff mailboxes alive until after the output has been dropped.
+    let mut deck_slots = dj::DeckSlots::default();
     // An open device costs CPU even while silent, and keeps Windows awake: it waits for
     // the first song, as after `IDLE_CLOSE`.
     let (mut output, found) = Output::new(device);
@@ -1954,7 +1956,7 @@ fn run(
     // Generation of the source currently in the player (0 = nothing loaded).
     let mut current: u64 = 0;
     // Where the playing song's part in a transition into the next goes (see `DjDeck`).
-    let mut deck_slot = dj::DeckSlot::default();
+    let mut deck_slot = deck_slots.new_slot();
     // A transition whose incoming song waits for the outgoing one to reach it.
     let mut dj_waiting: Option<Arc<dj::DjLink>> = None;
     let mut dj_preroll: Option<DjPreroll> = None;
@@ -2025,6 +2027,7 @@ fn run(
     // Whether the volume was the speaker's, last time round: it changes hands with the output.
     let mut on_speaker = false;
     loop {
+        deck_slots.collect();
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise,
         // waking to let go of the device.
         let timeout = match idle_since {
@@ -2108,7 +2111,7 @@ fn run(
                 fade_out = Arc::new(AtomicU32::new(0));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 song_ms = Arc::new(AtomicU64::new(0));
-                deck_slot = dj::DeckSlot::default();
+                deck_slot = deck_slots.new_slot();
                 dj_waiting = None;
                 let mixing = mix.is_some();
                 if !mixing && let Some(pending) = dj_preroll.take() {
@@ -2182,7 +2185,7 @@ fn run(
                 let (next_fade_out, next_norm) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(gain.to_bits())));
                 let (cancelled, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
                 let gate = GaplessGate { generation, cancelled: cancelled.clone(), prev_failed, started: started.clone(), tx: tx.clone() };
-                let next_slot = dj::DeckSlot::default();
+                let next_slot = deck_slots.new_slot();
                 let next_deck = dj::DjDeck::new(*next_tempo, next_song_ms.clone(), next_slot.clone());
                 player.append(Meter::new(next_deck, status.clone(), 0, next_fade_out.clone()).with_norm(next_norm.clone()).with_gate(gate));
                 log::debug!("audio: queued gapless generation {generation} behind {after} (norm {gain:.3})");

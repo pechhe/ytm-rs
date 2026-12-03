@@ -4,8 +4,8 @@
 //! the other's. The engine and `render_mix` use the same decks, so a rendered mix is
 //! what's heard.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::tempo;
@@ -245,34 +245,82 @@ pub struct DeckJob {
     pub factor: Option<Arc<AtomicU32>>,
 }
 
-/// The audio thread hands a job to the deck without locking or allocating on the
-/// device callback. Once a job is taken or canceled, another can be handed over.
-#[derive(Clone)]
-pub struct DeckSlot(crossbeam_channel::Sender<DeckJob>, crossbeam_channel::Receiver<DeckJob>);
+/// Keeps the last reference to each mailbox on the engine thread, even if the
+/// mixer drops its deck after the engine has moved on to another song.
+#[derive(Default)]
+pub(super) struct DeckSlots(Vec<DeckSlot>);
 
-impl Default for DeckSlot {
-    fn default() -> Self {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        Self(tx, rx)
+impl DeckSlots {
+    pub(super) fn new_slot(&mut self) -> DeckSlot {
+        let slot = DeckSlot::default();
+        self.0.push(slot.clone());
+        slot
+    }
+
+    pub(super) fn collect(&mut self) {
+        self.0.retain(|slot| {
+            if Arc::strong_count(&slot.0) == 1 {
+                return false;
+            }
+            slot.0.jobs.lock().unwrap().retain(|job| Arc::strong_count(job) > 1);
+            true
+        });
     }
 }
 
-impl DeckSlot {
-    pub fn set(&self, job: DeckJob) -> Result<(), DeckJob> {
-        self.0.try_send(job).map_err(|e| e.into_inner())
-    }
+/// Single-slot handoff: a pointer is published only when the job is ready, so
+/// the device callback never waits for a producer or runs a destructor.
+#[derive(Clone, Default)]
+pub struct DeckSlot(Arc<Mailbox>);
 
-    fn take(&self) -> Option<DeckJob> {
-        self.1.try_recv().ok()
-    }
+#[derive(Default)]
+struct Mailbox {
+    pending: AtomicPtr<DeckJob>,
+    /// Engine-side ownership. The callback never accesses this list or its lock.
+    jobs: Mutex<Vec<Arc<DeckJob>>>,
+}
 
-    pub fn clear(&self) {
+impl Drop for Mailbox {
+    fn drop(&mut self) {
         let _ = self.take();
     }
 }
 
+impl Mailbox {
+    fn take(&self) -> Option<Arc<DeckJob>> {
+        let ptr = self.pending.swap(std::ptr::null_mut(), Ordering::Acquire);
+        // SAFETY: every non-null pointer owns exactly one reference from
+        // Arc::into_raw. Only the thread that swaps it out may recover it.
+        (!ptr.is_null()).then(|| unsafe { Arc::from_raw(ptr) })
+    }
+}
+
+impl DeckSlot {
+    fn keep(&self, job: DeckJob) -> Arc<DeckJob> {
+        let job = Arc::new(job);
+        self.0.jobs.lock().unwrap().push(job.clone());
+        job
+    }
+
+    pub fn set(&self, job: DeckJob) -> Result<(), DeckJob> {
+        if !self.0.pending.load(Ordering::Relaxed).is_null() {
+            return Err(job);
+        }
+        let ptr = Arc::into_raw(self.keep(job)).cast_mut();
+        if self.0.pending.compare_exchange(std::ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed).is_err() {
+            // SAFETY: the failed exchange did not publish the reference.
+            return Err(unsafe { Arc::from_raw(ptr) }.as_ref().clone());
+        }
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        let _ = self.0.take();
+    }
+}
+
 struct Run {
-    job: DeckJob,
+    job: Arc<DeckJob>,
     dsp: DeckDsp,
     begun: bool,
     /// Frames since it began, and how many the transition and the tempo's ease take.
@@ -289,8 +337,9 @@ pub struct DjDeck<S> {
     inner: S,
     /// The song's position (ms), as its `Tempo` counts it.
     song_ms: Arc<AtomicU64>,
-    slot: DeckSlot,
+    // Drop the run before releasing the slot that keeps its job alive.
     run: Option<Run>,
+    slot: DeckSlot,
     phase: usize,
     ch: usize,
     sr: u32,
@@ -305,7 +354,7 @@ impl<S: rodio::Source> DjDeck<S> {
     /// Comes in as `job` (the incoming song) says. Its part as the outgoing one, later,
     /// still comes through its slot.
     pub fn incoming(mut self, job: DeckJob) -> Self {
-        self.run = Some(Run::new(job, self.sr));
+        self.run = Some(Run::new(self.slot.keep(job), self.sr));
         self
     }
 
@@ -330,7 +379,7 @@ impl<S: rodio::Source> DjDeck<S> {
     /// At the start of a frame: whether it's waiting (silent), and whether it's over.
     fn frame(&mut self) -> Frame {
         // Mixing out takes over from the last mix in, if that's still easing.
-        if let Some(job) = self.slot.take() {
+        if let Some(job) = self.slot.0.take() {
             self.run = Some(Run::new(job, self.sr));
         }
         if self.run.as_ref().is_some_and(|r| r.done) {
@@ -438,7 +487,7 @@ impl<S: rodio::Source> Iterator for DjDeck<S> {
 }
 
 impl Run {
-    fn new(job: DeckJob, sr: u32) -> Self {
+    fn new(job: Arc<DeckJob>, sr: u32) -> Self {
         Self { job, dsp: DeckDsp::new(sr), begun: false, frames: 0, len: 0, ease: 0, done: false }
     }
 
@@ -929,6 +978,30 @@ mod tests {
         assert!(d.link.begun() && d.out_ended && peak > 0.1);
         assert_eq!(f32::from_bits(d.factor.load(Ordering::Relaxed)), 1.0, "eased back");
         assert_eq!(n, 0, "allocations on the device's thread");
+    }
+
+    #[test]
+    fn canceled_handoff_never_frees_on_the_callback() {
+        let mut slots = DeckSlots::default();
+        let pos = Arc::new(AtomicU64::new(0));
+        let slot = slots.new_slot();
+        let source = rodio::source::Zero::new(rodio::nz!(1), rodio::nz!(48_000));
+        let mut deck = DjDeck::new(source, pos.clone(), slot.clone());
+        let plan = flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0);
+        let link = DjLink::new(&plan, Arc::default(), Arc::default());
+        assert!(link.cancel());
+        slot.set(DeckJob { link, incoming: false, factor: None }).unwrap();
+        drop(slot);
+        let (sample, allocations_or_frees) = counting::count(|| {
+            let sample = deck.next();
+            drop(deck);
+            sample
+        });
+        assert_eq!(sample, Some(0.0));
+        assert_eq!(allocations_or_frees, 0);
+        assert_eq!(slots.0.len(), 1);
+        slots.collect();
+        assert!(slots.0.is_empty());
     }
 
     /// A plan for a constant level into another: `spec` from 2 s on the outgoing song,
