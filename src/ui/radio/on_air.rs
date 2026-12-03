@@ -122,7 +122,8 @@ fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     // Songs captured, as marks above the bar.
     let hover = resp.hover_pos();
     let mut hovered = None;
-    for c in tape_captures(app, snap) {
+    for entry in app.radio_ui.history.pins(snap) {
+        let c = &entry.raw;
         let cx = x_of(c.heard_at_ms);
         let near = hover.is_some_and(|h| (h.x - cx).abs() < 6.0);
         p.circle_filled(pos2(cx, bar.top() - 9.0), if near { 4.0 } else { 3.0 }, if near { theme::text() } else { theme::text_dim() });
@@ -184,9 +185,10 @@ fn result(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         widgets::text_at(ui, pos2(x, rect.center().y - 10.0), crate::tr!("radio-listening"), theme::semibold(16.0), theme::text(), tw);
         return;
     }
-    let Some(c) = found else { return };
-    let track = track_of(&c);
-    match &track {
+    let Some(entry) = found else { return };
+    let c = &entry.raw;
+    let track = &entry.track;
+    match track {
         Some(t) => widgets::paint_cover(ui, cover, &t.thumbs, theme::thumb_radius(), 1.0),
         None => {
             ui.painter().rect_filled(cover, theme::thumb_radius(), theme::glass(0.06));
@@ -199,7 +201,7 @@ fn result(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 330.0, rect.top()), rect.max - vec2(16.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 4.0;
     let mut acts = Vec::new();
-    match &track {
+    match track {
         Some(t) => {
             if widgets::icon_button(&mut row, icon::LIST_PLUS, 17.0, crate::tr!("ui-add-playlist"), false).clicked() {
                 acts.push(Act::AddTo(t.clone()));
@@ -219,7 +221,7 @@ fn result(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         }
     }
     let back = go_back_point(c.heard_at_ms);
-    if has_capture_point(snap, &c, back) && pill(&mut row, crate::tr!("radio-go-back"), Some(icon::HISTORY), false).clicked() {
+    if has_capture_point(snap, c, back) && pill(&mut row, crate::tr!("radio-go-back"), Some(icon::HISTORY), false).clicked() {
         acts.push(Act::GoBack(back));
     }
     for a in acts {

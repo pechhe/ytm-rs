@@ -101,24 +101,26 @@ fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color
 
 /// Songs heard, as cards: the cover plays it, with like and add on hover.
 fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    if app.radio_ui.captures.is_empty() {
+    if app.radio_ui.history.rows.is_empty() {
         dim(ui, crate::tr!("radio-captured-none"), 13.5);
         return;
     }
     let gap = 18.0;
     let (cols, tw) = grid_cols(ui.available_width(), 128.0, gap);
     let mut acts = Vec::new();
-    let list: Vec<RadioCapture> = app.radio_ui.captures.iter().take(cols * 2).cloned().collect();
+    let rows = &app.radio_ui.history.rows;
+    let limit = rows.len().min(cols * 2);
     let result = snap.identified.as_deref();
-    for row in list.chunks(cols) {
+    for row in rows[..limit].chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for c in row {
-                let track = track_of(c);
+            for entry in row {
+                let c = &entry.raw;
+                let track = &entry.track;
                 let (rect, resp) = ui.allocate_exact_size(vec2(tw, tw + 64.0), Sense::click());
                 let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
                 let art = Rect::from_min_size(rect.min, vec2(tw, tw));
-                match &track {
+                match track {
                     Some(t) => widgets::paint_cover(ui, art, &t.thumbs, theme::card_radius(), 1.0),
                     None => {
                         widgets::fill_rounded(ui, art, theme::card_radius(), theme::glass(0.06));
@@ -132,7 +134,7 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                     ui.painter().rect_filled(art, theme::card_radius(), theme::shade(0.35 * h));
                     let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(art.left_bottom() - vec2(0.0, 48.0), art.right_bottom() - vec2(6.0, 4.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
                     tools.spacing_mut().item_spacing.x = 0.0;
-                    match &track {
+                    match track {
                         Some(t) => {
                             if widgets::icon_button(&mut tools, icon::LIST_PLUS, 16.0, crate::tr!("ui-add-playlist"), false).clicked() {
                                 acts.push(Act::AddTo(t.clone()));
@@ -159,7 +161,7 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                 let when = format!("{}  ·  {}", clock(c.heard_at_ms), c.station);
                 widgets::text_at(ui, pos2(rect.left() + 2.0, art.bottom() + 45.0), &when, theme::regular(12.0), theme::text_dim(), tw - 4.0);
                 if resp.clicked() && acts.is_empty() {
-                    match &track {
+                    match track {
                         Some(t) => acts.push(Act::Play(t.clone())),
                         None => acts.push(Act::Search(format!("{} {}", c.title, c.artist))),
                     }
@@ -181,8 +183,8 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     for a in acts {
         apply(app, a);
     }
-    if app.radio_ui.captures.len() > list.len() {
-        capture_list(app, ui, snap, list.len());
+    if app.radio_ui.history.rows.len() > limit {
+        capture_list(app, ui, snap, limit);
     }
 }
 
@@ -234,9 +236,9 @@ fn bar_body(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) 
     }
 
     // The capture end: "What's this song?", and what it found last.
-    let found = result_capture(app, snap).filter(|_| rect.width() >= 900.0);
+    let has_result = rect.width() >= 900.0 && result_capture(app, snap).is_some();
     let ask_w = widgets::pill_width(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL));
-    let cap_w = ask_w + if found.is_some() { 250.0 } else { 0.0 };
+    let cap_w = ask_w + if has_result { 250.0 } else { 0.0 };
     let cap = Rect::from_min_max(pos2(rect.right() - cap_w, rect.top()), rect.max);
     // The transport, left of it.
     let tr_w = 146.0;
@@ -252,16 +254,17 @@ fn bar_body(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) 
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(cap).layout(egui::Layout::right_to_left(egui::Align::Center)));
     c.spacing_mut().item_spacing.x = 6.0;
     ask(app, &mut c, snap);
-    if let Some(f) = found.filter(|_| !snap.asking) {
+    if let Some(entry) = result_capture(app, snap).filter(|_| has_result && !snap.asking) {
         c.add_space(4.0);
-        let track = track_of(&f);
+        let f = &entry.raw;
+        let track = entry.track.as_ref();
         let (r, resp) = c.allocate_exact_size(vec2(240.0, rect.height()), Sense::click());
         let label = if track.is_some() { crate::tr!("radio-play-song") } else { crate::tr!("radio-search-song") };
         let resp = resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(c.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
         c.painter().rect_filled(r, 12.0, theme::glass(0.07 + 0.05 * h));
         let cover = Rect::from_min_size(r.min + vec2(7.0, 7.0), vec2(r.height() - 14.0, r.height() - 14.0));
-        if let Some(t) = &track {
+        if let Some(t) = track {
             widgets::paint_cover(&c, cover, &t.thumbs, theme::thumb_radius(), 1.0);
         }
         let tx = cover.right() + 10.0;
@@ -271,7 +274,8 @@ fn bar_body(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) 
         let glyph = if track.is_some() { icon::PLAY } else { icon::SEARCH };
         widgets::icon_at(&c, pos2(r.right() - 18.0, r.center().y), glyph, 15.0, theme::text());
         if resp.clicked() {
-            apply(app, track.map_or_else(|| Act::Search(format!("{} {}", f.title, f.artist)), Act::Play));
+            let act = track.cloned().map_or_else(|| Act::Search(format!("{} {}", f.title, f.artist)), Act::Play);
+            apply(app, act);
         }
     }
 }
@@ -309,8 +313,8 @@ fn timeline(app: &mut App, ui: &mut Ui, r: Rect, snap: &Snapshot, accent: egui::
     p.rect_filled(bar, 3.0, theme::glass(0.16));
     let px = x_of(pos);
     p.rect_filled(Rect::from_min_max(bar.min, pos2(px, bar.bottom())), 3.0, accent);
-    for c in tape_captures(app, snap) {
-        let cx = x_of(c.heard_at_ms);
+    for entry in app.radio_ui.history.pins(snap) {
+        let cx = x_of(entry.raw.heard_at_ms);
         p.line_segment([pos2(cx, bar.top() - 4.0), pos2(cx, bar.bottom() + 4.0)], egui::Stroke::new(2.0, theme::text_dim()));
     }
     p.circle_filled(pos2(px, bar.center().y), if resp.hovered() || resp.dragged() { 7.0 } else { 5.5 }, theme::text());

@@ -34,7 +34,7 @@ pub struct RadioUi {
     url: String,
     name: String,
     added: Vec<RadioStation>,
-    captures: Vec<RadioCapture>,
+    history: CaptureHistory,
     /// `Radio::captures_changed` when the lists were read.
     seen: Option<u64>,
     /// The timeline being dragged: where to, in ms since the epoch.
@@ -148,13 +148,14 @@ fn now_ms() -> i64 {
 fn snapshot(app: &mut App) -> Snapshot {
     if cfg!(debug_assertions) && super::dev_var("YTM_RADIO_SAMPLE") == Some("1") {
         let now = now_ms();
-        let s = app.radio_ui.sample.get_or_insert_with(|| Sample::new(now));
+        let radio = &mut app.radio_ui;
+        let s = radio.sample.get_or_insert_with(|| Sample::new(now, &mut radio.history));
         if s.asking_since.is_some_and(|t| now - t > 2_600) {
             s.asking_since = None;
-            s.hear(now);
+            radio.history.rows.insert(0, s.hear(now).into());
+            radio.history.index_pins();
         }
-        app.radio_ui.captures.clone_from(&s.captures);
-        app.radio_ui.added.clone_from(&s.added);
+        radio.added.clone_from(&s.added);
         s.snapshot(now)
     } else {
         app.radio.snapshot()
@@ -163,9 +164,9 @@ fn snapshot(app: &mut App) -> Snapshot {
 
 fn refresh(app: &mut App) {
     let changed = app.radio.captures_changed.load(std::sync::atomic::Ordering::Relaxed);
-    if app.radio_ui.seen != Some(changed) {
+    if app.radio_ui.sample.is_none() && app.radio_ui.seen != Some(changed) {
         app.radio_ui.seen = Some(changed);
-        app.radio_ui.captures = app.library_db.radio_captures(300).unwrap_or_default();
+        app.radio_ui.history = CaptureHistory::new(app.library_db.radio_captures(300).unwrap_or_default());
         app.radio_ui.added = app.library_db.radio_stations().unwrap_or_default();
     }
     if app.radio_ui.searching
@@ -216,7 +217,6 @@ struct Sample {
     /// Where it was paused.
     paused_at: Option<i64>,
     asking_since: Option<i64>,
-    captures: Vec<RadioCapture>,
     added: Vec<RadioStation>,
     identified: Option<String>,
     capturing: bool,
@@ -261,7 +261,7 @@ fn sample_capture(station: &str, at: i64, song: (&str, &str, &str, &str), sure: 
 }
 
 impl Sample {
-    fn new(now: i64) -> Self {
+    fn new(now: i64, history: &mut CaptureHistory) -> Self {
         let min = 60_000;
         let rinse = crate::radio::stations::presets().into_iter().next().unwrap();
         let behind = 14 * min + 5_000;
@@ -283,6 +283,8 @@ impl Sample {
         });
         captures.push(sample_capture("Rinse FM", now - 91 * min, SONGS[4], true));
         captures.push(sample_capture("NTS 1", now - 20 * 60 * min, SONGS[5], true));
+        let identified = captures.first().map(|c| c.id.clone());
+        *history = CaptureHistory::new(captures);
         Self {
             station: rinse,
             stopped: false,
@@ -291,9 +293,8 @@ impl Sample {
             behind_ms: behind,
             paused_at: None,
             asking_since: None,
-            identified: captures.first().map(|c| c.id.clone()),
+            identified,
             capturing: true,
-            captures,
             added: vec![
                 RadioStation { url: "https://kioskradio.example/stream".into(), name: "Kiosk Radio".into(), added_at: 0 },
                 RadioStation { url: "https://dublab.example/stream".into(), name: "Dublab".into(), added_at: 0 },
@@ -332,11 +333,11 @@ impl Sample {
     }
 
     /// "What's this song?" names a song: saved at the moment being heard.
-    fn hear(&mut self, now: i64) {
+    fn hear(&mut self, now: i64) -> RadioCapture {
         let song = if self.next.is_empty() { SONGS[0] } else { self.next.remove(0) };
         let c = sample_capture(&self.station.name, self.position(now), song, true);
         self.identified = Some(c.id.clone());
-        self.captures.insert(0, c);
+        c
     }
 }
 
@@ -482,8 +483,9 @@ fn apply(app: &mut App, act: Act) {
         Act::Search(q) => app.actions.push(Action::Go(Page::Search(q))),
         Act::GoBack(at) => seek(app, at),
         Act::Remove(id) => {
-            if let Some(s) = &mut app.radio_ui.sample {
-                s.captures.retain(|c| c.id != id);
+            if app.radio_ui.sample.is_some() {
+                app.radio_ui.history.rows.retain(|c| c.raw.id != id);
+                app.radio_ui.history.index_pins();
             } else {
                 let _ = app.library_db.remove_radio_capture(&id);
                 app.radio_ui.seen = None;
@@ -494,8 +496,44 @@ fn apply(app: &mut App, act: Act) {
 
 // ---- Shared reading of the state --------------------------------------------------------
 
-fn track_of(c: &RadioCapture) -> Option<Track> {
-    c.track_json.as_deref().and_then(|j| serde_json::from_str(j).ok())
+struct Capture {
+    raw: RadioCapture,
+    track: Option<Track>,
+}
+
+impl From<RadioCapture> for Capture {
+    fn from(mut raw: RadioCapture) -> Self {
+        let track = raw.track_json.take().and_then(|j| serde_json::from_str(&j).ok());
+        Self { raw, track }
+    }
+}
+
+#[derive(Default)]
+struct CaptureHistory {
+    rows: Vec<Capture>,
+    /// Oldest first so tape pins can be staggered left to right without sorting each frame.
+    pin_order: Vec<usize>,
+}
+
+impl CaptureHistory {
+    fn new(captures: Vec<RadioCapture>) -> Self {
+        let mut history = Self { rows: captures.into_iter().map(Capture::from).collect(), pin_order: Vec::new() };
+        history.index_pins();
+        history
+    }
+
+    fn index_pins(&mut self) {
+        self.pin_order.clear();
+        self.pin_order.extend(0..self.rows.len());
+        self.pin_order.sort_by_key(|&i| self.rows[i].raw.heard_at_ms);
+    }
+
+    fn pins<'a>(&'a self, snap: &'a Snapshot) -> impl Iterator<Item = &'a Capture> {
+        self.pin_order.iter().map(|&i| &self.rows[i]).filter(|c| {
+            snap.station.as_ref().is_some_and(|s| s.name == c.raw.station)
+                && snap.span.is_some_and(|(from, to)| (from..=to).contains(&c.raw.heard_at_ms))
+        })
+    }
 }
 
 /// Every station to pick from: the presets, then the user's own.
@@ -543,15 +581,9 @@ fn has_capture_point(snap: &Snapshot, capture: &RadioCapture, at: i64) -> bool {
     snap.station.as_ref().is_some_and(|s| s.name == capture.station) && snap.holds(at)
 }
 
-fn tape_captures<'a>(app: &'a App, snap: &'a Snapshot) -> impl Iterator<Item = &'a RadioCapture> {
-    app.radio_ui.captures.iter().filter(|c| {
-        snap.station.as_ref().is_some_and(|s| s.name == c.station) && snap.span.is_some_and(|(from, to)| (from..=to).contains(&c.heard_at_ms))
-    })
-}
-
-fn result_capture(app: &App, snap: &Snapshot) -> Option<RadioCapture> {
+fn result_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
     let id = snap.identified.as_ref()?;
-    app.radio_ui.captures.iter().find(|c| &c.id == id).cloned()
+    app.radio_ui.history.rows.iter().find(|c| &c.raw.id == id)
 }
 
 // ---- Shared drawing ---------------------------------------------------------------------
@@ -587,10 +619,14 @@ fn aired_at(ui: &Ui, left: egui::Pos2, mid_y: f32, ms: i64) {
     }
 }
 
+const CAPTURE_ROW_H: f32 = 56.0;
+
 /// A row of a song capture heard: its time, cover, title and artist, and what can be done.
-fn capture_row(ui: &mut Ui, c: &RadioCapture, snap: &Snapshot, highlight: bool, liked: bool, acts: &mut Vec<Act>) {
-    let track = track_of(c);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+fn capture_row(ui: &mut Ui, entry: &Capture, snap: &Snapshot, liked: &std::collections::HashSet<String>, acts: &mut Vec<Act>) {
+    let c = &entry.raw;
+    let track = &entry.track;
+    let highlight = snap.identified.as_deref() == Some(c.id.as_str());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), CAPTURE_ROW_H), Sense::hover());
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     let fill = if highlight { 0.07 } else { 0.0 } + 0.05 * h;
     if fill > 0.0 {
@@ -600,7 +636,7 @@ fn capture_row(ui: &mut Ui, c: &RadioCapture, snap: &Snapshot, highlight: bool, 
     aired_at(ui, pos2(x, 0.0), rect.center().y, c.heard_at_ms);
     x += 54.0;
     let cover = Rect::from_min_size(pos2(x, rect.top() + 8.0), vec2(40.0, 40.0));
-    match &track {
+    match track {
         Some(t) => widgets::paint_cover(ui, cover, &t.thumbs, theme::thumb_radius(), 1.0),
         None => {
             ui.painter().rect_filled(cover, theme::thumb_radius(), theme::glass(0.06));
@@ -621,12 +657,12 @@ fn capture_row(ui: &mut Ui, c: &RadioCapture, snap: &Snapshot, highlight: bool, 
     if widgets::icon_button(&mut row, icon::X, 14.0, crate::tr!("radio-remove"), false).clicked() {
         acts.push(Act::Remove(c.id.clone()));
     }
-    match &track {
+    match track {
         Some(t) => {
             if widgets::icon_button(&mut row, icon::LIST_PLUS, 16.0, crate::tr!("ui-add-playlist"), false).clicked() {
                 acts.push(Act::AddTo(t.clone()));
             }
-            let heart = widgets::icon_button(&mut row, icon::HEART, 16.0, crate::tr!("radio-like"), liked);
+            let heart = widgets::icon_button(&mut row, icon::HEART, 16.0, crate::tr!("radio-like"), liked.contains(&t.id));
             if heart.clicked() {
                 acts.push(Act::Like(t.clone()));
             }
@@ -648,15 +684,18 @@ fn capture_row(ui: &mut Ui, c: &RadioCapture, snap: &Snapshot, highlight: bool, 
 
 /// The list of songs heard, newest first.
 fn capture_list(app: &mut App, ui: &mut Ui, snap: &Snapshot, skip: usize) {
-    if app.radio_ui.captures.is_empty() {
+    if app.radio_ui.history.rows.is_empty() {
         ui.label(RichText::new(crate::tr!("radio-captured-none")).font(theme::regular(13.5)).color(theme::text_dim()));
         return;
     }
     let mut acts = Vec::new();
-    let highlight = snap.identified.as_deref();
-    for c in app.radio_ui.captures.iter().skip(skip) {
-        let liked = track_of(c).is_some_and(|t| app.liked.contains(&t.id));
-        capture_row(ui, c, snap, highlight == Some(c.id.as_str()), liked, &mut acts);
+    for entry in app.radio_ui.history.rows.iter().skip(skip) {
+        let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), CAPTURE_ROW_H));
+        if ui.is_rect_visible(rect) {
+            ui.push_id(&entry.raw.id, |ui| capture_row(ui, entry, snap, &app.liked, &mut acts));
+        } else {
+            ui.advance_cursor_after_rect(rect);
+        }
     }
     for a in acts {
         apply(app, a);
@@ -800,4 +839,28 @@ fn length(ms: i64) -> String {
 /// Behind live, as "14:05 behind live", or that it's live.
 fn behind_label(ms: i64) -> String {
     if ms < LIVE_MS { crate::tr!("radio-live").to_owned() } else { crate::tr!("radio-behind", time = mmss(ms)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_history_keeps_rows_and_orders_only_pins_in_the_active_buffer() {
+        let mut unmatched = sample_capture("Rinse FM", 15, SONGS[1], false);
+        unmatched.track_json = Some("not a track".into());
+        let history = CaptureHistory::new(vec![
+            sample_capture("Rinse FM", 30, SONGS[0], true),
+            sample_capture("Rinse FM", 20, SONGS[0], true),
+            unmatched,
+            sample_capture("NTS 1", 16, SONGS[2], true),
+            sample_capture("Rinse FM", 9, SONGS[0], true),
+        ]);
+        let snap = Snapshot { station: crate::radio::stations::presets().into_iter().find(|s| s.name == "Rinse FM"), span: Some((10, 20)), ..Default::default() };
+        assert_eq!(history.rows.len(), 5);
+        assert_eq!(history.rows[0].raw.heard_at_ms, 30);
+        let pins: Vec<_> = history.pins(&snap).map(|c| (c.raw.heard_at_ms, c.track.is_some())).collect();
+        assert_eq!(pins, [(15, false), (20, true)]);
+        assert!(history.pins(&Snapshot::default()).next().is_none());
+    }
 }

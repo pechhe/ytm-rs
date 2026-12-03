@@ -48,7 +48,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         ui.add_space(8.0);
         tape(app, ui, snap, accent);
     }
-    if !app.radio_ui.captures.is_empty() {
+    if !app.radio_ui.history.rows.is_empty() {
         ui.add_space(30.0);
         heading(ui, crate::tr!("radio-heard"));
         ui.add_space(6.0);
@@ -201,13 +201,13 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let mut held_tip = None;
     let hover_id = ui.scope_id().with("tape-hover-pin");
     let last_hover = ui.ctx().data(|d| d.get_temp::<String>(hover_id));
-    let mut shown: Vec<&RadioCapture> = tape_captures(app, snap).collect();
-    if shown.is_empty() {
+    let mut shown = app.radio_ui.history.pins(snap).peekable();
+    if shown.peek().is_none() {
         let g = widgets::galley(ui, crate::tr!("radio-tape-empty"), theme::regular(14.0), theme::text_dim(), pins.width());
         p.galley(pins.center() - g.size() / 2.0, g, theme::text_dim());
     }
-    shown.sort_by_key(|c| c.heard_at_ms);
-    for c in shown {
+    for entry in shown {
+        let c = &entry.raw;
         let x = x_of(c.heard_at_ms);
         let lane = if x - lanes[0] > size + 8.0 { 0 } else { 1 };
         lanes[lane] = x;
@@ -221,8 +221,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         let near = over_cover || over_card;
         p.line_segment([pos2(x, cover.bottom()), pos2(x, band.top() + 6.0)], egui::Stroke::new(1.5, if near || is_result { theme::text() } else { theme::glass(0.3) }));
         p.circle_filled(pos2(x, band.top() + 6.0), 3.0, if near || is_result { theme::text() } else { theme::glass(0.5) });
-        let track = track_of(c);
-        match &track {
+        match &entry.track {
             Some(t) => widgets::paint_cover(ui, cover, &t.thumbs, theme::thumb_radius(), 1.0),
             None => {
                 p.rect_filled(cover, theme::thumb_radius(), theme::menu_fill_solid());
@@ -241,16 +240,16 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         }
         // The open card owns its gap and controls, even if they overlap another pin.
         if over_card {
-            held_tip = Some((card, c));
+            held_tip = Some((card, entry));
         } else if over_cover || (is_result && tip.is_none()) {
-            tip = Some((card, c, over_cover));
+            tip = Some((card, entry, over_cover));
         }
     }
     let tip = held_tip.map(|(card, c)| (card, c, true)).or(tip);
     ui.ctx().data_mut(|d| {
-        if let Some((_, c, true)) = tip {
-            if last_hover.as_deref() != Some(c.id.as_str()) {
-                d.insert_temp(hover_id, c.id.clone());
+        if let Some((_, entry, true)) = tip {
+            if last_hover.as_deref() != Some(entry.raw.id.as_str()) {
+                d.insert_temp(hover_id, entry.raw.id.clone());
             }
         } else if last_hover.is_some() {
             d.remove::<String>(hover_id);
@@ -261,16 +260,17 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let label = if snap.asking { crate::tr!("radio-listening").to_owned() } else { clock(pos) };
     bubble(ui, pos2(px.clamp(inner.left() + 40.0, inner.right() - 40.0), band.center().y + 13.0), &label, theme::text(), theme::on_text());
     // The song hovered (or just found), named beside its pin, to play or keep.
-    if let Some((card, c, _)) = tip {
+    if let Some((card, entry, _)) = tip {
+        let c = &entry.raw;
         let w = card.width();
         p.rect_filled(card, 10.0, theme::menu_fill_solid());
         widgets::text_at(ui, pos2(card.left() + 14.0, card.top() + 8.0), &c.title, theme::semibold(13.5), theme::text(), w - 64.0);
         widgets::text_at(ui, pos2(card.left() + 14.0, card.top() + 28.0), &format!("{}  ·  {}", c.artist, clock(c.heard_at_ms)), theme::regular(12.0), theme::text_dim(), w - 64.0);
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(card.right() - 48.0, card.top()), card.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        match track_of(c) {
+        match &entry.track {
             Some(t) => {
                 if widgets::icon_button(&mut b, icon::PLAY, 16.0, crate::tr!("radio-play-song"), false).clicked() {
-                    acts.push(Act::Play(t));
+                    acts.push(Act::Play(t.clone()));
                 }
             }
             None => {
