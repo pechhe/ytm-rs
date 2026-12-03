@@ -29,7 +29,7 @@ pub const CLASSIC: &str = "classic";
 
 pub static ALL: &[Variant] = &[
     Variant { id: CLASSIC, label: || crate::tr!("settings-app-icon-classic"), ico: include_bytes!("../assets/icon/icon.ico"), badge: include_bytes!("../site/badge/classic.png") },
-    variant!("official", || "YT Music"),
+    variant!("official", || "YouTube Music"),
     variant!("smilering", || crate::tr!("settings-app-icon-smile-ring")),
     variant!("gear", || crate::tr!("settings-app-icon-rust-gear")),
     variant!("wave", || crate::tr!("settings-app-icon-waveform")),
@@ -70,6 +70,12 @@ impl Variant {
             .min_by_key(|(w, _)| *w)
             .or_else(|| entries.iter().max_by_key(|(w, _)| *w))
             .map_or(&[][..], |(_, png)| *png)
+    }
+
+    pub fn paint_at(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
+        let png = self.png(px);
+        egui::Image::from_bytes(format!("bytes://app-icon/{}-{}.png", self.id, png.len()), png).paint_at(ui, rect);
     }
 
     /// Pixels at `size` px, for the window and tray icons.

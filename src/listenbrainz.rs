@@ -239,7 +239,7 @@ fn persist_queue(st: &State) {
 
 fn metadata(l: &Listen) -> Value {
     let mut info = json!({
-        "media_player": "ytm-rs",
+        "media_player": crate::APP_NAME,
         "submission_client": "ytm-rs",
         "submission_client_version": env!("CARGO_PKG_VERSION"),
         "music_service": "music.youtube.com",
