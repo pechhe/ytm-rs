@@ -146,13 +146,19 @@ impl LikeState<'_> {
         Ok((tracks, changed))
     }
 
-    fn love(&mut self, track: &Track, already_liked: bool, send: impl FnOnce(Req)) -> anyhow::Result<()> {
-        self.loved.love(self.db, track)?;
-        if already_liked {
-            self.restore_reliked([track.id.clone()].into(), None);
-            send(Req::EnsureLiked { video_id: track.id.clone() });
+    fn love(&mut self, track: Track, send: impl FnOnce(Req)) -> anyhow::Result<Option<Track>> {
+        // This transaction already saves the local like. Don't change the UI or
+        // reserve a remote rating until it commits.
+        self.loved.love(self.db, &track)?;
+        self.restore_reliked([track.id.clone()].into(), None);
+        if self.liked.insert(track.id.clone()) {
+            self.lists.set_liked(std::slice::from_ref(&track), true);
+            send(Req::Like { video_id: track.id.clone(), like: true });
+            Ok(Some(track))
+        } else {
+            send(Req::EnsureLiked { video_id: track.id });
+            Ok(None)
         }
-        Ok(())
     }
 
     fn restore_reliked(&mut self, keep: HashSet<String>, paired: Option<&str>) -> bool {
@@ -188,19 +194,17 @@ impl App {
         self.toast(crate::tr!("status-rating-save-failed"));
     }
 
-    pub(super) fn like_tracks(&mut self, tracks: Vec<Track>, paired: Option<&str>, many: bool) -> bool {
+    pub(super) fn like_tracks(&mut self, tracks: Vec<Track>, paired: Option<&str>, many: bool) {
         if !self.logged_in {
             self.toast(crate::tr!("status-sign-in-like"));
-            return false;
+            return;
         }
         let before = self.pending_unlikes().len();
         let backend = self.backend.clone();
-        let (tracks, changed) = match self.like_state().like(tracks, paired, many, |req| backend.request(req)) {
-            Ok(done) => done,
-            Err(e) => { self.rating_db_error(e); return false; }
-        };
-        self.after_liking(before, &tracks, changed);
-        true
+        match self.like_state().like(tracks, paired, many, |req| backend.request(req)) {
+            Ok((tracks, changed)) => self.after_liking(before, &tracks, changed),
+            Err(e) => self.rating_db_error(e),
+        }
     }
 
     pub(super) fn love_track(&mut self, track: Track) {
@@ -208,14 +212,10 @@ impl App {
             self.toast(crate::tr!("status-sign-in-like"));
             return;
         }
-        let already_liked = self.liked.contains(&track.id);
-        if !already_liked && !self.like_tracks(vec![track.clone()], None, false) {
-            return;
-        }
         let before = self.pending_unlikes().len();
         let backend = self.backend.clone();
-        match self.like_state().love(&track, already_liked, |req| backend.request(req)) {
-            Ok(()) => self.after_liking(before, &[], true),
+        match self.like_state().love(track, |req| backend.request(req)) {
+            Ok(track) => self.after_liking(before, track.as_slice(), true),
             Err(e) => self.rating_db_error(e),
         }
     }
@@ -491,7 +491,7 @@ impl App {
 mod tests {
     use std::sync::Arc;
 
-    use super::super::ratings::Heart;
+    use super::super::{Action, ratings::Heart};
     use super::*;
 
     struct Hearts {
@@ -573,7 +573,7 @@ mod tests {
         h.liked.extend([audio.id.clone(), video.id.clone()]);
         h.unlike(&[video], Req::Like { video_id: "video".into(), like: false }, true);
         let mut sent = Vec::new();
-        h.state().love(&audio, true, |req| sent.push(req)).unwrap();
+        h.state().love(audio, |req| sent.push(req)).unwrap();
         h.sent.extend(sent);
         h.settle();
         let [Req::EnsureLiked { video_id }, Req::LikeMany { video_ids, like: false, versions }] = &h.sent[..] else { panic!("expected the audio like and the parked video unlike") };
@@ -650,6 +650,29 @@ mod tests {
             assert_eq!(h.sent.len(), usize::from(!notices));
             assert!(h.undo.is_none());
         }
+    }
+
+    #[test]
+    fn a_failed_player_love_does_not_like_the_audio_upload() {
+        let mut h = Hearts::new();
+        let audio = song("audio");
+        h.liked.insert("video".into());
+        let conn = rusqlite::Connection::open(h.dir.join("library.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_audio_love BEFORE UPDATE OF loved_at ON tracks
+             WHEN NEW.video_id = 'audio' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        ).unwrap();
+
+        // The player shows the video and audio as one heart, targeting audio for Love.
+        let Action::Love(track) = h.heart(&["audio", "video"]).next(audio) else { panic!("expected the player's Love action") };
+        let mut sent = Vec::new();
+        assert!(h.state().love(track, |req| sent.push(req)).is_err());
+        assert_eq!(h.liked, ["video".into()].into());
+        assert!(sent.is_empty(), "the rejected action must not send a like");
+        assert_eq!(h.heart(&["audio", "video"]), Heart::Liked);
+        h.assert_loved(&[]);
+        let inserted: u32 = conn.query_row("SELECT count(*) FROM tracks WHERE video_id = 'audio'", [], |r| r.get(0)).unwrap();
+        assert_eq!(inserted, 0, "the track upsert must roll back too");
     }
 
     #[test]
