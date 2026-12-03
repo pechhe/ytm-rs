@@ -643,6 +643,8 @@ impl App {
                     intro_cue_ms: None,
                     source: "ytm".into(),
                     spotify_uri: None,
+                    first_played_at: None,
+                    album_id: None,
                 })
             })
             .collect();

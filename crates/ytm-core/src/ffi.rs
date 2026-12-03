@@ -140,7 +140,7 @@ pub unsafe extern "C" fn ytm_core_list_smart_playlists_json(handle: *const YtmCo
     }
 }
 
-/// Save (insert or update) a Smart Playlist from JSON.
+/// Save (insert or update) a Smart Playlist from JSON; false if it can't be saved.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_upsert_smart_playlist_json(
     handle: *const YtmCoreHandle,
@@ -152,6 +152,13 @@ pub unsafe extern "C" fn ytm_core_upsert_smart_playlist_json(
     let Ok(sp) = serde_json::from_str::<SmartPlaylist>(json) else {
         return false;
     };
+    // A playlist whose Playlist rules come back round to it can't be saved.
+    let Ok(all) = h.db.list_smart_playlists() else {
+        return false;
+    };
+    if smart_playlist::dependency_cycle(&sp.id, &sp.rules, &all).is_some() {
+        return false;
+    }
     h.db.upsert_smart_playlist(&sp).is_ok()
 }
 
@@ -170,6 +177,7 @@ pub unsafe extern "C" fn ytm_core_evaluate_smart_playlist_json(
     handle: *const YtmCoreHandle,
     playlist_json: *const c_char,
     dj_order: bool,
+    account_scope: *const c_char,
 ) -> *mut c_char {
     let (Some(h), Some(json)) = (unsafe { handle.as_ref() }, cstr_to_str(playlist_json)) else {
         return std::ptr::null_mut();
@@ -177,11 +185,15 @@ pub unsafe extern "C" fn ytm_core_evaluate_smart_playlist_json(
     let Ok(sp) = serde_json::from_str::<SmartPlaylist>(json) else {
         return std::ptr::null_mut();
     };
-    let Ok(tracks) = h.db.all_tracks() else {
+    let now = now_unix();
+    let scope = cstr_to_str(account_scope).filter(|s| !s.is_empty()).map(|s| (s.to_owned(), String::new()));
+    let Ok(library) = h.db.library_scoped(now, scope.as_ref()) else {
         return std::ptr::null_mut();
     };
-    let mut matched = smart_playlist::evaluate(&sp, &tracks, now_unix());
-    if dj_order {
+    let Ok(mut matched) = smart_playlist::Evaluator::new(&library, now).playlist(&sp) else {
+        return std::ptr::null_mut();
+    };
+    if dj_order && !sp.output.dj_order {
         matched = dj::order_for_dj_mix(&matched);
     }
     json_c_string(&matched)
@@ -415,6 +427,32 @@ pub unsafe extern "C" fn ytm_core_merge_sync_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffi_daily_playlist_uses_the_requested_sign_in_scope() {
+        use smart_playlist::{Node, Refresh, Rule, RuleField, RuleOp};
+        let h = YtmCoreHandle { db: LibraryDb::open_in_memory().unwrap() };
+        let mut playlist = smart_playlist::starter_presets(0).remove(0);
+        playlist.rules = vec![Node::Rule(Rule::new(RuleField::Playlist, RuleOp::IsIn, "PLx", ""))];
+        playlist.output.refresh = Refresh::Daily;
+        h.db.upsert_smart_playlist(&playlist).unwrap();
+        let json = CString::new(serde_json::to_string(&playlist).unwrap()).unwrap();
+        for (account, song) in [("ios-a", "v1"), ("ios-b", "v2")] {
+            h.db.upsert_track(&crate::library_db::TrackInput { video_id: song.into(), ..Default::default() }, None).unwrap();
+            h.db.set_seen_playlist(&(account.into(), String::new()), "PLx", song, &[song.into()]).unwrap();
+        }
+        for (account, song) in [("ios-a", "v1"), ("ios-b", "v2"), ("ios-a", "v1")] {
+            let account = CString::new(account).unwrap();
+            unsafe {
+                let result = ytm_core_evaluate_smart_playlist_json(&h, json.as_ptr(), false, account.as_ptr());
+                assert!(!result.is_null());
+                let tracks: serde_json::Value = serde_json::from_str(CStr::from_ptr(result).to_str().unwrap()).unwrap();
+                ytm_core_free_string(result);
+                assert_eq!(tracks.as_array().unwrap().len(), 1);
+                assert_eq!(tracks[0]["video_id"], song);
+            }
+        }
+    }
 
     #[test]
     fn ffi_roundtrip_sync_and_dj() {

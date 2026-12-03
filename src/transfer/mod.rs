@@ -907,12 +907,13 @@ impl Transfer {
 
         // ---- Persist rich Spotify metadata (liked_at, album, release_year, uri) into LibraryDb
         let is_liked = dest == Dest::Liked;
-        let pairs: Vec<(Track, YtTrack)> = self.with_job(|j| {
-            j.tracks
+        let (from, pairs): (String, Vec<(Track, YtTrack)>) = self.with_job(|j| {
+            let pairs = j.tracks
                 .iter()
                 .zip(j.results.iter())
                 .filter_map(|(sp, res)| res.track().map(|yt| (sp.clone(), yt.clone())))
-                .collect()
+                .collect();
+            (j.name.clone(), pairs)
         });
         for (sp, yt) in &pairs {
             let liked_at = sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp);
@@ -929,8 +930,11 @@ impl Transfer {
                 liked_at,
                 sp.release_year,
                 sp.uri.as_deref(),
-                is_liked,
+                // Matched on YouTube Music, not uploaded.
+                false,
             );
+            // Where it came from, for Source rules: the Spotify playlist (or liked songs).
+            let _ = self.db.record_origin(&yt.id, crate::smart_playlist::Source::Spotify, &from);
         }
 
         // ---- Persist imported Spotify folder hierarchy and assign created YTM playlists
