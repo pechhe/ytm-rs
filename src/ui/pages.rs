@@ -1393,6 +1393,18 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     ui.label(RichText::new(tr!("playlist-like-on-add")).font(theme::regular(13.5)).color(theme::text_dim()));
                 });
             }
+            // Liked songs are suggested for the playlists this is on for (see `suggest`).
+            if app.logged_in && !matches!(id, "LM" | "SE") && !is_album && c.owned && crate::smart_mirror::can_add_manually(&app.library_db, id) {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut on = app.suggest.is_target(id);
+                    if toggle(ui, &mut on, tr!("suggest-use-for")).changed() {
+                        acts.push(Action::SortTarget(id.to_owned(), c.title.clone(), on));
+                    }
+                    ui.label(RichText::new(tr!("suggest-use-for")).font(theme::regular(13.5)).color(theme::text_dim()));
+                });
+            }
         });
     });
     ui.add_space(26.0);
@@ -1836,6 +1848,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
             list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
         }
+        LibTab::ToSort => super::suggest::page(app, ui, now),
         // Liked Music, and the songs saved to the library: kept like any playlist.
         LibTab::Songs | LibTab::Saved => {
             let id = if tab == LibTab::Songs { super::LIKED_MUSIC } else { super::LIBRARY_SONGS };
@@ -1885,7 +1898,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 LibTab::Albums => lib.map_or(&[], |lib| &lib.albums),
                 LibTab::Artists => lib.map_or(&[], |lib| &lib.artists),
                 LibTab::Podcasts => lib.map_or(&[], |lib| &lib.podcasts),
-                LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
+                LibTab::Songs | LibTab::Saved | LibTab::ToSort | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
             };
             let page = &app.page;
             ui.horizontal(|ui| {

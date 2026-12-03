@@ -36,6 +36,8 @@ pub struct Chunk {
     pub seq: u64,
     /// When it aired, in ms since the Unix epoch.
     pub at_ms: i64,
+    /// Stable within a session even if a burst moves the wall-clock anchor.
+    pub line_ms: i64,
     pub bytes: Bytes,
 }
 
@@ -127,8 +129,23 @@ impl Timeshift {
         Some((a + s.chunks.front()?.start, a + s.chunks.back()?.start))
     }
 
+    /// Full audio interval, including the end (rather than start) of the last chunk.
+    pub fn edges(&self) -> Option<(i64, i64, i64)> {
+        let s = self.inner.lock().unwrap();
+        let a = s.anchor?;
+        Some((a + s.chunks.front()?.start, a + s.end, a))
+    }
+
+    /// The chunk overlapping a position, or the first held when seeking before it.
+    pub fn seq_before(&self, at_ms: i64) -> Option<u64> {
+        let s = self.inner.lock().unwrap();
+        let at = at_ms.saturating_sub(s.anchor?);
+        let i = s.chunks.partition_point(|c| c.start <= at).saturating_sub(1);
+        s.chunks.get(i).map(|c| c.seq)
+    }
+
     fn out(s: &Inner, h: &Held) -> Chunk {
-        Chunk { seq: h.seq, at_ms: s.anchor.unwrap_or(0) + h.start, bytes: h.bytes.clone() }
+        Chunk { seq: h.seq, at_ms: s.anchor.unwrap_or(0) + h.start, line_ms: h.start, bytes: h.bytes.clone() }
     }
 
     /// The first chunk that arrived at or after `at_ms` (the oldest held, if it's older

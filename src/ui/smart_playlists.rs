@@ -4,7 +4,7 @@
 //! smart playlist per repeating date window ("Winter 2026 · Liked", ...), grouped in the
 //! sidebar under its own name.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use egui::{RichText, Ui, vec2};
@@ -15,33 +15,102 @@ use super::{App, Page};
 use crate::backend::Req;
 use crate::library_db::{TrackRecord, TrackRecordExt, now_unix};
 use crate::model::{Card, CoverKind, Target, Track};
-use crate::smart_playlist::{LikeLevel, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, evaluate, format_date};
+use crate::smart_playlist::{
+    ANY_PLAYLIST, Evaluator, Group, Library, LikeLevel, Node, Refresh, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, Source, Span, definition_revision, dependency_cycle, format_date,
+};
 use crate::theme::{self, icon};
 use ytm_core::recipe::{Built, Recipe};
 use ytm_core::series::{self, SmartSeries, WindowUnit, YearRule};
 
 /// Seconds between looks at the library for what smart playlists hold now.
-const RELOAD_EVERY: f64 = 30.0;
+const RELOAD_EVERY: i64 = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimeBoundary {
+    interval: i64,
+    day: Option<chrono::NaiveDate>,
+    offset: Option<i32>,
+}
+
+impl TimeBoundary {
+    fn at(now: i64) -> Self {
+        let local = chrono::DateTime::from_timestamp(now, 0).map(|t| t.with_timezone(&chrono::Local));
+        Self {
+            interval: now.div_euclid(RELOAD_EVERY),
+            day: local.map(|t| t.date_naive()),
+            offset: local.map(|t| t.offset().local_minus_utc()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MatchCache {
+    // A generation is one immutable view of all saved definitions and library inputs.
+    generation: u64,
+    boundary: Option<TimeBoundary>,
+    saved: HashMap<String, Vec<TrackRecord>>,
+    draft: Option<DraftMatch>,
+}
+
+struct DraftMatch {
+    generation: u64,
+    boundary: TimeBoundary,
+    revision: String,
+    tracks: Vec<TrackRecord>,
+}
+
+impl MatchCache {
+    fn refresh(&mut self, library: &Library, now: i64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.boundary = Some(TimeBoundary::at(now));
+        self.draft = None;
+        let mut evaluator = Evaluator::new(library, now);
+        self.saved = library.smart.iter().map(|p| {
+            let tracks = evaluator.playlist(p).inspect_err(|e| log::warn!("smart playlist {}: {e:#}", p.id)).unwrap_or_default();
+            (p.id.clone(), tracks)
+        }).collect();
+    }
+
+    fn draft(&mut self, edit: &Editing, library: &Library, now: i64) -> &[TrackRecord] {
+        let boundary = TimeBoundary::at(now);
+        let revision = serde_json::to_string(&(&edit.playlist.id, definition_revision(&edit.playlist), &edit.series)).expect("serializable draft definition");
+        if !self.draft.as_ref().is_some_and(|hit| hit.generation == self.generation && hit.boundary == boundary && hit.revision == revision) {
+            let mut evaluator = Evaluator::new(library, now);
+            let tracks = if let Some(s) = &edit.series {
+                // Show the current window, with the draft's rules rather than its last saved ones.
+                let p = &edit.playlist;
+                let s = SmartSeries { rules: p.rules.clone(), match_all: p.match_all, sort_by: p.sort_by, sort_desc: p.sort_desc, limit: p.limit, output: p.output.clone(), ..s.clone() };
+                s.expand(&library.tracks, now).ok().and_then(|p| p.into_iter().next()).map(|p| evaluator.live(&p)).transpose()
+            } else {
+                evaluator.live(&edit.playlist).map(Some)
+            }.inspect_err(|e| log::warn!("smart playlist draft: {e:#}")).ok().flatten().unwrap_or_default();
+            self.draft = Some(DraftMatch { generation: self.generation, boundary, revision, tracks });
+        }
+        &self.draft.as_ref().expect("draft evaluated").tracks
+    }
+}
 
 #[derive(Default)]
 pub struct SmartPlaylistsState {
     pub playlists: Vec<SmartPlaylist>,
     pub series: Vec<SmartSeries>,
-    pub tracks: Vec<TrackRecord>,
+    /// What rules match against: the library index, plays, playlists and the rest.
+    pub library: Library,
     cards: Vec<Card>,
     /// The playlist (or series) whose rules are being edited, on its page.
     pub editing: Option<Editing>,
-    pub dj_order_preview: bool,
     /// Series shown open in the sidebar.
     pub open_series: HashSet<String>,
     describe: Describe,
-    loaded_at: Option<f64>,
+    matches: MatchCache,
     dirty: bool,
     /// The local calendar day series last gained the windows that had started.
     series_day: Option<chrono::NaiveDate>,
     tracks_ready: bool,
     mirror_view: crate::smart_mirror::View,
     mirror_epoch: Option<u64>,
+    account_scope: Option<(String, String)>,
+    rotating_mirrors: HashSet<String>,
     mirroring: bool,
 }
 
@@ -88,8 +157,8 @@ impl SmartPlaylistsState {
         self.matched(id).iter().map(TrackRecord::to_track).collect()
     }
 
-    fn matched(&self, id: &str) -> Vec<TrackRecord> {
-        self.playlists.iter().find(|p| p.id == id).map(|p| evaluate(p, &self.tracks, now_unix())).unwrap_or_default()
+    fn matched(&self, id: &str) -> &[TrackRecord] {
+        self.matches.saved.get(id).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// The YouTube Music copies of smart playlists: the smart one stands for each.
@@ -147,14 +216,14 @@ impl SmartPlaylistsState {
         }
     }
 
-    fn rebuild_cards(&mut self, now: i64) {
+    fn rebuild_cards(&mut self) {
         let mut smart: Vec<&SmartPlaylist> = self.playlists.iter().collect();
         // Plain ones first, newest first; then each series, newest window first.
         smart.sort_by(|a, b| {
             let (sa, sb) = (series::series_of(&a.id), series::series_of(&b.id));
             sa.cmp(&sb).then_with(|| if sa.is_some() { b.id.cmp(&a.id) } else { b.created_at.cmp(&a.created_at) })
         });
-        self.cards = smart.into_iter().map(|p| card(p, &evaluate(p, &self.tracks, now))).collect();
+        self.cards = smart.into_iter().map(|p| card(p, self.matched(&p.id))).collect();
     }
 
     fn series_named(&self, id: &str) -> Option<&SmartSeries> {
@@ -166,16 +235,23 @@ impl SmartPlaylistsState {
         self.series_named(id).map(|s| s.name.as_str())
     }
 
-    fn reload(&mut self, db: &crate::library_db::LibraryDb, now: f64) {
-        self.playlists = db.list_smart_playlists().unwrap_or_default();
+    fn reload(&mut self, db: &crate::library_db::LibraryDb, now: i64) {
         self.series = db.list_smart_series().unwrap_or_default();
-        self.tracks_ready = match db.all_tracks() {
-            Ok(tracks) => { self.tracks = tracks; true }
-            Err(e) => { log::warn!("smart playlist tracks: {e:#}"); false }
+        self.tracks_ready = match db.library_scoped(now, self.account_scope.as_ref()) {
+            Ok(library) => { self.library = library; true }
+            Err(e) => { log::warn!("smart playlist library: {e:#}"); self.library = Library::default(); false }
         };
-        self.rebuild_cards(now_unix());
-        self.loaded_at = Some(now);
+        self.playlists = if self.tracks_ready { self.library.smart.clone() } else { db.list_smart_playlists().unwrap_or_default() };
+        self.reload_rotating_mirrors(db);
+        self.matches.refresh(&self.library, now);
+        self.rebuild_cards();
         self.dirty = false;
+    }
+
+    fn reload_rotating_mirrors(&mut self, db: &crate::library_db::LibraryDb) {
+        self.rotating_mirrors = self.mirror_view.scope.as_ref().and_then(|scope| {
+            db.rotating_mirrors_enabled(scope).inspect_err(|e| log::warn!("loading rotating mirror preferences: {e:#}")).ok()
+        }).unwrap_or_default();
     }
 }
 
@@ -211,25 +287,30 @@ fn card(p: &SmartPlaylist, songs: &[TrackRecord]) -> Card {
 /// Every frame: the library looked at again now and then (or when it changed), series
 /// given their new windows once a day and after a sync, copies brought in step, and the
 /// Describe box's answer taken.
-pub fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
+pub fn logic(app: &mut App, ctx: &egui::Context, _now: f64) {
+    let now = now_unix();
+    let boundary = TimeBoundary::at(now);
     let s = &mut app.smart_ui;
     let epoch = app.backend.api().epoch();
     let changed_account = s.mirror_epoch != Some(epoch);
     if changed_account {
         s.mirror_epoch = Some(epoch);
         s.mirroring = false;
+        s.mirror_view.scope = None;
         s.mirror_view.bound.clear();
         s.mirror_view.duplicates.clear();
         s.mirror_view.more = false;
     }
-    let due = s.dirty || s.loaded_at.is_none_or(|t| now - t > RELOAD_EVERY);
+    let account_scope = app.backend.playlist_cache_scope();
+    let scope_changed = s.account_scope != account_scope;
+    s.account_scope = account_scope;
+    let due = scope_changed || changed_account || s.dirty || s.matches.boundary != Some(boundary);
     if due {
         s.reload(&app.library_db, now);
-        let day = series::local_date(now_unix());
-        if s.series_day != day && s.tracks_ready {
-            match app.library_db.update_series(now_unix(), None) {
+        if s.series_day != boundary.day && s.tracks_ready {
+            match app.library_db.update_series(now, None) {
                 Ok((changed, _)) => {
-                    s.series_day = day;
+                    s.series_day = boundary.day;
                     if !changed.is_empty() {
                         log::info!("series: {} playlists added or changed", changed.len());
                         s.reload(&app.library_db, now);
@@ -244,7 +325,7 @@ pub fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
         s.mirror_view.more = false;
         app.backend.request(Req::SyncSmartMirrors { db: app.library_db.clone(), epoch });
     }
-    ctx.request_repaint_after(std::time::Duration::from_secs(RELOAD_EVERY as u64));
+    ctx.request_repaint_after(std::time::Duration::from_secs((RELOAD_EVERY - now.rem_euclid(RELOAD_EVERY)) as u64));
     let finished = app.smart_ui.describe.running.as_ref().and_then(|r| r.lock().unwrap().take());
     if let Some(result) = finished {
         app.smart_ui.describe.running = None;
@@ -258,7 +339,12 @@ pub fn mirrored(app: &mut App, epoch: u64, view: Option<crate::smart_mirror::Vie
     if app.smart_ui.mirror_epoch == Some(epoch) && app.backend.api().epoch() == epoch {
         app.smart_ui.mirroring = false;
         if let Some(view) = view {
+            let scope_changed = app.smart_ui.mirror_view.scope != view.scope;
             app.smart_ui.mirror_view = view;
+            if scope_changed {
+                app.smart_ui.reload_rotating_mirrors(&app.library_db);
+                app.smart_ui.mark_dirty();
+            }
         }
     }
 }
@@ -270,10 +356,11 @@ pub fn create(app: &mut App, name: &str) {
         id: format!("sp-{}", uuid::Uuid::new_v4()),
         name: if name.trim().is_empty() { crate::tr!("smart-default-name").to_owned() } else { name.trim().to_owned() },
         match_all: true,
-        rules: vec![RuleField::LikeLevel.default_rule()],
+        rules: vec![Node::Rule(RuleField::LikeLevel.default_rule())],
         sort_by: SortBy::LikedDate,
         sort_desc: true,
         limit: None,
+        output: Default::default(),
         ytm_mirror_playlist_id: None,
         created_at: ts,
         updated_at: ts,
@@ -294,7 +381,7 @@ fn delete(app: &mut App, id: &str) {
         return;
     }
     app.smart_ui.editing = None;
-    app.smart_ui.reload(&app.library_db, 0.0);
+    app.smart_ui.reload(&app.library_db, now_unix());
     app.smart_ui.mark_dirty();
     app.go(Page::Library(super::LibTab::Playlists));
 }
@@ -303,7 +390,7 @@ fn delete(app: &mut App, id: &str) {
 fn edit(app: &mut App, sp: &SmartPlaylist) {
     let series = series::series_of(&sp.id).and_then(|sid| app.smart_ui.series_named(sid)).cloned();
     let playlist = match &series {
-        Some(s) => SmartPlaylist { name: s.name.clone(), match_all: s.match_all, rules: s.rules.clone(), sort_by: s.sort_by, sort_desc: s.sort_desc, limit: s.limit, ..sp.clone() },
+        Some(s) => SmartPlaylist { name: s.name.clone(), match_all: s.match_all, rules: s.rules.clone(), sort_by: s.sort_by, sort_desc: s.sort_desc, limit: s.limit, output: s.output.clone(), ..sp.clone() },
         None => sp.clone(),
     };
     app.smart_ui.editing = Some(Editing { was_series: series.as_ref().map(|s| s.id.clone()), playlist, series, new: false });
@@ -327,15 +414,12 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         return;
     };
     let editing = app.smart_ui.editing.is_some();
-    let mut matched = match app.smart_ui.editing.as_ref().and_then(|e| e.series.as_ref()) {
-        // A series being edited shows its current window's songs.
-        Some(s) => s.expand(&app.smart_ui.tracks, now_unix()).ok().and_then(|p| p.into_iter().next()).map(|p| evaluate(&p, &app.smart_ui.tracks, now_unix())).unwrap_or_default(),
-        None => evaluate(&sp, &app.smart_ui.tracks, now_unix()),
+    let s = &mut app.smart_ui;
+    let matched = match s.editing.as_ref() {
+        Some(draft) => s.matches.draft(draft, &s.library, now_unix()),
+        None => s.matched(id),
     };
     let cover = mosaic(matched.iter().filter_map(|t| t.art_url.as_deref()));
-    if app.smart_ui.dj_order_preview {
-        matched = crate::audio::dj::order_for_dj_mix(&matched);
-    }
     let tracks: Vec<Track> = matched.iter().map(TrackRecord::to_track).collect();
     let in_series = series::series_of(id).and_then(|sid| app.smart_ui.series_named(sid)).map(|s| s.name.clone());
 
@@ -354,9 +438,10 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             }
             // Not saved yet: nothing's copied.
             if app.smart_ui.playlists.iter().any(|p| p.id == sp.id) {
-                about.push(if app.smart_ui.mirror_view.bound.contains_key(&sp.id) {
+                let mirroring = !sp.rotates_daily() || app.smart_ui.rotating_mirrors.contains(&sp.id);
+                about.push(if mirroring && app.smart_ui.mirror_view.bound.contains_key(&sp.id) {
                     crate::tr!("smart-copied").to_owned()
-                } else if app.logged_in {
+                } else if mirroring && app.logged_in {
                     crate::tr!("smart-copying").to_owned()
                 } else {
                     crate::tr!("smart-local").to_owned()
@@ -375,9 +460,6 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 }
                 if !editing && pill(ui, crate::tr!("smart-edit-rules"), Some(icon::SPARKLES), false).clicked() {
                     edit(app, &sp);
-                }
-                if widgets::chip(ui, crate::tr!("smart-dj-order"), app.smart_ui.dj_order_preview).clicked() {
-                    app.smart_ui.dj_order_preview = !app.smart_ui.dj_order_preview;
                 }
                 if !editing {
                     let more = widgets::more_pill(ui, crate::tr!("ui-more-options"));
@@ -411,6 +493,10 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         });
     }
 
+    if !editing && sp.rotates_daily() {
+        rotating_mirror_setting(app, ui, id);
+        ui.add_space(18.0);
+    }
     if editing {
         editor(app, ui);
         ui.add_space(18.0);
@@ -419,6 +505,31 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         ui.label(RichText::new(crate::tr!("smart-no-matches")).font(theme::regular(13.5)).color(theme::text_dim()));
     } else {
         super::pages::song_list(app, ui, &tracks, now);
+    }
+}
+
+fn rotating_mirror_setting(app: &mut App, ui: &mut Ui, id: &str) {
+    let title = crate::tr!("smart-rotating-mirror");
+    let scope = app.smart_ui.mirror_view.scope.clone().filter(|_| app.smart_ui.mirror_epoch == Some(app.backend.api().epoch()));
+    let mut on = app.smart_ui.rotating_mirrors.contains(id);
+    let mut changed = false;
+    settings_card(ui, |ui| {
+        setting_row(ui, title, Some(crate::tr!("smart-rotating-mirror-desc")), |ui| {
+            ui.add_enabled_ui(scope.is_some(), |ui| { changed = toggle(ui, &mut on, title).changed(); });
+        });
+    });
+    if changed && let Some(scope) = scope {
+        match app.library_db.set_rotating_mirror(&scope, id, on) {
+            Ok(()) => {
+                if on { app.smart_ui.rotating_mirrors.insert(id.to_owned()); }
+                else { app.smart_ui.rotating_mirrors.remove(id); }
+                app.smart_ui.mark_dirty();
+            }
+            Err(e) => {
+                log::warn!("saving rotating mirror setting: {e:#}");
+                app.toast(crate::tr!("smart-rotating-mirror-error"));
+            }
+        }
     }
 }
 
@@ -444,11 +555,11 @@ fn start_describe(app: &mut App) {
     let slot = Arc::new(Mutex::new(None));
     app.smart_ui.describe.running = Some(slot.clone());
     app.smart_ui.describe.note = None;
-    let tracks = app.smart_ui.tracks.clone();
+    let library = app.smart_ui.library.clone();
     std::thread::Builder::new()
         .name("describe".into())
         .spawn(move || {
-            let result = crate::ai::describe(&prompt, tracks, now_unix()).map(|d| {
+            let result = crate::ai::describe(&prompt, library, now_unix()).map(|d| {
                 log::info!("describe: {} questions asked", d.asked.len());
                 d.recipe
             });
@@ -486,6 +597,7 @@ fn described(app: &mut App, result: Result<Recipe, String>) {
             e.playlist.sort_by = s.sort_by;
             e.playlist.sort_desc = s.sort_desc;
             e.playlist.limit = s.limit;
+            e.playlist.output = s.output.clone();
             e.series = Some(s);
         }
         Err(why) => {
@@ -502,10 +614,11 @@ fn editor(app: &mut App, ui: &mut Ui) {
     let mut describe = false;
     let why_not = unavailable();
     let running = app.smart_ui.describe.running.is_some();
-    let tracks_for_preview = &app.smart_ui.tracks;
+    let tracks_for_preview = &app.smart_ui.library.tracks;
     let tracks_ready = app.smart_ui.tracks_ready;
     let mut valid = true;
     let Some(e) = app.smart_ui.editing.as_mut() else { return };
+    let choices = Choices::new(&app.smart_ui.library, &app.smart_ui.series, e);
     let describe_state = &mut app.smart_ui.describe;
     settings_card(ui, |ui| {
         ui.add_space(12.0);
@@ -557,12 +670,10 @@ fn editor(app: &mut App, ui: &mut Ui) {
             }
         });
         ui.add_space(10.0);
-        rules(ui, &mut e.playlist.rules);
+        nodes(ui, &mut e.playlist.rules, &choices, true);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if pill(ui, crate::tr!("smart-add-rule"), None, false).clicked() {
-                e.playlist.rules.push(RuleField::LikeLevel.default_rule());
-            }
+            add_buttons(ui, &mut e.playlist.rules);
             ui.add_space(12.0);
             ui.label(RichText::new(crate::tr!("smart-sort-by")).font(theme::regular(13.0)).color(theme::text_dim()));
             egui::ComboBox::from_id_salt("sp-sort").selected_text(sort_label(e.playlist.sort_by)).show_ui(ui, |ui| {
@@ -570,10 +681,12 @@ fn editor(app: &mut App, ui: &mut Ui) {
                     ui.selectable_value(&mut e.playlist.sort_by, s, sort_label(s));
                 }
             });
-            if widgets::chip(ui, if e.playlist.sort_desc { "↓" } else { "↑" }, true).clicked() {
+            if e.playlist.sort_by != SortBy::Shuffle && widgets::chip(ui, if e.playlist.sort_desc { "↓" } else { "↑" }, true).clicked() {
                 e.playlist.sort_desc = !e.playlist.sort_desc;
             }
         });
+        ui.add_space(10.0);
+        output(ui, &mut e.playlist);
         ui.add_space(12.0);
         super::pages::divider(ui);
         ui.add_space(8.0);
@@ -653,6 +766,7 @@ fn new_series(p: &SmartPlaylist) -> SmartSeries {
         sort_by: p.sort_by,
         sort_desc: p.sort_desc,
         limit: p.limit,
+        output: p.output.clone(),
         created_at: now,
         updated_at: now,
     }
@@ -708,8 +822,14 @@ fn field_label(value: RuleField) -> &'static str {
         RuleField::LovedDate => crate::tr!("smart-field-loved-date"),
         RuleField::LikeLevel => crate::tr!("smart-field-like-level"),
         RuleField::PlayCount => crate::tr!("smart-field-play-count"),
+        RuleField::RecentPlays => crate::tr!("smart-field-recent-plays"),
         RuleField::SkipCount => crate::tr!("smart-field-skip-count"),
+        RuleField::SkipRate => crate::tr!("smart-field-skip-rate"),
         RuleField::LastPlayed => crate::tr!("smart-field-last-played"),
+        RuleField::FirstPlayed => crate::tr!("smart-field-first-played"),
+        RuleField::Playlist => crate::tr!("smart-field-playlist"),
+        RuleField::Source => crate::tr!("smart-field-source"),
+        RuleField::AlbumRating => crate::tr!("smart-field-album-rating"),
         RuleField::Title => crate::tr!("smart-field-title"),
         RuleField::Artist => crate::tr!("smart-field-artist"),
         RuleField::Album => crate::tr!("smart-field-album"),
@@ -721,10 +841,23 @@ fn field_label(value: RuleField) -> &'static str {
     }
 }
 
-fn op_label(value: RuleOp) -> &'static str {
+fn op_label(field: RuleField, value: RuleOp) -> &'static str {
+    match (field, value) {
+        (RuleField::AlbumRating, RuleOp::IsSet) => crate::tr!("smart-op-is-rated"),
+        (RuleField::AlbumRating, RuleOp::IsNotSet) => crate::tr!("smart-op-is-not-rated"),
+        (RuleField::Source, RuleOp::IsIn) => crate::tr!("smart-op-is-from"),
+        (RuleField::Source, RuleOp::IsNotIn) => crate::tr!("smart-op-is-not-from"),
+        _ => op_word(value),
+    }
+}
+
+fn op_word(value: RuleOp) -> &'static str {
     match value {
         RuleOp::InLastDays => crate::tr!("smart-op-in-last-days"),
         RuleOp::NotInLastDays => crate::tr!("smart-op-not-in-last-days"),
+        RuleOp::InThis => crate::tr!("smart-op-in-this"),
+        RuleOp::IsIn => crate::tr!("smart-op-is-in"),
+        RuleOp::IsNotIn => crate::tr!("smart-op-is-not-in"),
         RuleOp::Between => crate::tr!("smart-op-between"),
         RuleOp::After => crate::tr!("smart-op-after"),
         RuleOp::Before => crate::tr!("smart-op-before"),
@@ -747,9 +880,16 @@ fn sort_label(value: SortBy) -> &'static str {
         SortBy::LikedDate => crate::tr!("smart-field-liked-date"),
         SortBy::LovedDate => crate::tr!("smart-field-loved-date"),
         SortBy::PlayCount => crate::tr!("smart-field-play-count"),
+        SortBy::RecentPlays => crate::tr!("smart-field-recent-plays"),
+        SortBy::SkipCount => crate::tr!("smart-field-skip-count"),
+        SortBy::SkipRate => crate::tr!("smart-field-skip-rate"),
         SortBy::LastPlayed => crate::tr!("smart-field-last-played"),
+        SortBy::FirstPlayed => crate::tr!("smart-field-first-played"),
         SortBy::Title => crate::tr!("smart-field-title"),
         SortBy::Artist => crate::tr!("smart-field-artist"),
+        SortBy::Album => crate::tr!("smart-field-album"),
+        SortBy::AlbumRating => crate::tr!("smart-field-album-rating"),
+        SortBy::Shuffle => crate::tr!("smart-sort-shuffle"),
         SortBy::Bpm => crate::tr!("smart-field-bpm"),
         SortBy::DurationSecs => crate::tr!("smart-sort-duration-secs"),
         SortBy::ReleaseYear => crate::tr!("smart-field-release-year"),
@@ -773,44 +913,286 @@ fn year_label(r: YearRule) -> &'static str {
     }
 }
 
-/// The rules, one a line: field, operator, value.
-fn rules(ui: &mut Ui, rules: &mut Vec<Rule>) {
+/// What the rule editor offers to pick from: the playlists a rule can name, and the
+/// Spotify playlists and stations songs came from.
+struct Choices {
+    /// Id and name: smart playlists (not the one being edited), then YouTube Music ones.
+    playlists: Vec<(String, String)>,
+    origins: Vec<(Source, String)>,
+}
+
+impl Choices {
+    fn new(library: &Library, series: &[SmartSeries], e: &Editing) -> Self {
+        let me = e.series.as_ref().map_or(e.playlist.id.as_str(), |s| s.id.as_str());
+        let mine = |id: &str| id == me || series::series_of(id) == Some(me);
+        let mut playlists: Vec<(String, String)> = library.smart.iter().filter(|p| !mine(&p.id)).map(|p| {
+            let name = match series::series_of(&p.id).and_then(|sid| series.iter().find(|s| s.id == sid)) {
+                Some(s) if !p.name.contains(&s.name) => format!("{} · {}", s.name, p.name),
+                _ => p.name.clone(),
+            };
+            (p.id.clone(), name)
+        }).collect();
+        playlists.extend(library.playlists.iter().map(|p| (p.id.clone(), p.title.clone())));
+        let mut origins: Vec<(Source, String)> = library.origins.values().flatten().filter(|o| !o.name.is_empty()).map(|o| (o.source, o.name.clone())).collect();
+        origins.sort_by_key(|o| (o.1.to_lowercase(), o.0.key()));
+        origins.dedup();
+        Choices { playlists, origins }
+    }
+}
+
+/// "+ Add rule" and "+ Add group", for the group `rules` are.
+fn add_buttons(ui: &mut Ui, rules: &mut Vec<Node>) {
+    if pill(ui, crate::tr!("smart-add-rule"), None, false).clicked() {
+        rules.push(Node::Rule(RuleField::LikeLevel.default_rule()));
+    }
+    if pill(ui, crate::tr!("smart-add-group"), None, false).clicked() {
+        rules.push(Node::Group(Group { match_all: false, negate: false, rules: vec![Node::Rule(RuleField::Artist.default_rule())] }));
+    }
+}
+
+/// A group's rules, one a line, and its groups, each boxed and indented with its own
+/// all or any, Not, and buttons. The last rule at the top can't be taken away.
+fn nodes(ui: &mut Ui, rules: &mut Vec<Node>, choices: &Choices, top: bool) {
     let mut remove: Option<usize> = None;
     let count = rules.len();
-    for (i, rule) in rules.iter_mut().enumerate() {
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt(("sp-field", i)).selected_text(field_label(rule.field)).show_ui(ui, |ui| {
-                for &f in RuleField::ALL {
-                    if ui.selectable_label(rule.field == f, field_label(f)).clicked() && rule.field != f {
-                        *rule = f.default_rule();
-                    }
+    for (i, node) in rules.iter_mut().enumerate() {
+        ui.push_id(i, |ui| {
+            let removable = !top || count > 1;
+            match node {
+                Node::Rule(rule) => {
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::chip(ui, crate::tr!("smart-not"), rule.negate).on_hover_text(crate::tr!("smart-not-hint")).clicked() {
+                            rule.negate = !rule.negate;
+                        }
+                        rule_row(ui, rule, choices);
+                        if removable && pill(ui, "×", None, false).clicked() {
+                            remove = Some(i);
+                        }
+                    });
                 }
-            });
-            if rule.field == RuleField::LikeLevel {
-                like_levels(ui, rule);
-            } else {
-                let ops = rule.field.allowed_ops();
-                egui::ComboBox::from_id_salt(("sp-op", i)).selected_text(op_label(rule.op)).show_ui(ui, |ui| {
-                    for &op in ops {
-                        ui.selectable_value(&mut rule.op, op, op_label(op));
-                    }
-                });
-                if rule.op.needs_value() {
-                    ui.add(egui::TextEdit::singleline(&mut rule.value).desired_width(130.0).hint_text(rule.field.default_rule().value));
+                Node::Group(group) => {
+                    egui::Frame::new()
+                        .fill(theme::glass_panel(0.04))
+                        .stroke(egui::Stroke::new(1.0, theme::glass_panel(0.10)))
+                        .corner_radius(theme::panel_radius())
+                        .inner_margin(egui::Margin { left: 14, right: 10, top: 8, bottom: 8 })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                if widgets::chip(ui, crate::tr!("smart-not"), group.negate).on_hover_text(crate::tr!("smart-not-hint")).clicked() {
+                                    group.negate = !group.negate;
+                                }
+                                if widgets::chip(ui, crate::tr!("smart-group-all"), group.match_all).clicked() {
+                                    group.match_all = true;
+                                }
+                                if widgets::chip(ui, crate::tr!("smart-group-any"), !group.match_all).clicked() {
+                                    group.match_all = false;
+                                }
+                                ui.add_space(8.0);
+                                add_buttons(ui, &mut group.rules);
+                                if removable && pill(ui, "×", None, false).clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            nodes(ui, &mut group.rules, choices, false);
+                        });
                 }
-                if rule.op.needs_value2() {
-                    ui.label(RichText::new("–").color(theme::text_dim()));
-                    ui.add(egui::TextEdit::singleline(&mut rule.value2).desired_width(130.0).hint_text(rule.field.default_rule().value2));
-                }
-            }
-            if count > 1 && pill(ui, "×", None, false).clicked() {
-                remove = Some(i);
             }
         });
         ui.add_space(4.0);
     }
     if let Some(i) = remove {
         rules.remove(i);
+    }
+}
+
+/// A rule's field, then its operator and values, as the field takes them.
+fn rule_row(ui: &mut Ui, rule: &mut Rule, choices: &Choices) {
+    egui::ComboBox::from_id_salt("sp-field").selected_text(field_label(rule.field)).show_ui(ui, |ui| {
+        for &f in RuleField::ALL {
+            if ui.selectable_label(rule.field == f, field_label(f)).clicked() && rule.field != f {
+                *rule = Rule { negate: rule.negate, ..f.default_rule() };
+            }
+        }
+    });
+    if rule.field == RuleField::LikeLevel {
+        like_levels(ui, rule);
+        return;
+    }
+    let ops = rule.field.allowed_ops();
+    let before = rule.op;
+    egui::ComboBox::from_id_salt("sp-op").selected_text(op_label(rule.field, rule.op)).show_ui(ui, |ui| {
+        for &op in ops {
+            ui.selectable_value(&mut rule.op, op, op_label(rule.field, op));
+        }
+    });
+    if rule.op != before {
+        // A value made for the other operator that this one can't read starts afresh.
+        match rule.op {
+            RuleOp::InThis if WindowUnit::from_key(&rule.value).is_none() => rule.value = WindowUnit::Months.key().to_owned(),
+            RuleOp::InLastDays | RuleOp::NotInLastDays if Span::parse(&rule.value).is_none() => rule.value = "30".to_owned(),
+            RuleOp::Between | RuleOp::After | RuleOp::Before if rule.field.is_date() && crate::smart_playlist::parse_date_start(&rule.value).is_none() => {
+                rule.value = format_date(now_unix() - 30 * 86_400);
+                rule.value2 = format_date(now_unix());
+            }
+            _ => {}
+        }
+    }
+    let dim = |ui: &mut Ui, text: &str| {
+        ui.label(RichText::new(text).font(theme::regular(13.0)).color(theme::text_dim()));
+    };
+    match (rule.field, rule.op) {
+        (RuleField::Playlist, _) => playlist_pick(ui, rule, choices),
+        (RuleField::Source, _) => source_pick(ui, rule, choices),
+        (RuleField::RecentPlays, _) => {
+            ui.add(egui::TextEdit::singleline(&mut rule.value).desired_width(48.0));
+            dim(ui, crate::tr!("smart-recent-in-last"));
+            span(ui, &mut rule.value2, "sp-recent");
+        }
+        (_, RuleOp::InLastDays | RuleOp::NotInLastDays) => span(ui, &mut rule.value, "sp-span"),
+        (_, RuleOp::InThis) => {
+            let unit = WindowUnit::from_key(&rule.value).unwrap_or(WindowUnit::Months);
+            egui::ComboBox::from_id_salt("sp-this").selected_text(period_label(unit)).show_ui(ui, |ui| {
+                for u in [WindowUnit::Weeks, WindowUnit::Months, WindowUnit::Years] {
+                    if ui.selectable_label(unit == u, period_label(u)).clicked() {
+                        rule.value = u.key().to_owned();
+                    }
+                }
+            });
+        }
+        (_, op) => {
+            let hint = rule.field.default_rule();
+            if op.needs_value() {
+                ui.add(egui::TextEdit::singleline(&mut rule.value).desired_width(if rule.field.is_date() { 110.0 } else { 90.0 }).hint_text(hint.value));
+            }
+            if op.needs_value2() {
+                dim(ui, "–");
+                ui.add(egui::TextEdit::singleline(&mut rule.value2).desired_width(if rule.field.is_date() { 110.0 } else { 90.0 }).hint_text(hint.value2));
+            }
+            match rule.field {
+                RuleField::SkipRate => dim(ui, "%"),
+                RuleField::AlbumRating if op.needs_value() => dim(ui, crate::tr!("smart-stars")),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A stretch of time back from now: a count and its unit, written into `value`.
+fn span(ui: &mut Ui, value: &mut String, salt: &str) {
+    let mut s = Span::parse(value).unwrap_or(Span { count: 30, unit: WindowUnit::Days });
+    let mut changed = ui.add(egui::DragValue::new(&mut s.count).range(1..=9999)).changed();
+    egui::ComboBox::from_id_salt(salt).selected_text(unit_label(s.unit)).show_ui(ui, |ui| {
+        for u in WindowUnit::ALL {
+            changed |= ui.selectable_value(&mut s.unit, u, unit_label(u)).changed();
+        }
+    });
+    if changed || Span::parse(value).is_none() {
+        *value = if s.unit == WindowUnit::Days { s.count.to_string() } else { s.value() };
+    }
+}
+
+/// A Playlist rule's playlist: any of mine, or one by name.
+fn playlist_pick(ui: &mut Ui, rule: &mut Rule, choices: &Choices) {
+    let id = rule.value.trim().to_owned();
+    let shown = if id == ANY_PLAYLIST {
+        crate::tr!("smart-any-playlist").to_owned()
+    } else {
+        choices.playlists.iter().find(|(p, _)| *p == id).map(|(_, name)| name.clone()).unwrap_or_else(|| if rule.value2.is_empty() { id.clone() } else { rule.value2.clone() })
+    };
+    egui::ComboBox::from_id_salt("sp-playlist").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+        if ui.selectable_label(id == ANY_PLAYLIST, crate::tr!("smart-any-playlist")).clicked() {
+            rule.value = ANY_PLAYLIST.to_owned();
+            rule.value2.clear();
+        }
+        for (pid, name) in &choices.playlists {
+            if ui.selectable_label(id == *pid, name).clicked() {
+                rule.value = pid.clone();
+                rule.value2 = name.clone();
+            }
+        }
+    })
+    .response
+    .on_hover_text(crate::tr!("smart-playlist-hint"));
+}
+
+/// A Source rule's source, and which Spotify playlist or station (any, when none).
+fn source_pick(ui: &mut Ui, rule: &mut Rule, choices: &Choices) {
+    let source = Source::from_key(&rule.value).unwrap_or(Source::Spotify);
+    egui::ComboBox::from_id_salt("sp-source").selected_text(source_label(source)).show_ui(ui, |ui| {
+        for s in Source::ALL {
+            if ui.selectable_label(source == s, source_label(s)).clicked() && source != s {
+                rule.value = s.key().to_owned();
+                rule.value2.clear();
+            }
+        }
+    });
+    let names: Vec<&str> = choices.origins.iter().filter(|(s, _)| *s == source).map(|(_, n)| n.as_str()).collect();
+    if source == Source::Upload || (names.is_empty() && rule.value2.is_empty()) {
+        return;
+    }
+    let shown = if rule.value2.is_empty() { crate::tr!("smart-origin-any") } else { rule.value2.as_str() };
+    egui::ComboBox::from_id_salt("sp-origin").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+        if ui.selectable_label(rule.value2.is_empty(), crate::tr!("smart-origin-any")).clicked() {
+            rule.value2.clear();
+        }
+        for name in names {
+            if ui.selectable_label(rule.value2 == name, name).clicked() {
+                rule.value2 = name.to_owned();
+            }
+        }
+    });
+}
+
+/// What's done with the matching songs: caps by count, length and artist, DJ Mix order,
+/// and whether the list changes as the library does or once a day.
+fn output(ui: &mut Ui, p: &mut SmartPlaylist) {
+    let dim = |ui: &mut Ui, text: &str| {
+        ui.label(RichText::new(text).font(theme::regular(13.0)).color(theme::text_dim()));
+    };
+    fn cap<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut Option<T>, on_value: T, label: &str, max: T) {
+        let mut on = value.is_some();
+        if widgets::chip(ui, label, on).clicked() {
+            on = !on;
+            *value = on.then_some(on_value);
+        }
+        if let Some(v) = value {
+            ui.add(egui::DragValue::new(v).range(T::from_f64(1.0)..=max));
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        dim(ui, crate::tr!("smart-limit"));
+        cap(ui, &mut p.limit, 25usize, crate::tr!("smart-limit-songs"), 10_000);
+        cap(ui, &mut p.output.max_minutes, 60u32, crate::tr!("smart-limit-minutes"), 100_000);
+        cap(ui, &mut p.output.per_artist, 2usize, crate::tr!("smart-per-artist"), 1000);
+        ui.add_space(12.0);
+        if widgets::chip(ui, crate::tr!("smart-dj-order"), p.output.dj_order).clicked() {
+            p.output.dj_order = !p.output.dj_order;
+        }
+        ui.add_space(12.0);
+        for (refresh, label) in [(Refresh::Live, crate::tr!("smart-refresh-live")), (Refresh::Daily, crate::tr!("smart-refresh-daily"))] {
+            if widgets::chip(ui, label, p.output.refresh == refresh).clicked() {
+                p.output.refresh = refresh;
+            }
+        }
+    });
+}
+
+fn source_label(s: Source) -> &'static str {
+    match s {
+        Source::Spotify => crate::tr!("smart-source-spotify"),
+        Source::Upload => crate::tr!("smart-source-upload"),
+        Source::Radio => crate::tr!("smart-source-radio"),
+    }
+}
+
+fn period_label(u: WindowUnit) -> &'static str {
+    match u {
+        WindowUnit::Days => crate::tr!("smart-period-day"),
+        WindowUnit::Weeks => crate::tr!("smart-period-week"),
+        WindowUnit::Months => crate::tr!("smart-period-month"),
+        WindowUnit::Years => crate::tr!("smart-period-year"),
     }
 }
 
@@ -855,6 +1237,13 @@ fn save_editing(app: &mut App) {
     let db = app.library_db.clone();
     let mut p = e.playlist;
     p.updated_at = now;
+    // A playlist can't be made of songs from itself, however far round.
+    let key = e.series.as_ref().map_or(p.id.as_str(), |s| s.id.as_str());
+    if let Some(cycle) = dependency_cycle(key, &p.rules, &app.smart_ui.playlists) {
+        let names: Vec<&str> = cycle.iter().map(|id| if id == key { p.name.as_str() } else { app.smart_ui.series_name(id).or_else(|| app.smart_ui.playlists.iter().find(|q| &q.id == id).map(|q| q.name.as_str())).unwrap_or(id) }).collect();
+        app.toast(crate::tr!("smart-cycle", path = names.join(" → ")));
+        return;
+    }
     let open = match e.series {
         Some(mut s) => {
             s.name = p.name.clone();
@@ -863,6 +1252,7 @@ fn save_editing(app: &mut App) {
             s.sort_by = p.sort_by;
             s.sort_desc = p.sort_desc;
             s.limit = p.limit;
+            s.output = p.output.clone();
             s.updated_at = now;
             let replaces = (!e.new && series::series_of(&p.id).is_none()).then_some(p.id.as_str());
             match db.save_smart_series(&s, now, replaces) {
@@ -879,20 +1269,21 @@ fn save_editing(app: &mut App) {
         }
         None => {
             // A series made one playlist: its windows go, and this stands for them.
-            if let Some(sid) = &e.was_series {
-                let _ = db.delete_smart_series(sid);
+            if e.was_series.is_some() {
                 p.id = format!("sp-{}", uuid::Uuid::new_v4());
                 p.ytm_mirror_playlist_id = None;
                 p.created_at = now;
             }
-            if let Err(err) = db.upsert_smart_playlist(&p) {
+            if let Err(err) = db.save_smart_playlist(&p, e.was_series.as_deref()) {
                 log::warn!("smart playlist {}: {err:#}", p.id);
+                app.toast(crate::tr!("smart-save-error"));
+                return;
             }
             p.id
         }
     };
     app.smart_ui.editing = None;
-    app.smart_ui.reload(&db, 0.0);
+    app.smart_ui.reload(&db, now);
     app.smart_ui.mark_dirty();
     if app.page != Page::Smart(open.clone()) {
         app.go(Page::Smart(open));
@@ -955,6 +1346,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                             app.loved = Arc::new(app.library_db.loved_ids().unwrap_or_default());
                             app.album_stars = app.library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect();
                             app.smart_ui.mark_dirty();
+                            app.radio.captures_changed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             app.toast(crate::tr!("smart-sync-imported", count = n));
                         }
                         Err(e) => app.toast(format!("{e:#}")),
@@ -978,6 +1370,7 @@ mod tests {
             sort_by: SortBy::LikedDate,
             sort_desc: true,
             limit: None,
+            output: Default::default(),
             ytm_mirror_playlist_id: mirror.map(Into::into),
             created_at: 0,
             updated_at: 0,
@@ -991,7 +1384,7 @@ mod tests {
     #[test]
     fn smart_playlists_list_after_liked_music_and_stand_for_their_copies() {
         let mut s = SmartPlaylistsState { playlists: vec![sp("sp-a", Some("PLmine")), sp("ss-x@2025-12-01", None), sp("ss-x@2026-03-01", None)], ..Default::default() };
-        s.rebuild_cards(0);
+        s.rebuild_cards();
         s.mirror_view.hidden.insert("PLcopy".into());
         let cards = [playlist_card("LM"), playlist_card("PLmine"), playlist_card("PLcopy")];
         let ids: Vec<String> = s.with_smart(&cards).into_iter().map(|c| match c.target { Target::Playlist(id) => id, _ => String::new() }).collect();
@@ -1011,14 +1404,14 @@ mod tests {
             id: "ss-x".into(), name: "Liked by season".into(), field: RuleField::LikedDate,
             length: 3, unit: WindowUnit::Months, anchor: "2025-12-01".into(), labels: Vec::new(),
             name_template: "{start}".into(), year_rule: YearRule::default(), match_all: true, rules: Vec::new(),
-            sort_by: SortBy::LikedDate, sort_desc: true, limit: None, created_at: 0, updated_at: 0,
+            sort_by: SortBy::LikedDate, sort_desc: true, limit: None, output: Default::default(), created_at: 0, updated_at: 0,
         };
         let mut s = SmartPlaylistsState {
             series: vec![series],
             playlists: vec![sp("sp-a", None), sp("ss-x@2025-12-01", None), sp("ss-x@2026-03-01", None)],
             ..Default::default()
         };
-        s.rebuild_cards(0);
+        s.rebuild_cards();
         // The cached member cards are newest-first, even if an older one was saved first.
         s.cards[0].cover_kind = mosaic(["loose"]);
         s.cards[1].cover_kind = mosaic(["winter", "shared"]);
@@ -1029,6 +1422,28 @@ mod tests {
         ]);
         assert_eq!(cards[2].cover_kind, mosaic(["winter", "shared", "fall", "spring"]));
         assert_eq!(s.series_cards("ss-x").map(|c| c.title.as_str()).collect::<Vec<_>>(), ["ss-x@2026-03-01", "ss-x@2025-12-01"]);
+    }
+
+    #[test]
+    fn draft_matches_are_reused_until_the_definition_library_or_clock_changes() {
+        let mut cache = MatchCache::default();
+        let mut library = Library::default();
+        let mut edit = Editing { playlist: sp("sp-draft", None), series: None, new: true, was_series: None };
+        assert!(cache.draft(&edit, &library, 1).is_empty());
+        let track: TrackRecord = serde_json::from_value(serde_json::json!({
+            "video_id":"A", "title":"Song", "artist":"Band", "is_upload":false,
+            "first_seen_at":1, "play_count":0, "skip_count":0, "source":"ytm"
+        })).unwrap();
+        library.tracks.push(track);
+        assert!(cache.draft(&edit, &library, 2).is_empty());
+        assert_eq!(cache.draft(&edit, &library, RELOAD_EVERY).len(), 1);
+        edit.playlist.limit = Some(0);
+        assert!(cache.draft(&edit, &library, RELOAD_EVERY).is_empty());
+        edit.playlist.limit = None;
+        assert_eq!(cache.draft(&edit, &library, RELOAD_EVERY).len(), 1);
+        library.tracks.clear();
+        cache.refresh(&library, RELOAD_EVERY);
+        assert!(cache.draft(&edit, &library, RELOAD_EVERY).is_empty());
     }
 
     #[test]

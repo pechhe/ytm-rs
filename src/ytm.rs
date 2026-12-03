@@ -2148,6 +2148,17 @@ pub enum Duplicates {
     Add,
 }
 
+#[derive(Debug)]
+pub(crate) struct UnconfirmedPlaylistAdd;
+
+impl std::fmt::Display for UnconfirmedPlaylistAdd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("playlist add response had neither a success status nor a receipt")
+    }
+}
+
+impl std::error::Error for UnconfirmedPlaylistAdd {}
+
 /// Add songs to a playlist in one request: `Ok(false)` when [`Duplicates::Ask`] found
 /// some there already, and none went in.
 pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<bool> {
@@ -2157,6 +2168,10 @@ pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], dupl
 /// The videos with confirmed new entries, or `None` when a duplicate prompt is needed.
 /// A successful overall status alone doesn't identify individual adds (e.g. Skip).
 pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
+    add_videos_confirmed_at(api, api.epoch(), playlist_id, video_ids, duplicates).await
+}
+
+pub async fn add_videos_confirmed_at(api: &Api, epoch: u64, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
     // DEDUPE_OPTION_SKIP skips the check, not the songs: it's the one that adds twice.
     let option = match duplicates {
         Duplicates::Ask => "DEDUPE_OPTION_CHECK",
@@ -2164,7 +2179,7 @@ pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[Str
         Duplicates::Add => "DEDUPE_OPTION_SKIP",
     };
     let actions: Vec<Value> = video_ids.iter().map(|v| json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": v, "dedupeOption": option})).collect();
-    let value = api.call_signed_in("browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
+    let value = api.call_at(epoch, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions}), false).await?;
     confirmed_adds(&value, duplicates)
 }
 
@@ -2172,12 +2187,19 @@ fn confirmed_adds(value: &Value, duplicates: Duplicates) -> anyhow::Result<Optio
     if duplicates == Duplicates::Ask && asks_about_duplicates(value) {
         return Ok(None);
     }
-    anyhow::ensure!(!value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")), "YouTube Music rejected the change");
+    let status = value.get("status");
+    let succeeded = matches!(status.and_then(Value::as_str), Some("STATUS_SUCCEEDED" | "SUCCEEDED"));
+    anyhow::ensure!((succeeded || status.is_none()) && value["error"].is_null(), "YouTube Music rejected the change");
+    let mut has_receipt = false;
     let ids = arr(&value["playlistEditResults"]).iter().filter_map(|result| {
         let entry = &result["playlistEditVideoAddedResultData"];
         entry["setVideoId"].as_str().filter(|id| !id.is_empty())?;
+        has_receipt = true;
         entry["videoId"].as_str().map(str::to_owned)
     }).collect();
+    // Skip can succeed without a new entry when the song was already there. Without
+    // a success status or a receipt, an empty result tells us nothing about membership.
+    anyhow::ensure!(succeeded || has_receipt, UnconfirmedPlaylistAdd);
     Ok(Some(ids))
 }
 
@@ -2196,6 +2218,29 @@ fn only_confirmed_new_entries_can_trigger_likes() {
     assert!(confirmed_adds(&refused, Duplicates::Ask).unwrap().is_none());
     assert!(confirmed_adds(&refused, Duplicates::Add).is_err());
     assert!(confirmed_adds(&json!({"status": "STATUS_SUCCEEDED"}), Duplicates::Skip).unwrap().unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn playlist_add_requires_an_acknowledgement() {
+    let receipt = json!({"playlistEditVideoAddedResultData": {"setVideoId": "new-entry", "videoId": "new-song"}});
+    for unconfirmed in [
+        json!({"responseContext": {}}),
+        json!({"playlistEditResults": [{"playlistEditVideoAddedResultData": {"videoId": "new-song"}}]}),
+    ] {
+        let error = confirmed_adds(&unconfirmed, Duplicates::Skip).unwrap_err();
+        assert!(error.is::<UnconfirmedPlaylistAdd>(), "{error:#}");
+    }
+    for rejected in [
+        json!({"error": {"code": 403}}),
+        json!({"status": "STATUS_FAILED", "playlistEditResults": [receipt.clone()]}),
+        json!({"status": "STATUS_NOT_SUCCEEDED"}),
+    ] {
+        let error = confirmed_adds(&rejected, Duplicates::Skip).unwrap_err();
+        assert!(!error.is::<UnconfirmedPlaylistAdd>(), "{rejected}");
+    }
+    let accepted = json!({"playlistEditResults": [receipt]});
+    assert_eq!(confirmed_adds(&accepted, Duplicates::Skip).unwrap().unwrap(), HashSet::from(["new-song".to_owned()]));
 }
 
 /// The account's playlists that have the song, as youtube.com's "Save to playlist" ticks

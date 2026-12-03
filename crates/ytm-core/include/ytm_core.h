@@ -25,7 +25,7 @@ bool ytm_core_record_skip_json(const YtmCoreHandle *handle, const char *track_js
 char *ytm_core_list_smart_playlists_json(const YtmCoreHandle *handle);
 bool ytm_core_upsert_smart_playlist_json(const YtmCoreHandle *handle, const char *playlist_json);
 bool ytm_core_delete_smart_playlist(const YtmCoreHandle *handle, const char *id);
-char *ytm_core_evaluate_smart_playlist_json(const YtmCoreHandle *handle, const char *playlist_json, bool dj_order);
+char *ytm_core_evaluate_smart_playlist_json(const YtmCoreHandle *handle, const char *playlist_json, bool dj_order, const char *account_scope);
 
 char *ytm_core_list_folders_json(const YtmCoreHandle *handle);
 bool ytm_core_upsert_folder(const YtmCoreHandle *handle, const char *id, const char *name, const char *parent_id);
@@ -68,6 +68,45 @@ char *ytm_core_import_takeout_history_json(const YtmCoreHandle *handle, const ch
 
 char *ytm_core_export_sync_json(const YtmCoreHandle *handle);
 int64_t ytm_core_merge_sync_json(const YtmCoreHandle *handle, const char *snapshot_json);
+
+// Network I/O and compressed audio decoding are caller-owned.
+typedef struct YtmRadioSession YtmRadioSession;
+typedef struct {
+    int64_t oldest_ms, live_ms, position_ms, behind_ms, anchor_ms;
+} YtmRadioSpan;
+typedef struct {
+    uint64_t sequence;
+    int64_t at_ms, line_ms; // at_ms = anchor_ms + line_ms
+    int32_t codec; // 1 = MP3, 2 = ADTS AAC (including HE-AAC)
+} YtmRadioBlock;
+
+// Serialize writers. Concurrent reads are allowed; destroy only after all calls finish.
+YtmRadioSession *ytm_radio_create(void);
+void ytm_radio_destroy(YtmRadioSession *handle);
+bool ytm_radio_start_body(const YtmRadioSession *handle, const char *content_type, size_t icy_interval);
+// segment_ms == 0: arbitrary stream-body bytes. > 0: complete HLS segment.
+bool ytm_radio_push(const YtmRadioSession *handle, const uint8_t *data, size_t size, int64_t arrival_ms, int64_t segment_ms);
+bool ytm_radio_set_title(const YtmRadioSession *handle, const char *title);
+char *ytm_radio_title(const YtmRadioSession *handle);
+// On success, initializes *span. The caller need not initialize it first.
+bool ytm_radio_span_at(const YtmRadioSession *handle, int64_t position_ms, YtmRadioSpan *span);
+// Resolve a position to an independent read cursor; UINT64_MAX if empty.
+uint64_t ytm_radio_seek(const YtmRadioSession *handle, int64_t position_ms);
+// Returns bytes needed, without copying if capacity is insufficient; 0 if not yet held.
+// A non-null info is initialized on success. If sequence has aged out, it
+// describes the oldest remaining block instead.
+size_t ytm_radio_read(const YtmRadioSession *handle, uint64_t sequence, uint8_t *data, size_t capacity, YtmRadioBlock *info);
+// Pass the selected stream window, decoded to mono 16 kHz float PCM.
+char *ytm_radio_fingerprint_json(const float *mono_16k, size_t frames);
+char *ytm_radio_playlist_json(const char *base, const char *body);
+char *ytm_radio_directory_json(const char *body);
+
+char *ytm_core_radio_stations_json(const YtmCoreHandle *handle);
+bool ytm_core_radio_save_station(const YtmCoreHandle *handle, const char *url, const char *name);
+bool ytm_core_radio_remove_station(const YtmCoreHandle *handle, const char *url);
+char *ytm_core_radio_captures_json(const YtmCoreHandle *handle, size_t limit);
+bool ytm_core_radio_save_capture_json(const YtmCoreHandle *handle, const char *body);
+bool ytm_core_radio_remove_capture(const YtmCoreHandle *handle, const char *id);
 
 #ifdef __cplusplus
 }

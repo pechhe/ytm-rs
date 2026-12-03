@@ -7,7 +7,6 @@
 mod capture;
 mod meter;
 mod shazam;
-mod signature;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +16,7 @@ use crate::model::Track;
 use capture::Event;
 pub use meter::BARS;
 pub use shazam::Heard;
-use signature::{SAMPLE_RATE, Signature};
+use ytm_core::radio::{SAMPLE_RATE, Signature};
 
 /// When it asks Shazam, from the start.
 const ASK_AT: [Duration; 3] = [Duration::from_secs(4), Duration::from_secs(8), Duration::from_secs(12)];

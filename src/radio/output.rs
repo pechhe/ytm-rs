@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 
-use super::buffer::Timeshift;
+use ytm_core::radio::Timeshift;
+
 use super::decode::{Pcm, StreamDecoder};
 
 enum Cmd {

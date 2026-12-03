@@ -13,6 +13,7 @@ login-lyrics = Verifying lyrics access
 login-failed = Sign-in window failed: { $error }
 login-spotify-failed = Spotify sign-in window failed: { $error }
 backend-error = { $operation } failed: { $error }
+backend-playlist-add-unconfirmed = YouTube Music didn't confirm the add.
 backend-unexpected-reply = YouTube didn't respond properly
 backend-offline = Can't reach YouTube Music. Downloaded songs still play, from Library › Downloads.
 backend-offline-in-downloads = Can't reach YouTube Music. Downloaded songs still play.

@@ -274,6 +274,7 @@ impl App {
                 }
                 // Optimistic: update the like state and the cached Liked songs list now.
                 self.set_liked(std::slice::from_ref(&t), true);
+                self.offer_targets(&t);
                 self.backend.request(Req::Like { video_id: t.id, like: true });
             }
             // The heart of what's playing stands for both a music video and the song version
@@ -314,8 +315,11 @@ impl App {
                     self.toast(crate::tr!("status-sign-in-like"));
                     return;
                 }
+                // Liking it offers playlists for it; loved once liked, they're offered now.
                 if !self.liked.contains(&track.id) {
                     self.apply(Action::Like(track.clone(), true));
+                } else {
+                    self.offer_targets(&track);
                 }
                 let input = crate::library_db::track_input(&track, crate::ytm::uploaded(&track.id));
                 if let Err(e) = self.library_db.set_loved(&input, true) {
@@ -324,6 +328,7 @@ impl App {
                 std::sync::Arc::make_mut(&mut self.loved).insert(track.id);
                 self.smart_ui.mark_dirty();
             }
+            Action::SortTarget(id, title, on) => self.set_sort_target(id, title, on),
             Action::LikeOnAdd(id, on) => {
                 if let Err(e) = self.library_db.set_like_on_add(&id, on) {
                     log::warn!("playlist {id}: {e:#}");

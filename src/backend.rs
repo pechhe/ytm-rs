@@ -54,7 +54,7 @@ pub enum Req {
     ArtistReleases { id: String, asked: std::time::Instant, shelf: usize, source: ArtistReleaseSource },
     /// `stream`: send the first page as soon as it's in and the rest as they come,
     /// rather than all of it at the end.
-    Playlist { id: String, load: u64, stream: bool },
+    Playlist { id: String, load: u64, stream: bool, quiet: bool },
     Library,
     History,
     /// Songs the account uploaded to YouTube Music.
@@ -141,7 +141,7 @@ pub enum Req {
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
     SortPlaylist { id: String, actions: serde_json::Value },
-    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates, db: Arc<crate::library_db::LibraryDb> },
+    AddToPlaylist { epoch: u64, playlist_id: String, tracks: Vec<Track>, kind: PlaylistAdd, db: Arc<crate::library_db::LibraryDb> },
     /// Which of the account's playlists have the song, for the Add to playlist dialog's ticks.
     PlaylistsWith(String),
     /// `(videoId, setVideoId)` entries to take out of the playlist (a song without its
@@ -227,7 +227,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. })
+        matches!(self, Req::Playlist { quiet: true, .. } | Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. })
     }
 }
 
@@ -520,9 +520,9 @@ pub enum Resp {
     Canvas { video_id: String, clip: Option<String> },
     Suggest { query: String, round: u64, terms: Vec<ytm::Suggestion>, hits: Vec<Card> },
     /// An album or playlist; `more`: the rest of its songs follow in `CollectionMore`.
-    Collection { load: u64, c: Collection, more: bool },
+    Collection { load: u64, c: Collection, more: bool, account: CollectionAccount },
     /// The next page of a playlist sent as `Collection` with the same `load`.
-    CollectionMore { id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool },
+    CollectionMore { id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool, account: CollectionAccount },
     Artist(ArtistPage),
     ArtistReleases { id: String, asked: std::time::Instant, shelf: usize, page: Option<ArtistReleasePage> },
     Library(Library),
@@ -594,9 +594,9 @@ pub enum Resp {
     RemoveFailed { id: String, video_ids: Vec<String>, error: String },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
-    AddedToPlaylist { id: String, video_ids: Vec<String>, added: Vec<Track>, error: Option<String> },
+    AddedToPlaylist { epoch: u64, id: String, video_ids: Vec<String>, attempt: Option<u64>, added: Vec<Track>, sorted: Option<Vec<Track>>, error: Option<String> },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
-    AlreadyInPlaylist { id: String, tracks: Vec<Track> },
+    AlreadyInPlaylist { epoch: u64, id: String, tracks: Vec<Track> },
     /// The playlists that have the song (`None`: YouTube Music didn't say).
     PlaylistsWith { video_id: String, ids: Option<HashSet<String>> },
     /// YouTube Music answered a song dragged to a new place.
@@ -623,6 +623,28 @@ pub enum Resp {
     Offline,
     /// `Req::Reachable`'s answer.
     Reachable(bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionAccount {
+    epoch: u64,
+    scope: Option<(String, String)>,
+}
+
+impl CollectionAccount {
+    fn capture(api: &ytmapi::Api) -> Self {
+        let (epoch, session) = api.account_snapshot();
+        let scope = session.map(|a| (a.cache_id().to_owned(), a.channel().unwrap_or_default().to_owned()));
+        Self { epoch, scope }
+    }
+
+    fn is_current(&self, api: &ytmapi::Api) -> bool {
+        *self == Self::capture(api)
+    }
+
+    pub fn scope(&self) -> Option<&(String, String)> {
+        self.scope.as_ref()
+    }
 }
 
 impl Resp {
@@ -662,8 +684,8 @@ impl Resp {
 
     /// An album or playlist load that ends without more songs: also sent when it fails,
     /// so the page stops waiting for it.
-    fn ended(id: String, load: u64) -> Self {
-        Resp::CollectionMore { id, load, tracks: Vec::new(), set_ids: Vec::new(), more: false, failed: true }
+    fn ended(id: String, load: u64, account: CollectionAccount) -> Self {
+        Resp::CollectionMore { id, load, tracks: Vec::new(), set_ids: Vec::new(), more: false, failed: true, account }
     }
 }
 
@@ -1323,9 +1345,14 @@ impl Backend {
         };
         let this = self.clone();
         let t0 = std::time::Instant::now();
-        let epoch = self.api.epoch();
+        let account = CollectionAccount::capture(&self.api);
+        let epoch = match &req {
+            Req::AddToPlaylist { epoch, .. } => *epoch,
+            _ => account.epoch,
+        };
+        let request_account = account.clone();
         let task = self.rt.spawn(async move {
-            let r = this.handle(req).await;
+            let r = this.handle(req, request_account).await;
             log::debug!("{what}: done in {:?}", t0.elapsed());
             r
         });
@@ -1346,11 +1373,7 @@ impl Backend {
                 Err(_) => None,
             };
             // An album or playlist load that failed ends too, so its page stops waiting.
-            if let Some((id, load)) = collection
-                && !matches!(resp, Some(Resp::Collection { .. } | Resp::CollectionMore { .. }))
-            {
-                let _ = this.tx.send(Resp::ended(id, load));
-            }
+            end_failed_collection(&this.tx, &*this.wake, collection, account, resp.as_ref());
             // Asked as another sign-in or channel than the one now used: it isn't this one's.
             let resp = resp.filter(|r| {
                 let stale = this.api.epoch() != epoch && r.is_account_scoped();
@@ -1456,12 +1479,12 @@ impl Backend {
     pub fn request_now(&self, req: Req) {
         let what = req.name();
         // In the runtime: a timeout made outside it panics.
-        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req)).await }).is_err() {
+        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req, CollectionAccount::capture(&self.api))).await }).is_err() {
             log::warn!("{what}: no answer before closing");
         }
     }
 
-    async fn handle(&self, req: Req) -> Option<Resp> {
+    async fn handle(&self, req: Req, account: CollectionAccount) -> Option<Resp> {
         let api = &*self.api;
         // Personalised pages ask as the account when signed in, like music.youtube.com.
         let me = self.is_logged_in();
@@ -1490,9 +1513,9 @@ impl Backend {
                     ytm::forget_search(api, &token).await?;
                     Resp::SearchForgotten
                 }
-                Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false },
-                Req::Playlist { id, load, stream: false } => Resp::Collection { load, c: ytm::playlist(api, &id, me, None).await?, more: false },
-                Req::Playlist { id, load, stream: true } => self.stream_playlist(id, load, me).await?,
+                Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false, account },
+                Req::Playlist { id, load, stream: false, .. } => Resp::Collection { load, c: ytm::playlist(api, &id, me, None).await?, more: false, account },
+                Req::Playlist { id, load, stream: true, .. } => self.stream_playlist(id, load, me, account).await?,
                 Req::Artist(id) => Resp::Artist(ytm::artist(api, &id, me).await?),
                 Req::ArtistReleases { id, asked, shelf, source } => {
                     let page = ytm::artist_releases(api, &source, me).await;
@@ -1751,17 +1774,13 @@ impl Backend {
                 Req::CreatePlaylist { title, tracks } => {
                     let epoch = api.epoch();
                     let id = ytm::create_playlist(api, &title, None).await?;
-                    let mut added = Vec::new();
-                    let mut add_error = None;
-                    if !tracks.is_empty() && api.epoch() == epoch {
+                    let result = if !tracks.is_empty() && api.epoch() == epoch {
                         let video_ids: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
-                        match ytm::add_videos_confirmed(api, &id, &video_ids, ytm::Duplicates::Skip).await {
-                            Ok(Some(ids)) => added = confirmed_tracks(tracks, ids),
-                            Ok(None) => {}
-                            Err(e) => add_error = Some(crate::tr!("backend-error", operation = crate::tr!("ui-add-playlist"), error = e.to_string())),
-                        }
-                    }
-                    Resp::PlaylistCreated { id, added, add_error }
+                        ytm::add_videos_confirmed_at(api, epoch, &id, &video_ids, ytm::Duplicates::Skip).await
+                    } else {
+                        Ok(None)
+                    };
+                    playlist_created_answer(id, tracks, result)
                 }
                 Req::SyncSmartMirrors { db, epoch } => {
                     let view = crate::smart_mirror::update(&self.smart_mirrors, api, &db, epoch).await
@@ -1804,26 +1823,19 @@ impl Backend {
                         Resp::PlaylistChanged { id, change: PlaylistChange::SortFailed }
                     }
                 },
-                Req::AddToPlaylist { playlist_id, tracks, duplicates, db } => {
+                Req::AddToPlaylist { epoch, playlist_id, tracks, kind, db } => {
                     // Serialize the last check with mirror creation even if the UI is stale.
                     // The discovery scan does not hold this lock.
                     let _mirror_sync = self.smart_mirrors.lock().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     if !crate::smart_mirror::can_add_manually(&db, &playlist_id) {
                         return Ok(Some(Resp::AddedToPlaylist {
-                            id: playlist_id, video_ids, added: Vec::new(),
+                            epoch, id: playlist_id, video_ids, attempt: kind.attempt(), added: Vec::new(), sorted: None,
                             error: Some(crate::tr!("smart-add-blocked").to_owned()),
                         }));
                     }
-                    // A failure says which songs too, so they stop showing in the playlist.
-                    match ytm::add_videos_confirmed(api, &playlist_id, &video_ids, duplicates).await {
-                        Ok(Some(ids)) => Resp::AddedToPlaylist { id: playlist_id, video_ids, added: confirmed_tracks(tracks, ids), error: None },
-                        Ok(None) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
-                        Err(e) => {
-                            log::warn!("{what} failed: {e:#}");
-                            Resp::AddedToPlaylist { id: playlist_id, video_ids, added: Vec::new(), error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
-                        }
-                    }
+                    let result = ytm::add_videos_confirmed_at(api, epoch, &playlist_id, &video_ids, kind.duplicates()).await;
+                    playlist_add_answer(epoch, playlist_id, tracks, kind, result, what)
                 }
                 Req::PlaylistsWith(video_id) => {
                     let ids = ytm::playlists_with(api, &video_id).await.inspect_err(|e| log::warn!("playlists with {video_id}: {e:#}")).ok();
@@ -3230,10 +3242,10 @@ impl Backend {
 
     /// Send a playlist's first page right away, then each next page as it arrives
     /// (YouTube takes about half a second per page of 100). The last one is returned.
-    async fn stream_playlist(&self, id: String, load: u64, me: bool) -> anyhow::Result<Resp> {
+    async fn stream_playlist(&self, id: String, load: u64, me: bool, account: CollectionAccount) -> anyhow::Result<Resp> {
         let (c, mut token, limit) = ytm::playlist_start(&self.api, &id, me, None).await?;
         let mut have = c.tracks.len();
-        let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit };
+        let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit, account: account.clone() };
         while let Some(t) = token.take().filter(|_| have < limit) {
             let _ = self.tx.send(resp);
             self.wake();
@@ -3243,14 +3255,22 @@ impl Backend {
             set_ids.truncate(limit - have);
             have += tracks.len();
             token = next.filter(|_| !tracks.is_empty());
-            resp = Resp::CollectionMore { id: id.clone(), load, more: token.is_some() && have < limit, tracks, set_ids, failed: false };
+            resp = Resp::CollectionMore { id: id.clone(), load, more: token.is_some() && have < limit, tracks, set_ids, failed: false, account: account.clone() };
         }
         Ok(resp)
     }
 
+    pub fn collection_account_is_current(&self, account: &CollectionAccount) -> bool {
+        account.is_current(&self.api)
+    }
+
     pub fn playlist_cache_scope(&self) -> Option<(String, String)> {
-        let account = self.api.account()?;
-        Some((account.cache_id().to_owned(), account.channel().unwrap_or_default().to_owned()))
+        self.playlist_account().1
+    }
+
+    pub fn playlist_account(&self) -> (u64, Option<(String, String)>) {
+        let (epoch, account) = self.api.account_snapshot();
+        (epoch, account.map(|a| (a.cache_id().to_owned(), a.channel().unwrap_or_default().to_owned())))
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -3258,8 +3278,115 @@ impl Backend {
     }
 }
 
-/// Make a smart playlist's copy on YouTube Music (a private playlist), or bring the one
-/// it has in step: songs it no longer has out, new ones in, and its name. Its id.
+fn end_failed_collection(tx: &Sender<Resp>, wake: &dyn Fn(), collection: Option<(String, u64)>, account: CollectionAccount, resp: Option<&Resp>) {
+    if let Some((id, load)) = collection
+        && !matches!(resp, Some(Resp::Collection { .. } | Resp::CollectionMore { .. }))
+        && tx.send(Resp::ended(id, load, account)).is_ok()
+    {
+        // A quiet read has no other response to wake an idle window and start its retry.
+        wake();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_quiet_collection_failure_wakes_the_app_after_queuing_the_end() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let woke = std::cell::Cell::new(false);
+    end_failed_collection(&tx, &|| {
+        assert!(matches!(rx.try_recv(), Ok(Resp::CollectionMore { id, load: 7, more: false, failed: true, .. }) if id == "PL1"));
+        woke.set(true);
+    }, Some(("PL1".into(), 7)), CollectionAccount { epoch: 0, scope: None }, None);
+    assert!(woke.get());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistAdd {
+    Manual(ytm::Duplicates),
+    Suggestion(u64),
+}
+
+impl PlaylistAdd {
+    fn duplicates(self) -> ytm::Duplicates {
+        match self {
+            Self::Manual(duplicates) => duplicates,
+            Self::Suggestion(_) => ytm::Duplicates::Skip,
+        }
+    }
+
+    fn attempt(self) -> Option<u64> {
+        match self {
+            Self::Manual(_) => None,
+            Self::Suggestion(attempt) => Some(attempt),
+        }
+    }
+}
+
+fn playlist_add_answer(epoch: u64, id: String, tracks: Vec<Track>, kind: PlaylistAdd, result: anyhow::Result<Option<HashSet<String>>>, what: &str) -> Resp {
+    let video_ids = tracks.iter().map(|t| t.id.clone()).collect();
+    let attempt = kind.attempt();
+    match result {
+        Ok(Some(ids)) => {
+            // A successful Skip confirms membership whether the entry is new or was already there.
+            let sorted = attempt.map(|_| tracks.clone());
+            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added: confirmed_tracks(tracks, ids), sorted, error: None }
+        }
+        Ok(None) if kind.duplicates() == ytm::Duplicates::Ask => Resp::AlreadyInPlaylist { epoch, id, tracks },
+        result => {
+            let e = result.err().unwrap_or_else(|| anyhow::anyhow!("unexpected duplicate response"));
+            log::warn!("{what} failed: {e:#}");
+            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added: Vec::new(), sorted: None, error: Some(playlist_add_error(what, &e)) }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_suggestion_skips_duplicates_and_confirms_existing_membership() {
+    let song = Track { id: "v".to_owned(), ..Default::default() };
+    let kind = PlaylistAdd::Suggestion(7);
+    assert_eq!(kind.duplicates(), ytm::Duplicates::Skip);
+    let answer = playlist_add_answer(0, "PL1".to_owned(), vec![song.clone()], kind, Ok(Some(HashSet::new())), "add");
+    assert!(matches!(answer, Resp::AddedToPlaylist { added, sorted: Some(sorted), attempt: Some(7), error: None, .. } if added.is_empty() && sorted.as_slice() == std::slice::from_ref(&song)));
+    let failure = playlist_add_answer(0, "PL1".to_owned(), vec![song], kind, Err(anyhow::anyhow!("test error")), "add");
+    assert!(matches!(failure, Resp::AddedToPlaylist { attempt: Some(7), error: Some(_), .. }));
+}
+
+#[cfg(test)]
+#[test]
+fn playlist_add_toast_translates_an_unconfirmed_reply() {
+    let answer = playlist_add_answer(0, "PL1".to_owned(), Vec::new(), PlaylistAdd::Manual(ytm::Duplicates::Skip), Err(ytm::UnconfirmedPlaylistAdd.into()), "add");
+    let expected = crate::tr!("backend-error", operation = "add", error = crate::tr!("backend-playlist-add-unconfirmed"));
+    assert!(matches!(answer, Resp::AddedToPlaylist { error: Some(error), .. } if error == expected));
+}
+
+fn playlist_created_answer(id: String, tracks: Vec<Track>, result: anyhow::Result<Option<HashSet<String>>>) -> Resp {
+    let (added, add_error) = match result {
+        Ok(Some(ids)) => (confirmed_tracks(tracks, ids), None),
+        Ok(None) => (Vec::new(), None),
+        Err(e) => (Vec::new(), Some(playlist_add_error(crate::tr!("ui-add-playlist"), &e))),
+    };
+    Resp::PlaylistCreated { id, added, add_error }
+}
+
+fn playlist_add_error(operation: &str, error: &anyhow::Error) -> String {
+    let error = if error.is::<ytm::UnconfirmedPlaylistAdd>() {
+        crate::tr!("backend-playlist-add-unconfirmed").to_owned()
+    } else {
+        error.to_string()
+    };
+    crate::tr!("backend-error", operation = operation, error = error)
+}
+
+#[cfg(test)]
+#[test]
+fn initial_playlist_add_toast_translates_an_unconfirmed_reply() {
+    let track = Track { id: "v".to_owned(), ..Default::default() };
+    let answer = playlist_created_answer("PLA".to_owned(), vec![track], Err(ytm::UnconfirmedPlaylistAdd.into()));
+    let expected = crate::tr!("backend-error", operation = crate::tr!("ui-add-playlist"), error = crate::tr!("backend-playlist-add-unconfirmed"));
+    assert!(matches!(answer, Resp::PlaylistCreated { id, added, add_error: Some(error) } if id == "PLA" && added.is_empty() && error == expected));
+}
+
 fn confirmed_tracks(tracks: Vec<Track>, mut added: HashSet<String>) -> Vec<Track> {
     tracks.into_iter().filter(|track| added.remove(&track.id)).collect()
 }
@@ -3739,6 +3866,30 @@ mod resolve_tests {
         let (file, size) = stream::probe_feed(&http, &feed.url, webmusic::UA).await.unwrap();
         println!("  -> {file}: {size} bytes");
         assert!(size > 0);
+    }
+}
+
+#[cfg(test)]
+mod collection_account_tests {
+    use super::*;
+
+    #[test]
+    fn queued_collection_pages_are_rejected_after_account_changes() {
+        let dir = std::env::temp_dir().join(format!("ytm-collection-account-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = ytmapi::Api::new(&dir);
+        let a = crate::webmusic::Session::new("SAPISID=test-a".into(), 0, None);
+        assert!(api.sign_in(a.clone()));
+        let queued = CollectionAccount::capture(&api);
+        assert!(queued.is_current(&api));
+        assert!(api.sign_in(crate::webmusic::Session::new("SAPISID=test-b".into(), 0, None)));
+        assert_ne!(queued.scope(), CollectionAccount::capture(&api).scope());
+        assert!(!queued.is_current(&api));
+        assert!(api.sign_in(a));
+        assert_eq!(queued.scope(), CollectionAccount::capture(&api).scope());
+        assert!(!queued.is_current(&api));
+        api.sign_out();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
