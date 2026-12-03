@@ -166,7 +166,6 @@ pub struct TakeoutImportStats {
 pub struct SmartMirror {
     pub smart_id: String,
     pub playlist_id: String,
-    pub pending_delete: bool,
 }
 
 pub struct LibraryDb {
@@ -992,12 +991,10 @@ impl LibraryDb {
     /// still hidden, but never returned here as targets of automated writes.
     pub fn smart_mirrors(&self, scope: &(String, String)) -> Result<Vec<SmartMirror>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT smart_id, m.playlist_id,
-            NOT EXISTS (SELECT 1 FROM smart_playlists WHERE id = smart_id)
-            FROM local_smart_mirrors AS m JOIN local_smart_mirror_ids AS r USING(account, channel, playlist_id)
+        let mut stmt = conn.prepare("SELECT smart_id, m.playlist_id FROM local_smart_mirrors AS m JOIN local_smart_mirror_ids AS r USING(account, channel, playlist_id)
             WHERE m.account = ?1 AND m.channel = ?2 AND r.created")?;
         let rows = stmt.query_map(params![scope.0, scope.1], |r| Ok(SmartMirror {
-            smart_id: r.get(0)?, playlist_id: r.get(1)?, pending_delete: r.get(2)?,
+            smart_id: r.get(0)?, playlist_id: r.get(1)?,
         }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1925,7 +1922,7 @@ mod tests {
         assert!(db.smart_mirrors(&("other account".into(), scope.1.clone())).unwrap().is_empty());
         db.delete_smart_playlist(&p.id).unwrap();
         let rows = db.smart_mirrors(&scope).unwrap();
-        assert!(rows[0].pending_delete);
+        assert_eq!(rows[0].playlist_id, "PLours");
         assert_eq!(rows[0].playlist_id, "PLours");
         db.forget_smart_mirror(&scope, &p.id).unwrap();
         assert!(db.smart_mirrors(&scope).unwrap().is_empty());

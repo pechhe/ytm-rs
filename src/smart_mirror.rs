@@ -94,28 +94,23 @@ impl Sync {
         anyhow::ensure!(api.epoch() == epoch, "account changed");
         let cache_scope = (account.cache_id().to_owned(), account.channel().unwrap_or_default().to_owned());
         db.verify_smart_library_account(&cache_scope, scope)?;
-        let now = now_unix();
+        let scope = scope.clone();
+        let view = self.sync_playlists(remote, db, &scope, &cache_scope, now_unix()).await?;
+        Ok((view, scope))
+    }
+
+    async fn sync_playlists(&mut self, remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), cache_scope: &(String, String), now: i64) -> Result<View> {
         let day = series::local_date(now);
         let mut bindings: HashMap<_, _> = db.smart_mirrors(scope)?.into_iter().map(|m| (m.smart_id.clone(), m)).collect();
         let mut used = 0;
         const BUDGET: usize = 2;
-        for m in bindings.values().filter(|m| m.pending_delete) {
-            if used >= BUDGET { break; }
-            if self.retry_at.get(&m.smart_id).is_some_and(|at| now < *at) { continue; }
-            used += 1;
-            match delete_bound(remote, m).await.and_then(|done| {
-                if done { db.forget_smart_mirror(scope, &m.smart_id)?; }
-                Ok(done)
-            }) {
-                Ok(true) => { self.retry_at.remove(&m.smart_id); self.inspected.remove(&m.smart_id); }
-                Ok(false) => { self.retry_at.insert(m.smart_id.clone(), now + RETRY); }
-                Err(e) => {
-                    log::warn!("pending mirror deletion {}: {e:#}", m.smart_id);
-                    self.retry_at.insert(m.smart_id.clone(), now + RETRY);
-                }
-            }
-        }
-        let (playlists, library) = inputs(db, now, Some(&cache_scope)).inspect_err(|e| log::warn!("skipping mirror sync: {e:#}")).unwrap_or_default();
+        let (mut playlists, library) = inputs(db, now, Some(cache_scope)).inspect_err(|e| log::warn!("skipping mirror sync: {e:#}")).unwrap_or_default();
+        let opted_in = db.rotating_mirrors_enabled(scope)?;
+        playlists.retain(|p| !p.rotates_daily() || opted_in.contains(&p.id));
+        // Keep dormant bindings in the DB and out of both sync and duplicate cleanup.
+        let active: HashSet<_> = playlists.iter().map(|p| p.id.as_str()).collect();
+        self.inspected.retain(|id, _| active.contains(id.as_str()));
+        self.retry_at.retain(|id, _| active.contains(id.as_str()));
         let mut evaluator = Evaluator::new(&library, now);
         let mut more = false;
         let start = self.resume.take().and_then(|id| playlists.iter().position(|p| p.id == id)).unwrap_or(0);
@@ -125,11 +120,6 @@ impl Sync {
                 break;
             }
             let rotation_scope = p.rotates_daily().then_some(scope);
-            if !rotation_allowed(db, &p.id, rotation_scope)? {
-                self.inspected.remove(&p.id);
-                self.retry_at.remove(&p.id);
-                continue;
-            }
             if self.retry_at.get(&p.id).is_some_and(|at| now < *at) { continue; }
             let title = playlist_title(&p.name);
             let ids = match video_ids(p, &mut evaluator) {
@@ -161,11 +151,11 @@ impl Sync {
         }
         let mut view = View { more: more || used == BUDGET, ..View::default() };
         for m in db.smart_mirrors(scope)? {
-            if !m.pending_delete && self.inspected.contains_key(&m.smart_id) {
+            if self.inspected.contains_key(&m.smart_id) {
                 view.bound.insert(m.smart_id, m.playlist_id);
             }
         }
-        Ok((view, scope.clone()))
+        Ok(view)
     }
 
     pub async fn delete_duplicates(&self, api: &Api, db: &LibraryDb, epoch: u64, smart: &str, ids: &[String]) -> Result<()> {
@@ -262,15 +252,6 @@ async fn discover(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, S
         failure = failure.and(result);
     }
     failure
-}
-
-async fn delete_bound(remote: &impl MirrorRemote, mirror: &SmartMirror) -> Result<bool> {
-    let id = &mirror.playlist_id;
-    match remote.inspect(id).await? {
-        Inspection::Found(p, _) if p.owned => { remote.delete(id).await?; Ok(true) }
-        Inspection::Missing => Ok(true),
-        _ => Ok(false),
-    }
 }
 
 async fn delete_duplicates(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), smart: &str, ids: &[String]) -> Result<()> {
@@ -609,19 +590,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_cleanup_only_deletes_the_receipted_playlist() {
+    async fn opted_out_and_removed_rotating_mirrors_make_no_remote_calls() {
+        use ytm_core::smart_playlist::Refresh;
         let dir = Scratch::new();
         let db = LibraryDb::open(&dir.0).unwrap();
-        let smart = smart(&db);
         let s = scope();
         let remote = MockRemote::default();
-        sync_one(&remote, &db, &smart).await.unwrap();
-        remote.add("PLextra", Some(&remote.created.borrow()[0]));
-        db.delete_smart_playlist(&smart).unwrap();
-        let pending = db.smart_mirrors(&s).unwrap().remove(0);
-        assert!(pending.pending_delete && delete_bound(&remote, &pending).await.unwrap());
-        assert_eq!(*remote.deleted.borrow(), ["PLcreated1"]);
+        let mut presets = db.list_smart_playlists().unwrap().into_iter();
+        let mut rotating = presets.next().unwrap();
+        for p in presets {
+            db.delete_smart_playlist(&p.id).unwrap();
+        }
+        rotating.output.refresh = Refresh::Daily;
+        db.upsert_smart_playlist(&rotating).unwrap();
+        let removed = "removed@window";
+        db.upsert_smart_playlist(&SmartPlaylist { id: removed.into(), ..rotating.clone() }).unwrap();
+        for (smart, id) in [(rotating.id.as_str(), "PLoptedOut"), (removed, "PLremoved")] {
+            db.set_rotating_mirror(&s, smart, true).unwrap();
+            db.record_mirror_create(&s, smart, id).unwrap();
+            remote.add(id, Some("Mirror"));
+        }
+        db.set_rotating_mirror(&s, &rotating.id, false).unwrap();
+        db.delete_smart_playlist("removed@window").unwrap();
+        let mut sync = Sync::default();
+        sync.inspected.insert("removed@window".into(), (0, None));
+        sync.inspected.insert(rotating.id.clone(), (0, None));
+        assert!(sync.sync_playlists(&remote, &db, &s, &s, 0).await.unwrap().bound.is_empty());
+        assert!(remote.inspected.borrow().is_empty());
+        assert!(remote.created.borrow().is_empty() && remote.edited.borrow().is_empty() && remote.deleted.borrow().is_empty());
         assert_eq!(remote.scans.get(), 0);
+        assert_eq!(db.smart_mirrors(&s).unwrap().len(), 2);
+        assert!(!db.rotating_mirror_enabled(&s, "removed@window").unwrap());
     }
 
     #[tokio::test]
