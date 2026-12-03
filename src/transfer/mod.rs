@@ -6,7 +6,11 @@
 //! private playlist or like the songs. The UI reads the shared [`Job`] each frame.
 //! Progress is saved as it goes, so quitting or losing the connection never repeats work.
 
+mod albums;
 pub mod spotify;
+
+#[cfg(test)]
+mod matching_live;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -14,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use albums::Albums;
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream};
 
@@ -163,6 +168,7 @@ pub struct Job {
     /// When the current search pass started, and how many songs it had left then.
     search_started: Option<(Instant, usize)>,
     pub doubts: Vec<Doubt>,
+    albums: Arc<Albums>,
     /// Liking or adding: done, of the total.
     pub saving: (usize, usize),
     /// Liking again the songs YouTube Music dropped: done, of how many.
@@ -542,18 +548,19 @@ impl Transfer {
     /// kept unless another is picked) and its alternatives are searched. Returns its place
     /// in the review.
     pub fn edit_match(self: &Arc<Self>, rt: &crate::backend::Backend, index: usize) -> Option<usize> {
-        let track = {
+        let (track, albums) = {
             let mut guard = self.job.lock().unwrap();
             let job = guard.as_mut()?;
             if let Some(k) = job.doubts.iter().position(|d| d.index == index) {
                 return Some(k);
             }
+            let track = job.tracks.get(index)?.clone();
             job.doubts.push(Doubt { index, candidates: Vec::new(), videos: Vec::new(), decision: None, loading: true });
-            job.tracks.get(index)?.clone()
+            (track, job.albums.clone())
         };
         let (this, api) = (self.clone(), rt.api());
         rt.spawn(async move {
-            let found = candidates(&api, &track).await.unwrap_or_default();
+            let found = candidates(&api, &albums, &track).await;
             if let Some(job) = this.job.lock().unwrap().as_mut()
                 && let Some(d) = job.doubts.iter_mut().find(|d| d.index == index)
             {
@@ -613,6 +620,7 @@ impl Transfer {
             not_songs: 0,
             search_started: None,
             doubts: Vec::new(),
+            albums: Arc::default(),
             saving: (0, 0),
             redo: None,
             waiting: false,
@@ -786,13 +794,17 @@ impl Transfer {
         }
 
         // ---- search YouTube Music; a pass that hits network trouble leaves songs pending for the next
-        self.with_job(|j| j.phase = Phase::Searching);
+        let albums = self.with_job(|j| {
+            j.phase = Phase::Searching;
+            j.albums.clone()
+        });
+        let albums = albums.as_ref();
         self.wake();
         for pass in 0..3 {
             if pass > 0 {
                 tokio::time::sleep(Duration::from_secs(3 * pass)).await;
             }
-            if self.search_pass(api).await? == 0 {
+            if self.search_pass(api, albums).await? == 0 {
                 break;
             }
         }
@@ -814,7 +826,7 @@ impl Transfer {
                 if self.checkpoint().await.is_err() {
                     return (i, Vec::new());
                 }
-                (i, candidates(api, &t).await.unwrap_or_default())
+                (i, candidates(api, albums, &t).await)
             })
             .buffer_unordered(CONCURRENCY)
             .collect()
@@ -826,14 +838,13 @@ impl Transfer {
                 // YouTube's results vary between searches, so the second one often has the exact song,
                 // or at least a likelier pick than the first.
                 let t = &j.tracks[i];
-                let songs: Vec<YtTrack> = cands.iter().filter(|(_, video)| !video).map(|(h, _)| h.clone()).collect();
-                if let Some((hit, sure)) = best(&songs, t) {
-                    if sure {
-                        j.results[i] = Search::Found(hit);
+                if let Some((hit, _)) = cands.first() {
+                    if matches(hit, t) {
+                        j.results[i] = Search::Found(hit.clone());
                         continue;
                     }
-                    if j.results[i].track().is_none_or(|cur| score(&hit, t) > score(cur, t)) {
-                        j.results[i] = Search::Unsure(hit);
+                    if j.results[i].track().is_none_or(|cur| score(hit, t) > score(cur, t)) {
+                        j.results[i] = Search::Unsure(hit.clone());
                     }
                 }
                 let (candidates, videos) = cands.into_iter().unzip();
@@ -980,7 +991,7 @@ impl Transfer {
     }
 
     /// One pass over the pending songs; returns how many are still pending (failed).
-    async fn search_pass(&self, api: &Api) -> Result<usize> {
+    async fn search_pass(&self, api: &Api, albums: &Albums) -> Result<usize> {
         let todo: Vec<(usize, Track)> = self.with_job(|j| {
             let todo: Vec<(usize, Track)> = (0..j.tracks.len()).filter(|&i| j.results[i] == Search::Pending).map(|i| (i, j.tracks[i].clone())).collect();
             j.search_started = Some((Instant::now(), todo.len()));
@@ -991,7 +1002,7 @@ impl Transfer {
                 if let Err(e) = self.checkpoint().await {
                     return (i, Err(e));
                 }
-                (i, search_song(api, &t).await)
+                (i, search_song(api, albums, &t).await)
             })
             .buffer_unordered(SEARCHES);
         let (mut failed, mut last_save, mut last_wake) = (0, Instant::now(), Instant::now());
@@ -1230,19 +1241,33 @@ fn plain_title(s: &str) -> &str {
     }
 }
 
-/// The best song result for a Spotify track, and whether it's surely the same song.
-/// YouTube's top hit is sometimes another song by the same artist or someone's cover,
-/// so the first five of each search are ranked by title and artist and the top hit only
+/// The best result for a Spotify track, and whether it's surely the same song.
+/// Look on the named album before using search: Songs search can omit catalog tracks
+/// that the album page lists. YouTube's top hit is sometimes another song by the same
+/// artist or someone's cover, so search results are ranked by title and artist and the top hit only
 /// wins ties. The fuller query runs only when the plain one finds nothing sure.
 ///
 /// Searched signed out first: YouTube refuses far fewer of those (about 1 in 20 against
 /// a quarter or more of an account's when it's busy), and a refusal costs only that
 /// search. Signed-out results miss some major-label releases, so a song still not
 /// found surely gets one signed-in search before settling.
-async fn search_song(api: &Api, t: &Track) -> Result<Option<(YtTrack, bool)>> {
+async fn search_song(api: &Api, albums: &Albums, t: &Track) -> Result<Option<(YtTrack, bool)>> {
+    match albums.find(api, t).await {
+        Some(song) if !song.has_video() => Ok(Some((song, true))),
+        // An album can list the official video without its song. Give the song
+        // search the chance to find that version before falling back to the video.
+        Some(video) => Ok(match search_song_by_title(api, t).await {
+            Ok(Some((hit, true))) if !hit.has_video() => Some((hit, true)),
+            _ => Some((video, true)),
+        }),
+        None => search_song_by_title(api, t).await,
+    }
+}
+
+async fn search_song_by_title(api: &Api, t: &Track) -> Result<Option<(YtTrack, bool)>> {
     let mut hits: Vec<YtTrack> = Vec::new();
     let add = |hits: &mut Vec<YtTrack>, found: Vec<YtTrack>| {
-        let new: Vec<YtTrack> = found.into_iter().take(5).filter(|h| !hits.iter().any(|x| x.id == h.id)).collect();
+        let new: Vec<YtTrack> = found.into_iter().filter(|h| !hits.iter().any(|x| x.id == h.id)).collect();
         hits.extend(new);
     };
     let queries = queries(t);
@@ -1276,39 +1301,52 @@ fn best(hits: &[YtTrack], t: &Track) -> Option<(YtTrack, bool)> {
     Some((hit.clone(), matches(hit, t)))
 }
 
-/// What to offer for a doubtful song: the top songs, likeliest first, then videos.
-async fn candidates(api: &Api, t: &Track) -> Result<Vec<(YtTrack, bool)>> {
+/// Include the album song even if neither of the review searches returns it.
+async fn candidates(api: &Api, albums: &Albums, t: &Track) -> Vec<(YtTrack, bool)> {
     let q = queries(t).swap_remove(0);
-    let (songs, videos) = tokio::try_join!(ytm::search_songs_in_english(api, &q, true), ytm::search_tracks_signed_in(api, &q, ytm::Filter::Videos))?;
+    let (album, songs, videos) = tokio::join!(albums.find(api, t), ytm::search_songs_in_english(api, &q, true), ytm::search_tracks_signed_in(api, &q, ytm::Filter::Videos));
+    rank_candidates(album, songs.unwrap_or_default(), videos.unwrap_or_default(), t)
+}
+
+fn rank_candidates(album: Option<YtTrack>, songs: Vec<YtTrack>, videos: Vec<YtTrack>, t: &Track) -> Vec<(YtTrack, bool)> {
+    use std::cmp::Reverse;
+
+    let album_id = album.as_ref().filter(|h| !h.has_video()).map(|h| h.id.clone());
     let mut out: Vec<(YtTrack, bool)> = Vec::new();
-    for (hit, video) in songs.into_iter().take(5).map(|s| (s, false)).chain(videos.into_iter().take(3).map(|v| (v, true))) {
+    let videos = videos.into_iter().take(3).map(|mut v| { v.video = true; v });
+    for hit in album.into_iter().chain(songs.into_iter().take(5)).chain(videos) {
+        let video = hit.has_video();
         // The same song is often listed twice, from the album and a single.
         let label = |t: &YtTrack| (t.title.to_lowercase(), t.artist_line().to_lowercase());
-        if !out.iter().any(|(h, _)| h.id == hit.id || (!video && label(h) == label(&hit))) {
+        if !out.iter().any(|(h, v)| h.id == hit.id || (!video && !v && label(h) == label(&hit))) {
             out.push((hit, video));
         }
     }
-    // Likeliest songs first; videos stay last, in YouTube's order.
-    out.sort_by_key(|(h, video)| (*video, if *video { 0 } else { -score(h, t) }));
-    Ok(out)
+    out.sort_by_key(|(h, _)| (album_id.as_ref() != Some(&h.id), Reverse(score(h, t))));
+    out
 }
 
 /// Whether a result is surely the track: its title, one of its artists (or, when YouTube
 /// writes the artist in another script, the same length to a few seconds), and not a
 /// recording of a very different length.
 fn matches(hit: &YtTrack, t: &Track) -> bool {
-    let same_length = gap(hit, t).is_some_and(|g| g <= 3);
-    title_matches(hit, t) && !too_long_or_short(hit, t) && (artist_matches(hit, t) || (same_length && other_script(hit, t)))
+    matches_with_title(hit, t, title_score(hit, t))
 }
 
-fn title_matches(hit: &YtTrack, t: &Track) -> bool {
-    title_score(hit, t) > 0
+fn matches_with_title(hit: &YtTrack, t: &Track, title: i32) -> bool {
+    let same_length = gap(hit, t).is_some_and(|g| g <= 3);
+    title > 0 && !too_long_or_short(hit, t) && (!hit.has_video() || (same_length && title == 4))
+        && (artist_matches(hit, t) || (same_length && other_script(hit, t))) && albums::guests_match(hit, t)
 }
 
 /// 4 for the same title, 3 for one a letter or so off ("Mais Que Nada" for "Mas Que
 /// Nada"), 2 when one holds the other. YouTube writes Japanese and other titles as
 /// "はつこい - Hatsukoi": either half may be the Spotify title.
 fn title_score(hit: &YtTrack, t: &Track) -> i32 {
+    let exact = albums::exact_title(&t.name);
+    if !exact.is_empty() && albums::exact_title(&hit.title) == exact {
+        return 4;
+    }
     let want = base_title(&t.name);
     let parts = std::iter::once(hit.title.as_str()).chain(hit.title.split(" - "));
     parts
@@ -1401,7 +1439,7 @@ const VARIANTS: &[&str] = &[
     "remix", "edit", "mix", "live", "karaoke", "instrumental", "cover", "sped up", "slowed", "acoustic", "version", "made famous", "originally performed", "in the style of", "tribute", "tv size",
 ];
 
-fn score(hit: &YtTrack, t: &Track) -> i32 {
+fn score(hit: &YtTrack, t: &Track) -> (i32, bool, bool, i32, i32) {
     let title = title_score(hit, t);
     let mut score = title;
     for (i, artist) in t.artists.iter().enumerate() {
@@ -1425,7 +1463,11 @@ fn score(hit: &YtTrack, t: &Track) -> i32 {
             _ => 0,
         };
     }
-    score
+    // An unrelated song can't be rescued by artist, length or version bonuses.
+    // Leave room for a credible spelling variant to beat someone else's cover,
+    // but prefer the exact title when both versions are credible.
+    let matched = matches_with_title(hit, t, title);
+    (title.min(3), matched && !hit.has_video(), matched, title, score)
 }
 
 #[cfg(test)]
@@ -1513,6 +1555,29 @@ mod tests {
         let t = track_of("Friends Die", &["F1guss"], 205);
         let hits = vec![timed(hit("Burn", "F1guss"), "same artist", 218), timed(hit("Stolen", "ABress"), "same length", 205)];
         assert_eq!(pick(&t, hits), ("same artist".into(), false));
+    }
+
+    #[test]
+    fn song_title_beats_an_unrelated_song_by_the_artist() {
+        let t = track_of("Cheap Hotel", &["FKA twigs"], 212);
+        let wrong = timed(hit("Ultraviolet", "FKA twigs"), "TrRLNmcp4NE", 188);
+        let song = timed(hit("Cheap Hotel", "FKA twigs"), "1FlambHOszQ", 213);
+        let video = YtTrack { video: true, ..timed(hit("Cheap Hotel", "FKA twigs"), "video", 212) };
+        assert_eq!(best(&[wrong.clone(), video.clone(), song.clone()], &t), Some((song, true)));
+        assert_eq!(best(&[wrong, video.clone()], &t), Some((video, true)));
+        let exact = timed(hit("Cheap Hotel", "FKA twigs"), "exact", 219);
+        let different = timed(hit("Cheap Hotels", "FKA twigs"), "similar", 212);
+        assert_eq!(best(&[different, exact.clone()], &t), Some((exact, true)));
+    }
+
+    #[test]
+    fn featured_artist_can_be_in_the_title_or_byline() {
+        let t = track_of("Levitating (feat. DaBaby)", &["Dua Lipa", "DaBaby"], 203);
+        let solo = timed(hit("Levitating", "Dua Lipa"), "solo", 203);
+        let byline = timed(hit("Levitating", "Dua Lipa, DaBaby"), "byline", 203);
+        assert_eq!(best(&[solo.clone(), byline.clone()], &t), Some((byline, true)));
+        assert!(matches(&hit("Levitating [ft. DaBaby]", "Dua Lipa"), &t));
+        assert!(!matches(&solo, &t));
     }
 
     #[test]
@@ -1620,8 +1685,9 @@ mod live {
 
         // Search as a transfer does: SEARCHES songs at once.
         let t = Instant::now();
+        let albums = super::Albums::default();
         let found: Vec<String> = stream::iter(tracks.iter())
-            .map(|tr| super::search_song(&api, tr))
+            .map(|tr| super::search_song(&api, &albums, tr))
             .buffer_unordered(super::SEARCHES)
             .filter_map(|r| async move { r.ok().flatten().map(|(t, _)| t.id) })
             .collect()
@@ -1718,7 +1784,8 @@ mod live {
         let api = crate::ytmapi::Api::new(&std::env::temp_dir().join("ytm-rs-match-speed"));
         assert!(api.account().is_none());
         let t0 = std::time::Instant::now();
-        let results: Vec<_> = stream::iter(tracks.iter()).map(|t| super::search_song(&api, t)).buffer_unordered(std::env::var("YTM_CONC").ok().and_then(|v| v.parse().ok()).unwrap_or(super::SEARCHES)).collect().await;
+        let albums = super::Albums::default();
+        let results: Vec<_> = stream::iter(tracks.iter()).map(|t| super::search_song(&api, &albums, t)).buffer_unordered(std::env::var("YTM_CONC").ok().and_then(|v| v.parse().ok()).unwrap_or(super::SEARCHES)).collect().await;
         let sure = results.iter().filter(|r| matches!(r, Ok(Some((_, true))))).count();
         let unsure = results.iter().filter(|r| matches!(r, Ok(Some((_, false))) | Ok(None))).count();
         let failed = results.iter().filter(|r| r.is_err()).count();
@@ -1935,9 +2002,10 @@ mod live {
             ("Shinunoga E-Wa", &["Fujii Kaze"]),
         ];
         let mut sure = 0;
+        let albums = super::Albums::default();
         for (name, artists) in songs {
             let t = super::Track { name: name.to_string(), artists: artists.iter().map(|a| a.to_string()).collect(), ..Default::default() };
-            let r = super::search_song(&api, &t).await.unwrap();
+            let r = super::search_song(&api, &albums, &t).await.unwrap();
             println!("{name} -> {:?}", r.as_ref().map(|(h, s)| (h.title.clone(), h.artist_line(), *s)));
             sure += r.is_some_and(|(_, s)| s) as usize;
         }
