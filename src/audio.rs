@@ -37,6 +37,7 @@ pub enum AudioCmd {
     GaplessStarted(u64),
     /// A decoder positioned at `at`, replacing the current one; only the latest seek's lands.
     Replace { generation: u64, seek: u64, decoder: TrackDecoder, at: Duration, seekable: bool },
+    SeekFailed { generation: u64, seek: u64, event: AudioEvent },
     Pause,
     Resume,
     Stop,
@@ -785,7 +786,7 @@ type Prepared = Arc<std::sync::Mutex<Option<Receiver<anyhow::Result<TrackDecoder
 
 /// Build a decoder for `j` (it may wait for the download) and hand it to the audio thread.
 /// `pending`: the seek asked for since, if any.
-fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>, events: &Sender<AudioEvent>) {
+fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
     let seekable = !j.pos.is_zero();
     let prepared = if seekable { j.prepared.lock().unwrap().take() } else { None };
     let decoder = prepared.and_then(|rx| rx.recv().ok()).unwrap_or_else(|| stream::decoder(j.shared.clone(), seekable));
@@ -811,14 +812,33 @@ fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &
         Ok((decoder, pos)) => {
             let _ = tx.send(AudioCmd::Replace { generation, seek, decoder, at: pos, seekable });
         }
-        Err(e) => match shared.failure() {
-            Some(failure) => {
-                let _ = events.send(AudioEvent::Interrupted { generation, at: pos, failure });
-            }
-            None => {
-                let _ = events.send(AudioEvent::Error(crate::tr!("audio-seek-failed", error = e)));
-            }
-        },
+        Err(e) => {
+            let event = match shared.failure() {
+                Some(failure) => AudioEvent::Interrupted { generation, at: pos, failure },
+                None => AudioEvent::Error(crate::tr!("audio-seek-failed", error = e)),
+            };
+            let _ = tx.send(AudioCmd::SeekFailed { generation, seek, event });
+        }
+    }
+}
+
+/// The builder being idle does not mean its decoder is installed. Only the engine
+/// settles a seek, after installing the latest decoder (or handling its failure).
+#[derive(Default)]
+struct SeekProgress {
+    seq: u64,
+    pending: Option<u64>,
+}
+
+impl SeekProgress {
+    fn begin(&mut self) -> u64 {
+        self.seq += 1;
+        self.pending = Some(self.seq);
+        self.seq
+    }
+
+    fn accepts(&self, seek: u64) -> bool {
+        self.pending == Some(seek)
     }
 }
 
@@ -852,6 +872,15 @@ impl DjRequest {
         // An automatic cut waits for A to run out; a skip starts as soon as B is ready.
         link.arm_cut(if self.automatic { f64::INFINITY } else { 0.0 }, len_ms);
     }
+
+    fn rearm(&self, status: &AudioStatus) {
+        if status.dj_mix() && let Some(armed) = &self.armed {
+            let mut slot = status.dj_armed.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(dj::Armed { in_gen: 0, ..armed.clone() });
+            }
+        }
+    }
 }
 
 /// The outgoing player stays in `fading` while its decoder/clock metadata is kept
@@ -877,12 +906,6 @@ impl DjPreroll {
             self.slot.clear();
             fading.remove(index)
         })
-    }
-
-    fn rearm_after_seek(&self, status: &AudioStatus) {
-        if status.dj_mix() && let Some(armed) = &self.request.armed {
-            *status.dj_armed.lock().unwrap() = Some(dj::Armed { in_gen: 0, ..armed.clone() });
-        }
     }
 }
 
@@ -1476,6 +1499,17 @@ enum DjStart {
 /// A beat of the song mixing out cut over in this much of it, when it can't be mixed.
 const DJ_CUT_BEATS: f64 = 0.25;
 
+fn dj_ending_due(armed: Option<&dj::Armed>, pos: Duration, length: Option<Duration>, speed: f32, seek: &SeekProgress) -> bool {
+    if seek.pending.is_some() {
+        return false;
+    }
+    let at = pos + dj::LEAD.mul_f32(speed);
+    match armed {
+        Some(a) => at.as_secs_f64() * 1000.0 >= a.plan.mix_out_ms,
+        None => length.is_some_and(|end| at >= end),
+    }
+}
+
 /// Whether playback `generation`, starting, is mixed into from the song before (a
 /// transition was armed into it, and that song's waiting for it), and how. If it's
 /// mixed, moves `decoder` on to where it comes in, and tells the outgoing song when to
@@ -2040,7 +2074,7 @@ fn run(
     // Long AAC files need an index before seeking. Prepare it while they play.
     let mut prepared_seek = Prepared::default();
     // Latest seek; a slower, older seek's decoder must not land after a newer one.
-    let mut seek_seq: u64 = 0;
+    let mut seek_progress = SeekProgress::default();
     let seek_job: Arc<std::sync::Mutex<Option<SeekJob>>> = Default::default();
     let seek_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Dev hook: YTM_DEVICE_LOST=<secs> acts as if the output device disconnected that
@@ -2087,7 +2121,7 @@ fn run(
         {
             let p = dj_preroll.take().unwrap();
             if seeking {
-                p.rearm_after_seek(&status);
+                p.request.rearm(&status);
             }
             dj_waiting = None;
             *status.dj_handoff.lock().unwrap() = None;
@@ -2249,6 +2283,7 @@ fn run(
                     old.cancel();
                 }
                 current = generation;
+                seek_progress.pending = None;
                 seekable = !at.is_zero();
                 // A new slot: a seek still being built for the last song keeps the old one.
                 prepared_seek = start_prepared_seek(&s, seekable);
@@ -2313,6 +2348,7 @@ fn run(
                     old.cancel();
                 }
                 current = q.generation;
+                seek_progress.pending = None;
                 fade_out = q.fade_out;
                 song_ms = q.song_ms;
                 deck_slot = q.slot;
@@ -2336,7 +2372,7 @@ fn run(
                 wake();
             }
             Ok(AudioCmd::Replace { generation, seek, decoder, at, seekable: s }) => {
-                if generation != current || seek != seek_seq {
+                if generation != current || !seek_progress.accepts(seek) {
                     continue;
                 }
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
@@ -2361,9 +2397,17 @@ fn run(
                 }
                 let heard = output.pulled();
                 put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
+                seek_progress.pending = None;
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
                 wake();
+            }
+            Ok(AudioCmd::SeekFailed { generation, seek, event }) => {
+                if generation == current && seek_progress.accepts(seek) {
+                    seek_progress.pending = None;
+                    let _ = events.send(event);
+                    wake();
+                }
             }
             Ok(AudioCmd::SleepAt(at)) => sleep = at.map(|at| SleepTimer::new(at, Instant::now())),
             Ok(AudioCmd::Pause) if output.pauses() && !player.is_paused() => {
@@ -2433,11 +2477,18 @@ fn run(
                 }
             }
             Ok(AudioCmd::DjHandoff(ref request)) if status.wanted_gen.load(Ordering::Relaxed) != request.in_gen => {}
-            Ok(AudioCmd::DjHandoff(request)) if !status.dj_mix() || (request.out_gen != current && !(current == 0 && status.has_started(request.out_gen))) => {
+            Ok(AudioCmd::DjHandoff(request)) if !status.dj_mix()
+                || (request.out_gen != current && !(current == 0 && status.has_started(request.out_gen)))
+                // An Ending already queued for the UI can race with a seek too. Recheck
+                // it using the engine's clock, not the position that emitted the event.
+                || (request.automatic && current != 0 && !dj_ending_due(request.armed.as_ref(), song_pos(&song_ms), length, status.speed(), &seek_progress)) => {
                 let generation = request.in_gen;
                 // A stale DJ request must not turn into an ordinary Start and report
                 // B heard before it renders. Keep the current player untouched.
                 if status.wanted_gen.compare_exchange(generation, current, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    if current == request.out_gen {
+                        request.rearm(&status);
+                    }
                     ending_sent = false;
                     prepare_sent = false;
                     let _ = events.send(AudioEvent::MixCanceled { generation });
@@ -2481,6 +2532,7 @@ fn run(
                 let mixing = link.is_some();
                 fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), outro, dj: link, song_ms: Some(song_ms.clone()) });
                 current = 0;
+                seek_progress.pending = None;
                 prepared_seek = Prepared::default();
                 if !mixing {
                     status.playing.store(false, Ordering::Relaxed);
@@ -2531,6 +2583,7 @@ fn run(
                     fading.clear();
                 }
                 current = 0;
+                seek_progress.pending = None;
                 prepared_seek = Prepared::default();
                 // Also stops a seek still waiting on this download.
                 if let Some(old) = shared.take() {
@@ -2545,10 +2598,10 @@ fn run(
                     AudioCmd::Seek(pos) => (pos, None),
                     _ => unreachable!(),
                 };
-                seek_seq += 1;
                 if current == 0 {
                     continue;
                 }
+                let seek = seek_progress.begin();
                 // Silence before the seek isn't silence after it (a hidden track's start).
                 quiet_from = None;
                 clear_queued(&mut queued, &mut prepare_sent, false);
@@ -2584,6 +2637,7 @@ fn run(
                 if in_place && output.pulled() && !output.casting() && player.try_seek(pos).is_ok() {
                     log::debug!("audio: seek to {pos:?} in place");
                     position_start = pos;
+                    seek_progress.pending = None;
                     status.set_position(pos.as_millis() as u64);
                     wake();
                     continue;
@@ -2595,14 +2649,14 @@ fn run(
                 if let Some(s) = shared.clone() {
                     // One builder at a time, always for the latest seek: a burst of seeks
                     // (a jam catching up) mustn't pile up threads waiting on the download.
-                    *seek_job.lock().unwrap() = Some(SeekJob { shared: s, prepared: prepared_seek.clone(), pos, live, generation: current, seek: seek_seq });
+                    *seek_job.lock().unwrap() = Some(SeekJob { shared: s, prepared: prepared_seek.clone(), pos, live, generation: current, seek });
                     if !seek_busy.swap(true, Ordering::AcqRel) {
-                        let (job, busy, tx, events) = (seek_job.clone(), seek_busy.clone(), tx.clone(), events.clone());
+                        let (job, busy, tx) = (seek_job.clone(), seek_busy.clone(), tx.clone());
                         std::thread::spawn(move || {
                             loop {
                                 let next = job.lock().unwrap().take();
                                 match next {
-                                    Some(j) => build_seek(j, &job, &tx, &events),
+                                    Some(j) => build_seek(j, &job, &tx),
                                     None => {
                                         busy.store(false, Ordering::Release);
                                         // A seek that came in just now finds `busy` already false, or is taken here.
@@ -2614,6 +2668,8 @@ fn run(
                             }
                         });
                     }
+                } else {
+                    seek_progress.pending = None;
                 }
             }
             // Failing here is `Start`'s to report. Opened while idle, the device gets the
@@ -2897,29 +2953,14 @@ fn run(
             }
             // Mixing into the next song: it's asked for a little before the transition.
             let armed = if status.dj_mix() { status.dj_armed_for(current) } else { None };
-            if let Some(a) = &armed
+            if status.dj_mix()
+                && !ending_sent
                 && dj_preroll.is_none()
                 && fading.iter().all(|f| f.player.empty())
-                && !seek_busy.load(Ordering::Acquire)
-                && !ending_sent
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
                 && shared.as_ref().is_some_and(|s| s.error().is_none())
-                && pos.as_secs_f64() * 1000.0 + dj::LEAD.as_secs_f64() * 1000.0 * status.speed() as f64 >= a.plan.mix_out_ms
-            {
-                ending_sent = true;
-                log::debug!("audio: mixing into the next song at {:.0} ms", a.plan.mix_out_ms);
-                let _ = events.send(AudioEvent::Ending { generation: current });
-                wake();
-            }
-            if !ending_sent
-                && dj_preroll.is_none()
-                && armed.is_none()
-                && status.dj_mix()
-                && !status.hushed.load(Ordering::Relaxed)
-                && !status.stop_at_end.load(Ordering::Relaxed)
-                && shared.as_ref().is_some_and(|s| s.error().is_none())
-                && length.is_some_and(|end| pos + dj::LEAD.mul_f32(status.speed()) >= end)
+                && dj_ending_due(armed.as_ref(), pos, length, status.speed(), &seek_progress)
             {
                 ending_sent = true;
                 let _ = events.send(AudioEvent::Ending { generation: current });
@@ -2963,7 +3004,7 @@ fn run(
             if status.skip_silence.load(Ordering::Relaxed)
                 && !status.hushed.load(Ordering::Relaxed)
                 && !next_started
-                && !seek_busy.load(Ordering::Acquire)
+                && seek_progress.pending.is_none()
                 && silent_tail(&mut quiet_from, status.level(), pos, length)
             {
                 if queued.is_some() {
@@ -2980,7 +3021,7 @@ fn run(
             }
             // Paused just before the end, the song's over only once it's played again:
             // the next one mustn't start playing.
-            if player.empty() && !status.hushed.load(Ordering::Relaxed) {
+            if player.empty() && seek_progress.pending.is_none() && !status.hushed.load(Ordering::Relaxed) {
                 if dj_preroll.as_ref().is_some_and(|p| !p.link.heard()) {
                     let _ = tx.send(AudioCmd::CancelDjPreroll { generation: Some(current) });
                     continue;
@@ -3748,6 +3789,25 @@ mod tests {
     }
 
     #[test]
+    fn a_backward_seek_blocks_ending_until_the_engine_installs_the_new_clock() {
+        let mut progress = SeekProgress::default();
+        let armed = dj_armed(2, 200_000.0);
+        let due = |pos, progress: &SeekProgress| dj_ending_due(Some(&armed), Duration::from_secs(pos), None, 1.0, progress);
+        assert!(due(59, &progress));
+        let superseded = progress.begin();
+        let latest = progress.begin();
+        assert!(!progress.accepts(superseded));
+        // The worker has built and queued the replacement. A is still at the old
+        // position until the engine handles it, so don't send another Ending yet.
+        assert!(progress.accepts(latest));
+        assert!(!due(59, &progress));
+        let installed_pos = 20;
+        progress.pending = None;
+        assert!(!due(installed_pos, &progress));
+        assert!(due(59, &progress));
+    }
+
+    #[test]
     fn seeking_during_preroll_restores_a_and_rearms_a_late_mix() {
         let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
         let status = AudioStatus::default();
@@ -3760,7 +3820,7 @@ mod tests {
         let request = DjRequest { out_gen: 1, in_gen: 2, armed: Some(armed), automatic: true };
         let preroll = DjPreroll { request, link, slot, length: None, tail: None, position_start: Duration::ZERO, seekable: true, prepared_seek: Prepared::default() };
         let a = preroll.cancel(None, &status, &mut fading).unwrap();
-        preroll.rearm_after_seek(&status);
+        preroll.request.rearm(&status);
         let pos = a.song_ms.as_ref().unwrap();
         pos.store(61_000, Ordering::Relaxed);
         let mut next = status.dj_armed_for(1).unwrap();
