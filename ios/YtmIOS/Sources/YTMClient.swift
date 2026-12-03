@@ -73,8 +73,10 @@ public final class YTMClient: ObservableObject {
     /// The song menus' changes to playlists (Liked Music among them), each with when
     /// YouTube Music took it. A sync lays them over what it reads: one that began before
     /// the change may have read the playlist without it, and would otherwise put a removed
-    /// song back. An edit goes once a sync that began after it has finished.
+    /// song back. An edit goes once a sync that began at least `editLag` after it has finished.
     private var recentEdits: [(playlistId: String, change: PlaylistChange, made: ContinuousClock.Instant)] = []
+    /// How long YouTube Music may go on listing a playlist as it was before an edit.
+    private static let editLag: Duration = .seconds(60)
 
     private struct Cache: Codable {
         var playlists: [YtmPlaylistSummary]
@@ -190,8 +192,8 @@ public final class YTMClient: ObservableObject {
             songs.formUnion(saved.map(\.videoId))
             songs.formUnion(uploads.map(\.videoId))
 
-            // Edits from before this sync began are in what it read.
-            recentEdits.removeAll { $0.made < started }
+            // Edits from long enough before this sync began are in what it read.
+            recentEdits.removeAll { $0.made + Self.editLag <= started }
             playlists = lists
             playlistEntries = Dictionary(uniqueKeysWithValues: entries.map { id, read in (id, withRecentEdits(read, of: id)) })
             ownPlaylistIds = own
