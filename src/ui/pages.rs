@@ -68,6 +68,9 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     });
     app.page_scrolled = out.state.clamped_offset().y;
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
+    if page == Page::Radio {
+        super::radio::overlay(app, ui.ctx(), out.inner_rect);
+    }
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
     if page == Page::Home {
         let remaining = out.content_size.y - (out.state.clamped_offset().y + out.inner_rect.height());

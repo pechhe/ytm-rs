@@ -35,6 +35,14 @@ struct RootTabView: View {
 
     var body: some View {
         TabView {
+            #if DEBUG
+            // Design options for a Radio tab (`-YtmRadioMock a|b|c`), opened first.
+            if let option = RadioMock.option {
+                RadioMock.view(option)
+                    .tabItem { Label("Radio", systemImage: "dot.radiowaves.left.and.right") }
+            }
+            #endif
+
             LibraryView()
                 .miniPlayerSpace { showNowPlaying = true }
                 .tabItem { Label("Library", systemImage: "music.note.list") }

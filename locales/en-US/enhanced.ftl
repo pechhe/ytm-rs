@@ -191,3 +191,25 @@ radio-find-failed = Couldn't search for stations: { $why }
 radio-add-url = Add a stream address
 radio-add-name = Name
 radio-add = Add
+
+## Radio design options (YTM_RADIO_LAYOUT), until one is chosen
+radio-opt-whats-this = What's this song?
+radio-opt-listening = Listening to the last 12 seconds…
+radio-opt-heard = Heard on the radio
+radio-opt-result = Heard at { $time } on { $station }
+radio-opt-held = Rewinds as far as { $time } ({ $length } held of 3 hours)
+radio-opt-held-short = { $length } held
+radio-opt-live = Live
+radio-opt-live-at = Live at { $time }
+radio-opt-behind = { $time } behind live
+radio-opt-behind-at = { $time } behind live, aired at { $at }
+radio-opt-your-stations = Your stations
+radio-opt-search-hint = Search 50,000 stations
+radio-opt-add-stream = Add a stream
+radio-opt-find-more = Find stations
+radio-opt-found = Stations found
+radio-opt-not-held = Not recorded yet
+radio-opt-save = Save station
+radio-opt-hours = { $h } h { $m } min
+radio-opt-minutes = { $m } min
+radio-opt-pick = Pick a station to start listening. You can rewind up to three hours once it's on.

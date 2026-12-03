@@ -13,6 +13,8 @@ use crate::model::Track;
 use crate::radio::{CaptureProblem, Health, Snapshot, Station, go_back_point};
 use crate::theme::{self, icon};
 
+mod options;
+
 type Found = Arc<Mutex<Option<Result<Vec<Station>, String>>>>;
 
 #[derive(Default)]
@@ -33,6 +35,8 @@ pub struct RadioUi {
     gain: Option<f32>,
     /// The song player was playing last frame.
     song_playing: bool,
+    /// The design options' own state (`YTM_RADIO_LAYOUT`).
+    opt: options::State,
 }
 
 /// Every frame, wherever the app is: the radio and the song player take turns, and the
@@ -50,6 +54,11 @@ pub(super) fn logic(app: &mut App) {
         app.radio_ui.gain = Some(gain);
         app.radio.set_volume(gain);
     }
+}
+
+/// Over the page, outside its scrolling: the design option with a live bar draws it.
+pub(super) fn overlay(app: &mut App, ctx: &egui::Context, area: egui::Rect) {
+    options::overlay(app, ctx, area);
 }
 
 /// The radio takes over from the song player.
@@ -77,7 +86,11 @@ pub fn page(app: &mut App, ui: &mut Ui) {
         app.radio_ui.results = Some(r);
         app.radio_ui.searching = false;
     }
-    let snap = app.radio.snapshot();
+    let snap = options::snapshot(app, ui);
+    if let Some(layout) = options::layout() {
+        options::page(app, ui, &snap, layout);
+        return;
+    }
     if snap.station.is_some() || app.radio_ui.searching {
         // The timeline moves and the stream's state changes by itself.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
