@@ -50,10 +50,10 @@ mod tests {
 
 impl App {
     pub(super) fn heard_like_action(&self, like: bool) -> Option<Action> {
-        Some(Action::LikeHeard { like, video_id: self.playing_id()?.to_owned(), generation: self.generation })
+        Some(Action::LikeHeard { like, video_id: self.playing_id()?.to_owned(), generation: self.generation, epoch: self.rating_epoch })
     }
 
-    fn request_unlike(&mut self, unlike: Unlike) {
+    fn request_unlike(&mut self, unlike: Unlike, epoch: u64) {
         if !self.logged_in {
             self.toast(crate::tr!("status-sign-in-like"));
             return;
@@ -62,33 +62,34 @@ impl App {
             Unlike::Track(track) => {
                 if let Some(id) = track.stands_for.clone() {
                     let video = Track { id, video: true, stands_for: None, ..track.clone() };
-                    self.unlike_versions(track, video);
+                    self.unlike_versions(track, video, epoch);
                     return;
                 }
                 let send = Req::Like { video_id: track.id.clone(), like: false };
-                self.unlike_soon(vec![track], send);
+                self.unlike_soon(vec![track], send, epoch);
             }
-            Unlike::Versions(song, video) => self.unlike_versions(song, video),
-            Unlike::Selection(tracks) => self.unlike_selection(tracks),
+            Unlike::Versions(song, video) => self.unlike_versions(song, video, epoch),
+            Unlike::Selection(tracks) => self.unlike_selection(tracks, epoch),
             Unlike::Rating(track) => {
                 let send = Req::RemoveRating { video_id: track.id.clone(), was_disliked: false };
-                self.unlike_soon(vec![track], send);
+                self.unlike_soon(vec![track], send, epoch);
             }
         }
     }
 
-    fn unlike_versions(&mut self, song: Track, video: Track) {
+    fn unlike_versions(&mut self, song: Track, video: Track, epoch: u64) {
         let send = Req::UnlikeBoth { song: song.id.clone(), video: video.id.clone() };
-        self.unlike_soon(vec![song, video], send);
+        self.unlike_soon(vec![song, video], send, epoch);
     }
 
-    fn unlike_selection(&mut self, tracks: Vec<Track>) {
+    fn unlike_selection(&mut self, tracks: Vec<Track>, epoch: u64) {
         if let Some((tracks, send)) = selection_unlike(tracks, &self.liked) {
-            self.unlike_soon(tracks, send);
+            self.unlike_soon(tracks, send, epoch);
         }
     }
 
     pub(super) fn apply(&mut self, a: Action) {
+        let Some(a) = a.for_rating_epoch(self.backend.api().epoch()) else { return };
         // In someone else's jam, playback changes become requests to the host.
         let a = if self.jam.guest() {
             match jam::guest_action(self, a) {
@@ -278,28 +279,28 @@ impl App {
                 self.clear_staged();
                 self.audio.send(crate::audio::AudioCmd::ClearNext);
             }
-            Action::Like(t, false) => self.request_unlike(Unlike::Track(t)),
-            Action::Like(t, true) => { self.like_tracks(vec![t], None, false); }
+            Action::Like(t, false, epoch) => self.request_unlike(Unlike::Track(t), epoch),
+            Action::Like(t, true, epoch) => { self.like_tracks(vec![t], None, false, epoch); }
             // The heart of what's playing stands for both a music video and the song version
             // standing in for it: taking it away takes both likes, whichever are there.
-            Action::LikeHeard { like, video_id, generation } => {
+            Action::LikeHeard { like, video_id, generation, epoch } => {
                 if generation != self.generation || self.playing_id() != Some(video_id.as_str()) {
                     return;
                 }
                 let Some(heard) = self.playing_track().cloned() else { return };
                 let video = self.playing_as().and(self.current()).cloned();
                 if like {
-                    self.like_tracks(vec![heard], video.as_ref().map(|t| t.id.as_str()), false);
+                    self.like_tracks(vec![heard], video.as_ref().map(|t| t.id.as_str()), false, epoch);
                     return;
                 }
                 match video {
-                    Some(video) => self.request_unlike(Unlike::Versions(heard, video)),
-                    None => self.request_unlike(Unlike::Track(heard)),
+                    Some(video) => self.request_unlike(Unlike::Versions(heard, video), epoch),
+                    None => self.request_unlike(Unlike::Track(heard), epoch),
                 }
             }
-            Action::LikeMany(tracks, false) => self.request_unlike(Unlike::Selection(tracks)),
-            Action::LikeMany(tracks, true) => { self.like_tracks(tracks, None, true); }
-            Action::Dislike(t) => {
+            Action::LikeMany(tracks, false, epoch) => self.request_unlike(Unlike::Selection(tracks), epoch),
+            Action::LikeMany(tracks, true, epoch) => { self.like_tracks(tracks, None, true, epoch); }
+            Action::Dislike(t, epoch) => {
                 if !self.logged_in { self.toast(crate::tr!("status-sign-in-rate")); return; }
                 let id = Some(t.id.as_str());
                 let skip_generation = (!self.jam.guest() && (self.current_id() == id || self.playing_id() == id)).then_some(self.generation);
@@ -307,15 +308,15 @@ impl App {
                     return self.rating_db_error(e);
                 }
                 self.rating(|id| id == t.id);
-                self.backend.request_at(Req::Dislike { video_id: t.id, skip_generation }, self.rating_epoch);
+                self.backend.request_at(Req::Dislike { video_id: t.id, skip_generation }, epoch);
             }
-            Action::RemoveDislike(video_id) => {
+            Action::RemoveDislike(video_id, epoch) => {
                 if !self.logged_in { self.toast(crate::tr!("status-sign-in-rate")); return; }
                 self.rating(|id| id == video_id);
-                self.backend.request_at(Req::RemoveRating { video_id, was_disliked: true }, self.rating_epoch);
+                self.backend.request_at(Req::RemoveRating { video_id, was_disliked: true }, epoch);
             }
-            Action::RemoveLike(track) => self.request_unlike(Unlike::Rating(track)),
-            Action::Love(track) => self.love_track(track),
+            Action::RemoveLike(track, epoch) => self.request_unlike(Unlike::Rating(track), epoch),
+            Action::Love(track, epoch) => self.love_track(track, epoch),
             Action::LikeOnAdd(id, on) => {
                 if let Err(e) = self.library_db.set_like_on_add(&id, on) {
                     log::warn!("playlist {id}: {e:#}");

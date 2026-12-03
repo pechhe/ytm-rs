@@ -142,6 +142,14 @@ pub(super) struct LikeGesture {
 // The input owner and target are both part of the identity. A new button or selection
 // starts from zero, even when it occupies the same place as the previous one.
 // The palette keeps focus in its search field and forwards the initial Enter press.
+fn unlike_settings(ctx: &Context) -> (bool, f64, u64) {
+    ctx.data(|d| d.get_temp(Id::unique("unlike-gesture-settings"))).unwrap_or_default()
+}
+
+pub(super) fn rating_epoch(ui: &Ui) -> u64 {
+    unlike_settings(ui.ctx()).2
+}
+
 pub(super) fn like_gesture(
     ui: &Ui,
     response: &Response,
@@ -150,7 +158,7 @@ pub(super) fn like_gesture(
     selected_enter_press: Option<bool>,
 ) -> LikeGesture {
     let ctx = ui.ctx();
-    let (enabled, seconds, account) = ctx.data(|d| d.get_temp::<(bool, f64, u64)>(Id::unique("unlike-gesture-settings"))).unwrap_or_default();
+    let (enabled, seconds, account) = unlike_settings(ctx);
     let target = response.id.with((target, account));
     let state = Id::unique("unlike-gesture");
     let pass = ctx.cumulative_pass_nr();
@@ -284,11 +292,11 @@ impl Heart {
     }
 
     /// A click on a song's heart: like it, love it, or take both away.
-    pub fn next(self, track: Track) -> Action {
+    pub fn next(self, track: Track, epoch: u64) -> Action {
         match self {
-            Self::None => Action::Like(track, true),
-            Self::Liked => Action::Love(track),
-            Self::Loved => Action::RemoveLike(track),
+            Self::None => Action::Like(track, true, epoch),
+            Self::Liked => Action::Love(track, epoch),
+            Self::Loved => Action::RemoveLike(track, epoch),
         }
     }
 }
@@ -493,7 +501,7 @@ pub(super) fn player_heart(app: &App, ui: &Ui, resp: &Response, center: egui::Po
     }
     match heart {
         Heart::None => app.heard_like_action(true),
-        Heart::Liked => app.playing_track().cloned().map(Action::Love),
+        Heart::Liked => app.playing_track().cloned().map(|track| Action::Love(track, app.rating_epoch)),
         Heart::Loved => app.heard_like_action(false),
     }
 }
@@ -686,7 +694,8 @@ pub(super) fn player_button(app: &mut App, ui: &Ui, rect: Rect, track: &Track, s
     super::vector::dislike(ui, rect.center(), size, disliked, theme::with_alpha(color, a));
     widgets::focus_ring(ui, &resp, rect, rect.width() / 2.0);
     if resp.clicked() {
-        app.actions.push(if disliked { Action::RemoveDislike(track.id.clone()) } else { Action::Dislike(track.clone()) });
+        let epoch = app.rating_epoch;
+        app.actions.push(if disliked { Action::RemoveDislike(track.id.clone(), epoch) } else { Action::Dislike(track.clone(), epoch) });
     }
 }
 
@@ -944,9 +953,12 @@ mod tests {
         let track = Track { id: "audio".into(), title: "Song".into(), stands_for: Some("video".into()), ..Default::default() };
         let opts = widgets::RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None };
         let look = &crate::preset::active().app.row_look;
+        let api = crate::ytmapi::Api::mocked(|_, _, _| panic!("the old click must not reach the new channel"));
         // The neutral rating is only known after the account's reply.
         for (rating, icons) in [(None, true), (Some(Indifferent), true), (Some(Like), true), (Some(Dislike), true), (Some(Indifferent), false)] {
+            api.switch_mock_account("old");
             let ctx = Context::default();
+            Settings::load(|_| None).share_unlike_settings(&ctx, api.epoch());
             crate::theme::install_fonts(&ctx, "", &[]);
             let ratings = rating.into_iter().map(|rating| ("video".to_owned(), rating)).collect();
             ctx.data_mut(|d| d.insert_temp(rows_id(), Rows { enabled: true, icons, ratings, ..Default::default() }));
@@ -983,13 +995,16 @@ mod tests {
             frame(vec![click(true)]);
             let (_, _, _, played, acts) = frame(vec![click(false)]);
             match (rating, icons) {
-                (Some(Indifferent), true) => assert!(matches!(&acts[..], [Action::Like(t, true)] if t.id == "video" && t.stands_for.is_none())),
+                (Some(Indifferent), true) => assert!(matches!(&acts[..], [Action::Like(t, true, epoch)] if t.id == "video" && t.stands_for.is_none() && *epoch == api.epoch())),
                 // A liked song's heart loves it next (a loved one's then takes the like away).
-                (Some(Like), true) => assert!(matches!(&acts[..], [Action::Love(t)] if t.id == "video" && t.stands_for.is_none())),
-                (Some(Dislike), true) => assert!(matches!(&acts[..], [Action::RemoveDislike(id)] if id == "video")),
+                (Some(Like), true) => assert!(matches!(&acts[..], [Action::Love(t, epoch)] if t.id == "video" && t.stands_for.is_none() && *epoch == api.epoch())),
+                (Some(Dislike), true) => assert!(matches!(&acts[..], [Action::RemoveDislike(id, epoch)] if id == "video" && *epoch == api.epoch())),
                 _ => assert!(acts.is_empty()),
             }
             assert_eq!(played, rating.is_none() || !icons);
+            // Account responses are pumped before the actions queued by the click.
+            api.switch_mock_account("new");
+            assert!(acts.into_iter().all(|a| a.for_rating_epoch(api.epoch()).is_none()), "stale row click must not reach rating dispatch");
         }
     }
 }

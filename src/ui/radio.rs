@@ -350,7 +350,7 @@ fn captures(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         match &track {
             Some(t) => {
                 if widgets::icon_button(&mut row, icon::HEART, 15.0, crate::tr!("radio-like"), false).clicked() {
-                    like = Some(t.clone());
+                    like = Some((Action::Like(t.clone(), true, app.rating_epoch), t.id.clone()));
                 }
                 if pill(&mut row, crate::tr!("radio-play-song"), Some(icon::PLAY), false).clicked() {
                     play = Some(t.clone());
@@ -375,9 +375,8 @@ fn captures(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         app.radio.set_paused(true);
         app.play_list(vec![t], 0);
     }
-    if let Some(t) = like {
-        let id = t.id.clone();
-        app.apply(Action::Like(t, true));
+    if let Some((action, id)) = like {
+        app.apply(action);
         if app.liked.contains(&id) {
             app.toast(crate::tr!("radio-liked"));
         }

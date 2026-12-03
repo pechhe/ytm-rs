@@ -214,26 +214,26 @@ impl App {
         self.toast(crate::tr!("status-rating-save-failed"));
     }
 
-    pub(super) fn like_tracks(&mut self, tracks: Vec<Track>, paired: Option<&str>, many: bool) {
+    pub(super) fn like_tracks(&mut self, tracks: Vec<Track>, paired: Option<&str>, many: bool, epoch: u64) {
         if !self.logged_in {
             self.toast(crate::tr!("status-sign-in-like"));
             return;
         }
         let before = self.pending_unlikes().len();
-        let (backend, epoch) = (self.backend.clone(), self.rating_epoch);
+        let backend = self.backend.clone();
         match self.like_state().like(tracks, paired, many, |req| backend.request_at(req, epoch)) {
             Ok((tracks, changed)) => self.after_liking(before, &tracks, changed),
             Err(e) => self.rating_db_error(e),
         }
     }
 
-    pub(super) fn love_track(&mut self, track: Track) {
+    pub(super) fn love_track(&mut self, track: Track, epoch: u64) {
         if !self.logged_in {
             self.toast(crate::tr!("status-sign-in-like"));
             return;
         }
         let before = self.pending_unlikes().len();
-        let (backend, epoch) = (self.backend.clone(), self.rating_epoch);
+        let backend = self.backend.clone();
         match self.like_state().love(track, |req| backend.request_at(req, epoch)) {
             Ok(track) => self.after_liking(before, track.as_slice(), true),
             Err(e) => self.rating_db_error(e),
@@ -316,7 +316,7 @@ impl App {
 
     /// Likes of `tracks` taken away here at once, and from YouTube Music (by `send`) once
     /// the Undo is gone.
-    pub(super) fn unlike_soon(&mut self, mut tracks: Vec<Track>, send: Req) {
+    pub(super) fn unlike_soon(&mut self, mut tracks: Vec<Track>, send: Req, epoch: u64) {
         let mut ids = HashSet::new();
         tracks.retain(|t| ids.insert(t.id.clone()));
         if let Req::LikeMany { versions, .. } = &send {
@@ -332,7 +332,6 @@ impl App {
             return;
         }
         let notices = self.rating_settings.unlike_notices && !self.mini.busy();
-        let epoch = self.rating_epoch;
         let (write, changed) = match self.like_state().begin_unlike(&tracks, send, notices, epoch) {
             Ok(result) => result,
             Err(e) => return self.rating_db_error(e),
@@ -646,19 +645,19 @@ mod tests {
             for (step, want) in [Liked, Loved, Heart::None, Liked, Loved, Heart::None, Liked].into_iter().enumerate() {
                 let action = if step == 5 {
                     // The song menu's Unlike entry, as opposed to the row heart's RemoveLike.
-                    Action::Like(track.clone(), false)
+                    Action::Like(track.clone(), false, 0)
                 } else {
-                    h.heart(&[&track.id]).next(track.clone())
+                    h.heart(&[&track.id]).next(track.clone(), 0)
                 };
                 match action {
-                    Action::Like(t, true) => h.like(t, None),
-                    Action::Love(t) => {
+                    Action::Like(t, true, _) => h.like(t, None),
+                    Action::Love(t, _) => {
                         let mut sent = Vec::new();
                         h.state().love(t, |req| sent.push(req)).unwrap();
                         h.sent.extend(sent);
                     }
-                    Action::RemoveLike(t) => h.unlike(&[t], Req::RemoveRating { video_id: track.id.clone(), was_disliked: false }, notices),
-                    Action::Like(t, false) => h.unlike(&[t], Req::Like { video_id: track.id.clone(), like: false }, notices),
+                    Action::RemoveLike(t, _) => h.unlike(&[t], Req::RemoveRating { video_id: track.id.clone(), was_disliked: false }, notices),
+                    Action::Like(t, false, _) => h.unlike(&[t], Req::Like { video_id: track.id.clone(), like: false }, notices),
                     _ => panic!("unexpected row or menu action"),
                 }
                 assert_eq!(h.heart(&[&track.id]), want, "step {step}, notices {notices}");
@@ -778,7 +777,7 @@ mod tests {
         ).unwrap();
 
         // The player shows the video and audio as one heart, targeting audio for Love.
-        let Action::Love(track) = h.heart(&["audio", "video"]).next(audio) else { panic!("expected the player's Love action") };
+        let Action::Love(track, _) = h.heart(&["audio", "video"]).next(audio, 0) else { panic!("expected the player's Love action") };
         let mut sent = Vec::new();
         assert!(h.state().love(track, |req| sent.push(req)).is_err());
         assert_eq!(h.liked, ["video".into()].into());

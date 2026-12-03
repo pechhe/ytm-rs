@@ -537,7 +537,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
                                 None => button(ui, crate::tr!("ui-like"), icon::HEART, false).clicked(),
                             };
                             if rate {
-                                acts.push(Action::LikeMany(picked.clone(), !all_liked));
+                                acts.push(Action::LikeMany(picked.clone(), !all_liked, app.rating_epoch));
                             }
                             if button(ui, crate::tr!("ui-add-queue"), icon::LIST_MUSIC, false).clicked() {
                                 acts.extend(picked.iter().cloned().map(Action::Enqueue));

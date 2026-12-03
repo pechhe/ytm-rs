@@ -1279,10 +1279,10 @@ pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remov
 /// The song menu's items, for menus that add their own (now playing's options).
 pub fn song_actions(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<usize>, acts: &mut Vec<Action>) {
     if menu_row(ui, Some(icon::HEART), if liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like-song") }, true, liked.then_some(t)) {
-        acts.push(Action::Like(t.clone(), !liked));
+        acts.push(Action::Like(t.clone(), !liked, super::ratings::rating_epoch(ui)));
     }
     if menu_action(ui, Some(icon::THUMBS_DOWN), crate::tr!("ui-dislike-song")) {
-        acts.push(Action::Dislike(t.clone()));
+        acts.push(Action::Dislike(t.clone(), super::ratings::rating_epoch(ui)));
     }
     if menu_action(ui, Some(icon::LIST_PLUS), crate::tr!("ui-add-playlist")) {
         acts.push(Action::AddToPlaylist(vec![t.clone()]));
@@ -1343,7 +1343,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, liked: bool, acts: &mut Vec<Act
             resp.clicked()
         };
         if like {
-            acts.push(Action::Like(t.clone(), !liked));
+            acts.push(Action::Like(t.clone(), !liked, super::ratings::rating_epoch(ui)));
             ui.close();
         }
         // Each closes the menu, as its row does.
@@ -1356,7 +1356,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, liked: bool, acts: &mut Vec<Act
             resp.clicked()
         };
         if icon(ui, icon::THUMBS_DOWN, crate::tr!("ui-dislike-song")) {
-            acts.push(Action::Dislike(t.clone()));
+            acts.push(Action::Dislike(t.clone(), super::ratings::rating_epoch(ui)));
         }
         if icon(ui, icon::LIST_PLUS, crate::tr!("ui-add-playlist")) {
             acts.push(Action::AddToPlaylist(vec![t.clone()]));
@@ -1838,8 +1838,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         let button = button.on_hover_text(label);
         if button.clicked() {
             acts.push(match rating {
-                SongRating::Dislike => Action::RemoveDislike(super::ratings::rating_id(t).to_owned()),
-                SongRating::Like | SongRating::Indifferent => heart.next(super::ratings::rated_track(t)),
+                SongRating::Dislike => Action::RemoveDislike(super::ratings::rating_id(t).to_owned(), super::ratings::rating_epoch(ui)),
+                SongRating::Like | SongRating::Indifferent => heart.next(super::ratings::rated_track(t), super::ratings::rating_epoch(ui)),
             });
         }
     }

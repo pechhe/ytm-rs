@@ -288,16 +288,16 @@ pub enum Action {
     /// The Song/Video switch on a song: its music video in its place (`true`), or the
     /// song again.
     SongVideo(bool),
-    Like(Track, bool),
+    Like(Track, bool, u64),
     /// The heart of what's playing, in the player bar, the mini player and Now playing's menu.
-    LikeHeard { like: bool, video_id: String, generation: u64 },
+    LikeHeard { like: bool, video_id: String, generation: u64, epoch: u64 },
     /// Like (or unlike) a selection of songs.
-    LikeMany(Vec<Track>, bool),
-    Dislike(Track),
-    RemoveLike(Track),
+    LikeMany(Vec<Track>, bool, u64),
+    Dislike(Track, u64),
+    RemoveLike(Track, u64),
     /// Love a liked song (the heart's second click): marked here, and liked if it isn't.
-    Love(Track),
-    RemoveDislike(String),
+    Love(Track, u64),
+    RemoveDislike(String, u64),
     /// A playlist's "Adding songs likes them" switch.
     LikeOnAdd(String, bool),
     /// Rate an album 1-5 stars (0 clears it): its browse id, title and artist.
@@ -338,6 +338,20 @@ pub enum Action {
     TogglePlay,
     /// A song chosen on the search page as the Spotify transfer's match.
     TransferPick(Track),
+}
+
+impl Action {
+    fn for_rating_epoch(self, current: u64) -> Option<Self> {
+        match &self {
+            Self::Like(_, _, epoch) | Self::LikeHeard { epoch, .. } | Self::LikeMany(_, _, epoch)
+            | Self::Dislike(_, epoch) | Self::RemoveLike(_, epoch) | Self::Love(_, epoch) | Self::RemoveDislike(_, epoch)
+                if *epoch != current => {
+                    log::warn!("account or channel changed before applying queued song rating");
+                    None
+                }
+            _ => Some(self),
+        }
+    }
 }
 
 enum Unlike {
@@ -2190,7 +2204,7 @@ impl eframe::App for App {
         if self.fullscreen && !(self.np_open && self.current().is_some()) && dev_var("YTM_FAKE_FULLSCREEN").is_none() {
             self.set_fullscreen(&ctx, false);
         }
-        self.rating_settings.share_unlike_settings(&ctx, self.backend.api().epoch());
+        self.rating_settings.share_unlike_settings(&ctx, self.rating_epoch);
         crate::shader::set_glass_on(self.glass_on);
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);

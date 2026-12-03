@@ -95,7 +95,7 @@ impl App {
         }
         let unliked: Vec<Track> = tracks.iter().filter(|t| !self.liked.contains(&t.id)).cloned().collect();
         if !unliked.is_empty() {
-            self.apply(Action::LikeMany(unliked, true));
+            self.apply(Action::LikeMany(unliked, true, self.rating_epoch));
         }
     }
 
