@@ -19,6 +19,7 @@ class Handler(BaseHTTPRequestHandler):
     canceled = Queue()
     master_reads = 0
     redirect_reads = 0
+    reconnect_reads = {"/failover.m3u8": 0, "/slide.m3u8": 0}
 
     def log_message(self, *_):
         pass
@@ -42,14 +43,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, playlist)
         elif self.path in ("/rotating/100.aac", "/rotating/101.aac", "/rotating/102.aac"):
             self.send_body(200, SEGMENT.read_bytes())
+        elif self.path in Handler.reconnect_reads:
+            Handler.reconnect_reads[self.path] += 1
+            if Handler.reconnect_reads[self.path] == 1:
+                self.send_playlist(100, 102)
+            elif self.path == "/failover.m3u8":
+                self.send_playlist(9, 12, ended=True)
+            else:
+                self.send_playlist(105, 108, ended=True)
         elif self.path == "/replacement.m3u8":
-            self.send_body(200, b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:9\n"
-                           b"#EXTINF:4,\n9.aac\n#EXTINF:4,\n10.aac\n#EXTINF:4,\n11.aac\n#EXTINF:4,\n12.aac\n"
-                           b"#EXT-X-ENDLIST\n")
+            self.send_playlist(9, 12, ended=True)
         elif self.path == "/retry.m3u8":
-            self.send_body(200, b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:100\n"
-                           b"#EXTINF:4,\n100.aac\n#EXTINF:4,\n101.aac\n#EXTINF:4,\n102.aac\n")
-        elif self.path in ("/100.aac", "/101.aac"):
+            self.send_playlist(100, 102)
+        elif self.path in ("/100.aac", "/101.aac", "/105.aac", "/106.aac", "/107.aac", "/108.aac"):
             self.send_body(200, SEGMENT.read_bytes())
         elif self.path in ("/10.aac", "/11.aac", "/12.aac"):
             self.send_body(200, REPLACEMENT.read_bytes())
@@ -62,6 +68,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_oversized(8 << 20 if self.path.endswith(".aac") else 1 << 20)
         else:
             self.send_error(404)
+
+    def send_playlist(self, first, last, *, ended=False):
+        playlist = f"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{first}\n"
+        playlist += "".join(f"#EXTINF:4,\n{sequence}.aac\n" for sequence in range(first, last + 1))
+        if ended:
+            playlist += "#EXT-X-ENDLIST\n"
+        self.send_body(200, playlist.encode())
 
     def send_oversized(self, limit):
         self.send_response(200)

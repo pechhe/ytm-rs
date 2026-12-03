@@ -23,23 +23,30 @@ struct StreamProbe {
         }
         print("PASS: 503 retries preserved bytes and used the full retry budget")
 
-        do {
+        let replacement = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3]))
+        for path in ["switch.m3u8", "failover.m3u8", "slide.m3u8"] {
             let ring = RadioRing()
-            let replacement = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3]))
-            let master = base.appendingPathComponent("switch.m3u8")
+            let url = base.appendingPathComponent(path)
             var hlsCursor: RadioStream.HLSCursor?
             do {
-                try await RadioStream.run(url: master, into: ring, hlsCursor: &hlsCursor)
-                preconditionFailure("Expected the first variant to fail on segment 102")
+                try await RadioStream.run(url: url, into: ring, hlsCursor: &hlsCursor)
+                preconditionFailure("Expected segment 102 to fail for \(path)")
             } catch RadioError.badResponse(503) {
-                precondition(bufferedAudio(ring) == segment + segment, "Expected segments 100 and 101 from the first variant")
+                precondition(bufferedAudio(ring) == segment + segment, "Expected segments 100 and 101 before reconnect")
             }
-            try await RadioStream.run(url: master, into: ring, hlsCursor: &hlsCursor)
-            precondition(bufferedAudio(ring) == segment + segment + replacement + replacement + replacement,
-                         "Expected segments 10–12 from the replacement variant at its live edge")
-            try checkVariantPlayback(ring, firstVariantBytes: 2 * segment.count)
+            try await RadioStream.run(url: url, into: ring, hlsCursor: &hlsCursor)
+            if path == "slide.m3u8" {
+                precondition(bufferedAudio(ring) == Array(repeating: segment, count: 6).reduce(Data(), +),
+                             "Expected all four segments 105–108 when the window slid forward")
+                checkNoDecoderReset(ring, reason: "A forward slide")
+                print("PASS: reconnect resumed at the start of the slid window without a decoder reset")
+            } else {
+                precondition(bufferedAudio(ring) == segment + segment + replacement + replacement + replacement,
+                             "\(path): expected segments 10–12 from the replacement at its live edge")
+                try checkVariantPlayback(ring, firstVariantBytes: 2 * segment.count)
+                print("PASS: reconnect buffered and decoded the replacement from its live edge (\(path))")
+            }
         }
-        print("PASS: reconnect buffered and decoded the replacement variant from its live edge")
 
         do {
             let ring = RadioRing()
@@ -47,14 +54,7 @@ struct StreamProbe {
             try await RadioStream.run(url: base.appendingPathComponent("rotating.m3u8"), into: ring, hlsCursor: &hlsCursor)
             precondition(bufferedAudio(ring) == segment + segment + segment,
                          "Segments 100–102 must be buffered exactly once when the redirect token changes")
-            var sequence: UInt64 = 0
-            var previousLine: Int64?
-            while let block = ring.read(sequence) {
-                precondition(!block.needsDecoderReset(expecting: sequence, after: previousLine),
-                             "A refreshed redirect must not reset the decoder")
-                previousLine = block.line
-                sequence += 1
-            }
+            checkNoDecoderReset(ring, reason: "A refreshed redirect")
         }
         print("PASS: rotating redirects did not replay audio or reset the decoder")
 
@@ -71,6 +71,17 @@ struct StreamProbe {
             }
         }
         print("PASS: HLS responses over the cap were rejected before appending")
+    }
+
+    private static func checkNoDecoderReset(_ ring: RadioRing, reason: String) {
+        var sequence: UInt64 = 0
+        var previousLine: Int64?
+        while let block = ring.read(sequence) {
+            precondition(!block.needsDecoderReset(expecting: sequence, after: previousLine),
+                         "\(reason) must not reset the decoder")
+            previousLine = block.line
+            sequence += 1
+        }
     }
 
     private static func checkVariantPlayback(_ ring: RadioRing, firstVariantBytes: Int) throws {

@@ -254,6 +254,7 @@ enum RadioStream {
     private static func hls(_ start: URL, client: URLSession, ring: RadioRing, cursor: inout HLSCursor?) async throws {
         var url = start
         var variants = 0
+        var firstMediaWindow = true
         if ring.span() == nil { ring.hlsStarting() }
         while !Task.isCancelled {
             guard supported(url) else { throw RadioError.unsupported }
@@ -270,11 +271,19 @@ enum RadioStream {
                 continue
             }
             guard let first = pl.first, let segments = pl.segments, first <= UInt64.max - UInt64(segments.count) else { throw RadioError.unsupported }
-            let latest = first + UInt64(segments.count)
+            let endExclusive = first + UInt64(segments.count)
             // A redirect can refresh its token without changing the media playlist.
             // The final response URL resolves relative paths, but the request URL scopes the cursor.
-            let resume = cursor.flatMap { $0.playlist == url ? $0.sequence + 1 : nil }
-            let from = max(first, resume ?? (latest - UInt64(min(3, segments.count))))
+            let resume = cursor.flatMap { previous -> UInt64? in
+                guard previous.playlist == url else { return nil }
+                // On reconnect the same URL can serve a replacement encoder. Only a
+                // window wholly behind the cursor starts a new sequence space.
+                if firstMediaWindow && !segments.isEmpty && endExclusive <= previous.sequence { return nil }
+                return previous.sequence + 1
+            }
+            if !segments.isEmpty { firstMediaWindow = false }
+            var startsVariant = cursor != nil && resume == nil
+            let from = max(first, resume ?? (endExclusive - UInt64(min(3, segments.count))))
             // Stamp this batch together, as the segments describe contiguous audio that
             // was already available when we read the playlist.
             let arrival = RadioRing.now
@@ -291,7 +300,8 @@ enum RadioStream {
                     let (bytes, _) = try await download(segment.url, client: client, limit: segmentLimit)
                     guard !bytes.isEmpty else { throw URLError(.zeroByteResource) }
                     try ring.push(bytes, at: arrival, segment: Int64((segment.seconds * 1_000).rounded()),
-                                  startsVariant: cursor.map { $0.playlist != url } ?? false)
+                                  startsVariant: startsVariant)
+                    startsVariant = false
                     cursor = HLSCursor(playlist: url, sequence: first + UInt64(offset))
                 }
             }
