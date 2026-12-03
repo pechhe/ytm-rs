@@ -181,9 +181,11 @@ impl DeckDsp {
         self.gain
     }
 
-    /// Whether it leaves the sound exactly as it is.
+    /// Whether the deck can switch to passing samples through untouched.
     pub fn is_unity(&self) -> bool {
-        self.gain == 1.0 && self.gain_step == 0.0 && self.bass >= 0.9999 && !self.lp.on && self.lp.wet == 0.0 && !self.hp.on && self.hp.wet == 0.0
+        // An interpolated step can round to zero before the gain reaches 1.0.
+        (self.gain - 1.0).abs() <= f32::EPSILON * BLOCK as f32 && self.gain_step.abs() <= f32::EPSILON
+            && self.bass >= 0.9999 && !self.lp.on && self.lp.wet == 0.0 && !self.hp.on && self.hp.wet == 0.0
     }
 }
 

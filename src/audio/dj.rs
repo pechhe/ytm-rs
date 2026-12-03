@@ -422,12 +422,15 @@ impl<S: rodio::Source> DjDeck<S> {
 
     /// At the start of a frame: whether it's waiting (silent), and whether it's over.
     fn frame(&mut self) -> Frame {
-        // Mixing out takes over from the last mix in, if that's still easing.
-        if let Some(job) = self.slot.0.take() {
-            self.run = Some(Run::new(job, self.sr));
-        }
         if self.run.as_ref().is_some_and(|r| r.done) {
             self.run = None;
+        }
+        // A second handoff can still be canceled. Keep the incoming run (including
+        // its tempo easing and limiter) intact until it finishes on this deck.
+        if self.run.as_ref().is_none_or(|r| !r.job.incoming)
+            && let Some(job) = self.slot.0.take()
+        {
+            self.run = Some(Run::new(job, self.sr));
         }
         if self.run.is_none() {
             return Frame::Pass;
@@ -479,6 +482,9 @@ impl<S: rodio::Source> DjDeck<S> {
                 }
             } else if run.frames >= run.len && run.dsp.is_unity() {
                 run.done = true;
+                if run.job.incoming {
+                    link.over();
+                }
                 return Frame::Pass;
             }
         }
@@ -1048,6 +1054,34 @@ mod tests {
         assert_eq!(slots.0.len(), 1);
         slots.collect();
         assert!(slots.0.is_empty());
+    }
+
+    #[test]
+    fn canceling_a_second_handoff_leaves_the_first_deck_easing_to_its_own_tempo() {
+        let sr = 8_000;
+        let source = rodio::source::Zero::new(rodio::nz!(1), std::num::NonZero::new(sr).unwrap());
+        let live = Arc::new(AtomicBool::new(false));
+        let factor = Arc::new(AtomicU32::new(0.9f32.to_bits()));
+        let plan = flat_plan(TransitionSpec::preset(Preset::Blend, true), 0.9);
+        let first = DjLink::new(&plan, live.clone(), Arc::default(), Arc::default());
+        let slot = DeckSlot::default();
+        let mut deck = DjDeck::new(source, Arc::default(), slot.clone()).incoming(DeckJob { link: first.clone(), incoming: true, factor: Some(factor.clone()) });
+        first.arm(0.0, 100.0);
+        first.begin();
+        assert!((0..sr / 4).all(|_| deck.next().is_some()));
+        let before = f32::from_bits(factor.load(Ordering::Relaxed));
+        assert!(first.heard() && live.load(Ordering::Relaxed) && before < 1.0);
+
+        let second = DjLink::new(&plan, live.clone(), Arc::default(), Arc::default());
+        slot.set(DeckJob { link: second.clone(), incoming: false, factor: None }).unwrap();
+        assert!((0..sr).all(|_| deck.next().is_some()));
+        assert!(f32::from_bits(factor.load(Ordering::Relaxed)) > before, "B should still be easing while C loads");
+        assert!(second.cancel());
+        slot.clear();
+        assert!(live.load(Ordering::Relaxed));
+        assert!((0..sr * 20).all(|_| deck.next().is_some()));
+        assert_eq!(f32::from_bits(factor.load(Ordering::Relaxed)), 1.0);
+        assert!(!live.load(Ordering::Relaxed));
     }
 
     /// A plan for a constant level into another: `spec` from 2 s on the outgoing song,
