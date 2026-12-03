@@ -363,6 +363,12 @@ impl LibraryDb {
             DROP TABLE IF EXISTS seen_playlist_items;
             DROP TABLE IF EXISTS seen_playlists;
             DROP TABLE IF EXISTS smart_frozen;
+            CREATE TABLE IF NOT EXISTS smart_library_accounts (
+                sign_in TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                account TEXT NOT NULL,
+                PRIMARY KEY (sign_in, channel)
+            );
             CREATE TABLE IF NOT EXISTS scoped_seen_playlists (
                 account TEXT NOT NULL,
                 channel TEXT NOT NULL,
@@ -822,12 +828,12 @@ impl LibraryDb {
     }
 
     pub fn library_scoped(&self, now: i64, scope: Option<&(String, String)>) -> Result<Library> {
-        let (account, channel) = scope.map_or(("", ""), |s| (s.0.as_str(), s.1.as_str()));
         let date = series::local_date(now).context("no local date")?;
         let day = date.format("%Y-%m-%d").to_string();
         let mut lib = Library { tracks: self.all_tracks()?, album_ratings: self.album_ratings()?, ..Default::default() };
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let (account, channel) = Self::library_scope(&tx, scope)?;
         lib.smart = Self::read_smart_playlists(&tx)?;
         {
             let mut stmt = tx.prepare("SELECT video_id, at FROM play_events WHERE at >= ?1")?;
@@ -897,17 +903,53 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Pin a sign-in's private cache to the verified identity, across later sign-ins and
+    /// cookie refreshes. Before verification only the unique sign-in namespace is visible.
+    pub fn verify_smart_library_account(&self, sign_in: &(String, String), verified: &(String, String)) -> Result<()> {
+        anyhow::ensure!(sign_in.1 == verified.1, "channel changed");
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (old, channel) = Self::library_scope(&tx, Some(sign_in))?;
+        let account = format!("account:{}", verified.0);
+        if old == account { return Ok(()); }
+        tx.execute("INSERT OR REPLACE INTO smart_library_accounts VALUES (?1, ?2, ?3)", params![sign_in.0, channel, account])?;
+        // Before the first verification, already-opened playlists can be kept for the
+        // verified account. Never transfer data from a different verified account.
+        if old == sign_in.0 {
+            tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS promote_playlists (playlist_id TEXT PRIMARY KEY); DELETE FROM promote_playlists;")?;
+            tx.execute("INSERT INTO promote_playlists SELECT src.playlist_id FROM scoped_seen_playlists src
+                LEFT JOIN scoped_seen_playlists dst ON dst.account = ?3 AND dst.channel = ?2 AND dst.playlist_id = src.playlist_id
+                WHERE src.account = ?1 AND src.channel = ?2 AND (dst.seen_at IS NULL OR src.seen_at >= dst.seen_at)", params![old, channel, account])?;
+            tx.execute("DELETE FROM scoped_seen_playlist_items WHERE account = ?1 AND channel = ?2 AND playlist_id IN (SELECT playlist_id FROM promote_playlists)", params![account, channel])?;
+            tx.execute("UPDATE OR REPLACE scoped_seen_playlists SET account = ?3 WHERE account = ?1 AND channel = ?2 AND playlist_id IN (SELECT playlist_id FROM promote_playlists)", params![old, channel, account])?;
+            tx.execute("UPDATE scoped_seen_playlist_items SET account = ?3 WHERE account = ?1 AND channel = ?2 AND playlist_id IN (SELECT playlist_id FROM promote_playlists)", params![old, channel, account])?;
+            // Provisional daily results may have missed previously saved account membership.
+            tx.execute("DELETE FROM scoped_smart_frozen WHERE account = ?1 AND channel = ?2", params![old, channel])?;
+            tx.execute("DELETE FROM scoped_seen_playlist_items WHERE account = ?1 AND channel = ?2", params![old, channel])?;
+            tx.execute("DELETE FROM scoped_seen_playlists WHERE account = ?1 AND channel = ?2", params![old, channel])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn library_scope(conn: &Connection, scope: Option<&(String, String)>) -> Result<(String, String)> {
+        let Some(scope) = scope else { return Ok((String::new(), String::new())); };
+        let account = conn.query_row("SELECT account FROM smart_library_accounts WHERE sign_in = ?1 AND channel = ?2", params![scope.0, scope.1], |r| r.get(0)).optional()?;
+        Ok((account.unwrap_or_else(|| scope.0.clone()), scope.1.clone()))
+    }
+
     /// A YouTube Music playlist seen whole: its title and songs, replacing what was kept.
     pub fn set_seen_playlist(&self, scope: &(String, String), playlist_id: &str, title: &str, video_ids: &[String]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let (account, channel) = Self::library_scope(&tx, Some(scope))?;
         tx.execute(
             "INSERT OR REPLACE INTO scoped_seen_playlists (account, channel, playlist_id, title, seen_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![scope.0, scope.1, playlist_id, title, now_unix()],
+            params![account, channel, playlist_id, title, now_unix()],
         )?;
-        tx.execute("DELETE FROM scoped_seen_playlist_items WHERE account = ?1 AND channel = ?2 AND playlist_id = ?3", params![scope.0, scope.1, playlist_id])?;
+        tx.execute("DELETE FROM scoped_seen_playlist_items WHERE account = ?1 AND channel = ?2 AND playlist_id = ?3", params![account, channel, playlist_id])?;
         for (i, id) in video_ids.iter().enumerate() {
-            tx.execute("INSERT INTO scoped_seen_playlist_items (account, channel, playlist_id, position, video_id) VALUES (?1, ?2, ?3, ?4, ?5)", params![scope.0, scope.1, playlist_id, i as i64, id])?;
+            tx.execute("INSERT INTO scoped_seen_playlist_items (account, channel, playlist_id, position, video_id) VALUES (?1, ?2, ?3, ?4, ?5)", params![account, channel, playlist_id, i as i64, id])?;
         }
         tx.commit()?;
         Ok(())
@@ -1986,6 +2028,19 @@ mod tests {
         let offline = db.library(0).unwrap();
         assert!(offline.playlists.is_empty());
         assert!(offline.frozen[&p.id].ids.is_empty());
+
+        let verified = ("real-a".into(), "c".into());
+        db.verify_smart_library_account(&a, &verified).unwrap();
+        let first = db.library_scoped(0, Some(&a)).unwrap();
+        assert_eq!(first.frozen[&p.id].ids, ["v1"]);
+        let reauthenticated = ("new-a".into(), "c".into());
+        assert!(db.library_scoped(0, Some(&reauthenticated)).unwrap().playlists.is_empty());
+        db.verify_smart_library_account(&reauthenticated, &verified).unwrap();
+        db.set_seen_playlist(&reauthenticated, "PLx", "Updated", &["v2".into()]).unwrap();
+        let second = db.library_scoped(0, Some(&reauthenticated)).unwrap();
+        assert_eq!(second.playlists[0].title, "Updated");
+        assert_eq!(second.frozen[&p.id].ids, ["v1"]);
+        assert_eq!(db.library_scoped(0, Some(&b)).unwrap().playlists[0].title, "v2");
     }
 
     #[test]

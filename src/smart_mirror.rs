@@ -23,6 +23,7 @@ pub(crate) struct View {
     pub hidden: HashSet<String>,
     pub more: bool,
     pub duplicates: HashMap<String, Vec<ExtraCopy>>,
+    pub scope: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -67,6 +68,7 @@ pub(crate) async fn update(state: &Mutex<Sync>, api: &Api, db: &LibraryDb, epoch
         log::warn!("scanning for extra smart mirror copies: {e:#}");
     }
     view.hidden = db.known_mirror_ids()?;
+    view.scope = Some(scope.clone());
     if let Some(discovery) = state.lock().await.discovery.get(&scope) {
         for (smart, id, _) in db.mirror_duplicates(&scope)? {
             if let Some(extra) = discovery.extras.get(&id) {
@@ -91,6 +93,7 @@ impl Sync {
         let account = api.account().context("signed out")?;
         anyhow::ensure!(api.epoch() == epoch, "account changed");
         let cache_scope = (account.cache_id().to_owned(), account.channel().unwrap_or_default().to_owned());
+        db.verify_smart_library_account(&cache_scope, scope)?;
         let now = now_unix();
         let day = series::local_date(now);
         let mut bindings: HashMap<_, _> = db.smart_mirrors(scope)?.into_iter().map(|m| (m.smart_id.clone(), m)).collect();
@@ -121,7 +124,7 @@ impl Sync {
                 self.resume = Some(p.id.clone());
                 break;
             }
-            let rotation_scope = p.rotates_daily().then_some(&cache_scope);
+            let rotation_scope = p.rotates_daily().then_some(scope);
             if !rotation_allowed(db, &p.id, rotation_scope)? {
                 self.inspected.remove(&p.id);
                 self.retry_at.remove(&p.id);

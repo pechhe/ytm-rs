@@ -242,12 +242,16 @@ impl SmartPlaylistsState {
             Err(e) => { log::warn!("smart playlist library: {e:#}"); self.library = Library::default(); false }
         };
         self.playlists = if self.tracks_ready { self.library.smart.clone() } else { db.list_smart_playlists().unwrap_or_default() };
-        self.rotating_mirrors = self.account_scope.as_ref().and_then(|scope| {
-            db.rotating_mirrors_enabled(scope).inspect_err(|e| log::warn!("loading rotating mirror preferences: {e:#}")).ok()
-        }).unwrap_or_default();
+        self.reload_rotating_mirrors(db);
         self.matches.refresh(&self.library, now);
         self.rebuild_cards();
         self.dirty = false;
+    }
+
+    fn reload_rotating_mirrors(&mut self, db: &crate::library_db::LibraryDb) {
+        self.rotating_mirrors = self.mirror_view.scope.as_ref().and_then(|scope| {
+            db.rotating_mirrors_enabled(scope).inspect_err(|e| log::warn!("loading rotating mirror preferences: {e:#}")).ok()
+        }).unwrap_or_default();
     }
 }
 
@@ -292,6 +296,7 @@ pub fn logic(app: &mut App, ctx: &egui::Context, _now: f64) {
     if changed_account {
         s.mirror_epoch = Some(epoch);
         s.mirroring = false;
+        s.mirror_view.scope = None;
         s.mirror_view.bound.clear();
         s.mirror_view.duplicates.clear();
         s.mirror_view.more = false;
@@ -334,7 +339,12 @@ pub fn mirrored(app: &mut App, epoch: u64, view: Option<crate::smart_mirror::Vie
     if app.smart_ui.mirror_epoch == Some(epoch) && app.backend.api().epoch() == epoch {
         app.smart_ui.mirroring = false;
         if let Some(view) = view {
+            let scope_changed = app.smart_ui.mirror_view.scope != view.scope;
             app.smart_ui.mirror_view = view;
+            if scope_changed {
+                app.smart_ui.reload_rotating_mirrors(&app.library_db);
+                app.smart_ui.mark_dirty();
+            }
         }
     }
 }
@@ -500,7 +510,7 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
 
 fn rotating_mirror_setting(app: &mut App, ui: &mut Ui, id: &str) {
     let title = crate::tr!("smart-rotating-mirror");
-    let scope = app.backend.playlist_cache_scope();
+    let scope = app.smart_ui.mirror_view.scope.clone().filter(|_| app.smart_ui.mirror_epoch == Some(app.backend.api().epoch()));
     let mut on = app.smart_ui.rotating_mirrors.contains(id);
     let mut changed = false;
     settings_card(ui, |ui| {
