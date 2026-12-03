@@ -1349,11 +1349,7 @@ impl Backend {
                 Err(_) => None,
             };
             // An album or playlist load that failed ends too, so its page stops waiting.
-            if let Some((id, load)) = collection
-                && !matches!(resp, Some(Resp::Collection { .. } | Resp::CollectionMore { .. }))
-            {
-                let _ = this.tx.send(Resp::ended(id, load));
-            }
+            end_failed_collection(&this.tx, &*this.wake, collection, resp.as_ref());
             // Asked as another sign-in or channel than the one now used: it isn't this one's.
             let resp = resp.filter(|r| {
                 let stale = this.api.epoch() != epoch && r.is_account_scoped();
@@ -3256,6 +3252,28 @@ impl Backend {
     pub fn is_logged_in(&self) -> bool {
         self.api.account().is_some()
     }
+}
+
+fn end_failed_collection(tx: &Sender<Resp>, wake: &dyn Fn(), collection: Option<(String, u64)>, resp: Option<&Resp>) {
+    if let Some((id, load)) = collection
+        && !matches!(resp, Some(Resp::Collection { .. } | Resp::CollectionMore { .. }))
+        && tx.send(Resp::ended(id, load)).is_ok()
+    {
+        // A quiet read has no other response to wake an idle window and start its retry.
+        wake();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_quiet_collection_failure_wakes_the_app_after_queuing_the_end() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let woke = std::cell::Cell::new(false);
+    end_failed_collection(&tx, &|| {
+        assert!(matches!(rx.try_recv(), Ok(Resp::CollectionMore { id, load: 7, more: false, failed: true, .. }) if id == "PL1"));
+        woke.set(true);
+    }, Some(("PL1".into(), 7)), None);
+    assert!(woke.get());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
