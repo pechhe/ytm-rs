@@ -101,6 +101,7 @@ fn start_staged_uploads(app: &mut App) {
     let dest_playlist_id = app.uploader_ui.dest_playlist_id.clone();
     let like_after = app.uploader_ui.like_after;
     let api = app.backend.api();
+    let epoch = app.rating_epoch;
     let http = app.backend.http();
     let db = app.library_db.clone();
     let log_buf = app.uploader_ui.status_log.clone();
@@ -112,6 +113,7 @@ fn start_staged_uploads(app: &mut App) {
         let mut any_pending = false;
         for item in batch {
             let req = UploadRequest {
+                epoch,
                 path: item.path.clone(),
                 meta: TagMetadata {
                     title: item.title.clone(),

@@ -1767,20 +1767,25 @@ pub async fn history(api: &Api) -> anyhow::Result<Vec<Track>> {
 
 /// Songs the account uploaded (Library > Uploads on music.youtube.com).
 pub async fn uploads(api: &Api) -> anyhow::Result<Vec<Track>> {
-    let v = api.call_signed_in("browse", json!({ "browseId": format!("{UPLOADS}tracks") })).await?;
+    uploads_at(api, api.epoch()).await
+}
+
+pub(crate) async fn uploads_at(api: &Api, epoch: u64) -> anyhow::Result<Vec<Track>> {
+    let v = api.call_at(epoch, "browse", json!({ "browseId": format!("{UPLOADS}tracks") }), false).await?;
     let Some(shelf) = upload_shelf(&v) else { return Ok(Vec::new()) };
     let mut tracks = upload_rows(shelf);
-    tracks.extend(more_uploads(api, continuation(shelf)).await?);
+    tracks.extend(more_uploads(api, epoch, continuation(shelf)).await?);
     Ok(tracks)
 }
 
 /// One of your uploaded albums (opened from its songs, or a search of your uploads). Only
 /// the account sees it, so it's asked for as the account.
 async fn upload_album(api: &Api, id: &str) -> anyhow::Result<Collection> {
-    let v = api.call_signed_in("browse", json!({ "browseId": id })).await?;
+    let epoch = api.epoch();
+    let v = api.call_at(epoch, "browse", json!({ "browseId": id }), false).await?;
     let (mut a, token) = parse_upload_album(&v, id).ok_or_else(|| anyhow::anyhow!("YouTube Music returned an empty album"))?;
     let link = Link { name: a.title.clone(), id: Some(id.to_owned()) };
-    for t in more_uploads(api, token).await? {
+    for t in more_uploads(api, epoch, token).await? {
         let t = album_song(t, &a.thumbs, &a.artists, &link);
         a.tracks.push(t);
     }
@@ -1789,18 +1794,19 @@ async fn upload_album(api: &Api, id: &str) -> anyhow::Result<Collection> {
 
 /// One of your uploads' artists: the page lists your songs by them, as on the website.
 async fn upload_artist(api: &Api, id: &str) -> anyhow::Result<ArtistPage> {
-    let v = api.call_signed_in("browse", json!({ "browseId": id })).await?;
+    let epoch = api.epoch();
+    let v = api.call_at(epoch, "browse", json!({ "browseId": id }), false).await?;
     let (mut page, token) = parse_upload_artist(&v, id).ok_or_else(|| anyhow::anyhow!("YouTube Music returned an empty artist page"))?;
-    page.top.extend(more_uploads(api, token).await?);
+    page.top.extend(more_uploads(api, epoch, token).await?);
     Ok(page)
 }
 
 /// The songs after `token` on a page of your uploads, up to 20 pages more.
-async fn more_uploads(api: &Api, mut token: Option<String>) -> anyhow::Result<Vec<Track>> {
+async fn more_uploads(api: &Api, epoch: u64, mut token: Option<String>) -> anyhow::Result<Vec<Track>> {
     let mut tracks = Vec::new();
     for _ in 0..20 {
         let Some(t) = token.take() else { break };
-        let v = api.call_signed_in("browse", json!({ "continuation": t })).await?;
+        let v = api.call_at(epoch, "browse", json!({ "continuation": t }), false).await?;
         let more = &v["continuationContents"]["musicShelfContinuation"];
         tracks.extend(upload_rows(more));
         token = continuation(more);
@@ -2159,6 +2165,10 @@ pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], dupl
 /// The videos with confirmed new entries, or `None` when a duplicate prompt is needed.
 /// A successful overall status alone doesn't identify individual adds (e.g. Skip).
 pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
+    add_videos_confirmed_at(api, api.epoch(), playlist_id, video_ids, duplicates).await
+}
+
+pub(crate) async fn add_videos_confirmed_at(api: &Api, epoch: u64, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
     // DEDUPE_OPTION_SKIP skips the check, not the songs: it's the one that adds twice.
     let option = match duplicates {
         Duplicates::Ask => "DEDUPE_OPTION_CHECK",
@@ -2166,7 +2176,7 @@ pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[Str
         Duplicates::Add => "DEDUPE_OPTION_SKIP",
     };
     let actions: Vec<Value> = video_ids.iter().map(|v| json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": v, "dedupeOption": option})).collect();
-    let value = api.call_signed_in("browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
+    let value = api.call_at(epoch, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions}), false).await?;
     confirmed_adds(&value, duplicates)
 }
 

@@ -926,6 +926,7 @@ impl Transfer {
             let mut any_pending = false;
             for item in miss_uploads {
                 let req = crate::uploader::UploadRequest {
+                    epoch: ratings.epoch(),
                     path: item.path,
                     meta: crate::uploader::TagMetadata {
                         title: item.title,
