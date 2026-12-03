@@ -3311,7 +3311,12 @@ fn playlist_add_answer(epoch: u64, id: String, tracks: Vec<Track>, kind: Playlis
         result => {
             let e = result.err().unwrap_or_else(|| anyhow::anyhow!("unexpected duplicate response"));
             log::warn!("{what} failed: {e:#}");
-            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added: Vec::new(), sorted: None, error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
+            let error = if e.is::<ytm::UnconfirmedPlaylistAdd>() {
+                crate::tr!("backend-playlist-add-unconfirmed").to_owned()
+            } else {
+                e.to_string()
+            };
+            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added: Vec::new(), sorted: None, error: Some(crate::tr!("backend-error", operation = what, error = error)) }
         }
     }
 }
@@ -3326,6 +3331,14 @@ fn a_suggestion_skips_duplicates_and_confirms_existing_membership() {
     assert!(matches!(answer, Resp::AddedToPlaylist { added, sorted: Some(sorted), attempt: Some(7), error: None, .. } if added.is_empty() && sorted.as_slice() == std::slice::from_ref(&song)));
     let failure = playlist_add_answer(0, "PL1".to_owned(), vec![song], kind, Err(anyhow::anyhow!("test error")), "add");
     assert!(matches!(failure, Resp::AddedToPlaylist { attempt: Some(7), error: Some(_), .. }));
+}
+
+#[cfg(test)]
+#[test]
+fn playlist_add_toast_translates_an_unconfirmed_reply() {
+    let answer = playlist_add_answer(0, "PL1".to_owned(), Vec::new(), PlaylistAdd::Manual(ytm::Duplicates::Skip), Err(ytm::UnconfirmedPlaylistAdd.into()), "add");
+    let expected = crate::tr!("backend-error", operation = "add", error = crate::tr!("backend-playlist-add-unconfirmed"));
+    assert!(matches!(answer, Resp::AddedToPlaylist { error: Some(error), .. } if error == expected));
 }
 
 fn confirmed_tracks(tracks: Vec<Track>, mut added: HashSet<String>) -> Vec<Track> {
