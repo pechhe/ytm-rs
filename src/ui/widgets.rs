@@ -748,14 +748,10 @@ fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32,
     if !ui.is_rect_visible(rect) {
         return true;
     }
-    let px = fetch_px(px);
-    // A smart playlist's: sparkles on the accent.
-    if thumbs.first().is_some_and(|t| t.url == super::smart_playlists::SMART_COVER) {
-        let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
-        ui.painter().rect_filled(rect, radius, theme::with_alpha(accent, 0.28));
-        icon_at(ui, rect.center(), icon::SPARKLES, rect.width() * 0.42, theme::text());
+    if super::smart_playlists::paint_cover(ui, rect, thumbs, radius) {
         return true;
     }
+    let px = fetch_px(px);
     ui.painter().rect_filled(rect, radius, theme::glass_panel(0.07));
     let Some(t) = pick_thumb(thumbs, px.min(544)) else {
         icon_at(ui, rect.center(), icon::MUSIC, rect.width() * 0.3, theme::text_faint());

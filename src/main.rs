@@ -33,6 +33,7 @@ mod jsc;
 mod lastfm;
 mod library_db;
 mod scrobble_store;
+mod smart_mirror;
 mod smart_playlist;
 #[cfg(test)]
 mod scrobble_tests;

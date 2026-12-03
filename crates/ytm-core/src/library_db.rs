@@ -153,6 +153,16 @@ pub struct TakeoutImportStats {
     pub skipped: usize,
 }
 
+pub struct SmartMirror {
+    pub smart_id: String,
+    pub marker: String,
+    pub playlist_id: Option<String>,
+    pub attempted_at: Option<i64>,
+    pub misses: i64,
+    pub reconcile: bool,
+    pub pending_delete: bool,
+}
+
 pub struct LibraryDb {
     conn: Mutex<Connection>,
 }
@@ -285,10 +295,16 @@ impl LibraryDb {
             );
 
             -- What a smart playlist's YouTube Music copy was last made to hold.
-            CREATE TABLE IF NOT EXISTS smart_mirror_state (
-                smart_id TEXT PRIMARY KEY,
-                synced_hash TEXT NOT NULL,
-                synced_at INTEGER NOT NULL
+            CREATE TABLE IF NOT EXISTS local_smart_mirrors (
+                account TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                smart_id TEXT NOT NULL,
+                marker TEXT NOT NULL,
+                playlist_id TEXT,
+                attempted_at INTEGER,
+                misses INTEGER NOT NULL DEFAULT 0,
+                reconcile INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(account, channel, smart_id)
             );
             ",
         )?;
@@ -464,6 +480,17 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Preserve both dates when taking away a love that can still be undone.
+    pub fn love_dates(&self, id: &str) -> Result<Option<(Option<i64>, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT liked_at, loved_at FROM tracks WHERE video_id = ?1 AND loved_at IS NOT NULL", params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
+
+    pub fn restore_love_dates(&self, id: &str, dates: (Option<i64>, i64)) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE tracks SET liked_at = ?2, loved_at = ?3 WHERE video_id = ?1", params![id, dates.0, dates.1])?;
+        Ok(())
+    }
+
     pub fn loved_ids(&self) -> Result<std::collections::HashSet<String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT video_id FROM tracks WHERE loved_at IS NOT NULL")?;
@@ -564,14 +591,15 @@ impl LibraryDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, name, match_all, rules_json, sort_by, sort_desc, limit_count,
-                    ytm_mirror_playlist_id, created_at, updated_at
+                    NULL, created_at, updated_at
              FROM smart_playlists ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let rules_json: String = r.get(3)?;
             let sort_json: String = r.get(4)?;
-            let rules = serde_json::from_str(&rules_json).unwrap_or_default();
-            let sort_by = serde_json::from_str(&sort_json).unwrap_or(smart_playlist::SortBy::LikedDate);
+            let parse_error = |i, error| rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(error));
+            let rules = serde_json::from_str(&rules_json).map_err(|e| parse_error(3, e))?;
+            let sort_by = serde_json::from_str(&sort_json).map_err(|e| parse_error(4, e))?;
             Ok(SmartPlaylist {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -593,14 +621,17 @@ impl LibraryDb {
     }
 
     pub fn upsert_smart_playlist(&self, sp: &SmartPlaylist) -> Result<()> {
+        Self::write_smart_playlist(&self.conn.lock().unwrap(), sp)
+    }
+
+    fn write_smart_playlist(conn: &Connection, sp: &SmartPlaylist) -> Result<()> {
         let rules_json = serde_json::to_string(&sp.rules)?;
         let sort_json = serde_json::to_string(&sp.sort_by)?;
-        let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO smart_playlists (
                 id, name, match_all, rules_json, sort_by, sort_desc,
-                limit_count, ytm_mirror_playlist_id, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                limit_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 match_all = excluded.match_all,
@@ -608,7 +639,6 @@ impl LibraryDb {
                 sort_by = excluded.sort_by,
                 sort_desc = excluded.sort_desc,
                 limit_count = excluded.limit_count,
-                ytm_mirror_playlist_id = COALESCE(excluded.ytm_mirror_playlist_id, smart_playlists.ytm_mirror_playlist_id),
                 updated_at = excluded.updated_at",
             params![
                 sp.id,
@@ -618,7 +648,6 @@ impl LibraryDb {
                 sort_json,
                 sp.sort_desc as i32,
                 sp.limit.map(|l| l as i64),
-                sp.ytm_mirror_playlist_id,
                 sp.created_at,
                 sp.updated_at,
             ],
@@ -632,29 +661,31 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// The YouTube Music playlist a smart playlist is copied to (`None`: it has none, as
-    /// when that playlist was deleted). Its rules haven't changed: `updated_at` stays.
-    pub fn set_smart_playlist_mirror(&self, id: &str, ytm_playlist_id: Option<&str>) -> Result<()> {
+    /// Local-only provenance, scoped to the verified account and channel. A row without
+    /// its smart playlist is a pending deletion, not a binding to forget on sign-out.
+    pub fn smart_mirrors(&self, scope: &(String, String)) -> Result<Vec<SmartMirror>> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE smart_playlists SET ytm_mirror_playlist_id = ?2 WHERE id = ?1", params![id, ytm_playlist_id])?;
-        if ytm_playlist_id.is_none() {
-            conn.execute("DELETE FROM smart_mirror_state WHERE smart_id = ?1", params![id])?;
-        }
+        let mut stmt = conn.prepare("SELECT smart_id, marker, playlist_id, attempted_at, misses, reconcile,
+            NOT EXISTS (SELECT 1 FROM smart_playlists WHERE id = smart_id)
+            FROM local_smart_mirrors WHERE account = ?1 AND channel = ?2")?;
+        let rows = stmt.query_map(params![scope.0, scope.1], |r| Ok(SmartMirror {
+            smart_id: r.get(0)?, marker: r.get(1)?, playlist_id: r.get(2)?, attempted_at: r.get(3)?, misses: r.get(4)?,
+            reconcile: r.get(5)?, pending_delete: r.get(6)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_smart_mirror(&self, scope: &(String, String), mirror: &SmartMirror) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO local_smart_mirrors (account, channel, smart_id, marker, playlist_id, attempted_at, misses, reconcile)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![scope.0, scope.1, mirror.smart_id, mirror.marker, mirror.playlist_id, mirror.attempted_at, mirror.misses, mirror.reconcile],
+        )?;
         Ok(())
     }
 
-    /// What the smart playlist's copy last held (a hash of its songs), if it was made to.
-    pub fn smart_mirror_hash(&self, id: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT synced_hash FROM smart_mirror_state WHERE smart_id = ?1", params![id], |r| r.get(0)).optional().map_err(Into::into)
-    }
-
-    pub fn set_smart_mirror_hash(&self, id: &str, hash: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO smart_mirror_state (smart_id, synced_hash, synced_at) VALUES (?1, ?2, ?3)",
-            params![id, hash, now_unix()],
-        )?;
+    pub fn forget_smart_mirror(&self, scope: &(String, String), smart_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM local_smart_mirrors WHERE account = ?1 AND channel = ?2 AND smart_id = ?3", params![scope.0, scope.1, smart_id])?;
         Ok(())
     }
 
@@ -664,7 +695,7 @@ impl LibraryDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT def_json FROM smart_series ORDER BY updated_at ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows.iter().filter_map(|j| serde_json::from_str(j).ok()).collect())
+        rows.iter().map(|j| serde_json::from_str(j).map_err(Into::into)).collect()
     }
 
     pub fn upsert_smart_series(&self, s: &SmartSeries) -> Result<()> {
@@ -676,14 +707,33 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Validate before changing anything; apply the new definition and its windows together.
+    pub fn save_smart_series(&self, s: &SmartSeries, now: i64, replaces: Option<&str>) -> Result<String> {
+        let tracks = self.all_tracks()?;
+        let existing = self.list_smart_playlists()?;
+        let up = series::update(s, &existing, &tracks, now, true)?;
+        let current = series::local_date(now).and_then(|day| s.window_at(day)).context("series has no current window")?;
+        let first = s.member_id(&current);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO smart_series (id, def_json, updated_at) VALUES (?1, ?2, ?3)", params![s.id, serde_json::to_string(s)?, s.updated_at])?;
+        for p in up.add.iter().chain(&up.replace) {
+            Self::write_smart_playlist(&tx, p)?;
+        }
+        for id in up.remove.iter().map(String::as_str).chain(replaces) {
+            tx.execute("DELETE FROM smart_playlists WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(first)
+    }
+
     /// The series and its playlists.
     pub fn delete_smart_series(&self, id: &str) -> Result<()> {
-        let members: Vec<String> = self.list_smart_playlists()?.into_iter().filter(|p| series::series_of(&p.id) == Some(id)).map(|p| p.id).collect();
-        for m in members {
-            self.delete_smart_playlist(&m)?;
-        }
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM smart_series WHERE id = ?1", params![id])?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM smart_playlists WHERE substr(id, 1, length(?1) + 1) = ?1 || '@'", params![id])?;
+        tx.execute("DELETE FROM smart_series WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -696,8 +746,16 @@ impl LibraryDb {
         let (series_list, existing, tracks) = all;
         let mut changed = Vec::new();
         let mut removed = Vec::new();
+        let mut invalid = None;
         for s in &series_list {
-            let up = series::update(s, &existing, &tracks, now, edited == Some(s.id.as_str()));
+            let up = match series::update(s, &existing, &tracks, now, edited == Some(s.id.as_str())) {
+                Ok(up) => up,
+                Err(e) if edited != Some(s.id.as_str()) => {
+                    invalid = Some(anyhow::anyhow!("series {}: {e}", s.id));
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             for p in up.add.iter().chain(&up.replace) {
                 self.upsert_smart_playlist(p)?;
                 changed.push(p.id.clone());
@@ -708,6 +766,9 @@ impl LibraryDb {
                 }
                 self.delete_smart_playlist(id)?;
             }
+        }
+        if let Some(e) = invalid {
+            return Err(e);
         }
         Ok((changed, removed))
     }
@@ -1338,6 +1399,13 @@ mod tests {
         assert_eq!(changed.len(), 1);
         assert_eq!(db.update_series(now_unix(), None).unwrap().0.len(), 0);
 
+        let invalid = SmartSeries { anchor: "2025-02-30".into(), ..series.clone() };
+        let before = db.list_smart_playlists().unwrap();
+        let error = db.save_smart_series(&invalid, now_unix(), None).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&crate::series::ExpansionError::InvalidAnchor));
+        assert_eq!(db.list_smart_playlists().unwrap(), before);
+        assert_eq!(db.list_smart_series().unwrap(), [series.clone()]);
+
         let snap: SyncSnapshot = serde_json::from_str(&serde_json::to_string(&db.export_sync_snapshot().unwrap()).unwrap()).unwrap();
         let other = LibraryDb::open_in_memory().unwrap();
         other.merge_sync_snapshot(&snap).unwrap();
@@ -1347,6 +1415,43 @@ mod tests {
         // An older snapshot (without the new parts) still reads.
         let old: SyncSnapshot = serde_json::from_str(r#"{"version":1,"exported_at":0,"tracks":[],"smart_playlists":[],"folders":[]}"#).unwrap();
         assert!(old.album_ratings.is_empty());
+    }
+
+    #[test]
+    fn undo_unlike_restores_the_original_love_and_like_dates() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let t = TrackInput { video_id: "love".into(), ..Default::default() };
+        db.set_loved(&t, true).unwrap();
+        db.restore_love_dates("love", (Some(10), 20)).unwrap();
+        let dates = db.love_dates("love").unwrap().unwrap();
+        db.record_like_input(&t, false).unwrap();
+        assert!(!db.loved_ids().unwrap().contains("love"));
+        assert!(db.all_tracks().unwrap()[0].liked_at.is_none());
+        db.restore_love_dates("love", dates).unwrap();
+        assert_eq!(db.love_dates("love").unwrap(), Some((Some(10), 20)));
+        assert!(db.loved_ids().unwrap().contains("love"));
+    }
+
+    #[test]
+    fn snapshot_cannot_set_mirror_provenance_and_local_delete_retains_it() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let scope = ("account".to_owned(), "channel".to_owned());
+        let mut p = db.list_smart_playlists().unwrap().remove(0);
+        let m = SmartMirror { smart_id: p.id.clone(), marker: "local marker".into(), playlist_id: Some("PLours".into()), attempted_at: Some(4), misses: 0, reconcile: false, pending_delete: false };
+        db.save_smart_mirror(&scope, &m).unwrap();
+        p.ytm_mirror_playlist_id = Some("PLnotOurs".into());
+        p.updated_at += 100;
+        db.merge_sync_snapshot(&SyncSnapshot { smart_playlists: vec![p.clone()], ..Default::default() }).unwrap();
+        assert!(db.list_smart_playlists().unwrap().iter().all(|p| p.ytm_mirror_playlist_id.is_none()));
+        assert_eq!(db.smart_mirrors(&scope).unwrap()[0].playlist_id.as_deref(), Some("PLours"));
+        assert!(db.smart_mirrors(&(scope.0.clone(), "other channel".into())).unwrap().is_empty());
+        assert!(db.smart_mirrors(&("other account".into(), scope.1.clone())).unwrap().is_empty());
+        db.delete_smart_playlist(&p.id).unwrap();
+        let rows = db.smart_mirrors(&scope).unwrap();
+        assert!(rows[0].pending_delete);
+        assert_eq!(rows[0].playlist_id.as_deref(), Some("PLours"));
+        db.forget_smart_mirror(&scope, &p.id).unwrap();
+        assert!(db.smart_mirrors(&scope).unwrap().is_empty());
     }
 
     #[test]

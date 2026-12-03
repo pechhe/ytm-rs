@@ -625,7 +625,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let list_h = (ui.available_height() - bottom_h).max(0.0);
     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
-        if !app.logged_in {
+        if !app.logged_in && app.smart_ui.playlists.is_empty() {
             // In a low window it scrolls, as the playlists do, rather than run under Settings: no
             // taller than the room left (a scroll area is 64 pt at least, unless told otherwise).
             // The note and the rail's icon scroll apart: the note's offset would clip the icon.
@@ -672,18 +672,20 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 if resp.clicked() {
                     app.actions.push(Action::NewPlaylist(Vec::new()));
                 }
-                let fld = Rect::from_center_size(pos2(head.right() - 34.0, head.top() + 7.0), Vec2::splat(22.0));
-                let fresp = named(ui.interact(fld, ui.scope_id().with("new-folder"), Sense::click()), crate::tr!("folder-new"))
-                    .on_hover_text(crate::tr!("folder-new"))
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let fcol = if fresp.hovered() { theme::text() } else { theme::text_faint() };
-                icon_at(ui, fld.center(), icon::FOLDER_OPEN, 14.0, theme::with_alpha(fcol, a));
-                if fresp.clicked() {
-                    app.new_folder_open = !app.new_folder_open;
+                if app.logged_in {
+                    let fld = Rect::from_center_size(pos2(head.right() - 34.0, head.top() + 7.0), Vec2::splat(22.0));
+                    let fresp = named(ui.interact(fld, ui.scope_id().with("new-folder"), Sense::click()), crate::tr!("folder-new"))
+                        .on_hover_text(crate::tr!("folder-new"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let fcol = if fresp.hovered() { theme::text() } else { theme::text_faint() };
+                    icon_at(ui, fld.center(), icon::FOLDER_OPEN, 14.0, theme::with_alpha(fcol, a));
+                    if fresp.clicked() {
+                        app.new_folder_open = !app.new_folder_open;
+                    }
                 }
             }
         }
-        if app.new_folder_open && a > 0.2 {
+        if app.logged_in && app.new_folder_open && a > 0.2 {
             ui.horizontal(|ui| {
                 let resp = ui.add(egui::TextEdit::singleline(&mut app.new_folder_name).desired_width((ui.available_width() - 48.0).max(80.0)).hint_text(crate::tr!("folder-name-hint")));
                 let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || widgets::pill(ui, "+", None, true).clicked();
@@ -700,7 +702,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         // No taller than the room left, however low the window.
         egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).min_scrolled_height(0.0).scroll_bar_visibility(bars).show(ui, |ui| {
             // Last launch's list until the library arrives.
-            let Some(playlists) = app.library.as_ref().map(|l| &l.playlists).or(app.sidebar_cache.as_ref()) else {
+            let remote_cards = app.logged_in.then(|| app.library.as_ref().map(|l| l.playlists.as_slice()).or(app.sidebar_cache.as_deref())).flatten();
+            if remote_cards.is_none() && app.smart_ui.playlists.is_empty() {
                 // The spinner animates every frame: give up on a request that never answered.
                 if app.library_requested.elapsed() < std::time::Duration::from_secs(20) {
                     ui.horizontal(|ui| {
@@ -716,12 +719,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 return;
-            };
+            }
             // Smart playlists with the others, standing for their copies on YouTube Music.
-            let merged = app.smart_ui.with_smart(playlists);
+            let merged = app.smart_ui.with_smart(remote_cards.unwrap_or_default());
             let playlists = &merged;
             // Native Playlist Folders (imported from Spotify or user-created).
-            let folders = app.folders_cache.clone();
+            let folders = if app.logged_in { app.folders_cache.clone() } else { Vec::new() };
             let mut toggle_folder: Option<String> = None;
             let mut delete_folder: Option<String> = None;
             let mut assign_folder: Option<(Option<String>, String)> = None;
@@ -778,23 +781,26 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             // playlists (the ones "Add to playlist" offers) and Liked Music.
             row_drag::scroll_targets(ui, &app.row_drag);
             let mut dropped = None;
+            let heading = |ui: &mut Ui, name: &str, count, open, glyph| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                if !ui.is_rect_visible(rect) {
+                    return None;
+                }
+                let resp = named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("fh"), resp.hovered(), 0.12);
+                ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
+                let chev = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+                icon_at(ui, pos2(rect.left() + icon_x - 8.0, rect.center().y), chev, 12.0, theme::with_alpha(theme::text_faint(), a.max(0.4)));
+                icon_at(ui, pos2(rect.left() + icon_x + 8.0, rect.center().y), glyph, 16.0, theme::with_alpha(accent, a.max(0.6)));
+                if a > 0.0 {
+                    let label = crate::tr!("folder-heading-count", name = name, count = count);
+                    text_at(ui, pos2(rect.left() + icon_x + 24.0, rect.center().y - 8.0), &label, theme::semibold(13.0), theme::with_alpha(theme::text(), a), (full_w - 64.0).max(40.0));
+                }
+                Some(resp)
+            };
             for (folder_idx, playlist_idx, indent) in display_rows {
                 if let Some((sid, name, count)) = folder_idx.and_then(|fi| fi.checked_sub(folders.len())).and_then(|si| series_heads.get(si)) {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let resp = named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let h = theme::anim_bool(ui.ctx(), resp.id.with("sh"), resp.hovered(), 0.12);
-                    ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
-                    let open = app.smart_ui.open_series.contains(sid);
-                    let chev = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
-                    icon_at(ui, pos2(rect.left() + icon_x - 8.0, rect.center().y), chev, 12.0, theme::with_alpha(theme::text_faint(), a.max(0.4)));
-                    icon_at(ui, pos2(rect.left() + icon_x + 8.0, rect.center().y), icon::SPARKLES, 16.0, theme::with_alpha(accent, a.max(0.6)));
-                    if a > 0.0 {
-                        let label = format!("{name} ({count})");
-                        text_at(ui, pos2(rect.left() + icon_x + 24.0, rect.center().y - 8.0), &label, theme::semibold(13.0), theme::with_alpha(theme::text(), a), (full_w - 64.0).max(40.0));
-                    }
+                    let Some(resp) = heading(ui, name, *count, app.smart_ui.open_series.contains(sid), icon::SPARKLES) else { continue };
                     if resp.clicked() {
                         toggle_series = Some(sid.clone());
                     }
@@ -802,20 +808,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
                 if let Some(fi) = folder_idx {
                     let f = &folders[fi];
-                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let resp = named(resp, &f.name).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let h = theme::anim_bool(ui.ctx(), resp.id.with("fh"), resp.hovered(), 0.12);
-                    ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
-                    let chev = if f.collapsed { icon::CHEVRON_RIGHT } else { icon::CHEVRON_DOWN };
-                    icon_at(ui, pos2(rect.left() + icon_x - 8.0, rect.center().y), chev, 12.0, theme::with_alpha(theme::text_faint(), a.max(0.4)));
-                    icon_at(ui, pos2(rect.left() + icon_x + 8.0, rect.center().y), icon::FOLDER_OPEN, 16.0, theme::with_alpha(accent, a.max(0.6)));
-                    if a > 0.0 {
-                        let label = format!("{} ({})", f.name, f.playlist_ids.len());
-                        text_at(ui, pos2(rect.left() + icon_x + 24.0, rect.center().y - 8.0), &label, theme::semibold(13.0), theme::with_alpha(theme::text(), a), (full_w - 64.0).max(40.0));
-                    }
+                    let Some(resp) = heading(ui, &f.name, f.playlist_ids.len(), !f.collapsed, icon::FOLDER_OPEN) else { continue };
                     if resp.clicked() {
                         toggle_folder = Some(f.id.clone());
                     }

@@ -660,15 +660,18 @@ impl App {
                 self.on_liked_many(video_ids, failed, like);
                 self.other_half_unliked(others);
             }
-            Resp::PlaylistCreated { id, songs } => {
+            Resp::PlaylistCreated { id, added, add_error } => {
                 self.request_library();
+                let songs = added.len();
+                self.like_added(&id, &added);
                 self.toast(match songs {
                     0 => crate::tr!("status-playlist-created").to_owned(),
                     n => crate::tr!("status-new-playlist-tracks", count = n),
                 });
                 self.go(Page::Playlist(id));
+                if let Some(error) = add_error { self.on_error(error); }
             }
-            Resp::SmartMirrored { smart_id, hash, mirror } => super::smart_playlists::mirrored(self, smart_id, hash, mirror, now),
+            Resp::SmartMirrors { epoch, view } => super::smart_playlists::mirrored(self, epoch, view),
             Resp::PlaylistChanged { id, change } => self.on_playlist_changed(id, change),
             Resp::Subscribed { channel_id, on, ok } => {
                 // As it now stands, over a reload fetched before the change.
@@ -706,7 +709,8 @@ impl App {
                 }
                 self.toast(error);
             }
-            Resp::AddedToPlaylist { id, video_ids, error: None } => {
+            Resp::AddedToPlaylist { id, video_ids, added, error: None } => {
+                self.like_added(&id, &added);
                 self.lists.edits.confirm_add(&id, &video_ids);
                 self.on_playlist_changed(id, PlaylistChange::Added);
             }
@@ -718,7 +722,7 @@ impl App {
                     ticks.answered(ids);
                 }
             }
-            Resp::AddedToPlaylist { id, video_ids, error: Some(e) } => {
+            Resp::AddedToPlaylist { id, video_ids, error: Some(e), .. } => {
                 // Ticked in the Add to playlist dialog: not after all.
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && tracks.iter().any(|t| video_ids.contains(&t.id))

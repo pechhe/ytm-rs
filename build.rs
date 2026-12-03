@@ -78,6 +78,8 @@ fn swift_ai() {
         println!("cargo:rustc-link-search=native={}", t.display());
     }
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,FoundationModels");
+    // macOS 11 lacks this runtime. The bridge starts no tasks before its macOS 26 check.
+    println!("cargo:rustc-link-arg=-Wl,-weak-lswift_Concurrency");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
     println!("cargo:rustc-cfg=ytm_ai");
 }

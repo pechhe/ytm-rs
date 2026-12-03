@@ -274,9 +274,7 @@ impl App {
                             if *smart {
                                 super::smart_playlists::create(self, title);
                             } else {
-                                // A new playlist's "Adding songs likes them" is on.
-                                self.like_added("", tracks);
-                                self.backend.request(Req::CreatePlaylist { title: title.trim().to_owned(), video_ids: tracks.iter().map(|t| t.id.clone()).collect() });
+                                self.backend.request(Req::CreatePlaylist { title: title.trim().to_owned(), tracks: tracks.clone() });
                             }
                             done = true;
                         }

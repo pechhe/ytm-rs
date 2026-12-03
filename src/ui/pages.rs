@@ -1658,8 +1658,9 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
     });
     ui.add_space(12.0);
-    // Downloads are on this computer; the rest is the account's.
-    if !app.logged_in && tab != LibTab::Downloads {
+    // Downloads and smart playlists are on this computer.
+    let local_playlists = !app.logged_in && tab == LibTab::Playlists && !app.smart_ui.playlists.is_empty();
+    if !app.logged_in && tab != LibTab::Downloads && !local_playlists {
         ui.add_space(10.0);
         widgets::note(ui, crate::tr!("nav-library-sign-in"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
         ui.add_space(12.0);
@@ -1807,21 +1808,21 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
         }
         _ => {
-            if app.library.is_none() {
+            if app.library.is_none() && !local_playlists {
                 placeholder(app, ui, now, 2, CARD);
                 return;
             }
-            let Some(lib) = &app.library else { return };
             // Smart playlists with the others, standing for their copies.
+            let lib = app.library.as_ref().filter(|_| app.logged_in);
             let with_smart;
-            let cards = match tab {
+            let cards: &[Card] = match tab {
                 LibTab::Playlists => {
-                    with_smart = app.smart_ui.with_smart(&lib.playlists);
+                    with_smart = app.smart_ui.with_smart(lib.map_or(&[][..], |lib| &lib.playlists));
                     &with_smart
                 }
-                LibTab::Albums => &lib.albums,
-                LibTab::Artists => &lib.artists,
-                LibTab::Podcasts => &lib.podcasts,
+                LibTab::Albums => lib.map_or(&[], |lib| &lib.albums),
+                LibTab::Artists => lib.map_or(&[], |lib| &lib.artists),
+                LibTab::Podcasts => lib.map_or(&[], |lib| &lib.podcasts),
                 LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
             };
             let page = &app.page;

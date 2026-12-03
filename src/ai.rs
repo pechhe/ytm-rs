@@ -220,7 +220,7 @@ mod tests {
             let d = super::describe(prompt, tracks.clone(), now).expect("the model answers");
             eprintln!("{:.1}s, asked {:#?}\nrecipe {:#?}", started.elapsed().as_secs_f32(), d.asked, d.recipe);
             let Ok(Built::Series(s)) = d.recipe.build("series-test", now) else { panic!("not a series: {:?}", d.recipe) };
-            let names: Vec<String> = s.expand(&tracks, now).into_iter().map(|p| p.name).collect();
+            let names: Vec<String> = s.expand(&tracks, now).unwrap().into_iter().map(|p| p.name).collect();
             eprintln!("RESULT {:?} {names:?}", d.recipe.series.as_ref().map(|s| &s.start_month));
             assert_eq!(names.first().map(String::as_str), Some("Winter 2026 · Liked"), "{names:?}");
             // Dec 2025-Feb 2026 back to Dec 2024-Feb 2025, which holds the earliest like.

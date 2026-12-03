@@ -77,24 +77,6 @@ impl RuleField {
         RuleField::IsUpload,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LikedDate => "Date Liked",
-            Self::LovedDate => "Date Loved",
-            Self::LikeLevel => "Like Level",
-            Self::PlayCount => "Play Count",
-            Self::SkipCount => "Skip Count",
-            Self::LastPlayed => "Last Played",
-            Self::Title => "Title",
-            Self::Artist => "Artist",
-            Self::Album => "Album",
-            Self::DurationSecs => "Duration (sec)",
-            Self::ReleaseYear => "Release Year",
-            Self::Bpm => "BPM",
-            Self::MusicalKey => "Musical Key",
-            Self::IsUpload => "Uploaded Track",
-        }
-    }
 
     pub fn allowed_ops(self) -> &'static [RuleOp] {
         match self {
@@ -246,26 +228,6 @@ impl LikeLevel {
 }
 
 impl RuleOp {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::InLastDays => "in the last (days)",
-            Self::NotInLastDays => "not in the last (days)",
-            Self::Between => "between",
-            Self::After => "after",
-            Self::Before => "before",
-            Self::IsSet => "is liked",
-            Self::IsNotSet => "is empty / never",
-            Self::GreaterOrEqual => "is at least",
-            Self::LessOrEqual => "is at most",
-            Self::Equals => "equals",
-            Self::Contains => "contains",
-            Self::NotContains => "does not contain",
-            Self::HarmonicCompatible => "compatible with key",
-            Self::IsTrue => "is yes",
-            Self::IsFalse => "is no",
-            Self::IsAnyOf => "is",
-        }
-    }
 
     pub fn needs_value(self) -> bool {
         !matches!(self, Self::IsSet | Self::IsNotSet | Self::IsTrue | Self::IsFalse)
@@ -302,19 +264,6 @@ impl SortBy {
         SortBy::ReleaseYear,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LikedDate => "Date Liked",
-            Self::LovedDate => "Date Loved",
-            Self::PlayCount => "Play Count",
-            Self::LastPlayed => "Last Played",
-            Self::Title => "Title",
-            Self::Artist => "Artist",
-            Self::Bpm => "BPM",
-            Self::DurationSecs => "Duration",
-            Self::ReleaseYear => "Release Year",
-        }
-    }
 }
 
 /// Starter Apple Music-style Smart Playlists seeded on first run.
@@ -433,13 +382,24 @@ pub fn evaluate(playlist: &SmartPlaylist, tracks: &[TrackRecord], now_unix: i64)
 }
 
 fn matches_playlist(playlist: &SmartPlaylist, track: &TrackRecord, now_unix: i64) -> bool {
-    if playlist.rules.is_empty() {
-        return true;
+    let mut rules = playlist.rules.as_slice();
+    // The generated first rule is the window, not one of the optional match-any rules.
+    if let Some(start) = crate::series::member_start(&playlist.id)
+        && let Some((window, rest)) = rules.split_first()
+        && window.field.is_date() && window.op == RuleOp::Between
+        && NaiveDate::parse_from_str(&window.value, "%Y-%m-%d").ok() == Some(start)
+    {
+        let end = NaiveDate::parse_from_str(&window.value2, "%Y-%m-%d").ok();
+        let date = window.field.timestamp(track).and_then(crate::series::local_date);
+        if !date.zip(end).is_some_and(|(d, e)| (start..=e).contains(&d)) {
+            return false;
+        }
+        rules = rest;
     }
     if playlist.match_all {
-        playlist.rules.iter().all(|r| matches_rule(r, track, now_unix))
+        rules.iter().all(|r| matches_rule(r, track, now_unix))
     } else {
-        playlist.rules.iter().any(|r| matches_rule(r, track, now_unix))
+        rules.is_empty() || rules.iter().any(|r| matches_rule(r, track, now_unix))
     }
 }
 

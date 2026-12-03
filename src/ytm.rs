@@ -10,6 +10,8 @@ use crate::backend::{ArtistPage, ArtistReleaseLoad, ArtistReleasePage, ArtistRel
 use crate::model::{Card, Chip, Link, Shelf, ShelfKind, Target, Thumb, Track};
 use crate::ytmapi::Api;
 
+pub(crate) mod mirror;
+
 pub struct HomePage {
     pub chips: Vec<Chip>,
     pub shelves: Vec<Shelf>,
@@ -1572,8 +1574,10 @@ fn item_token(items: &[Value]) -> Option<String> {
     items.iter().find_map(|i| i["continuationItemRenderer"]["continuationEndpoint"]["continuationCommand"]["token"].as_str().map(str::to_owned))
 }
 
+const SAVED_PLAYLISTS: &str = "4qmFsgIrEhdGRW11c2ljX2xpa2VkX3BsYXlsaXN0cxoQZ2dNR0tnUUlBQkFCb0FZQg%3D%3D";
+
 pub async fn saved_playlists(api: &Api) -> anyhow::Result<Vec<Card>> {
-    saved(api, "4qmFsgIrEhdGRW11c2ljX2xpa2VkX3BsYXlsaXN0cxoQZ2dNR0tnUUlBQkFCb0FZQg%3D%3D").await
+    saved(api, SAVED_PLAYLISTS).await
 }
 
 /// The podcast shows saved to the library, with its own lists (New episodes, Episodes
@@ -2076,7 +2080,7 @@ async fn write(api: &Api, endpoint: &str, body: Value) -> anyhow::Result<Value> 
 }
 
 pub async fn create_playlist(api: &Api, title: &str, video_id: Option<&str>) -> anyhow::Result<String> {
-    let mut body = json!({"title": title, "description": "", "privacyStatus": "PRIVATE"});
+    let mut body = json!({"title": playlist_title(title), "description": "", "privacyStatus": "PRIVATE"});
     if let Some(id) = video_id {
         body["videoIds"] = json!([id]);
     }
@@ -2086,10 +2090,14 @@ pub async fn create_playlist(api: &Api, title: &str, video_id: Option<&str>) -> 
 
 /// Create a private playlist holding `video_ids` (a few hundred at most; add more with [`add_videos`]).
 pub async fn create_playlist_with(api: &Api, title: &str, video_ids: &[String]) -> anyhow::Result<String> {
-    // YouTube Music errors out on titles containing these.
-    let title: String = title.chars().filter(|c| !matches!(c, '<' | '>')).collect();
+    let title = playlist_title(title);
     let value = write(api, "playlist/create", json!({"title": title, "description": "", "privacyStatus": "PRIVATE", "videoIds": video_ids})).await?;
     value["playlistId"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("YouTube Music did not return a playlist"))
+}
+
+pub(crate) fn playlist_title(title: &str) -> String {
+    // YouTube Music errors out on titles containing these.
+    title.chars().filter(|c| !matches!(c, '<' | '>')).collect()
 }
 
 /// What an add does with songs the playlist has already.
@@ -2106,6 +2114,12 @@ pub enum Duplicates {
 /// Add songs to a playlist in one request: `Ok(false)` when [`Duplicates::Ask`] found
 /// some there already, and none went in.
 pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<bool> {
+    Ok(add_videos_confirmed(api, playlist_id, video_ids, duplicates).await?.is_some())
+}
+
+/// The videos with confirmed new entries, or `None` when a duplicate prompt is needed.
+/// A successful overall status alone doesn't identify individual adds (e.g. Skip).
+pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
     // DEDUPE_OPTION_SKIP skips the check, not the songs: it's the one that adds twice.
     let option = match duplicates {
         Duplicates::Ask => "DEDUPE_OPTION_CHECK",
@@ -2114,11 +2128,37 @@ pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], dupl
     };
     let actions: Vec<Value> = video_ids.iter().map(|v| json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": v, "dedupeOption": option})).collect();
     let value = api.call_signed_in("browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
-    if duplicates == Duplicates::Ask && asks_about_duplicates(&value) {
-        return Ok(false);
+    confirmed_adds(&value, duplicates)
+}
+
+fn confirmed_adds(value: &Value, duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
+    if duplicates == Duplicates::Ask && asks_about_duplicates(value) {
+        return Ok(None);
     }
     anyhow::ensure!(!value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")), "YouTube Music rejected the change");
-    Ok(true)
+    let ids = arr(&value["playlistEditResults"]).iter().filter_map(|result| {
+        let entry = &result["playlistEditVideoAddedResultData"];
+        entry["setVideoId"].as_str().filter(|id| !id.is_empty())?;
+        entry["videoId"].as_str().map(str::to_owned)
+    }).collect();
+    Ok(Some(ids))
+}
+
+#[cfg(test)]
+#[test]
+fn only_confirmed_new_entries_can_trigger_likes() {
+    let success = json!({"status": "STATUS_SUCCEEDED", "playlistEditResults": [
+        {"playlistEditVideoAddedResultData": {"setVideoId": "new-entry", "videoId": "new-song"}},
+        {"playlistEditVideoAddedResultData": {"videoId": "skipped-song"}},
+        {},
+    ]});
+    assert_eq!(confirmed_adds(&success, Duplicates::Skip).unwrap().unwrap(), HashSet::from(["new-song".to_owned()]));
+
+    let refused = json!({"status": "STATUS_FAILED", "actions": [{"dedupeOption": "DEDUPE_OPTION_SKIP"}]});
+    // The prompt gets no successful additions. Cancel has no second response to like from.
+    assert!(confirmed_adds(&refused, Duplicates::Ask).unwrap().is_none());
+    assert!(confirmed_adds(&refused, Duplicates::Add).is_err());
+    assert!(confirmed_adds(&json!({"status": "STATUS_SUCCEEDED"}), Duplicates::Skip).unwrap().unwrap().is_empty());
 }
 
 /// The account's playlists that have the song, as youtube.com's "Save to playlist" ticks
@@ -2229,6 +2269,10 @@ pub async fn delete_upload(api: &Api, entity: &str) -> anyhow::Result<()> {
 
 pub async fn delete_playlist(api: &Api, id: &str) -> anyhow::Result<()> {
     let response = write(api, "playlist/delete", json!({"playlistId": id})).await?;
+    confirm_playlist_deleted(&response, id)
+}
+
+fn confirm_playlist_deleted(response: &Value, id: &str) -> anyhow::Result<()> {
     let deleted_id = arr(&response["command"]["commandExecutorCommand"]["commands"])
         .iter()
         .find_map(|command| command["handlePlaylistDeletionCommand"]["playlistId"].as_str());

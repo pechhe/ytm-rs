@@ -196,7 +196,7 @@ impl Recipe {
             labels: s.labels.iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect(),
             name_template: template,
             year_rule: YearRule::from_key(&s.year_rule).unwrap_or_default(),
-            match_all: true,
+            match_all: self.match_all,
             // The window replaces any range the model put on the same field.
             rules: rules.into_iter().filter(|r| !(r.field == field && matches!(r.op, RuleOp::Between | RuleOp::After | RuleOp::Before))).collect(),
             sort_by,
@@ -225,7 +225,7 @@ fn named_windows(prompt: &str) -> Vec<String> {
 /// windows of months or years; else its anchor date; else today (this week's Monday).
 fn anchor(s: &RecipeSeries, unit: WindowUnit, now: i64) -> Option<NaiveDate> {
     use chrono::Datelike;
-    let today = chrono::DateTime::from_timestamp(now, 0)?.date_naive();
+    let today = crate::series::local_date(now)?;
     let month = month_number(&s.start_month);
     match (unit, month) {
         (WindowUnit::Months | WindowUnit::Years, Some(m)) => {
@@ -407,7 +407,7 @@ mod tests {
         // The model's own window is dropped; the like level stays.
         assert_eq!(s.rules, [Rule { field: RuleField::LikeLevel, op: RuleOp::IsAnyOf, value: "liked,loved".into(), value2: String::new() }]);
         let tracks = vec![track("a", "X", Some("2025-04-01"))];
-        let names: Vec<String> = s.expand(&tracks, now).into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = s.expand(&tracks, now).unwrap().into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["Winter 2026 · Liked", "Autumn 2025 · Liked", "Summer 2025 · Liked", "Spring 2025 · Liked"]);
     }
 
@@ -417,9 +417,13 @@ mod tests {
             series: Some(RecipeSeries { start_month: month.into(), unit: unit.into(), length, labels: vec!["Winter".into(), "Spring".into(), "Summer".into(), "Autumn".into()], ..Default::default() }),
             ..Default::default()
         };
-        let anchor = |r: Recipe, today: &str| match r.build("s", parse_date_start(today).unwrap()) {
-            Ok(Built::Series(s)) => s.anchor,
-            other => panic!("{other:?}"),
+        let anchor = |r: Recipe, today: &str| {
+            let noon = NaiveDate::parse_from_str(today, "%Y-%m-%d").unwrap().and_hms_opt(12, 0, 0).unwrap();
+            let now = chrono::TimeZone::from_local_datetime(&chrono::Local, &noon).single().unwrap().timestamp();
+            match r.build("s", now) {
+                Ok(Built::Series(s)) => s.anchor,
+                other => panic!("{other:?}"),
+            }
         };
         // Winter from December: this December once it's come, else last year's.
         assert_eq!(anchor(series("December", "months", 3), "2026-02-10"), "2025-12-01");
