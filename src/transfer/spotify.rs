@@ -57,6 +57,9 @@ pub struct Track {
     /// Release year of the album/single.
     #[serde(default)]
     pub release_year: Option<i32>,
+    /// One-based album position, when meaningful without a disc number.
+    #[serde(default)]
+    pub track_nr: Option<u16>,
     /// Canonical Spotify URI (e.g. spotify:track:...).
     #[serde(default)]
     pub uri: Option<String>,
@@ -553,6 +556,7 @@ fn parse_track(item: &Value) -> Option<Track> {
             album,
             added_at,
             release_year: None,
+            track_nr: None,
             uri,
         });
     }
@@ -585,6 +589,11 @@ fn parse_track(item: &Value) -> Option<Track> {
         .into_iter()
         .find_map(Value::as_u64)
         .map(|ms| ((ms + 500) / 1000) as u32);
+    let number = |key, alternate| track[key].as_u64().or_else(|| track[alternate].as_u64());
+    // YouTube exposes a row index, not a disc/track pair.
+    let track_nr = number("trackNumber", "track_number")
+        .filter(|&n| n > 0 && number("discNumber", "disc_number").is_none_or(|n| n == 1))
+        .and_then(|n| n.try_into().ok());
     (!name.is_empty() && !artists.is_empty()).then(|| Track {
         name: name.to_owned(),
         artists,
@@ -594,6 +603,7 @@ fn parse_track(item: &Value) -> Option<Track> {
         album,
         added_at,
         release_year,
+        track_nr,
         uri,
     })
 }
@@ -790,6 +800,20 @@ mod tests {
         assert!(Source::parse("https://open.spotify.com/collection/tracks").unwrap() == Source::Liked);
         assert!(Source::parse("https://evil.com/playlist/37i9dQZF1DXcBWIGoYBM5M").is_err());
         assert!(Source::parse("https://open.spotify.com/album/37i9dQZF1DXcBWIGoYBM5M").is_err());
+    }
+
+    #[test]
+    fn parses_album_year_and_position_when_present() {
+        let track = serde_json::json!({
+            "name": "Cheap Hotel", "artists": [{"name": "FKA twigs"}],
+            "albumOfTrack": {"name": "EUSEXUA Afterglow", "date": {"year": 2025}},
+            "trackNumber": 5, "discNumber": 1
+        });
+        let row = parse_track(&track).unwrap();
+        assert_eq!((row.release_year, row.track_nr), (Some(2025), Some(5)));
+        let mut track = track;
+        track["discNumber"] = 2.into();
+        assert_eq!(parse_track(&track).unwrap().track_nr, None);
     }
 
     #[test]
