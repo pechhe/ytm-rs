@@ -598,6 +598,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
         _ => crate::tr!("nav-listen-together").to_owned(),
     };
+    nav(ui, icon::SPARKLES, crate::tr!("smart-title"), Page::SmartPlaylists, p == Page::SmartPlaylists, &mut go_to);
+    nav(ui, icon::UPLOAD, crate::tr!("uploader-nav"), Page::Uploader, p == Page::Uploader, &mut go_to);
     nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
 
     ui.add_space(14.0);
@@ -670,7 +672,30 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 if resp.clicked() {
                     app.actions.push(Action::NewPlaylist(Vec::new()));
                 }
+                let fld = Rect::from_center_size(pos2(head.right() - 34.0, head.top() + 7.0), Vec2::splat(22.0));
+                let fresp = named(ui.interact(fld, ui.scope_id().with("new-folder"), Sense::click()), crate::tr!("folder-new"))
+                    .on_hover_text(crate::tr!("folder-new"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let fcol = if fresp.hovered() { theme::text() } else { theme::text_faint() };
+                icon_at(ui, fld.center(), icon::FOLDER_OPEN, 14.0, theme::with_alpha(fcol, a));
+                if fresp.clicked() {
+                    app.new_folder_open = !app.new_folder_open;
+                }
             }
+        }
+        if app.new_folder_open && a > 0.2 {
+            ui.horizontal(|ui| {
+                let resp = ui.add(egui::TextEdit::singleline(&mut app.new_folder_name).desired_width((ui.available_width() - 48.0).max(80.0)).hint_text(crate::tr!("folder-name-hint")));
+                let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || widgets::pill(ui, "+", None, true).clicked();
+                if submit && !app.new_folder_name.trim().is_empty() {
+                    let name = app.new_folder_name.trim().to_owned();
+                    let id = format!("folder-{}", uuid::Uuid::new_v4());
+                    let _ = app.library_db.upsert_folder(&id, &name, None, None);
+                    app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+                    app.new_folder_name.clear();
+                    app.new_folder_open = false;
+                }
+            });
         }
         // No taller than the room left, however low the window.
         egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).min_scrolled_height(0.0).scroll_bar_visibility(bars).show(ui, |ui| {
@@ -692,16 +717,78 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
                 return;
             };
+            // Native Playlist Folders (imported from Spotify or user-created).
+            let folders = app.folders_cache.clone();
+            let mut toggle_folder: Option<String> = None;
+            let mut delete_folder: Option<String> = None;
+            let mut assign_folder: Option<(Option<String>, String)> = None;
+            let mut assigned_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for f in &folders {
+                for pid in &f.playlist_ids {
+                    assigned_ids.insert(pid.as_str());
+                }
+            }
+            let ordered_indices: Vec<usize> = super::collections::pinned_first(&app.pinned, playlists, 0..playlists.len());
+            // Build display list: (playlist_index, indent_px). Folders render collapsible headers with their playlists inside.
+            let mut display_rows: Vec<(Option<usize>, Option<usize>, f32)> = Vec::new();
+            for (fi, f) in folders.iter().enumerate() {
+                display_rows.push((Some(fi), None, 0.0));
+                if !f.collapsed {
+                    for &pi in &ordered_indices {
+                        if let Target::Playlist(id) = &playlists[pi].target
+                            && f.playlist_ids.iter().any(|p| p == id.as_str())
+                        {
+                            display_rows.push((None, Some(pi), 14.0));
+                        }
+                    }
+                }
+            }
+            for &pi in &ordered_indices {
+                let in_folder = matches!(&playlists[pi].target, Target::Playlist(id) if assigned_ids.contains(id.as_str()));
+                if !in_folder {
+                    display_rows.push((None, Some(pi), 0.0));
+                }
+            }
+
             // A song dragged out of a list goes into the playlist it's let go on: your own
             // playlists (the ones "Add to playlist" offers) and Liked Music.
             row_drag::scroll_targets(ui, &app.row_drag);
             let mut dropped = None;
-            for i in super::collections::pinned_first(&app.pinned, playlists, 0..playlists.len()) {
+            for (folder_idx, playlist_idx, indent) in display_rows {
+                if let Some(fi) = folder_idx {
+                    let f = &folders[fi];
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let resp = named(resp, &f.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let h = theme::anim_bool(ui.ctx(), resp.id.with("fh"), resp.hovered(), 0.12);
+                    ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
+                    let chev = if f.collapsed { icon::CHEVRON_RIGHT } else { icon::CHEVRON_DOWN };
+                    icon_at(ui, pos2(rect.left() + icon_x - 8.0, rect.center().y), chev, 12.0, theme::with_alpha(theme::text_faint(), a.max(0.4)));
+                    icon_at(ui, pos2(rect.left() + icon_x + 8.0, rect.center().y), icon::FOLDER_OPEN, 16.0, theme::with_alpha(accent, a.max(0.6)));
+                    if a > 0.0 {
+                        let label = format!("{} ({})", f.name, f.playlist_ids.len());
+                        text_at(ui, pos2(rect.left() + icon_x + 24.0, rect.center().y - 8.0), &label, theme::semibold(13.0), theme::with_alpha(theme::text(), a), (full_w - 64.0).max(40.0));
+                    }
+                    if resp.clicked() {
+                        toggle_folder = Some(f.id.clone());
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(crate::tr!("folder-delete")).clicked() {
+                            delete_folder = Some(f.id.clone());
+                            ui.close();
+                        }
+                    });
+                    continue;
+                }
+                let Some(i) = playlist_idx else { continue };
                 let c = &playlists[i];
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
+                let rect = if indent > 0.0 && a > 0.2 { Rect::from_min_max(pos2(rect.left() + indent * a, rect.top()), rect.max) } else { rect };
                 let takes = matches!(&c.target, Target::Playlist(id) if id.starts_with("PL") || id == "LM");
                 let over = if takes { row_drag::target(ui, &mut app.row_drag, rect) } else { None };
                 if let (Some(row_drag::Over::Dropped(t)), Target::Playlist(id)) = (&over, &c.target) {
@@ -719,8 +806,30 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     ui.painter().rect_filled(rect, 8.0, theme::with_alpha(accent, 0.18));
                     ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
                 }
-                // Right-click: the menu a playlist's card has.
-                resp.context_menu(|ui| widgets::card_menu_contents(ui, c, false, Some(pinned), &mut app.actions));
+                // Right-click: standard playlist menu + Move to folder.
+                resp.context_menu(|ui| {
+                    widgets::card_menu_contents(ui, c, false, Some(pinned), &mut app.actions);
+                    if let Target::Playlist(pid) = &c.target
+                        && !folders.is_empty()
+                    {
+                            ui.separator();
+                            ui.menu_button(crate::tr!("folder-move-to"), |ui| {
+                                for f in &folders {
+                                    if ui.button(&f.name).clicked() {
+                                        assign_folder = Some((Some(f.id.clone()), pid.clone()));
+                                        ui.close();
+                                    }
+                                }
+                                if assigned_ids.contains(pid.as_str()) {
+                                    ui.separator();
+                                    if ui.button(crate::tr!("folder-remove-from")).clicked() {
+                                        assign_folder = Some((None, pid.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    }
+                });
                 // Under the nav's icons, which centre on their row on a labelled rail.
                 let img_x = if item.rail_labels && t > 0.5 { rect.shrink2(vec2(item.side_margin, 0.0)).center().x } else { rect.left() + icon_x };
                 let img = Rect::from_center_size(pos2(img_x, rect.center().y), Vec2::splat(36.0));
@@ -761,6 +870,21 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     ui.data_mut(|d| d.insert_temp(first, c.target.clone()));
                     app.actions.push(Action::Open(c.target.clone()));
                 }
+            }
+            if let Some(fid) = toggle_folder {
+                let _ = app.library_db.toggle_folder_collapsed(&fid);
+                app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+            }
+            if let Some(fid) = delete_folder {
+                let _ = app.library_db.delete_folder(&fid);
+                app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+            }
+            if let Some((fid, pid)) = assign_folder {
+                match fid {
+                    Some(fid) => { let _ = app.library_db.assign_playlist_to_folder(&fid, &pid); }
+                    None => { let _ = app.library_db.remove_playlist_from_folders(&pid); }
+                }
+                app.folders_cache = app.library_db.list_folders().unwrap_or_default();
             }
             match dropped {
                 Some((id, t)) if id == "LM" => {
@@ -2365,6 +2489,43 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if right_btn(ui, icon::LIST_MUSIC, &crate::tr!("player-with-shortcut", action = crate::tr!("ui-queue"), key = "Q"), app.queue_shown()).clicked() {
         app.toggle_queue();
     }
+    let dj_tip = match (app.dj_mix, app.audio.status.dj_bpm(), app.audio.status.dj_key()) {
+        (true, Some(bpm), Some(key)) => format!("{} ({bpm:.0} BPM · {key})", crate::tr!("dj-mix-title")),
+        (true, Some(bpm), None) => format!("{} ({bpm:.0} BPM)", crate::tr!("dj-mix-title")),
+        _ => crate::tr!("dj-mix-title").to_owned(),
+    };
+    let dj_btn = right_btn(ui, icon::DISC_3, &dj_tip, app.dj_mix);
+    let dj_popup = widgets::menu_popup(&dj_btn).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
+    dj_popup.show(|ui| {
+        ui.set_min_width(240.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(crate::tr!("dj-mix-title")).font(theme::semibold(14.0)).color(theme::text()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.checkbox(&mut app.dj_mix, "").changed() {
+                    app.audio.set_dj_mix(app.dj_mix, app.dj_preset);
+                }
+            });
+        });
+        if let Some(bpm) = app.audio.status.dj_bpm() {
+            let key = app.audio.status.dj_key().unwrap_or_default();
+            let meta = if key.is_empty() { format!("{bpm:.1} BPM") } else { format!("{bpm:.1} BPM · {key}") };
+            ui.label(egui::RichText::new(crate::tr!("dj-now-detected", meta = meta)).font(theme::regular(12.0)).color(accent));
+        }
+        ui.separator();
+        ui.label(egui::RichText::new(crate::tr!("dj-transition-style")).font(theme::regular(12.0)).color(theme::text_dim()));
+        for preset in crate::audio::dj::DjPreset::ALL {
+            if ui.selectable_label(app.dj_preset == preset, preset.label()).clicked() {
+                app.dj_preset = preset;
+                app.dj_mix = true;
+                app.audio.set_dj_mix(app.dj_mix, app.dj_preset);
+            }
+        }
+        ui.separator();
+        if ui.button(crate::tr!("dj-order-queue")).clicked() {
+            app.dj_reorder_queue();
+            ui.close();
+        }
+    });
     // Not lit for a song without lyrics: now playing shows its artwork instead.
     let lyrics_on = app.np_open && app.np_tab == NpTab::Lyrics && !app.no_lyrics();
     if right_btn(ui, icon::MIC_VOCAL, crate::tr!("settings-lyrics"), lyrics_on).clicked() {

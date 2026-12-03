@@ -1,6 +1,7 @@
 //! The Spotify transfer: its page (pick, running, review, done), the Settings section
 //! that opens it, and the sidebar card that follows it while you browse.
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use egui::{Align2, Color32, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -11,7 +12,7 @@ use super::{Action, App, LibTab, Page};
 use crate::model::{Target, Thumb, Track as YtTrack};
 use crate::theme::{self, icon};
 use crate::transfer::spotify::{Entry, Source, Track};
-use crate::transfer::{Account, Decision, Dest, Job, Phase, Search, is_likes};
+use crate::transfer::{Account, BatchItem, Decision, Dest, Job, Phase, Search, is_likes};
 
 /// Spotify's green, for its badge.
 const SPOTIFY: Color32 = Color32::from_rgb(30, 215, 96);
@@ -52,6 +53,12 @@ pub struct Setup {
     pub picking: Option<usize>,
     /// The review is open; until then the song list stays up so the matches can be looked over.
     reviewing: bool,
+    /// Multi-selected sources for batch import (Import All / Import Selected).
+    selected: std::collections::HashSet<String>,
+    /// Auto-keep uncertain matches during batch import so big libraries finish hands-free.
+    auto_keep_batch: bool,
+    /// Inline tag overrides for Upload-on-Miss on the active review doubt: (doubt_idx, title, artist, album).
+    upload_tags: Option<(usize, String, String, String)>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -252,9 +259,9 @@ fn setup(app: &mut App, ui: &mut Ui) {
     }
 
     let account = xfer.account.lock().unwrap().clone();
-    let library: &[Entry] = match &account {
-        Account::SignedIn { library, .. } => library,
-        _ => &[],
+    let (library, sp_folders): (&[Entry], &[crate::transfer::spotify::Folder]) = match &account {
+        Account::SignedIn { library, folders, .. } => (library, folders),
+        _ => (&[], &[]),
     };
     // The pasted link, once looked up, is a choice like the library's.
     let link_entry = {
@@ -282,10 +289,70 @@ fn setup(app: &mut App, ui: &mut Ui) {
                 match &account {
                     Account::SignedIn { .. } if library.is_empty() => dim(ui, crate::tr!("transfer-empty-library")),
                     Account::SignedIn { .. } => {
-                        // Five rows show at a time; the rest scroll, so a big library doesn't
-                        // stretch the page.
+                        let mut batch_to_start: Option<Vec<BatchItem>> = None;
+                        let playlist_entries: Vec<&Entry> = library.iter().filter(|e| e.source != Source::Liked).collect();
+                        let to_batch_item = |e: &Entry| -> BatchItem {
+                            let dest = if e.source == Source::Liked {
+                                Dest::Liked
+                            } else {
+                                Dest::Playlist(e.name.clone())
+                            };
+                            let folder_parent_uri = e.folder_uri.as_deref().and_then(|u| {
+                                sp_folders.iter().find(|f| f.uri == u).and_then(|f| f.parent_uri.clone())
+                            });
+                            BatchItem {
+                                source: e.source.clone(),
+                                dest,
+                                folder_uri: e.folder_uri.clone(),
+                                folder_name: e.folder_name.clone(),
+                                folder_parent_uri,
+                            }
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            if !library.is_empty() {
+                                let label = crate::tr!("transfer-import-all", count = fmt_n(library.len()));
+                                if pill(ui, &label, None, true).clicked() {
+                                    batch_to_start = Some(library.iter().map(to_batch_item).collect());
+                                }
+                            }
+                            let sel_count = app.xfer.selected.len();
+                            if sel_count > 0 {
+                                let label = crate::tr!("transfer-import-selected", count = fmt_n(sel_count));
+                                if pill(ui, &label, None, false).clicked() {
+                                    let items: Vec<BatchItem> = library
+                                        .iter()
+                                        .filter(|e| app.xfer.selected.contains(e.source.key()))
+                                        .map(to_batch_item)
+                                        .collect();
+                                    if !items.is_empty() {
+                                        batch_to_start = Some(items);
+                                    }
+                                }
+                            }
+                            ui.checkbox(&mut app.xfer.auto_keep_batch, RichText::new(crate::tr!("transfer-auto-keep-batch")).font(theme::regular(12.5)).color(theme::text_dim()));
+                        });
+                        if !sp_folders.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for folder in sp_folders {
+                                    let folder_items: Vec<&Entry> = playlist_entries
+                                        .iter()
+                                        .copied()
+                                        .filter(|e| e.folder_uri.as_deref() == Some(folder.uri.as_str()))
+                                        .collect();
+                                    if folder_items.is_empty() {
+                                        continue;
+                                    }
+                                    let label = format!("{} · {}", folder.name, crate::tr!("transfer-import-folder", count = fmt_n(folder_items.len())));
+                                    if pill(ui, &label, Some(icon::FOLDER_OPEN), false).clicked() {
+                                        batch_to_start = Some(folder_items.into_iter().map(to_batch_item).collect());
+                                    }
+                                }
+                            });
+                        }
+                        ui.add_space(8.0);
                         let row = 64.0 + ui.spacing().item_spacing.y;
-                        let h = row * library.len().min(5) as f32 - ui.spacing().item_spacing.y;
+                        let h = row * library.len().min(6) as f32 - ui.spacing().item_spacing.y;
                         egui::ScrollArea::vertical()
                             .id_salt("xfer-library")
                             .auto_shrink([false, true])
@@ -296,6 +363,13 @@ fn setup(app: &mut App, ui: &mut Ui) {
                                     source_row(app, ui, e, chosen.as_ref().is_some_and(|c| c.source == e.source), accent);
                                 }
                             });
+                        if let Some(items) = batch_to_start {
+                            app.xfer.selected.clear();
+                            app.xfer.reviewing = false;
+                            app.xfer.focus = None;
+                            app.xfer.pick = None;
+                            xfer.start_batch(&app.backend, items, app.xfer.auto_keep_batch);
+                        }
                     }
                     Account::Unknown | Account::Loading => {
                         ui.horizontal(|ui| {
@@ -445,7 +519,7 @@ fn source_row(app: &mut App, ui: &mut Ui, e: &Entry, selected: bool, accent: Col
     let x = img.right() + 14.0;
     let tw = rect.right() - x - 44.0;
     text_at(ui, pos2(x, rect.center().y - 19.0), &e.name, theme::semibold(15.0), theme::text(), tw);
-    let meta = match (&e.source, e.count) {
+    let mut meta = match (&e.source, e.count) {
         (Source::Liked, Some(n)) => numbered(crate::tr!("nav-songs"), n),
         (Source::Liked, None) => crate::tr!("nav-liked-songs").to_owned(),
         (_, Some(n)) if !e.owner.is_empty() => format!("{} · {} · {}", crate::tr!("transfer-playlist"), e.owner, numbered(crate::tr!("nav-songs"), n)),
@@ -453,7 +527,21 @@ fn source_row(app: &mut App, ui: &mut Ui, e: &Entry, selected: bool, accent: Col
         _ if !e.owner.is_empty() => format!("{} · {}", crate::tr!("transfer-playlist"), e.owner),
         _ => crate::tr!("transfer-playlist").to_owned(),
     };
-    text_at(ui, pos2(x, rect.center().y + 2.0), &meta, theme::regular(13.0), theme::text_dim(), tw);
+    if let Some(folder) = &e.folder_name {
+        meta.push_str(" · ");
+        meta.push_str(&crate::tr!("transfer-folder-badge", name = folder.as_str()));
+    }
+    text_at(ui, pos2(x, rect.center().y + 2.0), &meta, theme::regular(13.0), theme::text_dim(), tw - 28.0);
+    let key = e.source.key().to_owned();
+    let mut checked = app.xfer.selected.contains(&key);
+    let cb_rect = Rect::from_center_size(pos2(rect.right() - 50.0, rect.center().y), vec2(20.0, 20.0));
+    if ui.put(cb_rect, egui::Checkbox::without_text(&mut checked)).changed() {
+        if checked {
+            app.xfer.selected.insert(key);
+        } else {
+            app.xfer.selected.remove(&key);
+        }
+    }
     radio(ui, pos2(rect.right() - 22.0, rect.center().y), s, accent);
     if resp.clicked() {
         app.xfer.picked = Some(e.source.clone());
@@ -589,6 +677,13 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
             ui.set_width((ui.available_width() - if to_check.is_some() { 400.0 } else { 230.0 }).max(200.0));
             ui.add_space(4.0);
             ui.label(RichText::new(&title).font(theme::bold(28.0)).color(theme::text()));
+            let batch_info = {
+                let b = xfer.batch.lock().unwrap();
+                (b.total > 1).then_some((b.completed + 1, b.total))
+            };
+            if let Some((cur, tot)) = batch_info {
+                ui.label(RichText::new(crate::tr!("transfer-batch-progress", current = fmt_n(cur.min(tot)), total = fmt_n(tot))).font(theme::semibold(13.0)).color(accent));
+            }
             ui.add_space(2.0);
             dim(
                 ui,
@@ -937,6 +1032,7 @@ fn review(app: &mut App, ui: &mut Ui) {
 
     let mut decision = None;
     let mut back = false;
+    let mut upload_pick: Option<(PathBuf, String, String, Option<String>)> = None;
     let mut focus_to: Option<usize> = None;
     let mut edit: Option<usize> = None;
     let mut acts = Vec::new();
@@ -1024,6 +1120,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                     Decision::Skip => crate::tr!("transfer-skipped"),
                     Decision::Keep => crate::tr!("transfer-review-kept"),
                     Decision::Pick(_) => crate::tr!("transfer-review-picked"),
+                    Decision::Upload => crate::tr!("transfer-review-uploaded"),
                 }).map_or_else(String::new, |label| format!(" · {label}"));
                 ui.painter().text(pos2(x, head.top() + 1.0), Align2::LEFT_TOP, format!("{}{state}", crate::tr!("transfer-on-spotify-index", current = fmt_n(at + 1), total = fmt_n(total))).to_uppercase(), theme::bold(11.5), theme::text_faint());
                 text_at(ui, pos2(x, head.top() + 17.0), &sp.name, theme::bold(21.0), theme::text(), tw);
@@ -1073,10 +1170,34 @@ fn review(app: &mut App, ui: &mut Ui) {
                             }
                         }
                     });
-                ui.add_space(12.0);
+                ui.add_space(10.0);
+                if app.xfer.upload_tags.as_ref().is_none_or(|(idx, ..)| *idx != at) {
+                    app.xfer.upload_tags = Some((at, sp.name.clone(), sp.artist_line(), sp.album.clone().unwrap_or_default()));
+                }
+                let mut picked_upload_file: Option<(PathBuf, String, String, Option<String>)> = None;
+                if let Some((_, ref mut u_title, ref mut u_artist, ref mut u_album)) = app.xfer.upload_tags {
+                    ui.horizontal(|ui| {
+                        dim(ui, crate::tr!("transfer-upload-edit-tags"));
+                        ui.add(egui::TextEdit::singleline(u_title).desired_width(140.0).hint_text("Title"));
+                        ui.add(egui::TextEdit::singleline(u_artist).desired_width(130.0).hint_text("Artist"));
+                        ui.add(egui::TextEdit::singleline(u_album).desired_width(120.0).hint_text("Album"));
+                    });
+                }
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if pill(ui, crate::tr!("transfer-skip-song"), None, false).on_hover_text(crate::tr!("transfer-skip-tip")).clicked() {
                         decision = Some(Decision::Skip);
+                    }
+                    ui.add_space(4.0);
+                    if pill(ui, crate::tr!("transfer-upload-file"), Some(icon::UPLOAD), false).on_hover_text(crate::tr!("transfer-upload-file-tip")).clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Audio", &["mp3", "flac", "m4a", "ogg", "wma", "wav", "aif", "aiff", "opus"])
+                            .pick_file()
+                    {
+                        let (t, a, al) = app.xfer.upload_tags.as_ref().map(|(_, t, a, al)| {
+                            (t.clone(), a.clone(), (!al.trim().is_empty()).then(|| al.clone()))
+                        }).unwrap_or_else(|| (sp.name.clone(), sp.artist_line(), sp.album.clone()));
+                        picked_upload_file = Some((path, t, a, al));
                     }
                     ui.add_space(4.0);
                     if at > 0 && pill(ui, crate::tr!("player-previous-song"), Some(icon::CHEVRON_LEFT), false).clicked() {
@@ -1094,6 +1215,9 @@ fn review(app: &mut App, ui: &mut Ui) {
                         }
                     });
                 });
+                if let Some((path, t, a, al)) = picked_upload_file {
+                    upload_pick = Some((path, t, a, al));
+                }
                 ui.add_space(14.0);
             });
         });
@@ -1103,6 +1227,12 @@ fn review(app: &mut App, ui: &mut Ui) {
     let next_open = |from: usize| (from + 1..total).chain(0..from).find(|&k| job.doubts[k].decision.is_none());
     let next = next_open(at);
     drop(guard);
+    if let Some((path, t, a, al)) = upload_pick {
+        xfer.queue_miss_upload(at, path, t, a, al);
+        app.xfer.focus = next;
+        app.xfer.pick = None;
+        return;
+    }
     app.actions.extend(acts);
     if list {
         app.xfer.reviewing = false;

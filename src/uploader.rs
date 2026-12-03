@@ -1,0 +1,410 @@
+//! Seamless music uploader for both Upload-on-Miss (during Spotify/playlist sync)
+//! and the standalone "Add to Library" + watched inbox workflow.
+//!
+//! Capabilities:
+//! - Reads existing audio tags from local files (MP3, FLAC, M4A, OGG, WMA, WAV, AIFF).
+//! - Stages a temporary copy, optionally transcodes unsupported formats (WAV/AIFF/OPUS)
+//!   to FLAC via `ffmpeg` if available, and embeds title/artist/album/cover art with
+//!   `mp4ameta` / `lofty` without mutating the user's original file.
+//! - Checks existing YouTube Music `Uploads` to skip duplicate uploads and link directly.
+//! - Tracks pending uploads in `LibraryDb` and runs a background watcher that waits for
+//!   YouTube Music to finish processing (~20–60s), then automatically inserts the uploaded
+//!   track into its destination playlist and/or likes it.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use lofty::config::WriteOptions;
+use lofty::picture::{MimeType, Picture, PictureType};
+use lofty::prelude::*;
+use lofty::probe::Probe;
+use lofty::tag::Tag;
+use serde::{Deserialize, Serialize};
+
+use crate::ytmapi::Api;
+use crate::library_db::{LibraryDb, LibraryDbDesktopExt, PendingUpload, now_unix};
+use crate::model::Track;
+use crate::ytm;
+
+/// Audio extensions YouTube Music accepts natively for upload.
+pub const NATIVE_UPLOAD_EXTS: &[&str] = &["mp3", "flac", "m4a", "ogg", "wma"];
+/// Additional extensions we can auto-convert to FLAC via ffmpeg before upload.
+pub const CONVERTIBLE_EXTS: &[&str] = &["wav", "aif", "aiff", "opus", "alac"];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TagMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UploadRequest {
+    pub path: PathBuf,
+    pub meta: TagMetadata,
+    pub dest_playlist_id: Option<String>,
+    pub like_after: bool,
+    pub liked_at: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum UploadOutcome {
+    /// Matched an existing track in YTM Uploads and applied post-actions immediately.
+    LinkedExisting(Track),
+    /// Uploaded to YTM; background watcher will apply post-actions once YTM finishes processing.
+    QueuedPending(PendingUpload),
+}
+
+/// Staged file ready to upload; deletes the temp file when dropped.
+pub struct PreparedFile {
+    pub path: PathBuf,
+    cleanup: bool,
+}
+
+impl Drop for PreparedFile {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub fn is_supported_audio(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    NATIVE_UPLOAD_EXTS.contains(&ext.as_str()) || CONVERTIBLE_EXTS.contains(&ext.as_str())
+}
+
+/// Read existing title/artist/album tags from a local audio file, falling back to filename.
+pub fn read_file_tags(path: &Path) -> TagMetadata {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown Track").trim();
+    let (fallback_artist, fallback_title) = match stem.split_once(" - ") {
+        Some((a, t)) if !a.trim().is_empty() && !t.trim().is_empty() => (a.trim().to_owned(), t.trim().to_owned()),
+        _ => (String::new(), stem.to_owned()),
+    };
+
+    let ext = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if ext == "m4a"
+        && let Ok(tag) = mp4ameta::Tag::read_from_path(path)
+    {
+        let title = tag.title().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or(fallback_title);
+        let artist = tag.artist().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or(fallback_artist);
+        let album = tag.album().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        return TagMetadata { title, artist, album, cover_url: None };
+    }
+
+    if let Ok(probe) = Probe::open(path)
+        && let Ok(tagged) = probe.read()
+        && let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag())
+    {
+        let title = tag.title().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or(fallback_title);
+        let artist = tag.artist().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or(fallback_artist);
+        let album = tag.album().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        return TagMetadata { title, artist, album, cover_url: None };
+    }
+
+    TagMetadata { title: fallback_title, artist: fallback_artist, album: None, cover_url: None }
+}
+
+/// Normalize strings for fuzzy matching between pending uploads and YTM Uploads rows.
+pub fn normalize_key(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Check if a track with this title + artist already exists in the user's YTM Uploads.
+pub fn find_existing_upload<'a>(uploads: &'a [Track], title: &str, artist: &str) -> Option<&'a Track> {
+    let want_title = normalize_key(title);
+    let want_artist = normalize_key(artist);
+    if want_title.is_empty() {
+        return None;
+    }
+    uploads.iter().find(|t| {
+        let t_title = normalize_key(&t.title);
+        if t_title != want_title {
+            return false;
+        }
+        if want_artist.is_empty() {
+            return true;
+        }
+        let t_artists = normalize_key(&t.artist_line());
+        t_artists == want_artist || t_artists.contains(&want_artist) || want_artist.contains(&t_artists)
+    })
+}
+
+/// Stage a temporary copy, convert unsupported formats if needed, and write tags + artwork.
+pub fn prepare_and_tag(src_path: &Path, meta: &TagMetadata, cover_bytes: Option<Vec<u8>>) -> Result<PreparedFile> {
+    if !src_path.is_file() {
+        bail!("audio file not found: {}", src_path.display());
+    }
+    let ext = src_path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let tmp_dir = std::env::temp_dir().join("ytm-rs-uploads");
+    std::fs::create_dir_all(&tmp_dir).context("creating upload staging directory")?;
+    let stem = format!("upload-{}", uuid::Uuid::new_v4());
+
+    let staged_path = if NATIVE_UPLOAD_EXTS.contains(&ext.as_str()) {
+        let dst = tmp_dir.join(format!("{stem}.{ext}"));
+        std::fs::copy(src_path, &dst).with_context(|| format!("staging {}", src_path.display()))?;
+        dst
+    } else if CONVERTIBLE_EXTS.contains(&ext.as_str()) {
+        let dst = tmp_dir.join(format!("{stem}.flac"));
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-i"])
+            .arg(src_path)
+            .args(["-vn", "-c:a", "flac"])
+            .arg(&dst)
+            .status()
+            .context("ffmpeg is required to convert WAV/AIFF/OPUS files to FLAC before upload")?;
+        if !status.success() {
+            bail!("ffmpeg failed converting {}", src_path.display());
+        }
+        dst
+    } else {
+        bail!("unsupported audio format .{ext} (supported: mp3, flac, m4a, ogg, wma, wav, aiff)");
+    };
+
+    let prepared = PreparedFile { path: staged_path, cleanup: true };
+    if (!meta.title.trim().is_empty() || !meta.artist.trim().is_empty() || meta.album.is_some() || cover_bytes.is_some())
+        && let Err(e) = write_tags(&prepared.path, meta, cover_bytes)
+    {
+        log::warn!("tagging staged upload {}: {e:#}", prepared.path.display());
+    }
+    Ok(prepared)
+}
+
+fn write_tags(path: &Path, meta: &TagMetadata, cover_bytes: Option<Vec<u8>>) -> Result<()> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if ext == "m4a" {
+        let mut tag = mp4ameta::Tag::read_from_path(path).unwrap_or_default();
+        if !meta.title.trim().is_empty() {
+            tag.set_title(meta.title.trim());
+        }
+        if !meta.artist.trim().is_empty() {
+            tag.set_artist(meta.artist.trim());
+            tag.set_album_artist(meta.artist.trim());
+        }
+        if let Some(album) = meta.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tag.set_album(album);
+        }
+        if let Some(bytes) = cover_bytes {
+            let img = match bytes.get(..4) {
+                Some([0xff, 0xd8, ..]) => Some(mp4ameta::Img::jpeg(bytes)),
+                Some([0x89, b'P', b'N', b'G']) => Some(mp4ameta::Img::png(bytes)),
+                _ => None,
+            };
+            if let Some(img) = img {
+                tag.set_artwork(img);
+            }
+        }
+        tag.write_to_path(path)?;
+        return Ok(());
+    }
+
+    let mut tagged = Probe::open(path)?.read()?;
+    let tag_type = tagged.primary_tag_type();
+    let tag = match tagged.primary_tag_mut() {
+        Some(t) => t,
+        None => {
+            tagged.insert_tag(Tag::new(tag_type));
+            tagged.primary_tag_mut().context("inserting audio tag")?
+        }
+    };
+    if !meta.title.trim().is_empty() {
+        tag.set_title(meta.title.trim().to_owned());
+    }
+    if !meta.artist.trim().is_empty() {
+        tag.set_artist(meta.artist.trim().to_owned());
+    }
+    if let Some(album) = meta.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        tag.set_album(album.to_owned());
+    }
+    if let Some(bytes) = cover_bytes {
+        let mime = match bytes.get(..4) {
+            Some([0xff, 0xd8, ..]) => Some(MimeType::Jpeg),
+            Some([0x89, b'P', b'N', b'G']) => Some(MimeType::Png),
+            _ => None,
+        };
+        if let Some(mime) = mime {
+            let pic = Picture::unchecked(bytes).pic_type(PictureType::CoverFront).mime_type(mime).build();
+            tag.push_picture(pic);
+        }
+    }
+    tag.save_to_path(path, WriteOptions::default())?;
+    Ok(())
+}
+
+/// Execute one upload request: dedupe against existing YTM Uploads first, otherwise
+/// stage + tag + upload and enqueue a PendingUpload in LibraryDb for background placement.
+pub async fn upload_with_post_actions(
+    api: &Arc<Api>,
+    http: &reqwest::Client,
+    db: &Arc<LibraryDb>,
+    req: UploadRequest,
+) -> Result<UploadOutcome> {
+    let session = api.account().ok_or_else(|| anyhow::anyhow!("sign in to upload music"))?;
+
+    // 1. Check existing Uploads to skip duplicates and link directly.
+    if let Ok(uploads) = ytm::uploads(api).await
+        && let Some(existing) = find_existing_upload(&uploads, &req.meta.title, &req.meta.artist)
+    {
+        apply_post_actions(api, db, existing, req.dest_playlist_id.as_deref(), req.like_after, req.liked_at).await?;
+        return Ok(UploadOutcome::LinkedExisting(existing.clone()));
+    }
+
+    // 2. Fetch cover art if provided.
+    let cover_bytes = match req.meta.cover_url.as_deref() {
+        Some(url) if !url.is_empty() => http.get(url).timeout(Duration::from_secs(15)).send().await.ok().filter(|r| r.status().is_success()).map(|r| r.bytes()),
+        _ => None,
+    };
+    let cover_bytes = match cover_bytes {
+        Some(fut) => fut.await.ok().map(|b| b.to_vec()),
+        None => None,
+    };
+
+    // 3. Stage, convert if needed, and embed tags on a blocking thread.
+    let path = req.path.clone();
+    let meta = req.meta.clone();
+    let prepared = tokio::task::spawn_blocking(move || prepare_and_tag(&path, &meta, cover_bytes)).await??;
+
+    // 4. Upload to YouTube Music (if YTM says already uploaded, still watch/place it).
+    if let Err(e) = session.upload(http, &prepared.path).await {
+        if !crate::webmusic::already_uploaded(&e) {
+            return Err(e);
+        }
+        log::info!("uploader: {} was already uploaded to YTM, queuing placement", req.meta.title);
+    }
+
+    let pending = PendingUpload {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: req.meta.title,
+        artist: req.meta.artist,
+        album: req.meta.album,
+        dest_playlist_id: req.dest_playlist_id,
+        like_after: req.like_after,
+        liked_at: req.liked_at,
+        created_at: now_unix(),
+        status: "processing".to_owned(),
+    };
+    db.add_pending_upload(&pending)?;
+    Ok(UploadOutcome::QueuedPending(pending))
+}
+
+/// Poll YTM Uploads once and settle any pending uploads whose tracks are now ready.
+/// Returns the number of newly placed tracks.
+pub async fn settle_pending_uploads(api: &Arc<Api>, db: &Arc<LibraryDb>) -> Result<usize> {
+    let pending = db.list_pending_uploads()?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let uploads = ytm::uploads(api).await?;
+    let mut settled = 0;
+    for job in pending {
+        if let Some(track) = find_existing_upload(&uploads, &job.title, &job.artist) {
+            match apply_post_actions(api, db, track, job.dest_playlist_id.as_deref(), job.like_after, job.liked_at).await {
+                Ok(()) => {
+                    let _ = db.remove_pending_upload(&job.id);
+                    settled += 1;
+                }
+                Err(e) => {
+                    log::warn!("post-upload action for {} failed: {e:#}", job.title);
+                    let _ = db.update_pending_upload_status(&job.id, &format!("retrying: {e}"));
+                }
+            }
+        } else if now_unix() - job.created_at > 60 * 30 {
+            // Stop retrying after 30 minutes if YTM never surfaced the file.
+            let _ = db.update_pending_upload_status(&job.id, "timed_out");
+        }
+    }
+    Ok(settled)
+}
+
+/// Spawn a background watcher that checks YTM Uploads at progressive intervals until
+/// pending uploads finish processing and get placed in their playlists / liked.
+pub fn spawn_pending_watcher(api: Arc<Api>, db: Arc<LibraryDb>, on_settled: impl Fn(usize) + Send + Sync + 'static) {
+    let on_settled = Arc::new(on_settled);
+    tokio::spawn(async move {
+        for wait_secs in [20_u64, 25, 35, 45, 60, 90] {
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            match settle_pending_uploads(&api, &db).await {
+                Ok(n) if n > 0 => on_settled(n),
+                Ok(_) => {}
+                Err(e) => log::warn!("pending upload watcher: {e:#}"),
+            }
+            if db.list_pending_uploads().map(|v| v.is_empty()).unwrap_or(true) {
+                break;
+            }
+        }
+    });
+}
+
+async fn apply_post_actions(
+    api: &Arc<Api>,
+    db: &Arc<LibraryDb>,
+    track: &Track,
+    dest_playlist_id: Option<&str>,
+    like_after: bool,
+    liked_at: Option<i64>,
+) -> Result<()> {
+    if let Some(pid) = dest_playlist_id.filter(|s| !s.is_empty()) {
+        ytm::add_videos(api, pid, std::slice::from_ref(&track.id), ytm::Duplicates::Skip).await?;
+    }
+    if like_after {
+        ytm::set_like(api, &track.id, true).await?;
+    }
+    let effective_liked = if like_after { Some(true) } else { None };
+    let _ = db.upsert_ytm_track(track, true, effective_liked);
+    if let Some(ts) = liked_at {
+        let _ = db.set_liked_at(&track.id, ts);
+    }
+    Ok(())
+}
+
+/// Scan a watched inbox directory for new audio files not yet processed.
+pub fn scan_inbox_dir(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return found };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && is_supported_audio(&path) && seen.insert(path.clone()) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Link;
+
+    #[test]
+    fn matches_existing_upload_case_and_punctuation_insensitively() {
+        let uploads = vec![Track {
+            id: "upl123".to_owned(),
+            title: "Midnight City (Live)".to_owned(),
+            artists: vec![Link { name: "M83".to_owned(), id: None }],
+            ..Default::default()
+        }];
+        assert!(find_existing_upload(&uploads, "midnight city live", "m83").is_some());
+        assert!(find_existing_upload(&uploads, "Other Song", "M83").is_none());
+    }
+
+    #[test]
+    fn filename_fallback_splits_artist_and_title() {
+        let meta = read_file_tags(Path::new("/nonexistent/Daft Punk - Harder Better Faster.flac"));
+        assert_eq!(meta.artist, "Daft Punk");
+        assert_eq!(meta.title, "Harder Better Faster");
+    }
+}

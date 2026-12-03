@@ -30,7 +30,9 @@ mod jam;
 mod innertube;
 mod jsc;
 mod lastfm;
+mod library_db;
 mod scrobble_store;
+mod smart_playlist;
 #[cfg(test)]
 mod scrobble_tests;
 mod login;
@@ -57,6 +59,7 @@ mod tray;
 mod turnstile;
 mod ui;
 mod update;
+mod uploader;
 mod video;
 mod webmusic;
 mod ytdlp;

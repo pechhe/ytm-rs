@@ -43,7 +43,9 @@ mod titlebar;
 pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
 #[cfg(target_os = "macos")]
 pub use titlebar::set_view as set_titlebar_view;
+mod smart_playlists;
 mod transfer;
+mod uploader_ui;
 mod recognize;
 mod undo;
 mod vector;
@@ -89,6 +91,10 @@ pub enum Page {
     Settings,
     /// Transfer from Spotify.
     Transfer,
+    /// Apple Music-style Smart Playlists.
+    SmartPlaylists,
+    /// Seamless Upload Manager & watched inbox.
+    Uploader,
     /// Listen together.
     Jam,
 }
@@ -881,6 +887,18 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
+    /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
+    pub(super) library_db: Arc<crate::library_db::LibraryDb>,
+    pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
+    pub(super) uploader_ui: uploader_ui::UploaderState,
+    /// Spotify-style DJ Mixing mode + transition preset.
+    pub(super) dj_mix: bool,
+    pub(super) dj_preset: crate::audio::dj::DjPreset,
+    /// Cached sidebar playlist folders from library_db.
+    pub(super) folders_cache: Vec<crate::library_db::PlaylistFolder>,
+    pub(super) folders_refresh_at: f64,
+    pub(super) new_folder_open: bool,
+    pub(super) new_folder_name: String,
     /// The Spotify transfer, running on the network runtime.
     transfer: Arc<crate::transfer::Transfer>,
     xfer: transfer::Setup,
@@ -1059,9 +1077,19 @@ impl App {
             backend.request(Req::Account);
             backend.warm_signed_in();
         }
+        let library_db = crate::library_db::LibraryDb::open(backend.data_dir())
+            .expect("opening local library.db");
+        let folders_cache = library_db.list_folders().unwrap_or_default();
+        let dj_mix = get("dj_mix").is_some_and(|v| v == "1");
+        let dj_preset = crate::audio::dj::DjPreset::from_u8(get("dj_preset").and_then(|v| v.parse().ok()).unwrap_or(0));
+        let mut uploader_ui = uploader_ui::UploaderState::default();
+        if let Some(dir) = get("uploader_inbox_dir").filter(|s| !s.is_empty()) {
+            uploader_ui.inbox_dir = Some(std::path::PathBuf::from(dir));
+        }
+        uploader_ui.inbox_enabled = get("uploader_inbox_on").is_some_and(|v| v == "1");
         let transfer_handle = {
             let b = backend.clone();
-            crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
+            crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()), library_db.clone())
         };
         let hotkeys = hotkeys::State::new(backend.data_dir());
         let mut app = Self {
@@ -1376,6 +1404,15 @@ impl App {
             record_angle: 0.0,
             logged_in,
             signing_in: Default::default(),
+            library_db,
+            smart_ui: Default::default(),
+            uploader_ui,
+            dj_mix,
+            dj_preset,
+            folders_cache,
+            folders_refresh_at: 0.0,
+            new_folder_open: false,
+            new_folder_name: String::new(),
             transfer: transfer_handle,
             xfer: Default::default(),
             recognize: crate::recognize::Recognizer::new(),
@@ -1490,6 +1527,11 @@ impl App {
         app.set_gapless();
         app.audio.set_spectrum(app.visualizer);
         app.set_crossfade();
+        app.audio.set_dj_mix(app.dj_mix, app.dj_preset);
+        if app.logged_in && app.library_db.list_pending_uploads().map(|v| !v.is_empty()).unwrap_or(false) {
+            let wake = app.backend.clone();
+            crate::uploader::spawn_pending_watcher(app.backend.api(), app.library_db.clone(), move |_| wake.wake());
+        }
         app.audio.set_pause_fade(app.pause_fade);
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
@@ -1935,7 +1977,16 @@ impl eframe::App for App {
         let mut files = self.picked_uploads.lock().unwrap().take().unwrap_or_default();
         files.extend(ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()));
         if !files.is_empty() {
-            self.upload_files(files);
+            if self.page == Page::Uploader {
+                self.uploader_ui.add_paths(files);
+            } else {
+                self.upload_files(files);
+            }
+        }
+        uploader_ui::poll_inbox(self, now);
+        if now - self.folders_refresh_at > 4.0 {
+            self.folders_cache = self.library_db.list_folders().unwrap_or_default();
+            self.folders_refresh_at = now;
         }
         transfer::poll(self, ctx, now);
         let wayland = integrations::is_wayland(frame);
@@ -2590,6 +2641,10 @@ impl eframe::App for App {
         storage.set_string("crossfade", b(self.crossfade));
         storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
         storage.set_string("crossfade_skips", b(self.crossfade_skips));
+        storage.set_string("dj_mix", b(self.dj_mix));
+        storage.set_string("dj_preset", self.dj_preset.as_u8().to_string());
+        storage.set_string("uploader_inbox_on", b(self.uploader_ui.inbox_enabled));
+        storage.set_string("uploader_inbox_dir", self.uploader_ui.inbox_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         storage.set_string("eq", b(self.eq_on));
         storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));

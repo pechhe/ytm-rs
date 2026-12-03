@@ -1,0 +1,10 @@
+//! Shared platform-independent core for ytm-rs desktop and native iOS.
+//!
+//! Contains the SQLite local library index, Apple Music-style Smart Playlists rule engine,
+//! Spotify-style DJ analysis + per-deck transition DSP, cross-device sync snapshots,
+//! and a C FFI layer consumed directly by the SwiftUI iOS app.
+
+pub mod dj;
+pub mod ffi;
+pub mod library_db;
+pub mod smart_playlist;

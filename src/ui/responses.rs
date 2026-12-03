@@ -8,6 +8,7 @@ use souvlaki::MediaControlEvent;
 use crate::audio::{AudioCmd, AudioEvent};
 use crate::backend::{LinkTo, LinkUse, PlaylistChange, Req, Resp, SearchSection};
 use crate::link::Link;
+use crate::library_db::LibraryDbDesktopExt;
 use crate::model::{ShelfKind, Target, Track};
 use crate::ytm::{HomePage, Scope};
 
@@ -79,6 +80,19 @@ impl App {
                 AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
                 AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
                 AudioEvent::Interrupted { .. } => {}
+                AudioEvent::DjAnalyzed { generation, analysis } => {
+                    if generation == self.generation
+                        && let Some(t) = self.current()
+                    {
+                        let _ = self.library_db.save_dj_analysis(&t.id, &analysis);
+                        if self.dj_mix {
+                            let next_dj = self.queue.index.and_then(|i| self.queue.entries.get(i + 1)).and_then(|e| self.library_db.get_dj_analysis(&e.track.id).ok().flatten());
+                            let plan = crate::audio::dj::plan_transition(Some(&analysis), next_dj.as_ref(), self.dj_preset, self.crossfade_secs * 1000);
+                            self.audio.set_dj_transition_ms(plan.transition_ms);
+                        }
+                        self.smart_ui.mark_dirty();
+                    }
+                }
                 AudioEvent::Error(e) => self.toast(e),
             }
         }
@@ -291,6 +305,14 @@ impl App {
                 }
             }
             Resp::Collection { load, c, more } => {
+                // Index Liked Music & Saved Songs into local library.db for Smart Playlists.
+                if c.id == super::LIKED_MUSIC || c.id == super::LIBRARY_SONGS {
+                    let liked_flag = if c.id == super::LIKED_MUSIC { Some(true) } else { None };
+                    for t in &c.tracks {
+                        let _ = self.library_db.upsert_ytm_track(t, false, liked_flag);
+                    }
+                    self.smart_ui.mark_dirty();
+                }
                 // Picked rows go by number: they only stand while the rows stay where they are.
                 let id = c.id.clone();
                 let rows = |app: &Self| app.opened(&id).map(|o| o.c.tracks.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
@@ -363,6 +385,10 @@ impl App {
                 self.toast(crate::tr!("status-upload-deleted"));
             }
             Resp::Uploads(t) => {
+                for track in &t {
+                    let _ = self.library_db.upsert_ytm_track(track, true, None);
+                }
+                self.smart_ui.mark_dirty();
                 self.uploads = Some(t);
                 if self.page == Page::Library(LibTab::Uploads) {
                     self.loading = false;
@@ -538,6 +564,10 @@ impl App {
                 self.ratings.invalidate(&video_id);
                 if !self.unliking_soon(&video_id) {
                     self.lists.edits.confirm_likes(std::slice::from_ref(&video_id), &[]);
+                    if let Some(cur) = self.current().filter(|t| t.id == video_id).cloned() {
+                        let _ = self.library_db.record_like_state(&cur, like);
+                        self.smart_ui.mark_dirty();
+                    }
                     if like {
                         self.liked.insert(video_id);
                     }

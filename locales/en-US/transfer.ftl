@@ -161,3 +161,14 @@ transfer-error-no-songs = That Spotify playlist has no songs
 transfer-error-library-sign-in = Spotify didn't return your library; sign in to Spotify again
 transfer-error-liked-sign-in = Spotify didn't return Liked Songs; sign in to Spotify again
 transfer-error-expired = Your Spotify sign-in has expired. Sign in to Spotify again
+
+transfer-import-all = Import all ({ $count })
+transfer-import-selected = Import selected ({ $count })
+transfer-import-folder = Import folder ({ $count })
+transfer-folder-badge = Folder: { $name }
+transfer-auto-keep-batch = Auto-keep uncertain matches on batch import
+transfer-batch-progress = Playlist { $current } of { $total }
+transfer-upload-file = Upload file…
+transfer-upload-file-tip = Upload a local audio file with this song's metadata and cover art
+transfer-review-uploaded = Upload queued
+transfer-upload-edit-tags = Auto-tagged before upload:

@@ -101,6 +101,39 @@ pub enum Decision {
     Keep,
     Pick(usize),
     Skip,
+    /// User chose a local audio file to upload on miss.
+    Upload,
+}
+
+/// A queued local-file upload attached to a Spotify track during review.
+#[derive(Clone, Debug)]
+pub struct QueuedMissUpload {
+    pub track_index: usize,
+    pub path: PathBuf,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub cover_url: Option<String>,
+    pub liked_at: Option<i64>,
+}
+
+/// One item in an Import All / Import Folder / multi-select batch.
+#[derive(Clone, Debug)]
+pub struct BatchItem {
+    pub source: Source,
+    pub dest: Dest,
+    pub folder_uri: Option<String>,
+    pub folder_name: Option<String>,
+    pub folder_parent_uri: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BatchState {
+    pub total: usize,
+    pub completed: usize,
+    pub current_folder: Option<(String, String, Option<String>)>,
+    pub remaining: std::collections::VecDeque<BatchItem>,
+    pub auto_keep_doubts: bool,
 }
 
 pub struct Summary {
@@ -173,6 +206,11 @@ impl Job {
 
 /// Whether a Spotify playlist is someone's liked songs under another name, which the
 /// transfer offers to add to Liked Music instead of a playlist.
+/// Deterministic folder id stored in LibraryDb for a Spotify folder URI.
+pub fn folder_db_id(uri: &str) -> String {
+    format!("sp-folder:{}", uri.trim())
+}
+
 pub fn is_likes(name: &str) -> bool {
     let n = name.trim().to_lowercase();
     matches!(n.as_str(), "liked songs" | "likes")
@@ -185,7 +223,7 @@ pub enum Account {
     Unknown,
     SignedOut,
     Loading,
-    SignedIn { name: String, library: Vec<spotify::Entry> },
+    SignedIn { name: String, library: Vec<spotify::Entry>, folders: Vec<spotify::Folder> },
     Failed(String),
 }
 
@@ -207,6 +245,9 @@ pub struct Transfer {
     pub account: Mutex<Account>,
     pub resumable: Mutex<Option<Resumable>>,
     pub lookup: Mutex<Option<Lookup>>,
+    pub batch: Mutex<BatchState>,
+    /// Local files chosen for upload-on-miss during the active review.
+    pub miss_uploads: Mutex<Vec<QueuedMissUpload>>,
     /// Spotify sign-in window open.
     pub signing_in: AtomicBool,
     /// Bumped on every sign-in or sign-out, so a slow account read can't undo a newer one.
@@ -216,6 +257,7 @@ pub struct Transfer {
     pinned: Mutex<Option<(Arc<Api>, u64)>>,
     review_done: tokio::sync::Notify,
     data_dir: PathBuf,
+    db: Arc<crate::library_db::LibraryDb>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -241,18 +283,21 @@ struct Saved {
 const SAVED_VERSION: u32 = 1;
 
 impl Transfer {
-    pub fn new(data_dir: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+    pub fn new(data_dir: &Path, wake: Arc<dyn Fn() + Send + Sync>, db: Arc<crate::library_db::LibraryDb>) -> Arc<Self> {
         let this = Arc::new(Self {
             job: Mutex::new(None),
             account: Mutex::new(if crate::vault::get(VAULT, data_dir).is_some() { Account::Unknown } else { Account::SignedOut }),
             lookup: Mutex::new(None),
             resumable: Mutex::new(None),
+            batch: Mutex::new(BatchState::default()),
+            miss_uploads: Mutex::new(Vec::new()),
             signing_in: AtomicBool::new(false),
             account_gen: Default::default(),
             cancel: AtomicBool::new(false),
             pinned: Mutex::new(None),
             review_done: tokio::sync::Notify::new(),
             data_dir: data_dir.to_owned(),
+            db,
             wake,
         });
         *this.resumable.lock().unwrap() = this.find_resumable();
@@ -332,7 +377,7 @@ impl Transfer {
                 return; // signed out or in again meanwhile
             }
             *account = match res {
-                Ok(a) => Account::SignedIn { name: a.name, library: a.library },
+                Ok(a) => Account::SignedIn { name: a.name, library: a.library, folders: a.folders },
                 Err(e) if e.is::<spotify::SignedOut>() => {
                     crate::vault::delete(VAULT, &this.data_dir);
                     Account::Failed(e.to_string())
@@ -370,7 +415,7 @@ impl Transfer {
                 }
             };
             if source == Source::Liked {
-                let entry = spotify::Entry { source, name: crate::tr!("transfer-liked-songs").into(), owner: String::new(), count: None, art: None };
+                let entry = spotify::Entry { source, name: crate::tr!("transfer-liked-songs").into(), owner: String::new(), count: None, art: None, folder_uri: None, folder_name: None };
                 *slot = Some((link, Some(Ok(entry))));
                 return;
             }
@@ -400,10 +445,52 @@ impl Transfer {
         }
     }
 
-    /// Stop the transfer and forget its progress.
+    /// Stop the transfer (and any remaining batch) and forget its progress.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        *self.batch.lock().unwrap() = BatchState::default();
+        self.miss_uploads.lock().unwrap().clear();
         self.review_done.notify_one();
+    }
+
+    /// Queue a local audio file for Upload-on-Miss during review.
+    pub fn queue_miss_upload(&self, doubt: usize, path: PathBuf, title: String, artist: String, album: Option<String>) {
+        let mut guard = self.job.lock().unwrap();
+        let Some(job) = guard.as_mut() else { return };
+        let Some(d) = job.doubts.get_mut(doubt) else { return };
+        let idx = d.index;
+        let sp = &job.tracks[idx];
+        let liked_at = sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp);
+        let cover_url = sp.art.clone();
+        {
+            let mut uploads = self.miss_uploads.lock().unwrap();
+            uploads.retain(|u| u.track_index != idx);
+            uploads.push(QueuedMissUpload { track_index: idx, path, title, artist, album, cover_url, liked_at });
+        }
+        d.decision = Some(Decision::Upload);
+        if job.current_doubt().is_none() {
+            self.review_done.notify_one();
+        }
+    }
+
+    /// Start a batch transfer (Import All, Import Folder, or multi-select).
+    pub fn start_batch(self: &Arc<Self>, rt: &crate::backend::Backend, items: Vec<BatchItem>, auto_keep_doubts: bool) {
+        if self.running() || items.is_empty() {
+            return;
+        }
+        // Also sync all known Spotify folders into LibraryDb so folder hierarchy is preserved.
+        if let Account::SignedIn { folders, .. } = &*self.account.lock().unwrap() {
+            for f in folders {
+                let parent_id = f.parent_uri.as_deref().map(folder_db_id);
+                let _ = self.db.upsert_folder(&folder_db_id(&f.uri), &f.name, parent_id.as_deref(), Some(&f.uri));
+            }
+        }
+        let mut remaining: std::collections::VecDeque<BatchItem> = items.into_iter().collect();
+        let total = remaining.len();
+        let Some(first) = remaining.pop_front() else { return };
+        let current_folder = first.folder_uri.as_ref().zip(first.folder_name.as_ref()).map(|(u, n)| (u.clone(), n.clone(), first.folder_parent_uri.clone()));
+        *self.batch.lock().unwrap() = BatchState { total, completed: 0, current_folder, remaining, auto_keep_doubts };
+        self.start_internal(rt, first.source, first.dest, false);
     }
 
     /// Close a finished or failed transfer, back to the start screen.
@@ -488,16 +575,31 @@ impl Transfer {
         self.review_done.notify_one();
     }
 
-    /// Start a transfer; `resume` picks up the saved progress for the same source and
+    /// Start a single transfer; `resume` picks up the saved progress for the same source and
     /// destination, otherwise it starts over.
     pub fn start(self: &Arc<Self>, rt: &crate::backend::Backend, source: Source, dest: Dest, resume: bool) {
         if self.running() {
             return;
         }
+        // Preserve folder assignment if this single playlist belongs to a Spotify folder.
+        let folder = match &*self.account.lock().unwrap() {
+            Account::SignedIn { library, folders, .. } => library.iter().find(|e| e.source == source).and_then(|e| {
+                let uri = e.folder_uri.clone()?;
+                let f = folders.iter().find(|f| f.uri == uri);
+                Some((uri, f.map(|x| x.name.clone()).or_else(|| e.folder_name.clone()).unwrap_or_default(), f.and_then(|x| x.parent_uri.clone())))
+            }),
+            _ => None,
+        };
+        *self.batch.lock().unwrap() = BatchState { total: 1, completed: 0, current_folder: folder, remaining: Default::default(), auto_keep_doubts: false };
+        self.start_internal(rt, source, dest, resume);
+    }
+
+    fn start_internal(self: &Arc<Self>, rt: &crate::backend::Backend, source: Source, dest: Dest, resume: bool) {
         if !resume {
             self.forget(&source);
         }
         self.cancel.store(false, Ordering::Relaxed);
+        self.miss_uploads.lock().unwrap().clear();
         *self.resumable.lock().unwrap() = None;
         *self.job.lock().unwrap() = Some(Job {
             name: String::new(),
@@ -522,26 +624,40 @@ impl Transfer {
             liked: 0,
             reviewed: false,
         });
-        let (this, api) = (self.clone(), rt.api());
+        let (this, api, http) = (self.clone(), rt.api(), rt.http());
+        let rt_clone = rt.clone();
         *self.pinned.lock().unwrap() = Some((api.clone(), api.epoch()));
         rt.spawn(async move {
-            let res = this.run(&api).await;
-            let mut guard = this.job.lock().unwrap();
-            if let Some(job) = guard.as_mut() {
-                match res {
-                    Ok(()) => {}
-                    Err(_) if this.cancel.load(Ordering::Relaxed) => {
-                        this.forget(&job.source);
-                        *guard = None;
-                    }
-                    Err(e) => {
-                        log::warn!("spotify transfer: {e:#}");
-                        let saved = !job.tracks.is_empty();
-                        job.phase = Phase::Failed(if saved { crate::tr!("transfer-error-progress-saved", error = e.to_string()) } else { e.to_string() });
-                        drop(guard);
-                        *this.resumable.lock().unwrap() = this.find_resumable();
+            let res = this.run(&api, &http).await;
+            let mut next_item: Option<BatchItem> = None;
+            {
+                let mut guard = this.job.lock().unwrap();
+                if let Some(job) = guard.as_mut() {
+                    match res {
+                        Ok(()) => {
+                            let mut batch = this.batch.lock().unwrap();
+                            batch.completed += 1;
+                            if let Some(next) = batch.remaining.pop_front() {
+                                batch.current_folder = next.folder_uri.as_ref().zip(next.folder_name.as_ref()).map(|(u, n)| (u.clone(), n.clone(), next.folder_parent_uri.clone()));
+                                next_item = Some(next);
+                            }
+                        }
+                        Err(_) if this.cancel.load(Ordering::Relaxed) => {
+                            this.forget(&job.source);
+                            *guard = None;
+                        }
+                        Err(e) => {
+                            log::warn!("spotify transfer: {e:#}");
+                            let saved = !job.tracks.is_empty();
+                            job.phase = Phase::Failed(if saved { crate::tr!("transfer-error-progress-saved", error = e.to_string()) } else { e.to_string() });
+                            drop(guard);
+                            *this.resumable.lock().unwrap() = this.find_resumable();
+                        }
                     }
                 }
+            }
+            if let Some(next) = next_item {
+                this.start_internal(&rt_clone, next.source, next.dest, false);
             }
             this.wake();
         });
@@ -621,7 +737,7 @@ impl Transfer {
         }
     }
 
-    async fn run(&self, api: &Api) -> Result<()> {
+    async fn run(&self, api: &Arc<Api>, http: &reqwest::Client) -> Result<()> {
         anyhow::ensure!(api.account().is_some(), crate::tr!("transfer-youtube-sign-in"));
         let source = self.with_job(|j| j.source.clone());
 
@@ -727,18 +843,21 @@ impl Transfer {
         self.save();
 
         // ---- the user goes through what's still doubtful
+        let auto_keep = self.batch.lock().unwrap().auto_keep_doubts;
         if self.with_job(|j| !j.doubts.is_empty()) {
-            self.with_job(|j| j.phase = Phase::Review);
-            self.wake();
-            while self.with_job(|j| j.current_doubt().is_some()) {
-                self.review_done.notified().await;
-                self.checkpoint().await?;
+            if !auto_keep {
+                self.with_job(|j| j.phase = Phase::Review);
+                self.wake();
+                while self.with_job(|j| j.current_doubt().is_some()) {
+                    self.review_done.notified().await;
+                    self.checkpoint().await?;
+                }
             }
             self.with_job(|j| {
                 for d in std::mem::take(&mut j.doubts) {
                     match d.decision {
                         Some(Decision::Pick(k)) if k < d.candidates.len() => j.results[d.index] = Search::Found(d.candidates[k].clone()),
-                        Some(Decision::Skip) => j.results[d.index] = Search::Skipped,
+                        Some(Decision::Skip) | Some(Decision::Upload) => j.results[d.index] = Search::Skipped,
                         _ => {}
                     }
                 }
@@ -758,19 +877,101 @@ impl Transfer {
             let ids: Vec<String> = j.results.iter().filter_map(Search::track).filter(|t| seen.insert(t.id.clone())).map(|t| t.id.clone()).collect();
             (ids, j.results.iter().filter(|r| r.track().is_some()).count(), j.dest.clone())
         });
-        anyhow::ensure!(!ids.is_empty(), crate::tr!("transfer-error-none-found"));
-        let duplicates = picked - ids.len();
+        let miss_uploads: Vec<QueuedMissUpload> = std::mem::take(&mut *self.miss_uploads.lock().unwrap());
+        anyhow::ensure!(!ids.is_empty() || !miss_uploads.is_empty(), crate::tr!("transfer-error-none-found"));
+        let duplicates = picked.saturating_sub(ids.len());
         // Dev hook: YTM_TRANSFER_DRY=1 does everything but add the songs.
         let dry = std::env::var_os("YTM_TRANSFER_DRY").is_some();
         let (playlists, already) = match &dest {
             _ if dry => (Vec::new(), 0),
-            Dest::Playlist(title) => (self.create_playlists(api, title, &ids).await?, 0),
+            Dest::Playlist(title) => {
+                if ids.is_empty() {
+                    let created = ytm::create_playlist(api, title, None).await.context(crate::tr!("transfer-error-create"))?;
+                    (vec![created], 0)
+                } else {
+                    (self.create_playlists(api, title, &ids).await?, 0)
+                }
+            }
             Dest::Liked => (Vec::new(), self.like_all(api, &ids).await?),
         };
 
+        // ---- Persist rich Spotify metadata (liked_at, album, release_year, uri) into LibraryDb
+        let is_liked = dest == Dest::Liked;
+        let pairs: Vec<(Track, YtTrack)> = self.with_job(|j| {
+            j.tracks
+                .iter()
+                .zip(j.results.iter())
+                .filter_map(|(sp, res)| res.track().map(|yt| (sp.clone(), yt.clone())))
+                .collect()
+        });
+        for (sp, yt) in &pairs {
+            let liked_at = sp.added_at.as_deref().and_then(crate::library_db::parse_iso_timestamp);
+            let artist_str = if !yt.artist_line().is_empty() { yt.artist_line() } else { sp.artist_line() };
+            let album = sp.album.as_deref().or_else(|| yt.album.as_ref().map(|a| a.name.as_str()));
+            let art_url = yt.thumbs.last().map(|t| t.url.as_str()).or(sp.art.as_deref());
+            let _ = self.db.record_spotify_import(
+                &yt.id,
+                &yt.title,
+                &artist_str,
+                album,
+                yt.duration.or(sp.duration),
+                art_url,
+                liked_at,
+                sp.release_year,
+                sp.uri.as_deref(),
+                is_liked,
+            );
+        }
+
+        // ---- Persist imported Spotify folder hierarchy and assign created YTM playlists
+        if !dry && !playlists.is_empty() {
+            let folder = self.batch.lock().unwrap().current_folder.clone();
+            if let Some((folder_uri, folder_name, parent_uri)) = folder {
+                let fid = folder_db_id(&folder_uri);
+                let pid = parent_uri.as_deref().map(folder_db_id);
+                let _ = self.db.upsert_folder(&fid, &folder_name, pid.as_deref(), Some(&folder_uri));
+                for pl_id in &playlists {
+                    let _ = self.db.assign_playlist_to_folder(&fid, pl_id);
+                }
+            }
+        }
+
+        // ---- Process any Upload-on-Miss local files queued during review
+        let mut uploaded_now = 0usize;
+        if !dry && !miss_uploads.is_empty() {
+            let target_pl = playlists.first().cloned();
+            let mut any_pending = false;
+            for item in miss_uploads {
+                let req = crate::uploader::UploadRequest {
+                    path: item.path,
+                    meta: crate::uploader::TagMetadata {
+                        title: item.title,
+                        artist: item.artist,
+                        album: item.album,
+                        cover_url: item.cover_url,
+                    },
+                    dest_playlist_id: target_pl.clone(),
+                    like_after: is_liked,
+                    liked_at: item.liked_at,
+                };
+                match crate::uploader::upload_with_post_actions(api, http, &self.db, req).await {
+                    Ok(crate::uploader::UploadOutcome::LinkedExisting(_)) => uploaded_now += 1,
+                    Ok(crate::uploader::UploadOutcome::QueuedPending(_)) => {
+                        uploaded_now += 1;
+                        any_pending = true;
+                    }
+                    Err(e) => log::warn!("upload-on-miss failed: {e:#}"),
+                }
+            }
+            if any_pending {
+                let wake = self.wake.clone();
+                crate::uploader::spawn_pending_watcher(api.clone(), self.db.clone(), move |_| wake());
+            }
+        }
+
         let elapsed = self.with_job(|j| j.started.elapsed());
         self.with_job(|j| {
-            let added = if dest == Dest::Liked && !dry { j.liked } else { ids.len() };
+            let added = if dest == Dest::Liked && !dry { j.liked + uploaded_now } else { ids.len() + uploaded_now };
             j.summary = Some(Summary { added, duplicates, already, playlists, elapsed });
             j.phase = Phase::Done;
         });
@@ -1242,7 +1443,7 @@ mod tests {
     }
 
     fn track(name: &str, artists: &[&str]) -> Track {
-        Track { name: name.into(), artists: artists.iter().map(|a| a.to_string()).collect(), local: false, art: None, duration: None }
+        Track { name: name.into(), artists: artists.iter().map(|a| a.to_string()).collect(), ..Default::default() }
     }
 
     #[test]
@@ -1411,7 +1612,7 @@ mod live {
         for q in ["drake", "taylor swift", "the weeknd", "kendrick lamar", "billie eilish", "travis scott", "sza", "bad bunny", "doja cat", "post malone", "ariana grande", "frank ocean", "tyler the creator", "lana del rey", "j cole"] {
             for t in crate::ytm::search_songs(&api, q, false).await.unwrap_or_default() {
                 if tracks.len() < n && !tracks.iter().any(|x| x.name == t.title) {
-                    tracks.push(super::Track { name: t.title.clone(), artists: t.artists.iter().map(|a| a.name.clone()).collect(), local: false, art: None, duration: None });
+                    tracks.push(super::Track { name: t.title.clone(), artists: t.artists.iter().map(|a| a.name.clone()).collect(), ..Default::default() });
                 }
             }
         }
@@ -1735,7 +1936,7 @@ mod live {
         ];
         let mut sure = 0;
         for (name, artists) in songs {
-            let t = super::Track { name: name.to_string(), artists: artists.iter().map(|a| a.to_string()).collect(), local: false, art: None, duration: None };
+            let t = super::Track { name: name.to_string(), artists: artists.iter().map(|a| a.to_string()).collect(), ..Default::default() };
             let r = super::search_song(&api, &t).await.unwrap();
             println!("{name} -> {:?}", r.as_ref().map(|(h, s)| (h.title.clone(), h.artist_line(), *s)));
             sure += r.is_some_and(|(_, s)| s) as usize;

@@ -17,6 +17,7 @@ use crate::stream::{self, Shared};
 
 pub use crate::stream::TrackDecoder;
 
+pub mod dj;
 pub mod eq;
 pub mod limiter;
 pub mod reverb;
@@ -92,6 +93,8 @@ pub enum AudioEvent {
     /// The song's download failed, so playback stopped at `at` (or a seek to `at`
     /// couldn't be served). Reopening the song there resolves a fresh stream.
     Interrupted { generation: u64, at: Duration, failure: stream::DownloadFailure },
+    /// Local BPM/Camelot-key DJ analysis finished for playback `generation`.
+    DjAnalyzed { generation: u64, analysis: crate::library_db::DjAnalysis },
     Error(String),
 }
 
@@ -146,6 +149,16 @@ pub struct AudioStatus {
     remote: std::sync::Mutex<RemoteState>,
     /// Crossfade length in ms; 0 = off.
     crossfade_ms: AtomicU32,
+    /// Spotify-style DJ Mixing mode: beat-matched phrase transitions + per-deck bass swap / filter sweeps.
+    dj_mix: AtomicBool,
+    /// Active DJ transition preset (`dj::DjPreset::as_u8`).
+    dj_preset: AtomicU8,
+    /// Planned DJ transition length in ms (phrase-aligned when beat-matched; 0 = use default).
+    dj_transition_ms: AtomicU32,
+    /// Detected BPM of the playing track (f32 bits; 0 = unknown).
+    dj_bpm: AtomicU32,
+    /// Detected Camelot key of the playing track (e.g. "8A").
+    dj_key: std::sync::Mutex<Option<String>>,
     /// The sleep timer waits for the song's end: nothing runs into the next song (no
     /// crossfade's `Ending`), so it plays out and ends with `Finished`. Anything that would
     /// start the next song early has to check this.
@@ -192,6 +205,39 @@ impl AudioStatus {
 
     pub fn speed_arc(&self) -> Arc<tempo::Speed> {
         self.speed.clone()
+    }
+
+    pub fn dj_mix(&self) -> bool {
+        self.dj_mix.load(Ordering::Relaxed)
+    }
+
+    pub fn dj_preset(&self) -> dj::DjPreset {
+        dj::DjPreset::from_u8(self.dj_preset.load(Ordering::Relaxed))
+    }
+
+    pub fn dj_bpm(&self) -> Option<f32> {
+        let v = f32::from_bits(self.dj_bpm.load(Ordering::Relaxed));
+        (v > 1.0).then_some(v)
+    }
+
+    pub fn dj_key(&self) -> Option<String> {
+        self.dj_key.lock().unwrap().clone()
+    }
+
+    /// Active crossfade/transition window in ms (uses DJ phrase length when DJ Mix is on).
+    pub fn effective_crossfade_ms(&self) -> u32 {
+        let cf = self.crossfade_ms.load(Ordering::Relaxed);
+        if self.dj_mix() {
+            let planned = self.dj_transition_ms.load(Ordering::Relaxed);
+            if planned > 0 {
+                return planned;
+            }
+            if cf > 0 {
+                return cf;
+            }
+            return if self.dj_preset() == dj::DjPreset::QuickCut { 4_000 } else { 8_000 };
+        }
+        cf
     }
 
     pub fn position(&self) -> Duration {
@@ -377,6 +423,8 @@ struct Meter<S> {
     smooth: f32,
     /// Set up the first time the visualizer is on for this song.
     spectrum: Option<spectrum::Spectrum>,
+    /// Per-deck DJ transition filter (bass swap / HPF-LPF sweep), created lazily.
+    dj_filter: Option<dj::DjDeckFilter>,
     tail: Option<SeekTail>,
     /// Which channel of its frame the next sample out is.
     phase: usize,
@@ -390,7 +438,7 @@ impl<S: rodio::Source> Meter<S> {
         let mut m = Self {
             inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
             fade_out, seen_out: 0, ramp: None, gate: None, aborted: false,
-            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0, spectrum: None, tail: None, phase: 0,
+            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0, spectrum: None, dj_filter: None, tail: None, phase: 0,
         };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
@@ -480,7 +528,22 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         }
         let mut s = self.raw()? * self.cur_norm;
         if let Some(ramp) = &mut self.ramp {
-            s *= ramp.gain();
+            if self.status.dj_mix.load(Ordering::Relaxed) {
+                let preset = self.status.dj_preset();
+                let sr = self.inner.sample_rate().get();
+                let filter = self.dj_filter.get_or_insert_with(|| dj::DjDeckFilter::new(sr));
+                let (progress, incoming) = match *ramp {
+                    Ramp::In { at, len } => (at as f32 / len.max(1) as f32, true),
+                    Ramp::Out { at, len, hold, .. } => {
+                        let active_len = len.saturating_sub(hold).max(1);
+                        let eff_at = at.saturating_sub(hold);
+                        (eff_at as f32 / active_len as f32, false)
+                    }
+                };
+                s = filter.process(s, self.phase, progress, incoming, preset);
+            } else {
+                s *= ramp.gain();
+            }
             match ramp {
                 Ramp::In { at, len } => {
                     *at += 1;
@@ -615,6 +678,28 @@ impl AudioHandle {
         if secs > 0 {
             self.send(AudioCmd::ClearNext);
         }
+    }
+
+    /// Toggle Spotify-style DJ Mixing mode and active transition style.
+    pub fn set_dj_mix(&self, enabled: bool, preset: dj::DjPreset) {
+        self.status.dj_mix.store(enabled, Ordering::Relaxed);
+        self.status.dj_preset.store(preset.as_u8(), Ordering::Relaxed);
+        if enabled {
+            self.send(AudioCmd::ClearNext);
+        } else {
+            self.status.dj_transition_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Apply a phrase-aligned DJ transition length for the upcoming handoff (0 = default).
+    pub fn set_dj_transition_ms(&self, ms: u32) {
+        self.status.dj_transition_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Publish cached BPM/key metadata immediately when a previously analyzed track starts.
+    pub fn set_dj_meta(&self, bpm: Option<f32>, key: Option<String>) {
+        self.status.dj_bpm.store(bpm.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+        *self.status.dj_key.lock().unwrap() = key;
     }
 
     /// Whether consecutive songs chain sample-accurately without a pause between them.
@@ -1776,6 +1861,8 @@ fn run(
 
     // Generation of the source currently in the player (0 = nothing loaded).
     let mut current: u64 = 0;
+    // Generation most recently queued for local DJ BPM/key analysis.
+    let mut dj_analyzed_gen: u64 = 0;
     let mut shared: Option<Arc<Shared>> = None;
     // Where the playing song is up to, on its own clock (see `Tempo`).
     let mut song_ms = Arc::new(AtomicU64::new(0));
@@ -1905,7 +1992,7 @@ fn run(
                 } else {
                     Duration::ZERO
                 };
-                let crossfade = status.crossfade_ms.load(Ordering::Relaxed);
+                let crossfade = status.effective_crossfade_ms();
                 let mut fade_in = 0;
                 for f in fading.iter_mut().filter(|f| f.waiting.is_some()) {
                     fade_in = f.start(crossfade);
@@ -2113,7 +2200,7 @@ fn run(
             // One crossfade at a time: skipping again mid-fade cuts over (below) instead
             // of piling a third song on.
             Ok(AudioCmd::Handoff)
-                if status.crossfade_ms.load(Ordering::Relaxed) > 0
+                if status.effective_crossfade_ms() > 0
                     && current != 0
                     && !player.is_paused()
                     && !player.empty()
@@ -2468,7 +2555,7 @@ fn run(
         if !fading.is_empty() {
             // The next song is taking too long: don't hold this one up any longer.
             for f in fading.iter_mut().filter(|f| f.waiting.is_some_and(|(at, _)| at.elapsed() > HANDOFF_WAIT)) {
-                log::debug!("audio: next song not ready, fading out over {} ms", f.start(status.crossfade_ms.load(Ordering::Relaxed)));
+                log::debug!("audio: next song not ready, fading out over {} ms", f.start(status.effective_crossfade_ms()));
             }
             fading.retain(|f| !f.player.empty());
             if fading.is_empty() {
@@ -2489,7 +2576,7 @@ fn run(
             // it's known). (The fade's in real time: more of the song when faster.) Not a
             // podcast feed's file: the ads its host puts in make it run longer than YouTube
             // Music's length, so it plays to its real end.
-            let crossfade = Duration::from_millis(status.crossfade_ms.load(Ordering::Relaxed) as u64).mul_f32(status.speed());
+            let crossfade = Duration::from_millis(status.effective_crossfade_ms() as u64).mul_f32(status.speed());
             let fades = !crossfade.is_zero() && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed);
             // Where its music ends is looked for a while before, once it's all here: a
             // second decoder then never waits on (or steers) the download. (Long mixes,
@@ -2507,6 +2594,27 @@ fn run(
                     log::debug!("audio: song ends {found:?}");
                     if let Some(t) = found {
                         let _ = slot.set(t);
+                    }
+                });
+            }
+            // Background local DJ analysis (BPM + Camelot key) once the track buffer is complete.
+            if status.dj_mix.load(Ordering::Relaxed)
+                && dj_analyzed_gen != current
+                && current != 0
+                && status.dj_bpm().is_none()
+                && let (Some(d), Some(s)) = (length, &shared)
+                && !s.feed
+                && s.is_complete()
+            {
+                dj_analyzed_gen = current;
+                let (s, st, ev, play_gen) = (s.clone(), status.clone(), events.clone(), current);
+                std::thread::spawn(move || {
+                    if let Some(analysis) = dj::analyze_shared(s, d) {
+                        if st.wanted_gen.load(Ordering::Relaxed) == play_gen {
+                            st.dj_bpm.store(analysis.bpm.to_bits(), Ordering::Relaxed);
+                            *st.dj_key.lock().unwrap() = Some(analysis.musical_key.clone());
+                        }
+                        let _ = ev.send(AudioEvent::DjAnalyzed { generation: play_gen, analysis });
                     }
                 });
             }

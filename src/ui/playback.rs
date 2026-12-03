@@ -9,6 +9,7 @@ use crate::audio::AudioCmd;
 use crate::backend::{self, Req};
 use crate::link::Link;
 use crate::lyrics::Lyrics;
+use crate::library_db::LibraryDbDesktopExt;
 use crate::model::Track;
 
 use super::queue::QueueFill;
@@ -570,6 +571,16 @@ impl App {
         }
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         let shown = carried.clone().unwrap_or_else(|| track.clone());
+        let _ = self.library_db.record_play(&shown);
+        let cur_dj = self.library_db.get_dj_analysis(&shown.id).ok().flatten();
+        self.audio.set_dj_meta(cur_dj.as_ref().map(|a| a.bpm), cur_dj.as_ref().map(|a| a.musical_key.clone()));
+        if self.dj_mix {
+            let next_dj = self.queue.index.and_then(|i| self.queue.entries.get(i + 1)).and_then(|e| self.library_db.get_dj_analysis(&e.track.id).ok().flatten());
+            let plan = crate::audio::dj::plan_transition(cur_dj.as_ref(), next_dj.as_ref(), self.dj_preset, self.crossfade_secs * 1000);
+            log::debug!("dj transition plan: {}", plan.summary());
+            self.audio.set_dj_mix(true, plan.preset);
+            self.audio.set_dj_transition_ms(plan.transition_ms);
+        }
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
         // on); going back or picking a song cuts over.
@@ -598,6 +609,62 @@ impl App {
     /// Where the track playing was left, for a long one to pick up from there next time.
     /// Not while it's still loading, which hasn't got anywhere yet, nor in a jam's guest,
     /// which plays at the host's position.
+    /// Reorder upcoming tracks in the play queue for smooth harmonic + BPM DJ transitions.
+    pub(super) fn dj_reorder_queue(&mut self) {
+        let Some(cur) = self.queue.index else { return };
+        if cur + 2 >= self.queue.entries.len() {
+            return;
+        }
+        let upcoming: Vec<_> = self.queue.entries.drain((cur + 1)..).collect();
+        let all_recs = self.library_db.all_tracks().unwrap_or_default();
+        let by_id: std::collections::HashMap<&str, &crate::library_db::TrackRecord> = all_recs.iter().map(|r| (r.video_id.as_str(), r)).collect();
+        let mut synth: Vec<crate::library_db::TrackRecord> = upcoming
+            .iter()
+            .map(|e| {
+                by_id.get(e.track.id.as_str()).map(|r| (*r).clone()).unwrap_or_else(|| crate::library_db::TrackRecord {
+                    video_id: e.track.id.clone(),
+                    title: e.track.title.clone(),
+                    artist: e.track.artist_line(),
+                    album: e.track.album.as_ref().map(|a| a.name.clone()),
+                    duration_secs: e.track.duration,
+                    art_url: None,
+                    is_upload: false,
+                    liked_at: None,
+                    first_seen_at: 0,
+                    play_count: 0,
+                    skip_count: 0,
+                    last_played_at: None,
+                    release_year: None,
+                    bpm: None,
+                    musical_key: None,
+                    beat_offset_ms: None,
+                    outro_cue_ms: None,
+                    intro_cue_ms: None,
+                    source: "ytm".into(),
+                    spotify_uri: None,
+                })
+            })
+            .collect();
+        if let Some(cur_entry) = self.queue.entries.get(cur)
+            && let Some(cur_rec) = by_id.get(cur_entry.track.id.as_str())
+        {
+            synth.insert(0, (*cur_rec).clone());
+        }
+        let ordered = crate::audio::dj::order_for_dj_mix(&synth);
+        let cur_id = self.queue.entries.get(cur).map(|e| e.track.id.clone());
+        let mut pool = upcoming;
+        for rec in ordered {
+            if cur_id.as_deref() == Some(rec.video_id.as_str()) {
+                continue;
+            }
+            if let Some(pos) = pool.iter().position(|e| e.track.id == rec.video_id) {
+                self.queue.entries.push(pool.remove(pos));
+            }
+        }
+        self.queue.entries.extend(pool);
+        self.toast(crate::tr!("dj-queue-reordered"));
+    }
+
     pub(super) fn note_where_left(&mut self) {
         let Some(id) = self.left_from.clone() else { return };
         let at = self.current_at().as_secs() as u32;
@@ -963,6 +1030,17 @@ impl App {
     pub(super) fn next(&mut self) {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
+        }
+        // Record an early manual skip in library_db for Smart Playlists (SkipCount rule).
+        if !self.handoff
+            && let Some(cur) = self.current().cloned()
+        {
+            let pos = self.audio.status.position().as_secs();
+            let dur = cur.duration.unwrap_or(0) as u64;
+            if pos >= 2 && (dur == 0 || pos * 2 < dur) {
+                let _ = self.library_db.record_skip(&cur);
+                self.smart_ui.mark_dirty();
+            }
         }
         if !self.queue.advance() {
             return;

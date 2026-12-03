@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/ytm-core"]
+
 [package]
 name = "ytm-rs"
 version = "0.4.1"
@@ -86,6 +89,9 @@ plist = "1.10.4"
 realfft = "3.5"
 crc32fast = "1.5.2"
 uuid = { version = "1.27", features = ["v4"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ytm-core = { path = "crates/ytm-core" }
 
 [target.'cfg(windows)'.dependencies]
 # Windows Credential Manager, for the Google and Spotify sign-ins.

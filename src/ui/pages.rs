@@ -58,6 +58,8 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Library(tab) => library(app, ui, *tab, now),
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
+            Page::SmartPlaylists => super::smart_playlists::page(app, ui, now),
+            Page::Uploader => super::uploader_ui::page(app, ui),
             Page::Jam => super::jam::page(app, ui),
         }
         ui.add_space(40.0 + insets[1]);

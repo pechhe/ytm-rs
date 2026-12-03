@@ -1,0 +1,391 @@
+import Foundation
+import YtmCoreC
+
+// MARK: - Shared DTOs (1:1 with crates/ytm-core)
+
+public struct TrackRecordDTO: Codable, Identifiable, Hashable {
+    public var id: String { video_id }
+    public let video_id: String
+    public let title: String
+    public let artist: String
+    public let album: String?
+    public let duration_secs: UInt32?
+    public let art_url: String?
+    public let is_upload: Bool
+    public let liked_at: Int64?
+    public let first_seen_at: Int64
+    public let play_count: UInt32
+    public let skip_count: UInt32
+    public let last_played_at: Int64?
+    public let release_year: Int32?
+    public let bpm: Float?
+    public let musical_key: String?
+    public let beat_offset_ms: Float?
+    public let outro_cue_ms: Float?
+    public let intro_cue_ms: Float?
+    public let source: String
+    public let spotify_uri: String?
+
+    public func toInput() -> TrackInputDTO {
+        TrackInputDTO(
+            video_id: video_id,
+            title: title,
+            artist: artist,
+            album: album,
+            duration_secs: duration_secs,
+            art_url: art_url,
+            is_upload: is_upload
+        )
+    }
+}
+
+public struct TrackInputDTO: Codable, Hashable {
+    public let video_id: String
+    public let title: String
+    public let artist: String
+    public let album: String?
+    public let duration_secs: UInt32?
+    public let art_url: String?
+    public let is_upload: Bool
+}
+
+public struct SmartRuleDTO: Codable, Identifiable, Hashable {
+    public var id: String { "\(field)-\(op)-\(value)-\(value2)" }
+    public var field: String
+    public var op: String
+    public var value: String
+    public var value2: String
+
+    public init(field: String, op: String, value: String, value2: String = "") {
+        self.field = field
+        self.op = op
+        self.value = value
+        self.value2 = value2
+    }
+}
+
+public struct SmartPlaylistDTO: Codable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    public var match_all: Bool
+    public var rules: [SmartRuleDTO]
+    public var sort_by: String
+    public var sort_desc: Bool
+    public var limit: Int?
+    public var ytm_mirror_playlist_id: String?
+    public var created_at: Int64
+    public var updated_at: Int64
+}
+
+public struct PlaylistFolderDTO: Codable, Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let parent_id: String?
+    public let position: Int32
+    public let source_uri: String?
+    public let collapsed: Bool
+    public let playlist_ids: [String]
+}
+
+public struct DjAnalysisDTO: Codable, Hashable {
+    public let bpm: Float
+    public let musical_key: String
+    public let beat_offset_ms: Float
+    public let intro_cue_ms: Float
+    public let outro_cue_ms: Float
+}
+
+public enum DjPreset: UInt8, CaseIterable, Identifiable, Codable {
+    case blend = 0
+    case rise = 1
+    case fade = 2
+    case quickCut = 3
+
+    public var id: UInt8 { rawValue }
+
+    public var label: String {
+        switch self {
+        case .blend: return "Blend (Bass Swap)"
+        case .rise: return "Rise (Filter Sweep)"
+        case .fade: return "Club Fade"
+        case .quickCut: return "Quick Cut"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .blend: return "Blend"
+        case .rise: return "Rise"
+        case .fade: return "Fade"
+        case .quickCut: return "Quick Cut"
+        }
+    }
+}
+
+public struct DjTransitionPlanDTO: Codable, Hashable {
+    public let preset: String
+    public let transition_ms: UInt32
+    public let incoming_tempo_ratio: Float
+    public let phase_nudge_ms: UInt32
+    public let beat_matched: Bool
+    public let harmonic_match: Bool
+}
+
+public struct TakeoutImportStatsDTO: Codable {
+    public let likes_imported: Int
+    public let plays_imported: Int
+}
+
+// MARK: - Real-time Rust DJ Filter Handle
+
+public final class DjDeckFilterHandle {
+    private var raw: OpaquePointer?
+
+    public init(sampleRate: UInt32) {
+        self.raw = ytm_core_dj_filter_new(sampleRate)
+    }
+
+    deinit {
+        if let raw {
+            ytm_core_dj_filter_free(raw)
+        }
+    }
+
+    public func process(
+        samples: UnsafeMutablePointer<Float>,
+        count: Int,
+        channels: Int,
+        preset: DjPreset,
+        progressStart: Float,
+        progressEnd: Float,
+        incoming: Bool
+    ) {
+        guard let raw else { return }
+        ytm_core_dj_filter_process(raw, samples, count, channels, preset.rawValue, progressStart, progressEnd, incoming)
+    }
+}
+
+// MARK: - Shared SQLite + Smart Playlists + DJ Store
+
+@MainActor
+public final class YtmCoreStore: ObservableObject {
+    private var handle: OpaquePointer?
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    @Published public private(set) var tracks: [TrackRecordDTO] = []
+    @Published public private(set) var smartPlaylists: [SmartPlaylistDTO] = []
+    @Published public private(set) var folders: [PlaylistFolderDTO] = []
+
+    public init(directory: URL? = nil) {
+        let dir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ytm-rs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.handle = dir.path.withCString { ytm_core_open($0) }
+        refresh()
+    }
+
+    deinit {
+        if let handle {
+            ytm_core_close(handle)
+        }
+    }
+
+    private func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let ptr else { return nil }
+        defer { ytm_core_free_string(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func refresh() {
+        tracks = fetchAllTracks()
+        smartPlaylists = fetchSmartPlaylists()
+        folders = fetchFolders()
+    }
+
+    private func fetchAllTracks() -> [TrackRecordDTO] {
+        guard let handle,
+              let json = takeString(ytm_core_all_tracks_json(handle)),
+              let data = json.data(using: .utf8),
+              let decoded = try? decoder.decode([TrackRecordDTO].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    private func fetchSmartPlaylists() -> [SmartPlaylistDTO] {
+        guard let handle,
+              let json = takeString(ytm_core_list_smart_playlists_json(handle)),
+              let data = json.data(using: .utf8),
+              let decoded = try? decoder.decode([SmartPlaylistDTO].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    private func fetchFolders() -> [PlaylistFolderDTO] {
+        guard let handle,
+              let json = takeString(ytm_core_list_folders_json(handle)),
+              let data = json.data(using: .utf8),
+              let decoded = try? decoder.decode([PlaylistFolderDTO].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    public func upsertTrack(_ input: TrackInputDTO, liked: Bool? = nil) {
+        guard let handle,
+              let data = try? encoder.encode(input),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        let flag: Int32 = liked == true ? 1 : (liked == false ? 0 : -1)
+        _ = json.withCString { ytm_core_upsert_track_json(handle, $0, flag) }
+        refresh()
+    }
+
+    public func recordPlay(_ input: TrackInputDTO) {
+        guard let handle,
+              let data = try? encoder.encode(input),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        _ = json.withCString { ytm_core_record_play_json(handle, $0) }
+        refresh()
+    }
+
+    public func recordSkip(_ input: TrackInputDTO) {
+        guard let handle,
+              let data = try? encoder.encode(input),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        _ = json.withCString { ytm_core_record_skip_json(handle, $0) }
+        refresh()
+    }
+
+    public func upsertSmartPlaylist(_ sp: SmartPlaylistDTO) {
+        guard let handle,
+              let data = try? encoder.encode(sp),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        _ = json.withCString { ytm_core_upsert_smart_playlist_json(handle, $0) }
+        refresh()
+    }
+
+    public func deleteSmartPlaylist(id: String) {
+        guard let handle else { return }
+        _ = id.withCString { ytm_core_delete_smart_playlist(handle, $0) }
+        refresh()
+    }
+
+    public func evaluateSmartPlaylist(_ sp: SmartPlaylistDTO, djOrder: Bool) -> [TrackRecordDTO] {
+        guard let handle,
+              let data = try? encoder.encode(sp),
+              let json = String(data: data, encoding: .utf8),
+              let out = json.withCString({ takeString(ytm_core_evaluate_smart_playlist_json(handle, $0, djOrder)) }),
+              let outData = out.data(using: .utf8),
+              let decoded = try? decoder.decode([TrackRecordDTO].self, from: outData)
+        else { return [] }
+        return decoded
+    }
+
+    public func upsertFolder(id: String, name: String, parentId: String? = nil) {
+        guard let handle else { return }
+        _ = id.withCString { idPtr in
+            name.withCString { namePtr in
+                if let parentId {
+                    return parentId.withCString { ytm_core_upsert_folder(handle, idPtr, namePtr, $0) }
+                } else {
+                    return ytm_core_upsert_folder(handle, idPtr, namePtr, nil)
+                }
+            }
+        }
+        refresh()
+    }
+
+    public func toggleFolder(id: String) {
+        guard let handle else { return }
+        _ = id.withCString { ytm_core_toggle_folder(handle, $0) }
+        refresh()
+    }
+
+    public func deleteFolder(id: String) {
+        guard let handle else { return }
+        _ = id.withCString { ytm_core_delete_folder(handle, $0) }
+        refresh()
+    }
+
+    public func assignPlaylist(_ playlistId: String, toFolder folderId: String?) {
+        guard let handle else { return }
+        _ = playlistId.withCString { pidPtr in
+            if let folderId {
+                return folderId.withCString { ytm_core_assign_playlist_folder(handle, $0, pidPtr) }
+            } else {
+                return ytm_core_assign_playlist_folder(handle, nil, pidPtr)
+            }
+        }
+        refresh()
+    }
+
+    public func planDjTransition(outgoingId: String, incomingId: String, preset: DjPreset, baseCrossfadeMs: UInt32 = 8000) -> DjTransitionPlanDTO? {
+        guard let handle else { return nil }
+        let out = outgoingId.withCString { outPtr in
+            incomingId.withCString { inPtr in
+                takeString(ytm_core_dj_plan_json(handle, outPtr, inPtr, preset.rawValue, baseCrossfadeMs))
+            }
+        }
+        guard let out, let data = out.data(using: .utf8) else { return nil }
+        return try? decoder.decode(DjTransitionPlanDTO.self, from: data)
+    }
+
+    public func orderForDjMix(_ list: [TrackRecordDTO]) -> [TrackRecordDTO] {
+        guard let data = try? encoder.encode(list),
+              let json = String(data: data, encoding: .utf8),
+              let out = json.withCString({ takeString(ytm_core_dj_order_tracks_json($0)) }),
+              let outData = out.data(using: .utf8),
+              let decoded = try? decoder.decode([TrackRecordDTO].self, from: outData)
+        else { return list }
+        return decoded
+    }
+
+    public func analyzePcm(videoId: String, monoSamples: [Float], sampleRate: UInt32, durationMs: Float) -> DjAnalysisDTO? {
+        guard let handle, !monoSamples.isEmpty else { return nil }
+        let out: String? = videoId.withCString { vidPtr in
+            monoSamples.withUnsafeBufferPointer { buf in
+                takeString(ytm_core_dj_analyze_pcm_json(handle, vidPtr, buf.baseAddress, buf.count, sampleRate, durationMs))
+            }
+        }
+        guard let out, let data = out.data(using: .utf8),
+              let decoded = try? decoder.decode(DjAnalysisDTO.self, from: data)
+        else { return nil }
+        refresh()
+        return decoded
+    }
+
+    public func importTakeoutLikedCSV(url: URL) -> TakeoutImportStatsDTO? {
+        guard let handle,
+              let out = url.path.withCString({ takeString(ytm_core_import_takeout_liked_csv(handle, $0)) }),
+              let data = out.data(using: .utf8)
+        else { return nil }
+        refresh()
+        return try? decoder.decode(TakeoutImportStatsDTO.self, from: data)
+    }
+
+    public func importTakeoutWatchHistoryJSON(url: URL) -> TakeoutImportStatsDTO? {
+        guard let handle,
+              let out = url.path.withCString({ takeString(ytm_core_import_takeout_history_json(handle, $0)) }),
+              let data = out.data(using: .utf8)
+        else { return nil }
+        refresh()
+        return try? decoder.decode(TakeoutImportStatsDTO.self, from: data)
+    }
+
+    public func exportSyncSnapshotJSON() -> String? {
+        guard let handle else { return nil }
+        return takeString(ytm_core_export_sync_json(handle))
+    }
+
+    public func mergeSyncSnapshotJSON(_ json: String) -> Int64 {
+        guard let handle else { return -1 }
+        let count = json.withCString { ytm_core_merge_sync_json(handle, $0) }
+        if count >= 0 {
+            refresh()
+        }
+        return count
+    }
+}

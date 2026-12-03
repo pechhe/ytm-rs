@@ -35,7 +35,7 @@ const OPERATIONS: [&str; 4] = ["fetchPlaylist", "fetchLibraryTracks", "libraryV3
 /// Where the query hashes are cached, so a new bundle (several MB) is read once per web-player release.
 const HASH_CACHE: &str = "spotify_queries.json";
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Track {
     pub name: String,
     pub artists: Vec<String>,
@@ -48,6 +48,18 @@ pub struct Track {
     /// Length in seconds, when Spotify gives one.
     #[serde(default)]
     pub duration: Option<u32>,
+    /// Album name, when Spotify includes it.
+    #[serde(default)]
+    pub album: Option<String>,
+    /// ISO-8601 timestamp when the song was liked or added to the playlist.
+    #[serde(default)]
+    pub added_at: Option<String>,
+    /// Release year of the album/single.
+    #[serde(default)]
+    pub release_year: Option<i32>,
+    /// Canonical Spotify URI (e.g. spotify:track:...).
+    #[serde(default)]
+    pub uri: Option<String>,
 }
 
 impl Track {
@@ -105,6 +117,14 @@ impl Source {
     }
 }
 
+/// A folder in the user's Spotify library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub uri: String,
+    pub name: String,
+    pub parent_uri: Option<String>,
+}
+
 /// A playlist in the user's library, as the source list shows it.
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -113,12 +133,17 @@ pub struct Entry {
     pub owner: String,
     pub count: Option<usize>,
     pub art: Option<String>,
+    /// Folder URI if this playlist lives inside a Spotify folder.
+    pub folder_uri: Option<String>,
+    /// Folder display path (e.g. "Electronic / House") for UI display.
+    pub folder_name: Option<String>,
 }
 
-/// The signed-in user: their name and library.
+/// The signed-in user: their name, playlists, and Spotify folders.
 pub struct Account {
     pub name: String,
     pub library: Vec<Entry>,
+    pub folders: Vec<Folder>,
 }
 
 pub struct Client {
@@ -202,19 +227,19 @@ impl Client {
         }
     }
 
-    /// The signed-in user's name and their playlists, Liked Songs first.
+    /// The signed-in user's name, playlists (with folder membership), and folders, Liked Songs first.
     pub async fn account(&self) -> Result<Account> {
         let (profile, library) = tokio::join!(self.query("profileAttributes", json!({})), self.library());
         let name = profile.ok().and_then(|p| p["data"]["me"]["profile"]["name"].as_str().map(str::to_owned)).unwrap_or_default();
         // The Web API lists the same playlists if the library query ever changes shape.
-        let mut library = match library {
-            Ok(l) if !l.is_empty() => l,
+        let (mut library, folders) = match library {
+            Ok((l, f)) if !l.is_empty() => (l, f),
             other => {
                 if let Err(e) = &other {
                     log::warn!("spotify libraryV3: {e:#}; trying the Web API");
                 }
                 match self.web_api_playlists().await {
-                    Ok(l) => l,
+                    Ok(l) => (l, Vec::new()),
                     Err(e) => {
                         log::warn!("spotify /me/playlists: {e:#}");
                         other?
@@ -229,9 +254,20 @@ impl Client {
                 .ok()
                 .and_then(|b| b["data"]["me"]["library"]["tracks"]["totalCount"].as_u64())
                 .map(|c| c as usize);
-            library.insert(0, Entry { source: Source::Liked, name: crate::tr!("transfer-liked-songs").to_owned(), owner: String::new(), count, art: None });
+            library.insert(
+                0,
+                Entry {
+                    source: Source::Liked,
+                    name: crate::tr!("transfer-liked-songs").to_owned(),
+                    owner: String::new(),
+                    count,
+                    art: None,
+                    folder_uri: None,
+                    folder_name: None,
+                },
+            );
         }
-        Ok(Account { name, library })
+        Ok(Account { name, library, folders })
     }
 
     async fn web_api_playlists(&self) -> Result<Vec<Entry>> {
@@ -247,6 +283,8 @@ impl Client {
                     owner: p["owner"]["display_name"].as_str().unwrap_or_default().to_owned(),
                     count: p["tracks"]["total"].as_u64().or(p["items"]["total"].as_u64()).map(|c| c as usize),
                     art: p["images"].as_array().and_then(|i| i.last()).and_then(|i| i["url"].as_str()).map(str::to_owned),
+                    folder_uri: None,
+                    folder_name: None,
                 });
             }
             url = page["next"].as_str().map(str::to_owned);
@@ -254,17 +292,27 @@ impl Client {
         Ok(out)
     }
 
-    async fn library(&self) -> Result<Vec<Entry>> {
-        let page = |offset: usize| async move {
-            let variables = json!({
-                "filters": ["Playlists"], "order": null, "textFilter": null, "features": ["LIKED_SONGS"],
-                "limit": LIBRARY_PAGE, "offset": offset, "flatten": true, "folderUri": null,
-                "includeFoldersWhenFlattening": true,
-            });
-            let body = self.query("libraryV3", variables).await?;
-            let lib = body["data"]["me"]["libraryV3"].clone();
-            ensure!(lib.is_object(), crate::tr!("transfer-error-library-sign-in"));
-            Ok::<_, anyhow::Error>(lib)
+    async fn library_pages(&self, flatten: bool, folder_uri: Option<&str>) -> Result<Vec<Value>> {
+        let folder_val = folder_uri.map(str::to_owned);
+        let page = |offset: usize| {
+            let folder_val = folder_val.clone();
+            async move {
+                let variables = json!({
+                    "filters": ["Playlists"],
+                    "order": null,
+                    "textFilter": null,
+                    "features": ["LIKED_SONGS"],
+                    "limit": LIBRARY_PAGE,
+                    "offset": offset,
+                    "flatten": flatten,
+                    "folderUri": folder_val,
+                    "includeFoldersWhenFlattening": true,
+                });
+                let body = self.query("libraryV3", variables).await?;
+                let lib = body["data"]["me"]["libraryV3"].clone();
+                ensure!(lib.is_object(), crate::tr!("transfer-error-library-sign-in"));
+                Ok::<_, anyhow::Error>(lib)
+            }
         };
         let first = page(0).await?;
         let total = first["totalCount"].as_u64().unwrap_or(0) as usize;
@@ -275,7 +323,57 @@ impl Client {
                 items.extend(more);
             }
         }
-        Ok(items.iter().filter_map(|i| library_entry(&i["item"])).collect())
+        Ok(items)
+    }
+
+    /// Walk Spotify's library preserving folder hierarchy (BFS over nested folders).
+    async fn library(&self) -> Result<(Vec<Entry>, Vec<Folder>)> {
+        let mut entries = Vec::new();
+        let mut folders = Vec::new();
+        let mut seen_folders = std::collections::HashSet::new();
+        let mut seen_playlists = std::collections::HashSet::new();
+        // Queue of (folder_uri, display_path, depth)
+        let mut queue: std::collections::VecDeque<(Option<String>, Option<String>, usize)> = std::collections::VecDeque::new();
+        queue.push_back((None, None, 0));
+
+        while let Some((cur_uri, cur_path, depth)) = queue.pop_front() {
+            if depth > 6 {
+                continue;
+            }
+            let items = match self.library_pages(false, cur_uri.as_deref()).await {
+                Ok(items) => items,
+                Err(e) if cur_uri.is_some() => {
+                    log::warn!("spotify folder {:?}: {e:#}", cur_uri);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for item in &items {
+                if let Some(folder) = library_folder(&item["item"], cur_uri.as_deref()) {
+                    if seen_folders.insert(folder.uri.clone()) {
+                        let next_path = match &cur_path {
+                            Some(p) => format!("{p} / {}", folder.name),
+                            None => folder.name.clone(),
+                        };
+                        queue.push_back((Some(folder.uri.clone()), Some(next_path), depth + 1));
+                        folders.push(folder);
+                    }
+                } else if let Some(mut entry) = library_entry(&item["item"]) {
+                    entry.folder_uri = cur_uri.clone();
+                    entry.folder_name = cur_path.clone();
+                    if seen_playlists.insert(entry.source.key().to_owned()) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+
+        // Fallback to flattened query if hierarchical returned nothing (e.g. schema drift).
+        if entries.is_empty() {
+            let items = self.library_pages(true, None).await?;
+            entries = items.iter().filter_map(|i| library_entry(&i["item"])).collect();
+        }
+        Ok((entries, folders))
     }
 
     async fn page(&self, id: &str, offset: usize, limit: usize) -> Result<Value> {
@@ -298,6 +396,8 @@ impl Client {
             owner: p["ownerV2"]["data"]["name"].as_str().unwrap_or_default().to_owned(),
             count: p["content"]["totalCount"].as_u64().map(|c| c as usize),
             art,
+            folder_uri: None,
+            folder_name: None,
         })
     }
 
@@ -359,6 +459,19 @@ impl Client {
     }
 }
 
+fn library_folder(item: &Value, parent_uri: Option<&str>) -> Option<Folder> {
+    let data = if item["data"].is_object() { &item["data"] } else { item };
+    if data["__typename"].as_str() != Some("Folder") {
+        return None;
+    }
+    let uri = data["uri"].as_str().or_else(|| item["_uri"].as_str())?.trim();
+    let name = data["name"].as_str()?.trim();
+    if uri.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(Folder { uri: uri.to_owned(), name: name.to_owned(), parent_uri: parent_uri.map(str::to_owned) })
+}
+
 fn library_entry(item: &Value) -> Option<Entry> {
     let data = if item["data"].is_object() { &item["data"] } else { item };
     match data["__typename"].as_str()? {
@@ -368,13 +481,23 @@ fn library_entry(item: &Value) -> Option<Entry> {
             owner: String::new(),
             count: data["count"].as_u64().map(|c| c as usize),
             art: None,
+            folder_uri: None,
+            folder_name: None,
         }),
         "Playlist" => {
             let id = data["uri"].as_str()?.strip_prefix("spotify:playlist:")?.to_owned();
             let name = data["name"].as_str()?.trim().to_owned();
             let owner = data["ownerV2"]["data"]["name"].as_str().unwrap_or_default().to_owned();
             let art = data["images"]["items"].as_array().and_then(|i| i.first()).and_then(|i| art(&i["sources"]));
-            Some(Entry { source: Source::Playlist(id), name, owner, count: None, art })
+            Some(Entry {
+                source: Source::Playlist(id),
+                name,
+                owner,
+                count: None,
+                art,
+                folder_uri: None,
+                folder_name: None,
+            })
         }
         _ => None,
     }
@@ -406,14 +529,32 @@ fn to_playlist(name: String, items: &[Value]) -> Result<Playlist> {
 }
 
 fn parse_track(item: &Value) -> Option<Track> {
-    let mut track = ["itemV2", "item", "track"].iter().map(|k| &item[k]).find(|v| v.is_object()).unwrap_or(item);
-    if track["data"].is_object() {
-        track = &track["data"];
-    }
+    let added_at = item["addedAt"]["isoString"]
+        .as_str()
+        .or_else(|| item["addedAt"]["iso_string"].as_str())
+        .or_else(|| item["added_at"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let outer_track = ["itemV2", "item", "track"].iter().map(|k| &item[k]).find(|v| v.is_object()).unwrap_or(item);
+    let outer_uri = outer_track["_uri"].as_str().or_else(|| outer_track["uri"].as_str());
+    let track = if outer_track["data"].is_object() { &outer_track["data"] } else { outer_track };
     let name = track["name"].as_str()?.trim();
+    let uri = track["uri"].as_str().or(outer_uri).map(str::to_owned);
     if track["__typename"] == "LocalTrack" {
         let artists = split_artists(track["artistName"].as_str().unwrap_or_default());
-        return (!name.is_empty()).then(|| Track { name: name.to_owned(), artists, local: true, art: None, duration: None });
+        let album = track["albumName"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        return (!name.is_empty()).then(|| Track {
+            name: name.to_owned(),
+            artists,
+            local: true,
+            art: None,
+            duration: None,
+            album,
+            added_at,
+            release_year: None,
+            uri,
+        });
     }
     let artists = track["artists"]["items"].as_array().or(track["artists"].as_array())?;
     let artists: Vec<String> = artists
@@ -424,11 +565,37 @@ fn parse_track(item: &Value) -> Option<Track> {
         .map(str::to_owned)
         .collect();
     let art = art(&track["albumOfTrack"]["coverArt"]["sources"]);
+    let album = track["albumOfTrack"]["name"]
+        .as_str()
+        .or_else(|| track["album"]["name"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let release_year = track["albumOfTrack"]["date"]["year"]
+        .as_i64()
+        .map(|y| y as i32)
+        .or_else(|| {
+            track["albumOfTrack"]["date"]["isoString"]
+                .as_str()
+                .or_else(|| track["album"]["release_date"].as_str())
+                .and_then(|s| s.get(..4))
+                .and_then(|y| y.parse::<i32>().ok())
+        });
     let duration = [&track["trackDuration"]["totalMilliseconds"], &track["duration"]["totalMilliseconds"], &track["duration_ms"]]
         .into_iter()
         .find_map(Value::as_u64)
         .map(|ms| ((ms + 500) / 1000) as u32);
-    (!name.is_empty() && !artists.is_empty()).then(|| Track { name: name.to_owned(), artists, local: false, art, duration })
+    (!name.is_empty() && !artists.is_empty()).then(|| Track {
+        name: name.to_owned(),
+        artists,
+        local: false,
+        art,
+        duration,
+        album,
+        added_at,
+        release_year,
+        uri,
+    })
 }
 
 /// A local file's artist field, which lists every artist in one string.
