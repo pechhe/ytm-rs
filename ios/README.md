@@ -14,3 +14,11 @@ Native SwiftUI iOS client sharing the exact same Rust core (`crates/ytm-core`) a
    ./ios/build-xcframework.sh
    ```
 2. Open `ios/YtmIOS.xcodeproj` in Xcode, select your development team under Signing & Capabilities for physical iPhone deployment, and run on Simulator or iPhone.
+
+## Radio engine
+
+`RadioModel` is injected as an environment object, with no production radio screen yet. It publishes stations, stream title, connection health, playback position/range, live offset, and captures. Position/range use Unix epoch milliseconds; `behindLive` is in seconds. Tuning, seeking, rewinding, jumping live, playback controls, directory search, and local station/capture management are model methods.
+
+URLSession handles streaming; the shared Rust ring holds compressed MP3 or ADTS AAC (including AAC in MPEG-TS HLS). Apple's decoders run off the audio render thread. Capture fingerprints only the selected buffered audio; the YouTube Music lookup is signed out and results are saved to the local library. Captures and custom stations travel in the existing manual JSON sync snapshot; there is no background sync. The ring is bounded by both three hours and 160 MiB. HLS live playback runs behind the newest segment to allow for playlist/segment arrival jitter.
+
+Launch a Debug simulator build with `--radio-debug` to open the temporary radio probe. See [RadioFixtures](RadioFixtures/README.md) for the offline codec test and automated live check.

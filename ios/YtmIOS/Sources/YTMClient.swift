@@ -261,10 +261,9 @@ public final class YTMClient: ObservableObject {
         }
         let scope = smartPlaylistAccountScope
         do {
-            // Songs only.
-            let json = try await api.call("search", ["query": q, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"])
+            let songs = try await api.searchSongs(q)
             guard scope == smartPlaylistAccountScope else { return }
-            searchResults = YTMAPI.tracks(in: json).map { Self.input($0) }
+            searchResults = songs.map { Self.input($0) }
         } catch {
             guard scope == smartPlaylistAccountScope else { return }
             lastStatus = "Search failed: \(error.localizedDescription)"

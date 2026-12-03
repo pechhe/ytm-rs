@@ -291,6 +291,11 @@ public final class YTMAPI: @unchecked Sendable {
         return json
     }
 
+    func searchSongs(_ query: String) async throws -> [YtmTrack] {
+        let json = try await call("search", ["query": query, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"])
+        return Self.tracks(in: json)
+    }
+
     /// What the response says of the sign-in (`logged_in` in its tracking parameters).
     static func loggedIn(_ json: [String: Any]) -> Bool? {
         let services = ((json["responseContext"] as? [String: Any])?["serviceTrackingParams"] as? [[String: Any]]) ?? []

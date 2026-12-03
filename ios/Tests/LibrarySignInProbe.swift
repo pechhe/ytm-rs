@@ -1,7 +1,7 @@
 // Build the host Rust core with cargo build -p ytm-core --locked, then run:
 // mkdir -p /tmp/ytm-library-probe-scratch
 // swiftc -D YTM_LIBRARY_SIGN_IN_PROBE -I crates/ytm-core/include -L "$CARGO_TARGET_DIR/debug" -lytm_core \
-//   ios/YtmIOS/Sources/{YTMClient,YTMAPI,YtmCoreBridge,SmartPlaylistDTO}.swift \
+//   ios/YtmIOS/Sources/{YTMClient,YTMAPI,YtmCoreBridge,SmartPlaylistDTO,RadioStream}.swift \
 //   ios/Tests/LibrarySignInProbe.swift -o /tmp/ytm-library-probe-scratch/probe
 // /tmp/ytm-library-probe-scratch/probe
 // The stub handles all requests and the store uses a temporary directory.
