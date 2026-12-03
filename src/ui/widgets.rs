@@ -1807,6 +1807,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     if let Some(rating) = rating {
         // The heart goes not liked -> liked -> loved -> not liked, a click at a time.
         let heart = super::ratings::Heart::of(rating == SongRating::Like, super::ratings::is_loved(ui, super::ratings::rating_id(t)));
+        let moment = super::ratings::love_moment(ui, base.id.with(super::ratings::rating_id(t)), heart);
         let label = match rating {
             SongRating::Dislike => crate::tr!("ui-remove-dislike"),
             SongRating::Like | SongRating::Indifferent => heart.name(),
@@ -1822,7 +1823,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
                 }
                 super::vector::dislike(ui, slot.center(), 14.0, true, if highlighted { Color32::WHITE } else { dim });
             } else if heart == super::ratings::Heart::Loved {
-                super::ratings::loved_heart(ui, slot.center(), 14.0, if highlighted { 1.0 } else { opacity });
+                super::ratings::loved_heart(ui, slot.center(), 14.0, if highlighted { 1.0 } else { opacity }, moment, dim);
             } else {
                 // The heart itself shows the pointer's on it: an empty one fills grey, as a
                 // ring of colour round it looked like part of the row (#505).

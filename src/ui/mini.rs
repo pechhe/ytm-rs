@@ -1170,7 +1170,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
         ui.painter().circle_filled(lpos, 16.0, theme::glass(0.1 * lh));
         let size = RATING_ICON_SIZE * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
-        let outline = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), theme::RED, pop);
+        let outline = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), super::ratings::LoveStyle::current().liked(), pop);
         if let Some(action) = super::ratings::player_heart(app, ui, &lresp, lpos, size, pop, outline, 1.0) {
             app.actions.push(action);
         }
@@ -1966,7 +1966,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
         ui.painter().circle_filled(lpos, 16.0, theme::glass(0.1 * lh));
         let size = RATING_ICON_SIZE * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
-        let outline = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), theme::RED, pop);
+        let outline = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), super::ratings::LoveStyle::current().liked(), pop);
         if let Some(action) = super::ratings::player_heart(app, ui, &lresp, lpos, size, pop, outline, 1.0) {
             app.actions.push(action);
         }
