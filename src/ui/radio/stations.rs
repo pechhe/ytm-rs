@@ -99,9 +99,8 @@ fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color
     }
 }
 
-fn capture_card_open(track: Option<&Track>, active: Option<bool>, station_playing: bool, query: impl FnOnce() -> String) -> Action {
+fn capture_card_open(track: Option<&Track>, query: impl FnOnce() -> String) -> Action {
     match track {
-        Some(_) if active == Some(false) && !station_playing => Action::TogglePlay,
         Some(t) => Action::PlayRadioCapture(t.clone()),
         None => Action::Go(Page::Search(query())),
     }
@@ -118,7 +117,6 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let (cols, tw) = grid_cols(ui.available_width(), 128.0, gap);
     let limit = rows.len().min(cols * 2);
     let mut radio_actions = Vec::new();
-    let station_playing = snap.station.is_some() && !snap.paused;
     for row in rows[..limit].chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -147,8 +145,7 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                     format!("{}  ·  {}", clock(c.heard_at_ms), c.station)
                 };
                 let query = || format!("{} {}", c.title, c.artist);
-                let active = target.as_ref().and_then(|t| widgets::active_state(ui, t));
-                let open = || capture_card_open(track, active, station_playing, query);
+                let open = || capture_card_open(track, query);
                 let mut menu = |ui: &mut Ui| {
                     let back = go_back_point(c.heard_at_ms);
                     if has_capture_point(snap, c, back) && widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("radio-go-back")) {
@@ -322,16 +319,14 @@ mod tests {
     use crate::model::{CoverKind, Target};
     use egui::{Event, Modifiers, PointerButton, RawInput};
 
-    fn click_card(ctx: &egui::Context, card: widgets::CardView<'_>, click_icon: bool, open: Option<&dyn Fn(Option<bool>) -> Action>) -> Vec<Action> {
+    fn click_card(ctx: &egui::Context, card: widgets::CardView<'_>, click_icon: bool, open: Option<&dyn Fn() -> Action>) -> Vec<Action> {
         let mut card_id = egui::Id::NULL;
         let mut acts = Vec::new();
         let mut frame = |events| {
             let raw = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), events, ..Default::default() };
             ctx.run_ui(raw, |ui| {
                 card_id = ui.next_auto_id();
-                let active = card.target.and_then(|t| widgets::active_state(ui, t));
-                let on_open = open.map(|open| move || open(active));
-                let extras = widgets::CardExtras { open: on_open.as_ref().map(|f| f as &dyn Fn() -> Action), ..Default::default() };
+                let extras = widgets::CardExtras { open, ..Default::default() };
                 widgets::card_with(ui, card, 150.0, false, None, &mut acts, extras);
             }).textures_delta.clear();
             card_id
@@ -346,27 +341,21 @@ mod tests {
     }
 
     #[test]
-    fn loaded_capture_card_icon_starts_through_radio_but_pauses_in_place() {
+    fn capture_card_play_routes_through_radio_but_pause_toggles_in_place() {
         let track = Track { id: "identified-song".into(), ..Default::default() };
         let target = Target::Song(track.clone());
         let card = widgets::CardView {
             title: "Song", subtitle: "Artist", thumbs: &[], cover_kind: &CoverKind::Image,
             target: Some(&target), round: false, links: &[], album: None,
         };
-        for (playing, overridden, station_playing) in [
-            (true, true, false),
-            (false, true, true),
-            (false, true, false),
-            (true, false, false),
-            (false, false, false),
-        ] {
+        for (playing, overridden) in [(true, true), (false, true), (true, false), (false, false)] {
             let ctx = egui::Context::default();
             ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), widgets::NowPlaying {
                 song: widgets::PlayingSong([Some(track.id.clone()), None]), source: None, playing,
             }));
-            let open = |active| capture_card_open(Some(&track), active, station_playing, || unreachable!());
-            let acts = click_card(&ctx, card, true, overridden.then_some(&open as &dyn Fn(Option<bool>) -> Action));
-            if station_playing {
+            let open = || capture_card_open(Some(&track), || unreachable!());
+            let acts = click_card(&ctx, card, true, overridden.then_some(&open as &dyn Fn() -> Action));
+            if overridden && !playing {
                 assert!(matches!(acts.as_slice(), [Action::PlayRadioCapture(t)] if t == &track), "play icon bypassed radio");
             } else {
                 assert!(matches!(acts.as_slice(), [Action::TogglePlay]), "icon must toggle without restarting: playing={playing}, overridden={overridden}");
@@ -375,12 +364,30 @@ mod tests {
     }
 
     #[test]
+    fn play_after_a_failed_capture_load_requests_another_load() {
+        let track = Track { id: "unavailable-song".into(), ..Default::default() };
+        let target = Target::Song(track.clone());
+        let card = widgets::CardView {
+            title: "Song", subtitle: "Artist", thumbs: &[], cover_kind: &CoverKind::Image,
+            target: Some(&target), round: false, links: &[], album: None,
+        };
+        let ctx = egui::Context::default();
+        // The failed load leaves the unavailable song in the queue and the station paused.
+        ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), widgets::NowPlaying {
+            song: widgets::PlayingSong([Some(track.id.clone()), None]), source: None, playing: false,
+        }));
+        let open = || capture_card_open(Some(&track), || unreachable!());
+        let acts = click_card(&ctx, card, true, Some(&open));
+        assert!(matches!(acts.as_slice(), [Action::PlayRadioCapture(t)] if t == &track));
+    }
+
+    #[test]
     fn clicking_an_unmatched_capture_card_opens_search() {
         let card = widgets::CardView {
             title: "Song", subtitle: "Artist", thumbs: &[], cover_kind: &CoverKind::Image,
             target: None, round: false, links: &[], album: None,
         };
-        let open = |active| capture_card_open(None, active, false, || format!("{} {}", card.title, card.subtitle));
+        let open = || capture_card_open(None, || format!("{} {}", card.title, card.subtitle));
         let acts = click_card(&egui::Context::default(), card, false, Some(&open));
         assert!(matches!(acts.as_slice(), [Action::Go(Page::Search(query))] if query == "Song Artist"));
     }

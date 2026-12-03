@@ -473,7 +473,8 @@ fn pause_station_for_capture(app: &mut App) {
 
 pub(super) fn open_capture(app: &mut App, track: Track) {
     pause_station_for_capture(app);
-    if !app.playing() && app.playing_song().is(&track.id) {
+    // A failed load leaves its song in the queue but nothing in the player to resume.
+    if app.audio.status.paused(app.generation) && app.playing_song().is(&track.id) {
         app.toggle();
     } else {
         app.play_list(vec![track], 0);

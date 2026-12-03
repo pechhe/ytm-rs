@@ -115,8 +115,8 @@ pub struct AudioStatus {
     pub wanted_gen: AtomicU64,
     /// Generation of the gapless next track currently staged by the UI (0 = none).
     pub staged_gen: AtomicU64,
-    /// Generation the engine last started, set once its length is in.
-    started_gen: AtomicU64,
+    /// Generation loaded in the main player, including while paused (0 = empty).
+    loaded_gen: AtomicU64,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
     stream_ms: AtomicU64,
     /// f32 bits
@@ -263,7 +263,13 @@ impl AudioStatus {
     /// Whether the song asked for as `generation` is playing, not the one before it still
     /// going until the engine gets to the new one.
     pub fn started(&self, generation: u64) -> bool {
-        self.started_gen.load(Ordering::Acquire) == generation && self.playing.load(Ordering::Relaxed)
+        self.loaded_gen.load(Ordering::Acquire) == generation && self.playing.load(Ordering::Relaxed)
+    }
+
+    /// Whether the main player can resume this generation without loading it again.
+    pub fn paused(&self, generation: u64) -> bool {
+        generation != 0 && self.loaded_gen.load(Ordering::Acquire) == generation
+            && self.hushed.load(Ordering::Relaxed) && !self.playing.load(Ordering::Relaxed)
     }
 
     /// The length the song asked for as `generation` has by its stream, once started.
@@ -2030,7 +2036,7 @@ fn run(
                 prepared_seek = start_prepared_seek(&s, seekable);
                 ending_sent = false;
                 status.stream_ms.store(s.duration_ms, Ordering::Relaxed);
-                status.started_gen.store(generation, Ordering::Release);
+                status.loaded_gen.store(generation, Ordering::Release);
                 status.playing.store(true, Ordering::Relaxed);
             }
             Ok(AudioCmd::QueueNext { after, generation, tempo: next_tempo, song_ms: next_song_ms, shared: s, fallback_duration_ms }) => {
@@ -2075,6 +2081,7 @@ fn run(
                         q.shared.cancel();
                     }
                     current = 0;
+                    status.loaded_gen.store(0, Ordering::Release);
                     continue;
                 }
                 let _ = status.staged_gen.compare_exchange(q.generation, 0, Ordering::AcqRel, Ordering::Relaxed);
@@ -2100,7 +2107,7 @@ fn run(
                 length = status.duration();
                 show_norm(&status, Some(&q.shared));
                 status.stream_ms.store(q.shared.duration_ms, Ordering::Relaxed);
-                status.started_gen.store(q.generation, Ordering::Release);
+                status.loaded_gen.store(q.generation, Ordering::Release);
                 status.set_position(status.playback_position(song_pos(&song_ms), position_start).as_millis() as u64);
                 status.playing.store(true, Ordering::Relaxed);
                 let _ = events.send(AudioEvent::GaplessAdvanced { generation: q.generation });
@@ -2223,6 +2230,7 @@ fn run(
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                 fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), outro });
                 current = 0;
+                status.loaded_gen.store(0, Ordering::Release);
                 prepared_seek = Prepared::default();
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
@@ -2266,6 +2274,7 @@ fn run(
                     fading.clear();
                 }
                 current = 0;
+                status.loaded_gen.store(0, Ordering::Release);
                 prepared_seek = Prepared::default();
                 // Also stops a seek still waiting on this download.
                 if let Some(old) = shared.take() {
@@ -2684,8 +2693,9 @@ fn run(
                     Some(failure) => AudioEvent::Interrupted { generation: current, at: song_pos(&song_ms), failure },
                     None => AudioEvent::Finished { generation: current },
                 };
-                let _ = events.send(event);
                 current = 0;
+                status.loaded_gen.store(0, Ordering::Release);
+                let _ = events.send(event);
                 shared = None;
                 status.playing.store(false, Ordering::Relaxed);
                 wake();
@@ -2893,14 +2903,31 @@ mod tests {
     #[test]
     fn a_song_counts_as_started_only_once_the_engine_starts_it() {
         let status = AudioStatus::default();
-        status.started_gen.store(1, Ordering::Release);
+        status.loaded_gen.store(1, Ordering::Release);
         status.playing.store(true, Ordering::Relaxed);
         // The UI asked for 2, but the engine hasn't stopped 1 yet.
         assert!(!status.started(2));
-        status.started_gen.store(2, Ordering::Release);
+        status.loaded_gen.store(2, Ordering::Release);
         assert!(status.started(2));
         status.playing.store(false, Ordering::Relaxed);
         assert!(!status.started(2));
+    }
+
+    #[test]
+    fn only_a_loaded_paused_song_can_resume_in_place() {
+        let status = AudioStatus::default();
+        status.wanted_gen.store(1, Ordering::Relaxed);
+        assert!(!status.paused(1), "requesting a song does not load it");
+        status.loaded_gen.store(1, Ordering::Release);
+        assert!(!status.paused(1), "not paused just because playing is not yet published");
+        status.playing.store(true, Ordering::Relaxed);
+        status.hushed.store(true, Ordering::Relaxed);
+        status.playing.store(false, Ordering::Relaxed);
+        assert!(status.paused(1));
+        assert!(!status.paused(2), "a different generation needs a new load");
+        status.loaded_gen.store(0, Ordering::Release);
+        assert!(!status.paused(1), "stopping unloads even a paused song");
+        assert!(!status.paused(0), "an empty player cannot resume");
     }
 
     #[test]
@@ -2984,7 +3011,7 @@ mod tests {
         let status = AudioStatus::default();
         // A music video's 5:00 the UI put in, for a song whose stream gives no length.
         status.duration_ms.store(300_000, Ordering::Relaxed);
-        status.started_gen.store(2, Ordering::Release);
+        status.loaded_gen.store(2, Ordering::Release);
         status.playing.store(true, Ordering::Relaxed);
         assert_eq!(status.stream_duration(2), None);
         status.stream_ms.store(181_000, Ordering::Relaxed);
@@ -2992,7 +3019,7 @@ mod tests {
         // Not for the next song, until the engine starts it, with its own (here none).
         assert_eq!(status.stream_duration(3), None);
         status.stream_ms.store(0, Ordering::Relaxed);
-        status.started_gen.store(3, Ordering::Release);
+        status.loaded_gen.store(3, Ordering::Release);
         assert_eq!(status.stream_duration(3), None);
     }
 
