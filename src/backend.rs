@@ -30,6 +30,9 @@ pub struct UnlikeVersions {
     pub keep: HashSet<String>,
 }
 
+type RatingDone = watch::Receiver<Vec<String>>;
+type PendingRating = (HashSet<String>, RatingDone);
+
 /// Reserve writes in the order the UI asks, not the order Tokio first polls them.
 /// An unlike that must discover its counterpart is a barrier: until it finishes it
 /// can affect any ID. Known pairs and unrelated single IDs need not wait on each other.
@@ -37,7 +40,7 @@ pub struct UnlikeVersions {
 struct RatingWrites {
     serial: u64,
     latest: HashMap<String, u64>,
-    active: Vec<(RatingTargets, watch::Receiver<()>)>,
+    active: Vec<(RatingTargets, RatingDone)>,
     epoch: u64,
     pending_unlikes: (u64, HashSet<String>),
 }
@@ -84,9 +87,9 @@ pub(crate) struct TransferRatings {
 }
 
 pub(crate) enum TransferLike {
-    Ready(watch::Sender<()>),
+    Ready(watch::Sender<Vec<String>>),
     Skip,
-    Defer(watch::Receiver<()>),
+    Defer(RatingDone),
 }
 
 impl TransferRatings {
@@ -114,13 +117,13 @@ impl TransferRatings {
     }
 
     #[cfg(test)]
-    pub(crate) fn mock_batch_unlike(&self, id: &str) -> watch::Sender<()> {
+    pub(crate) fn mock_batch_unlike(&self, id: &str) -> watch::Sender<Vec<String>> {
         let req = Req::LikeMany { video_ids: vec![id.into()], like: false, versions: UnlikeVersions::default() };
         self.writes.lock().unwrap().reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done
     }
 
     #[cfg(test)]
-    pub(crate) fn mock_unlike(&self, id: &str) -> watch::Sender<()> {
+    pub(crate) fn mock_unlike(&self, id: &str) -> watch::Sender<Vec<String>> {
         let req = Req::UnlikeBoth { song: id.into(), video: "video".into() };
         self.writes.lock().unwrap().reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done
     }
@@ -128,9 +131,9 @@ impl TransferRatings {
 
 struct RatingTurn {
     stamp: RatingStamp,
-    waits: Vec<watch::Receiver<()>>,
-    // Dropping the sender signals completion, also on panic or cancellation.
-    done: watch::Sender<()>,
+    waits: Vec<RatingDone>,
+    // Publish failed IDs at completion; dropping also releases any waiters.
+    done: watch::Sender<Vec<String>>,
 }
 
 const RATING_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -143,33 +146,46 @@ fn request_now_wait(req: &Req) -> std::time::Duration {
     }
 }
 
-async fn wait_for_rating_writes(waits: Vec<watch::Receiver<()>>) {
+async fn wait_for_rating_writes(waits: Vec<RatingDone>) {
     for mut previous in waits {
         let _ = previous.changed().await;
     }
 }
 
-/// Returns the IDs whose writes are still queued or in flight at the deadline.
-async fn drain_rating_writes(pending: Vec<(HashSet<String>, watch::Receiver<()>)>) -> Vec<String> {
+/// Returns the IDs that failed or were still queued or in flight at the deadline.
+async fn drain_rating_writes(pending: Vec<PendingRating>) -> Vec<String> {
     let waits = pending.iter().map(|(_, done)| done.clone()).collect();
-    if tokio::time::timeout(RATING_DRAIN_WAIT, wait_for_rating_writes(waits)).await.is_ok() {
-        return Vec::new();
+    let expired = tokio::time::timeout(RATING_DRAIN_WAIT, wait_for_rating_writes(waits)).await.is_err();
+    let mut ids = Vec::new();
+    for (targets, done) in pending {
+        if expired && matches!(done.has_changed(), Ok(false)) {
+            ids.extend(targets);
+        } else {
+            ids.extend(done.borrow().iter().cloned());
+        }
     }
-    let mut ids: Vec<_> = pending.into_iter().filter(|(_, done)| done.has_changed().is_ok())
-        .flat_map(|(ids, _)| ids).collect();
     ids.sort_unstable();
     ids.dedup();
     ids
 }
 
+fn rating_failures(response: Option<&Resp>) -> &[String] {
+    match response {
+        Some(Resp::LikedMany { failed, .. }) => failed,
+        Some(Resp::Disliked { video_id, ok: false, .. } | Resp::RatingRemoved { video_id, ok: false, .. }) => std::slice::from_ref(video_id),
+        _ => &[],
+    }
+}
+
 fn report_closing_rating_failures(response: Option<Resp>, warn: impl FnOnce(&[String])) {
-    if let Some(Resp::LikedMany { failed, .. }) = response && !failed.is_empty() {
-        warn(&failed);
+    let failed = rating_failures(response.as_ref());
+    if !failed.is_empty() {
+        warn(failed);
     }
 }
 
 impl RatingWrites {
-    fn pending(&self) -> Vec<(HashSet<String>, watch::Receiver<()>)> {
+    fn pending(&self) -> Vec<PendingRating> {
         self.active.iter().filter(|(_, done)| done.has_changed().is_ok())
             .map(|(targets, done)| (targets.ids.clone(), done.clone())).collect()
     }
@@ -184,7 +200,7 @@ impl RatingWrites {
         self.latest.extend(targets.ids.iter().map(|id| (id.clone(), stamp.serial)));
         self.active.retain(|(_, end)| end.has_changed().is_ok());
         let waits = self.active.iter().filter(|(other, _)| targets.overlaps(other)).map(|(_, end)| end.clone()).collect();
-        let (done, end) = watch::channel(());
+        let (done, end) = watch::channel(Vec::new());
         self.active.push((targets, end));
         RatingTurn { stamp, waits, done }
     }
@@ -207,7 +223,7 @@ impl RatingWrites {
         // A UI rating queued from here on must wait for us, but transfer writes do
         // not supersede user ratings or change the UI's response generations.
         let targets = RatingTargets { ids: [id.to_owned()].into(), discovers_pair: false };
-        let (done, end) = watch::channel(());
+        let (done, end) = watch::channel(Vec::new());
         self.active.push((targets, end));
         TransferLike::Ready(done)
     }
@@ -933,6 +949,8 @@ pub const LIKE_GAP: std::time::Duration = std::time::Duration::from_millis(400);
 /// side, one undoes the other (a transfer skips songs as liked that an unlike run then
 /// takes out).
 pub static LIKES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(test)]
+pub(crate) static LIKES_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PLAYLIST_MOVES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 
@@ -1643,6 +1661,8 @@ impl Backend {
             {
                 let _ = this.tx.send(Resp::ended(id, load));
             }
+            // Closing still needs the write outcome even when its UI response is stale.
+            let failed = rating_failures(resp.as_ref()).to_vec();
             // Asked as another sign-in or channel than the one now used: it isn't this one's.
             let resp = resp.filter(|r| {
                 let stale = this.api.epoch() != epoch && r.is_account_scoped();
@@ -1679,7 +1699,9 @@ impl Backend {
                 }
                 this.wake();
             }
-            drop(done);
+            if let Some(done) = done && !failed.is_empty() {
+                let _ = done.send(failed);
+            }
             if this.api.take_signed_out() {
                 this.check_session().await;
             }
@@ -1752,7 +1774,7 @@ impl Backend {
             let queued = async {
                 let unsent = drain_rating_writes(pending).await;
                 if !unsent.is_empty() {
-                    log::warn!("ratings not confirmed at the {RATING_DRAIN_WAIT:?} closing deadline: {unsent:?}");
+                    log::warn!("ratings failed or were not confirmed before closing: {unsent:?}");
                 }
             };
             let undo = async {
@@ -3801,6 +3823,28 @@ mod rating_write_tests {
         report_closing_rating_failures(response(vec!["refused".into(), "also-refused".into()]), |ids| warned.extend_from_slice(ids));
         assert_eq!(warned, ["refused", "also-refused"]);
         report_closing_rating_failures(response(Vec::new()), |_| panic!("successful batch must not warn"));
+    }
+
+    #[test]
+    fn closing_reports_failures_from_already_queued_batches() {
+        let api = ytmapi::Api::mocked(|endpoint, body, _| {
+            assert_eq!(endpoint, "like/like");
+            let status = if body["target"]["videoId"] == "refused" { "STATUS_FAILED" } else { "STATUS_SUCCEEDED" };
+            Ok(serde_json::json!({"status": status}))
+        });
+        api.switch_mock_account("channel");
+        let dir = std::env::temp_dir().join(format!("ytm-drain-{}", uuid::Uuid::new_v4()));
+        let backend = Backend::mocked(api, dir);
+        for id in ["saved", "refused"] {
+            backend.request(Req::LikeMany { video_ids: vec![id.into()], like: true, versions: Default::default() });
+        }
+        let pending = backend.rating_writes.lock().unwrap().pending();
+        assert_eq!(pending.len(), 2);
+        let unsent = backend.rt.block_on(async {
+            let _serial = LIKES_TEST.lock().await;
+            drain_rating_writes(pending).await
+        });
+        assert_eq!(unsent, ["refused"]);
     }
 
     #[tokio::test(start_paused = true)]

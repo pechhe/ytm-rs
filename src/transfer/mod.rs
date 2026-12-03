@@ -1481,11 +1481,10 @@ fn score(hit: &YtTrack, t: &Track) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::LIKES_TEST;
     use crate::library_db::LibraryDbDesktopExt;
     use crate::model::Link;
     use serde_json::{Value, json};
-
-    static LIKES_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn liked_page<'a>(ids: impl IntoIterator<Item = &'a str>) -> Value {
         let rows: Vec<_> = ids.into_iter().map(|id| json!({"musicResponsiveListItemRenderer": {
