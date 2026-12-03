@@ -1309,6 +1309,13 @@ impl Output {
         self.remote.as_ref().is_some_and(destination::Stream::pauses)
     }
 
+    /// Release a pause held by the speaker itself (rather than by the players).
+    fn resume_held(&self, held: &mut bool) {
+        if std::mem::take(held) {
+            self.remote.as_ref().inspect(|a| a.resume());
+        }
+    }
+
     /// Whether a Chromecast speaker has the mixer.
     fn casting(&self) -> bool {
         matches!(self.remote, Some(destination::Stream::Chromecast(_)))
@@ -2212,7 +2219,8 @@ fn run(
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 clear(&mut player, &output);
                 let preroll = dj_preroll.as_ref().filter(|p| p.request.in_gen == generation);
-                if start_lifts_pause(preroll.is_some_and(|p| p.request.automatic), &mut pause_at, &status) {
+                let automatic_preroll = preroll.is_some_and(|p| p.request.automatic);
+                if start_lifts_pause(automatic_preroll, &mut pause_at, &status) {
                     if let Some(p) = preroll {
                         // An explicit skip resumes both decks; keep A available for cancellation.
                         fading.iter().filter(|f| f.dj.as_ref().is_some_and(|l| Arc::ptr_eq(l, &p.link))).for_each(|f| f.player.play());
@@ -2220,10 +2228,9 @@ fn run(
                         fading.clear();
                     }
                 }
-                if preroll.is_none() {
-                    if std::mem::take(&mut held) {
-                        output.remote.as_ref().inspect(|a| a.resume());
-                    }
+                if !automatic_preroll {
+                    output.resume_held(&mut held);
+                    // An explicit new song must not rewind to the paused song's position.
                     rewind = None;
                 }
                 let gain = norm_gain(&status, Some(&s));
@@ -2496,9 +2503,7 @@ fn run(
                     if !output.is_open() || output.default_changed() {
                         output.open(tx.clone(), &status);
                     }
-                    if std::mem::take(&mut held) {
-                        output.remote.as_ref().inspect(|a| a.resume());
-                    }
+                    output.resume_held(&mut held);
                     // The speaker never played what it dropped at the pause: back to there.
                     if let Some(pos) = rewind.take() {
                         let _ = tx.send(AudioCmd::Seek(pos));
