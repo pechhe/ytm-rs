@@ -80,19 +80,6 @@ impl App {
                 AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
                 AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
                 AudioEvent::Interrupted { .. } => {}
-                AudioEvent::DjAnalyzed { generation, analysis } => {
-                    if generation == self.generation
-                        && let Some(t) = self.current()
-                    {
-                        let _ = self.library_db.save_dj_analysis(&t.id, &analysis);
-                        if self.dj_mix {
-                            let next_dj = self.queue.index.and_then(|i| self.queue.entries.get(i + 1)).and_then(|e| self.library_db.get_dj_analysis(&e.track.id).ok().flatten());
-                            let plan = crate::audio::dj::plan_transition(Some(&analysis), next_dj.as_ref(), self.dj_preset, self.crossfade_secs * 1000);
-                            self.audio.set_dj_transition_ms(plan.transition_ms);
-                        }
-                        self.smart_ui.mark_dirty();
-                    }
-                }
                 AudioEvent::Error(e) => self.toast(e),
             }
         }
@@ -780,6 +767,8 @@ impl App {
                     }
                 }
             }
+            Resp::DjAnalyzed { video_id, analysis } => self.dj_analyzed(video_id, analysis),
+            Resp::DjPreview { ask, mix } => self.dj_previewed(ask, mix),
             Resp::StagedSong { generation, listed, song } => {
                 if let Some(staged) = &mut self.staged
                     && staged.generation == generation

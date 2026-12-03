@@ -246,6 +246,7 @@ impl LibraryDb {
             ",
         )?;
 
+        Self::init_dj(&conn)?;
         let db = Arc::new(Self { conn: Mutex::new(conn) });
         db.seed_default_smart_playlists()?;
         Ok(db)
@@ -986,6 +987,100 @@ impl LibraryDb {
             }
         }
         Ok(merged)
+    }
+}
+
+// ------------------------------------------------------------------ DJ mixing
+
+/// Songs' mixing analyses, playlists that always mix, and transitions saved for a pair
+/// of songs: kept in tables of their own.
+impl LibraryDb {
+    fn init_dj(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS dj_track_analysis (
+                video_id TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                analysis_json TEXT NOT NULL,
+                analyzed_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS playlist_dj (
+                playlist_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dj_transition (
+                out_id TEXT NOT NULL,
+                in_id TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                saved_at INTEGER NOT NULL,
+                PRIMARY KEY (out_id, in_id)
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Keeps a song's analysis, and its BPM, key and cues on its row (for smart playlists).
+    pub fn save_track_analysis(&self, video_id: &str, a: &crate::dj::TrackAnalysis) -> Result<()> {
+        let json = serde_json::to_string(a)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO dj_track_analysis (video_id, version, analysis_json, analyzed_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(video_id) DO UPDATE SET version = excluded.version, analysis_json = excluded.analysis_json, analyzed_at = excluded.analyzed_at",
+                params![video_id, a.version, json, now_unix()],
+            )?;
+        }
+        self.save_dj_analysis(video_id, &a.summary())
+    }
+
+    /// A song's analysis, if one of the current version is kept.
+    pub fn track_analysis(&self, video_id: &str) -> Result<Option<crate::dj::TrackAnalysis>> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT analysis_json FROM dj_track_analysis WHERE video_id = ?1 AND version = ?2",
+                params![video_id, crate::dj::ANALYSIS_VERSION],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    /// Whether playing from this playlist always mixes.
+    pub fn playlist_dj(&self, playlist_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT enabled FROM playlist_dj WHERE playlist_id = ?1", params![playlist_id], |r| r.get::<_, bool>(0)).unwrap_or(false)
+    }
+
+    pub fn set_playlist_dj(&self, playlist_id: &str, on: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if on {
+            conn.execute("INSERT OR REPLACE INTO playlist_dj (playlist_id, enabled) VALUES (?1, 1)", params![playlist_id])?;
+        } else {
+            conn.execute("DELETE FROM playlist_dj WHERE playlist_id = ?1", params![playlist_id])?;
+        }
+        Ok(())
+    }
+
+    /// The transition saved from one song into another.
+    pub fn dj_transition(&self, out_id: &str, in_id: &str) -> Option<crate::dj::TransitionSpec> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row("SELECT spec_json FROM dj_transition WHERE out_id = ?1 AND in_id = ?2", params![out_id, in_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        json.and_then(|j| serde_json::from_str(&j).ok())
+    }
+
+    pub fn save_dj_transition(&self, out_id: &str, in_id: &str, spec: &crate::dj::TransitionSpec) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO dj_transition (out_id, in_id, spec_json, saved_at) VALUES (?1, ?2, ?3, ?4)",
+            params![out_id, in_id, serde_json::to_string(spec)?, now_unix()],
+        )?;
+        Ok(())
     }
 }
 

@@ -380,6 +380,7 @@ impl App {
                 self.sorting.insert(id.clone(), super::lists::SortWait::new(actions.clone()));
                 self.backend.request(Req::SortPlaylist { id, actions });
             }
+            Action::DjPlaylist(id, on) => self.dj_set_playlist(&id, on),
             Action::EditPlaylist => {
                 // Not a picture picked for an Edit playlist that was closed since: a picker
                 // still open from then writes to the old slot.
@@ -731,12 +732,16 @@ impl App {
 
     /// In now playing the queue is its Up next panel; elsewhere, the side panel.
     pub(super) fn queue_shown(&self) -> bool {
-        if self.np_open { self.np_tab == NpTab::UpNext } else { self.queue_open }
+        if self.np_open { self.np_tab == NpTab::UpNext } else { self.queue_open && self.dj.panel.is_none() }
     }
 
     pub(super) fn toggle_queue(&mut self) {
         if self.np_open {
             self.np_tab = if self.queue_shown() { NpTab::Art } else { NpTab::UpNext };
+        } else if self.dj.panel.is_some() && self.queue_open {
+            // Edit transition gives Up next its place back.
+            self.dj_close_panel();
+            self.queue_open = true;
         } else {
             self.queue_open = !self.queue_open;
         }

@@ -91,8 +91,14 @@ impl Speed {
     /// What the song goes through: a stretch by the first (its tempo alone), then a
     /// resample by the second (tempo and pitch, like a record). Together they make the
     /// speed's tempo at the pitch asked for. Each is exactly 1 when it has nothing to do.
+    #[cfg(test)]
     fn stages(&self) -> (f32, f32) {
-        let speed = self.get();
+        self.stages_by(1.0)
+    }
+
+    /// The same at the speed times `factor` (exact: a beatmatched song's tempo).
+    fn stages_by(&self, factor: f32) -> (f32, f32) {
+        let speed = self.get() * factor;
         let resample = if self.keeps_pitch() { 1.0 } else { speed } * self.pitch();
         // The stretch skips over the song past the top speed: each window would come from
         // further on than the last one's end, dropping what's between (a drum hit, even).
@@ -109,6 +115,8 @@ const STRETCH_WINDOW: f64 = 0.02;
 /// How far either side of where a window should come from it may be taken from, to
 /// line up with the one before.
 const STRETCH_SEARCH: f64 = 0.015;
+/// How much louder (energy) 5 ms of a song is than the 5 ms before for a hit there.
+const HIT_RISE: f32 = 4.0;
 /// Every this many frames and offsets in the rough first search for the best line-up.
 const COARSE: usize = 4;
 
@@ -242,11 +250,20 @@ pub struct Tempo<S> {
     out: Vec<f32>,
     out_ms: Vec<u64>,
     out_pos: usize,
+    /// This song's own tempo change on top of the listener's speed (f32 bits), for
+    /// mixing it into another at that one's tempo.
+    factor: Option<Arc<AtomicU32>>,
 }
 
 impl<S: rodio::Source> Tempo<S> {
     /// `inner` starts `at` into the song; `pos` follows where it's up to.
     pub fn new(inner: S, speed: Arc<Speed>, at: Duration, pos: Arc<AtomicU64>) -> Self {
+        Self::with_factor(inner, speed, at, pos, None)
+    }
+
+    /// The same, played `factor` (f32 bits) faster than the listener's speed, or slower,
+    /// as that changes.
+    pub fn with_factor(inner: S, speed: Arc<Speed>, at: Duration, pos: Arc<AtomicU64>, factor: Option<Arc<AtomicU32>>) -> Self {
         let (channels, rate) = (inner.channels(), inner.sample_rate());
         let ch = channels.get() as usize;
         let stretch = Stretch::new(rate.get(), ch);
@@ -274,9 +291,15 @@ impl<S: rodio::Source> Tempo<S> {
             stretch,
             out_ms: Vec::with_capacity(BLOCK),
             out_pos: 0,
+            factor,
         };
         t.reset(at);
         t
+    }
+
+    fn stages(&self) -> (f32, f32) {
+        let factor = self.factor.as_ref().map_or(1.0, |f| f32::from_bits(f.load(Ordering::Relaxed)));
+        self.speed.stages_by(factor)
     }
 
     fn ch(&self) -> usize {
@@ -330,7 +353,7 @@ impl<S: rodio::Source> Tempo<S> {
     /// The song's next frames, stretched as far as the resampler needs, onto `mid`.
     /// False once the song's over.
     fn stretched(&mut self) -> bool {
-        let (stretch, _) = self.speed.stages();
+        let (stretch, _) = self.stages();
         if stretch != 1.0 {
             return self.stretch_hop(stretch);
         }
@@ -412,7 +435,7 @@ impl<S: rodio::Source> Tempo<S> {
             self.stretch.on = true;
         }
         let natural = self.stretch.natural;
-        self.read_to(target.max(natural) + s + n + 1);
+        self.read_to(target.max(natural) + s + n + self.rate.get() as usize / 200 + 1);
         if self.end.is_some_and(|end| target >= end) {
             return false;
         }
@@ -446,10 +469,16 @@ impl<S: rodio::Source> Tempo<S> {
 
     /// Where near `target` a window sounds most like the song carrying on from
     /// `natural`: normalised cross-correlation, roughly over every few frames first, then
-    /// exactly around the best of those.
+    /// exactly around the best of those. Exactly `target` near a hit (a drum): between
+    /// hits the windows wander up to the search's width from the song's clock, which
+    /// would put the beat that far out (against another song's, mixing); the hit covers
+    /// the jump back.
     fn line_up(&self, target: usize, natural: usize) -> usize {
         let (ch, n, s) = (self.ch(), self.stretch.n, self.stretch.s);
         let mono = |f: usize| -> f32 { self.buf[f * ch..(f + 1) * ch].iter().sum() };
+        if natural != target && self.hit_near(target.saturating_sub(s), target + n + s) {
+            return target;
+        }
         let score = |c: usize, step: usize| -> f32 {
             let (mut xc, mut e) = (0.0f32, 0.0f32);
             for i in (0..n).step_by(step) {
@@ -471,10 +500,38 @@ impl<S: rodio::Source> Tempo<S> {
         best_of(rough.saturating_sub(COARSE - 1).max(lo), (rough + COARSE - 1).min(hi), 1, 1).0
     }
 
+    /// Whether the song gets suddenly louder (a hit) anywhere from `from` to `to`
+    /// (frames in `buf`): any 5 ms `HIT_RISE` times the energy of the 20 ms before (a
+    /// low note's whole cycle, so where in it the 5 ms fall doesn't matter).
+    fn hit_near(&self, from: usize, to: usize) -> bool {
+        const BEFORE: usize = 4;
+        let ch = self.ch();
+        let step = (self.rate.get() as usize / 200).max(1);
+        let energy = |f: usize| -> f32 { (f..f + step).map(|i| self.buf[i * ch..(i + 1) * ch].iter().sum::<f32>().powi(2)).sum() };
+        let floor = 1e-6 * step as f32;
+        // From far enough back that a hit right at the start is seen rising.
+        let start = from.saturating_sub(BEFORE * step);
+        let to = (to + step).min(self.frames());
+        let mut recent = std::collections::VecDeque::with_capacity(BEFORE);
+        let mut at = start;
+        while at + step <= to {
+            let e = energy(at);
+            if recent.len() == BEFORE && at + step > from && e > HIT_RISE * (recent.iter().sum::<f32>() / BEFORE as f32).max(floor) {
+                return true;
+            }
+            if recent.len() == BEFORE {
+                recent.pop_front();
+            }
+            recent.push_back(e);
+            at += step;
+        }
+        false
+    }
+
     /// The next frame, resampled to the pitch (and, not keeping it, the speed), onto
     /// `out`. False once the song's over.
     fn next_frame(&mut self) -> bool {
-        let (_, ratio) = self.speed.stages();
+        let (_, ratio) = self.stages();
         if ratio == 1.0 {
             self.mid_t = self.mid_t.round();
         } else if self.kernel.ratio != ratio {
@@ -703,6 +760,44 @@ mod tests {
             let step = std::f32::consts::TAU * 440.0 / RATE as f32 * 0.5;
             let worst = mid.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
             assert!(worst < step * 1.3, "{at}x: {worst} vs {step}");
+        }
+    }
+
+    #[test]
+    fn keeping_the_pitch_keeps_each_drum_hit_on_the_songs_clock() {
+        // A held low note with a kick every half second, stretched: each kick comes out
+        // where the song's clock says it is, not up to the search's width either side.
+        let secs = 8.0;
+        let n = (secs * RATE as f32) as usize;
+        let period = RATE as usize / 2;
+        let src: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let k = (i % period) as f32;
+                let kick = 0.7 * (-k / 480.0).exp() * (std::f32::consts::TAU * 150.0 * k / RATE as f32).sin();
+                let s = 0.2 * (std::f32::consts::TAU * 55.0 * i as f32 / RATE as f32).sin() + kick;
+                [s, s]
+            })
+            .collect();
+        for at in [0.97, 1.03] {
+            let buf = rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(RATE).unwrap(), src.clone());
+            let (mut t, _, pos) = tempo_with(buf, at, true);
+            let (mut worst, mut hits) = (0.0f64, 0);
+            while let Some(l) = t.next() {
+                let _ = t.next();
+                // Only a kick goes over the note's level: where the clock is when it does
+                // (a millisecond or so in), against where the kicks are on it.
+                if l.abs() > 0.45 {
+                    let ms = pos.load(Ordering::Relaxed) as f64;
+                    let off = (ms + 250.0).rem_euclid(500.0) - 250.0;
+                    worst = worst.max(off.abs());
+                    hits += 1;
+                    for _ in 0..2 * 4_000 {
+                        let _ = t.next();
+                    }
+                }
+            }
+            assert!(hits >= 14, "{at}x: {hits} kicks");
+            assert!(worst <= 2.0, "{at}x: a kick {worst} ms off the clock");
         }
     }
 

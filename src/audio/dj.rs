@@ -1,51 +1,729 @@
-//! Desktop adapter over `ytm_core::dj` (shared single source of truth with iOS).
-//!
-//! Adds `analyze_shared` which decodes a desktop `stream::Shared` audio buffer into mono PCM
-//! and delegates to `ytm_core::dj::analyze_mono`.
+//! Mixing one song into the next, on the desktop: each song analysed from its stream,
+//! the transition the UI armed for the playing song, and `DjDeck`, which plays a song's
+//! side of it (its gain, bass and filters, and the incoming song's tempo) in step with
+//! the other's. The engine and `render_mix` use the same decks, so a rendered mix is
+//! what's heard.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::library_db::DjAnalysis;
+use super::tempo;
 use crate::stream::{self, Shared};
 
 pub use ytm_core::dj::*;
 
-/// Decode up to 40 seconds of a track from `Shared` and estimate BPM, beat grid,
-/// Camelot musical key, and intro/outro cues. Runs quickly on a background thread.
-pub fn analyze_shared(shared: Arc<Shared>, duration: Duration) -> Option<DjAnalysis> {
+/// A whole song's mixing analysis, decoded from its stream (which has to be complete).
+pub fn analyze_shared(shared: Arc<Shared>) -> Option<TrackAnalysis> {
     let mut d = stream::decoder(shared, true).ok()?;
     let ch = rodio::Source::channels(&d).get() as usize;
     let rate = rodio::Source::sample_rate(&d).get();
-    if ch == 0 || rate == 0 {
+    let mono = mono(&mut d, ch);
+    if mono.len() < rate as usize * 8 {
         return None;
     }
-    let start_offset = if duration > Duration::from_secs(75) {
-        Duration::from_secs(15)
-    } else {
-        Duration::ZERO
+    Some(analyze(&mono, rate))
+}
+
+/// A song from `from_ms` to `to_ms` (or its end), as stereo samples at its own rate.
+pub fn decode_stereo(shared: Arc<Shared>, from_ms: f64, to_ms: f64) -> Option<(Vec<f32>, u32)> {
+    let d = stream::decoder(shared, true).ok()?;
+    let ch = rodio::Source::channels(&d).get() as usize;
+    let rate = rodio::Source::sample_rate(&d).get();
+    let frame = |ms: f64| (ms.max(0.0) * rate as f64 / 1000.0) as usize;
+    let (skip, take) = (frame(from_ms), frame(to_ms).saturating_sub(frame(from_ms)));
+    let raw: Vec<f32> = d.skip(skip * ch).take(take * ch).collect();
+    let out = match ch {
+        2 => raw,
+        1 => raw.iter().flat_map(|&s| [s, s]).collect(),
+        // More than two: the first two.
+        _ => raw.chunks(ch).flat_map(|f| [f[0], f[1]]).collect(),
     };
-    if !start_offset.is_zero() {
-        let _ = rodio::Source::try_seek(&mut d, start_offset);
+    Some((out, rate))
+}
+
+/// Stereo samples at `from` Hz brought to `to` Hz (linear: enough to hear a transition ahead).
+pub fn resample_stereo(v: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to {
+        return v.to_vec();
     }
-    let max_frames = (rate as usize) * 40;
-    let mut mono = Vec::with_capacity(max_frames);
-    let mut frame_acc = 0.0f32;
-    let mut ch_i = 0usize;
-    for sample in d {
-        frame_acc += sample;
-        ch_i += 1;
-        if ch_i == ch {
-            mono.push(frame_acc / ch as f32);
-            frame_acc = 0.0;
-            ch_i = 0;
-            if mono.len() >= max_frames {
-                break;
+    let n = v.len() / 2;
+    let out_n = (n as f64 * to as f64 / from as f64) as usize;
+    let step = from as f64 / to as f64;
+    let mut out = Vec::with_capacity(out_n * 2);
+    for i in 0..out_n {
+        let x = i as f64 * step;
+        let (j, f) = (x.floor() as usize, (x - x.floor()) as f32);
+        for c in 0..2 {
+            let a = v.get(j * 2 + c).copied().unwrap_or(0.0);
+            let b = v.get((j + 1) * 2 + c).copied().unwrap_or(a);
+            out.push(a + (b - a) * f);
+        }
+    }
+    out
+}
+
+/// A transition rendered to hear ahead: stereo samples and their rate, from `from_ms`
+/// on the outgoing song to `after_ms` past the transition's end. Only what's heard is
+/// decoded: both songs' times are taken from where that starts.
+pub fn preview(out: Arc<Shared>, inn: Arc<Shared>, plan: &Plan, from_ms: f64, after_ms: f64) -> Option<(Vec<f32>, u16, u32)> {
+    let end = plan.mix_out_ms + plan.len_ms + after_ms;
+    let (a, rate) = decode_stereo(out, from_ms, end + 1_000.0)?;
+    let in_from = plan.mix_in_ms;
+    let (b, b_rate) = decode_stereo(inn, in_from, in_from + (plan.len_ms + after_ms) * plan.ratio + 2_000.0)?;
+    let b = resample_stereo(&b, b_rate, rate);
+    let shifted = Plan {
+        mix_out_ms: plan.mix_out_ms - from_ms,
+        out_anchor_ms: plan.out_anchor_ms - from_ms,
+        mix_in_ms: 0.0,
+        in_anchor_ms: plan.in_anchor_ms - in_from,
+        ..*plan
+    };
+    let r = render_mix(&a, &b, 2, rate, &shifted, 0.0, after_ms);
+    Some((r.mix, 2, rate))
+}
+
+/// Interleaved samples mixed down to one channel.
+pub fn mono(src: &mut impl Iterator<Item = f32>, ch: usize) -> Vec<f32> {
+    let mut out = Vec::new();
+    let (mut acc, mut i) = (0.0f32, 0usize);
+    for s in src {
+        acc += s;
+        i += 1;
+        if i == ch {
+            out.push(acc / ch as f32);
+            (acc, i) = (0.0, 0);
+        }
+    }
+    out
+}
+
+/// The transition the UI worked out for the playing song (`out_gen`) into the next
+/// (`in_id`), which gets `in_gen` once it's asked for.
+#[derive(Clone, Debug)]
+pub struct Armed {
+    pub out_gen: u64,
+    pub in_id: String,
+    pub in_gen: u64,
+    pub plan: Plan,
+    /// Where the outgoing song's music ends (ms): a transition cut short ends by then.
+    pub out_end_ms: f64,
+}
+
+/// How long before the transition the next song is asked for, so its stream is open
+/// and waiting when it begins.
+pub const LEAD: Duration = Duration::from_millis(2_500);
+
+/// The incoming song eases back to its own tempo over this many bars after a transition.
+const EASE_BARS: f64 = 8.0;
+
+/// A skip mid-song mixes over at most this many bars, from the next downbeat.
+pub const SKIP_BARS: f64 = 4.0;
+
+/// One transition, shared by its two decks.
+pub struct DjLink {
+    pub spec: TransitionSpec,
+    /// Where on the outgoing song it begins (ms, f64 bits) and how long it lasts
+    /// (ms, f64 bits): set before `ready`.
+    start_ms: AtomicU64,
+    len_ms: AtomicU64,
+    /// The incoming deck is in the mixer, waiting.
+    ready: AtomicBool,
+    /// The outgoing deck reached `start_ms`: both run from the same frame.
+    begun: AtomicBool,
+    /// The incoming song's tempo factor while mixed.
+    pub ratio: f64,
+    ease_ms: f64,
+    /// Up from when it begins until the incoming song's done with it (or gone): two
+    /// songs are playing together, so the limiter's on.
+    live: Arc<AtomicBool>,
+}
+
+impl DjLink {
+    pub fn new(plan: &Plan, live: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            spec: plan.spec,
+            start_ms: AtomicU64::new(plan.mix_out_ms.to_bits()),
+            len_ms: AtomicU64::new(plan.len_ms.to_bits()),
+            ready: AtomicBool::new(false),
+            begun: AtomicBool::new(false),
+            ratio: plan.ratio,
+            ease_ms: plan.out_beat_ms * 4.0 * EASE_BARS,
+            live,
+        })
+    }
+
+    /// The incoming deck is in place: begin at `start_ms` on the outgoing song, for `len_ms`.
+    pub fn arm(&self, start_ms: f64, len_ms: f64) {
+        self.start_ms.store(start_ms.to_bits(), Ordering::Relaxed);
+        self.len_ms.store(len_ms.to_bits(), Ordering::Relaxed);
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// Begins now, whatever the outgoing deck is doing (it's gone).
+    pub fn begin(&self) {
+        self.live.store(true, Ordering::Relaxed);
+        self.begun.store(true, Ordering::Release);
+    }
+
+    /// The incoming song's done with it.
+    fn over(&self) {
+        self.live.store(false, Ordering::Relaxed);
+    }
+
+    pub fn begun(&self) -> bool {
+        self.begun.load(Ordering::Acquire)
+    }
+
+    fn start_ms(&self) -> f64 {
+        f64::from_bits(self.start_ms.load(Ordering::Relaxed))
+    }
+
+    fn len_ms(&self) -> f64 {
+        f64::from_bits(self.len_ms.load(Ordering::Relaxed))
+    }
+}
+
+/// A song's part in a transition.
+#[derive(Clone)]
+pub struct DeckJob {
+    pub link: Arc<DjLink>,
+    pub incoming: bool,
+    /// The incoming song's tempo factor, which its `Tempo` follows.
+    pub factor: Option<Arc<AtomicU32>>,
+}
+
+/// Where a song's part in a transition is put: set once it has one.
+pub type DeckSlot = Arc<OnceLock<DeckJob>>;
+
+struct Run {
+    job: DeckJob,
+    dsp: DeckDsp,
+    begun: bool,
+    /// Frames since it began, and how many the transition and the tempo's ease take.
+    frames: u64,
+    len: u64,
+    ease: u64,
+    /// All done: plays on as it is.
+    done: bool,
+}
+
+/// A song on its way to the mixer, which plays its side of a transition once it's
+/// given one (see `DeckSlot`); until then, exactly as it is.
+pub struct DjDeck<S> {
+    inner: S,
+    /// The song's position (ms), as its `Tempo` counts it.
+    song_ms: Arc<AtomicU64>,
+    slot: DeckSlot,
+    took_slot: bool,
+    run: Option<Run>,
+    phase: usize,
+    ch: usize,
+    sr: u32,
+}
+
+impl<S: rodio::Source> DjDeck<S> {
+    pub fn new(inner: S, song_ms: Arc<AtomicU64>, slot: DeckSlot) -> Self {
+        let (ch, sr) = (inner.channels().get() as usize, inner.sample_rate().get());
+        Self { inner, song_ms, slot, took_slot: false, run: None, phase: 0, ch, sr }
+    }
+
+    /// Comes in as `job` (the incoming song) says. Its part as the outgoing one, later,
+    /// still comes through its slot.
+    pub fn incoming(mut self, job: DeckJob) -> Self {
+        self.run = Some(Run::new(job, self.sr));
+        self
+    }
+
+    fn frames(&self, ms: f64) -> u64 {
+        (ms.max(0.0) * self.sr as f64 / 1000.0).round() as u64
+    }
+
+    /// At the start of a frame: whether it's waiting (silent), and whether it's over.
+    fn frame(&mut self) -> Frame {
+        // Mixing out takes over from the last mix in, if that's still easing.
+        if !self.took_slot
+            && let Some(job) = self.slot.get()
+        {
+            self.took_slot = true;
+            self.run = Some(Run::new(job.clone(), self.sr));
+        }
+        if self.run.as_ref().is_some_and(|r| r.done) {
+            self.run = None;
+        }
+        if self.run.is_none() {
+            return Frame::Pass;
+        }
+        let pos = self.song_ms.load(Ordering::Relaxed) as f64;
+        let (len, ease) = {
+            let link = &self.run.as_ref().unwrap().job.link;
+            (self.frames(link.len_ms()), self.frames(link.ease_ms))
+        };
+        let run = self.run.as_mut().unwrap();
+        if run.done {
+            return Frame::Pass;
+        }
+        let link = &run.job.link;
+        if !run.begun {
+            let go = if run.job.incoming { link.begun() } else { link.ready.load(Ordering::Acquire) && pos >= link.start_ms() };
+            if !go {
+                return if run.job.incoming { Frame::Wait } else { Frame::Pass };
+            }
+            if !run.job.incoming {
+                link.begin();
+            }
+            (run.begun, run.len, run.ease) = (true, len.max(1), ease.max(1));
+            run.dsp.set(deck_params(&link.spec, 0.0, run.job.incoming), true);
+        }
+        if run.frames >= run.len && !run.job.incoming {
+            return Frame::End;
+        }
+        if run.frames.is_multiple_of(dsp::BLOCK as u64) {
+            let t = run.frames as f32 / run.len as f32;
+            run.dsp.set(deck_params(&link.spec, t, run.job.incoming), false);
+            if let Some(f) = &run.job.factor {
+                let after = run.frames.saturating_sub(run.len) as f64 / run.ease as f64;
+                let k = if run.frames < run.len { 0.0 } else { smooth(after) };
+                f.store(((link.ratio + (1.0 - link.ratio) * k) as f32).to_bits(), Ordering::Relaxed);
+                if after >= 1.0 && run.dsp.is_unity() {
+                    run.done = true;
+                    link.over();
+                    return Frame::Pass;
+                }
+            } else if run.frames >= run.len && run.dsp.is_unity() {
+                run.done = true;
+                return Frame::Pass;
+            }
+        }
+        Frame::Mix
+    }
+}
+
+fn smooth(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+enum Frame {
+    Pass,
+    Wait,
+    Mix,
+    End,
+}
+
+impl<S> Drop for DjDeck<S> {
+    /// Gone mid-transition (a skip, a stop): the songs aren't mixing any more.
+    fn drop(&mut self) {
+        if let Some(run) = &self.run
+            && run.job.incoming
+            && !run.done
+        {
+            run.job.link.over();
+        }
+    }
+}
+
+impl<S: rodio::Source> Iterator for DjDeck<S> {
+    type Item = rodio::Sample;
+    fn next(&mut self) -> Option<Self::Item> {
+        let state = if self.phase == 0 { self.frame() } else { self.run.as_ref().map_or(Frame::Pass, Run::state) };
+        let s = match state {
+            Frame::Pass => self.inner.next()?,
+            Frame::Wait => 0.0,
+            Frame::End => return None,
+            Frame::Mix => {
+                let x = self.inner.next()?;
+                let last = self.phase + 1 == self.ch;
+                let run = self.run.as_mut().unwrap();
+                if last {
+                    run.frames += 1;
+                }
+                run.dsp.process(x, self.phase, last)
+            }
+        };
+        self.phase = (self.phase + 1) % self.ch;
+        Some(s)
+    }
+}
+
+impl Run {
+    fn new(job: DeckJob, sr: u32) -> Self {
+        Self { job, dsp: DeckDsp::new(sr), begun: false, frames: 0, len: 0, ease: 0, done: false }
+    }
+
+    /// Mid-frame: as it was at the frame's start.
+    fn state(&self) -> Frame {
+        if self.done {
+            Frame::Pass
+        } else if !self.begun {
+            if self.job.incoming { Frame::Wait } else { Frame::Pass }
+        } else {
+            Frame::Mix
+        }
+    }
+}
+
+impl<S: rodio::Source> rodio::Source for DjDeck<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
+/// Where a transition planned to begin at `plan.mix_out_ms` begins when the next song
+/// is in place with the outgoing one at `pos_ms`, and how long it lasts: as planned if
+/// that's still ahead; from the next downbeat, over at most `SKIP_BARS`, if it's a skip
+/// or the next song came late. None if there's less than a bar of music left.
+pub fn start_at(plan: &Plan, pos_ms: f64, music_end_ms: f64) -> Option<(f64, f64)> {
+    // Room for the incoming deck's first block to be pulled before it begins.
+    const SAFETY_MS: f64 = 150.0;
+    let bar = plan.out_beat_ms * 4.0;
+    let (start, len) = if pos_ms + SAFETY_MS <= plan.mix_out_ms {
+        // Well before it: a skip, not the song running into the next.
+        if plan.mix_out_ms - pos_ms > LEAD.as_millis() as f64 + 1_000.0 {
+            (plan.out_downbeat_after(pos_ms + SAFETY_MS), plan.len_ms.min(bar * SKIP_BARS))
+        } else {
+            (plan.mix_out_ms, plan.len_ms)
+        }
+    } else {
+        (plan.out_downbeat_after(pos_ms + SAFETY_MS), plan.len_ms)
+    };
+    // Cut short to the music that's left, in whole bars.
+    let room = ((music_end_ms - start) / bar).floor() * bar;
+    let len = len.min(room);
+    (len >= bar).then_some((start, len))
+}
+
+/// Mixes `out` into `inn` as the engine would, from `from_ms` on the outgoing song to
+/// `after_ms` past the end of the transition. Both are interleaved samples at one rate.
+/// Returns the mix (through the limiter, a couple of ms behind) and each deck's own part
+/// (for measuring), all at `channels`.
+pub fn render_mix(out: &[f32], inn: &[f32], channels: u16, rate: u32, plan: &Plan, from_ms: f64, after_ms: f64) -> Rendered {
+    use rodio::buffer::SamplesBuffer;
+    let ch = channels as usize;
+    let nz_ch = std::num::NonZero::new(channels).unwrap();
+    let nz_sr = std::num::NonZero::new(rate).unwrap();
+    let frame_at = |ms: f64| ((ms * rate as f64 / 1000.0).round() as usize).min(out.len() / ch);
+    let speed = Arc::new(tempo::Speed::default());
+    let live = Arc::new(AtomicBool::new(false));
+    let link = DjLink::new(plan, live.clone());
+    // As the device's output has it (see `Bridge`): on while the songs are mixing.
+    let mut limiter = super::limiter::Limiter::new(Arc::new(AtomicBool::new(false)), rate, channels);
+    let (start, len) = (plan.mix_out_ms, plan.len_ms);
+    link.arm(start, len);
+
+    let out_from = frame_at(from_ms);
+    let out_ms = Arc::new(AtomicU64::new(0));
+    let out_slot: DeckSlot = Default::default();
+    let _ = out_slot.set(DeckJob { link: link.clone(), incoming: false, factor: None });
+    let out_src = SamplesBuffer::new(nz_ch, nz_sr, out[out_from * ch..].to_vec());
+    let out_tempo = tempo::Tempo::new(out_src, speed.clone(), Duration::from_secs_f64(out_from as f64 / rate as f64), out_ms.clone());
+    let mut out_deck = DjDeck::new(out_tempo, out_ms, out_slot);
+
+    let in_from = ((plan.mix_in_ms * rate as f64 / 1000.0).round() as usize).min(inn.len() / ch);
+    let in_ms = Arc::new(AtomicU64::new(0));
+    let factor = Arc::new(AtomicU32::new((plan.ratio as f32).to_bits()));
+    let job = DeckJob { link: link.clone(), incoming: true, factor: Some(factor.clone()) };
+    let in_src = SamplesBuffer::new(nz_ch, nz_sr, inn[in_from * ch..].to_vec());
+    let in_tempo = tempo::Tempo::with_factor(in_src, speed, Duration::from_secs_f64(in_from as f64 / rate as f64), in_ms.clone(), Some(factor));
+    let mut in_deck = DjDeck::new(in_tempo, in_ms.clone(), Default::default()).incoming(job);
+
+    let total = ((start + len + after_ms - from_ms).max(0.0) * rate as f64 / 1000.0) as usize * ch;
+    let mut r = Rendered { mix: Vec::with_capacity(total), out: Vec::with_capacity(total), inn: Vec::with_capacity(total), begun_at: None, in_ms_at_end: 0 };
+    for i in 0..total {
+        // In the mixer's order: the outgoing song was there first.
+        let a = out_deck.next().unwrap_or(0.0);
+        let b = in_deck.next().unwrap_or(0.0);
+        if r.begun_at.is_none() && link.begun() {
+            r.begun_at = Some(i / ch);
+        }
+        if i % ch == 0 && live.load(Ordering::Relaxed) {
+            limiter.boost();
+        }
+        r.out.push(a);
+        r.inn.push(b);
+        r.mix.push(limiter.process(a + b, i % ch));
+    }
+    r.in_ms_at_end = in_ms.load(Ordering::Relaxed);
+    r
+}
+
+
+/// A rendered mix, and each deck's part of it.
+pub struct Rendered {
+    pub mix: Vec<f32>,
+    pub out: Vec<f32>,
+    pub inn: Vec<f32>,
+    /// The frame the transition began on.
+    pub begun_at: Option<usize>,
+    pub in_ms_at_end: u64,
+}
+
+/// Measurements of a rendered transition.
+#[cfg(test)]
+#[derive(Debug)]
+pub struct MixCheck {
+    /// Largest sample of the mix.
+    pub peak: f32,
+    /// Where each song's kicks pile up over the overlap (ms from the shared beat, which
+    /// the outgoing song's downbeat starts), how clearly (times the average), and how
+    /// far apart that puts them.
+    pub out_kick_ms: f64,
+    pub out_kick_clarity: f64,
+    pub in_kick_ms: f64,
+    pub in_kick_clarity: f64,
+    pub beats_apart_ms: f64,
+    /// How loud the quieter song's bass is (dB, against its own loudest beat of bass)
+    /// at its loudest beat away from the swap: one bass line at a time if it's well down.
+    pub both_bass_db: f32,
+}
+
+/// `plan` with nothing done to either song's sound (both at full, no EQ or filter), for
+/// rendering where their kicks fall: the bass swap takes the incoming song's away.
+#[cfg(test)]
+pub fn untouched(plan: &Plan) -> Plan {
+    let spec = TransitionSpec { volume: VolumeLane::Overlap, eq: EqLane::None, filter: FilterLane::None, ..plan.spec };
+    Plan { spec, ..*plan }
+}
+
+/// Two-pole low-pass at `hz`.
+#[cfg(test)]
+fn low_pass(v: &[f32], hz: f32, rate: u32) -> Vec<f32> {
+    let k = 1.0 - (-2.0 * std::f32::consts::PI * hz / rate as f32).exp();
+    let (mut l1, mut l2) = (0.0f32, 0.0f32);
+    v.iter().map(|&x| { l1 += k * (x - l1); l2 += k * (l1 - l2); l2 }).collect()
+}
+
+/// Where a mono signal's lows (kicks) rise, folded over `beat_ms` from its start: the
+/// peak (ms, either side of the beat) and how many times the average it is.
+#[cfg(test)]
+pub fn kick_phase(mono: &[f32], rate: u32, beat_ms: f64) -> (f64, f64) {
+    let (o, hz) = analysis::onsets(&low_pass(mono, 100.0, rate), rate);
+    let bins = beat_ms.round().max(1.0) as usize;
+    let mut fold = vec![0.0f64; bins];
+    for (i, &v) in o.iter().enumerate() {
+        let t = (i as f64 + 0.5) / hz as f64 * 1000.0;
+        fold[(t.rem_euclid(beat_ms) / beat_ms * bins as f64) as usize % bins] += v as f64;
+    }
+    let smooth: Vec<f64> = (0..bins).map(|i| (-3i64..=3).map(|k| fold[(i as i64 + k).rem_euclid(bins as i64) as usize] * (4 - k.abs()) as f64).sum()).collect();
+    let p = (0..bins).max_by(|&x, &y| smooth[x].total_cmp(&smooth[y])).unwrap_or(0);
+    let (l, c, r) = (smooth[(p + bins - 1) % bins], smooth[p], smooth[(p + 1) % bins]);
+    let d = l - 2.0 * c + r;
+    let at = (p as f64 + if d.abs() > 1e-12 { 0.5 * (l - r) / d } else { 0.0 }) / bins as f64 * beat_ms;
+    let mean = smooth.iter().sum::<f64>() / bins as f64;
+    (if at > beat_ms / 2.0 { at - beat_ms } else { at }, c / mean.max(1e-12))
+}
+
+/// Measures a transition rendered by `render_mix` with `plan` (`r`), and with
+/// `untouched(plan)` (`timing`), at `channels` and `rate`.
+#[cfg(test)]
+pub fn check_mix(r: &Rendered, timing: &Rendered, plan: &Plan, channels: u16, rate: u32) -> MixCheck {
+    let ch = channels as usize;
+    let sr = rate as f64;
+    let peak = r.mix.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let len = (plan.len_ms * sr / 1000.0) as usize;
+    let beat_ms = plan.out_beat_ms;
+    let beat = (beat_ms * sr / 1000.0) as usize;
+    let overlap = |r: &Rendered, v: &[f32]| -> Vec<f32> {
+        let m: Vec<f32> = v.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
+        let begun = r.begun_at.unwrap_or(0).min(m.len());
+        m[begun..(begun + len).min(m.len())].to_vec()
+    };
+    let (out_kick_ms, out_kick_clarity) = kick_phase(&overlap(timing, &timing.out), rate, beat_ms);
+    let (in_kick_ms, in_kick_clarity) = kick_phase(&overlap(timing, &timing.inn), rate, beat_ms);
+    let apart = (in_kick_ms - out_kick_ms).rem_euclid(beat_ms);
+    // Bass: each deck low-passed, per beat.
+    let bass = |v: &[f32]| -> Vec<f32> { low_pass(v, 120.0, rate).chunks(beat.max(1)).map(|c| (c.iter().map(|x| x * x).sum::<f32>() / c.len() as f32).sqrt()).collect() };
+    let (ba, bb) = (bass(&overlap(r, &r.out)), bass(&overlap(r, &r.inn)));
+    let ref_a = ba.iter().copied().fold(0.0f32, f32::max).max(1e-9);
+    let ref_b = bb.iter().copied().fold(0.0f32, f32::max).max(1e-9);
+    let swap = transition::swap_point(plan.spec.eq).map(|p| (p as f64 * len as f64 / beat as f64) as usize);
+    let mut both = f32::MIN;
+    for i in 0..ba.len().min(bb.len()) {
+        if swap.is_some_and(|s| i + 1 >= s && i <= s + 1) {
+            continue;
+        }
+        let q = (ba[i] / ref_a).min(bb[i] / ref_b);
+        both = both.max(20.0 * q.max(1e-9).log10());
+    }
+    MixCheck { peak, out_kick_ms, out_kick_clarity, in_kick_ms, in_kick_clarity, beats_apart_ms: apart.min(beat_ms - apart), both_bass_db: both }
+}
+
+/// Writes interleaved samples as a 32-bit float WAV.
+#[cfg(test)]
+pub fn write_wav(path: &std::path::Path, samples: &[f32], channels: u16, rate: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let data = samples.len() as u32 * 4;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    f.write_all(b"RIFF")?;
+    f.write_all(&(36 + data).to_le_bytes())?;
+    f.write_all(b"WAVEfmt ")?;
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&3u16.to_le_bytes())?;
+    f.write_all(&channels.to_le_bytes())?;
+    f.write_all(&rate.to_le_bytes())?;
+    f.write_all(&(rate * channels as u32 * 4).to_le_bytes())?;
+    f.write_all(&(channels * 4).to_le_bytes())?;
+    f.write_all(&32u16.to_le_bytes())?;
+    f.write_all(b"data")?;
+    f.write_all(&data.to_le_bytes())?;
+    for s in samples {
+        f.write_all(&s.to_le_bytes())?;
+    }
+    f.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    /// A synthetic dance track, stereo: kick on the beat, a bass note on the off-beat, hats;
+    /// 8 bars of hats, `body` bars of everything, 8 bars of kick and hats.
+    fn track(bpm: f32, sr: u32, lead: f32, body: usize, bass_hz: f32) -> Vec<f32> {
+        let beat = 60.0 / bpm;
+        let bars = 8 + body + 8;
+        let frames = ((lead + bars as f32 * 4.0 * beat + 1.0) * sr as f32) as usize;
+        let mut pcm = vec![0.0f32; frames];
+        let mut add = |at: f32, dur: f32, f: &dyn Fn(f32) -> f32| {
+            let s0 = (at * sr as f32).round() as usize;
+            for i in 0..(dur * sr as f32) as usize {
+                if let Some(p) = pcm.get_mut(s0 + i) {
+                    *p += f(i as f32 / sr as f32);
+                }
+            }
+        };
+        for bar in 0..bars {
+            let (intro, outro) = (bar < 8, bar >= 8 + body);
+            for b in 0..4 {
+                let t = lead + (bar * 4 + b) as f32 * beat;
+                if !intro {
+                    add(t, 0.2, &|x| 0.45 * (-x * 20.0).exp() * (2.0 * PI * (50.0 + 80.0 * (-x * 30.0).exp()) * x).sin());
+                }
+                if !intro && !outro {
+                    add(t + beat / 2.0, beat / 2.0 * 0.9, &|x| 0.25 * (2.0 * PI * bass_hz * x).sin() * (1.0 - (-x * 200.0).exp()));
+                }
+                add(t + beat / 2.0, 0.04, &|x| 0.06 * (-x * 90.0).exp() * ((x * 91_000.0).sin() * (x * 73_000.0).cos()));
+            }
+        }
+        pcm.iter().flat_map(|&s| [s, s]).collect()
+    }
+
+    #[test]
+    fn a_rendered_bass_swap_keeps_beats_together_one_bass_at_a_time_and_unclipped() {
+        let sr = 44_100;
+        let a = track(124.0, sr, 0.2, 48, 55.0);
+        let b = track(127.0, sr, 0.9, 48, 62.0);
+        let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), sr), analyze(&mono(&mut b.iter().copied(), 2), sr));
+        let p = plan(&aa, &ab, TransitionSpec::preset(Preset::Blend, true));
+        assert!((p.ratio - 124.0 / 127.0).abs() < 0.002, "ratio {}", p.ratio);
+        let r = render_mix(&a, &b, 2, sr, &p, p.mix_out_ms - 4_000.0, 4_000.0);
+        let begun = r.begun_at.expect("the transition began") as f64 * 1000.0 / sr as f64;
+        assert!((begun - 4_000.0).abs() < 2.0, "began {begun} ms in");
+        let timing = render_mix(&a, &b, 2, sr, &untouched(&p), p.mix_out_ms - 4_000.0, 4_000.0);
+        let c = check_mix(&r, &timing, &p, 2, sr);
+        assert!(c.peak <= 1.0, "{c:?}");
+        assert!(c.beats_apart_ms <= 3.0, "{c:?}");
+        assert!(c.both_bass_db < -20.0, "{c:?}");
+    }
+
+    /// Decodes a file to stereo samples and its rate.
+    fn load(path: &str) -> (Vec<f32>, u32) {
+        let d = rodio::Decoder::try_from(std::fs::File::open(path).unwrap()).unwrap();
+        let (ch, rate) = (rodio::Source::channels(&d).get() as usize, rodio::Source::sample_rate(&d).get());
+        let raw: Vec<f32> = d.collect();
+        let v = match ch {
+            1 => raw.iter().flat_map(|&s| [s, s]).collect(),
+            2 => raw,
+            _ => raw.chunks(ch).flat_map(|f| [f[0], f[1]]).collect(),
+        };
+        (v, rate)
+    }
+
+    /// Where a song's kicks pile up against its own grid from `from_ms` to `to_ms`.
+    fn grid_offset(pcm: &[f32], rate: u32, an: &TrackAnalysis, from_ms: f64, to_ms: f64) -> (f64, f64) {
+        let m = mono(&mut pcm.iter().copied(), 2);
+        // From a beat of the grid on.
+        let from = an.anchor_ms as f64 + ((from_ms - an.anchor_ms as f64) / an.beat_ms()).ceil() * an.beat_ms();
+        let at = |ms: f64| ((ms.max(0.0) * rate as f64 / 1000.0) as usize).min(m.len());
+        kick_phase(&m[at(from)..at(to_ms)], rate, an.beat_ms())
+    }
+
+    /// Renders transitions between two real songs to WAVs and prints what they measure:
+    /// `YTM_DJ_A=a.mp3 YTM_DJ_B=b.mp3 YTM_DJ_OUT=/tmp/dir cargo test --bin ytm-rs -- --ignored render_two_files --nocapture`
+    /// (each preset, and Auto, as `<dir>/<preset>.wav`).
+    #[test]
+    #[ignore]
+    fn render_two_files() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (a, rate) = load(&var("YTM_DJ_A"));
+        let (b, b_rate) = load(&var("YTM_DJ_B"));
+        let b = resample_stereo(&b, b_rate, rate);
+        let dir = std::path::PathBuf::from(var("YTM_DJ_OUT"));
+        let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), rate), analyze(&mono(&mut b.iter().copied(), 2), rate));
+        println!("A: {:.2} BPM {} anchor {:.0} ms, music {:.0}..{:.0}, intro to {:.0}, outro from {:.0}", aa.bpm, aa.key, aa.anchor_ms, aa.music_start_ms, aa.music_end_ms, aa.intro_end_ms, aa.outro_start_ms);
+        println!("B: {:.2} BPM {} anchor {:.0} ms, music {:.0}..{:.0}, intro to {:.0}, outro from {:.0}", ab.bpm, ab.key, ab.anchor_ms, ab.music_start_ms, ab.music_end_ms, ab.intro_end_ms, ab.outro_start_ms);
+        println!("Auto picks {:?}", auto_spec(&aa, &ab));
+        // Where each song's kicks fall against its own grid, over the whole song.
+        for (name, pcm, an) in [("A", &a, &aa), ("B", &b, &ab)] {
+            let (off, clarity) = grid_offset(pcm, rate, an, 0.0, f64::MAX);
+            println!("{name}'s kicks pile up {off:+.1} ms from its grid ({clarity:.1}x the average)");
+        }
+        for preset in Preset::SHOWN {
+            let p = plan(&aa, &ab, TransitionSpec::preset(preset, true));
+            let from = (p.mix_out_ms - 8_000.0).max(0.0);
+            let r = render_mix(&a, &b, 2, rate, &p, from, 8_000.0);
+            let timing = render_mix(&a, &b, 2, rate, &untouched(&p), from, 8_000.0);
+            let c = check_mix(&r, &timing, &p, 2, rate);
+            // Each song where the plan puts it: the untouched render against the song
+            // itself, from where it should be (the incoming one only unstretched).
+            let lag = |rend: &[f32], src: &[f32], from_ms: f64| -> f64 {
+                let at = (from_ms * rate as f64 / 1000.0).round() as usize;
+                let begun = timing.begun_at.unwrap_or(0);
+                let n = rate as usize * 4;
+                let r: Vec<f32> = rend.chunks(2).skip(begun).take(n).map(|f| f[0]).collect();
+                let s: Vec<f32> = src.chunks(2).skip(at.saturating_sub(500)).take(n + 1000).map(|f| f[0]).collect();
+                let score = |l: usize| -> f32 { r.iter().zip(&s[l..]).map(|(x, y)| x * y).sum() };
+                let best = (0..=1000).max_by(|&x, &y| score(x).total_cmp(&score(y))).unwrap_or(500);
+                (best as f64 - 500.0) * 1000.0 / rate as f64
+            };
+            let out_lag = lag(&timing.out, &a, p.mix_out_ms);
+            let in_lag = ((p.ratio - 1.0).abs() < 1e-3).then(|| lag(&timing.inn, &b, p.mix_in_ms));
+            println!("{preset:?}: placed: outgoing {out_lag:+.2} ms, incoming {in_lag:?} ms");
+            let (oa, sa) = grid_offset(&a, rate, &aa, p.mix_out_ms, p.mix_out_ms + p.len_ms);
+            let (ob, sb) = grid_offset(&b, rate, &ab, p.mix_in_ms, p.mix_in_ms + p.len_ms * p.ratio);
+            println!("{preset:?}: each song's kicks against its own grid over the overlap: outgoing {oa:+.1} ms ({sa:.1}x), incoming {ob:+.1} ms ({sb:.1}x)");
+            println!(
+                "{preset:?}: {:?}, from {:.0} ms over {:.0} ms into {:.0} ms, x{:.4}: peak {:.3}; in the render, kicks at {:+.1} ms ({:.1}x) and {:+.1} ms ({:.1}x), {:.1} ms apart; both basses at most {:.1} dB",
+                p.spec, p.mix_out_ms, p.len_ms, p.mix_in_ms, p.ratio, c.peak, c.out_kick_ms, c.out_kick_clarity, c.in_kick_ms, c.in_kick_clarity, c.beats_apart_ms, c.both_bass_db
+            );
+            write_wav(&dir.join(format!("{preset:?}.wav").to_lowercase()), &r.mix, 2, rate).unwrap();
+            if preset == Preset::Auto {
+                // Each deck on its own side, untouched: for measuring elsewhere.
+                let decks: Vec<f32> = timing.out.chunks(2).zip(timing.inn.chunks(2)).flat_map(|(a, b)| [(a[0] + a[1]) / 2.0, (b[0] + b[1]) / 2.0]).collect();
+                write_wav(&dir.join("auto-decks.wav"), &decks, 2, rate).unwrap();
+                println!("decks.wav: begun at frame {:?}, mix_out {:.1} mix_in {:.1} ratio {:.5} out beat {:.3} in beat {:.3} from {from:.1}", timing.begun_at, p.mix_out_ms, p.mix_in_ms, p.ratio, p.out_beat_ms, ab.beat_ms());
             }
         }
     }
-    if mono.len() < (rate as usize) * 4 {
-        return None;
+
+    #[test]
+    fn untouched_until_given_a_part() {
+        use rodio::buffer::SamplesBuffer;
+        let pcm: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.01).sin()).collect();
+        let src = SamplesBuffer::new(std::num::NonZero::new(1).unwrap(), std::num::NonZero::new(44_100).unwrap(), pcm.clone());
+        let deck = DjDeck::new(src, Arc::new(AtomicU64::new(0)), Default::default());
+        assert_eq!(deck.collect::<Vec<_>>(), pcm);
     }
-    Some(analyze_mono(&mono, rate, duration.as_millis() as f32))
 }

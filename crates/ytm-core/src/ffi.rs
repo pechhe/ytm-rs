@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::dj::{self, DjDeckFilter, DjPreset};
+use crate::dj::{self, DeckDsp, Preset, TransitionSpec};
 use crate::library_db::{DjAnalysis, LibraryDb, SyncSnapshot, TrackInput, TrackRecord, now_unix};
 use crate::smart_playlist::{self, SmartPlaylist};
 
@@ -17,7 +17,7 @@ pub struct YtmCoreHandle {
 }
 
 pub struct YtmDjFilterHandle {
-    filter: DjDeckFilter,
+    filter: DeckDsp,
 }
 
 fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
@@ -248,22 +248,36 @@ pub unsafe extern "C" fn ytm_core_assign_playlist_folder(
     }
 }
 
-/// Plan a DJ transition between two video IDs stored in \`library.db\`.
+/// The old transition styles' numbers (0 Blend, 1 Rise, 2 Fade, 3 Cut), as presets.
+fn preset_of(v: u8) -> TransitionSpec {
+    let preset = match v {
+        1 => Preset::Rise,
+        2 => Preset::Fade,
+        3 => Preset::Cut,
+        _ => Preset::Blend,
+    };
+    TransitionSpec::preset(preset, true)
+}
+
+/// Plan a DJ transition between two video IDs whose analyses are in \`library.db\`
+/// (null while either isn't). \`base_crossfade_ms\` is no longer used.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_dj_plan_json(
     handle: *const YtmCoreHandle,
     outgoing_video_id: *const c_char,
     incoming_video_id: *const c_char,
     preset: u8,
-    base_crossfade_ms: u32,
+    _base_crossfade_ms: u32,
 ) -> *mut c_char {
     let Some(h) = (unsafe { handle.as_ref() }) else {
         return std::ptr::null_mut();
     };
-    let out_a = cstr_to_str(outgoing_video_id).and_then(|id| h.db.get_dj_analysis(id).ok().flatten());
-    let in_b = cstr_to_str(incoming_video_id).and_then(|id| h.db.get_dj_analysis(id).ok().flatten());
-    let plan = dj::plan_transition(out_a.as_ref(), in_b.as_ref(), DjPreset::from_u8(preset), base_crossfade_ms);
-    json_c_string(&plan)
+    let out_a = cstr_to_str(outgoing_video_id).and_then(|id| h.db.track_analysis(id).ok().flatten());
+    let in_b = cstr_to_str(incoming_video_id).and_then(|id| h.db.track_analysis(id).ok().flatten());
+    let (Some(a), Some(b)) = (out_a, in_b) else {
+        return std::ptr::null_mut();
+    };
+    json_c_string(&dj::plan(&a, &b, preset_of(preset)))
 }
 
 /// Reorder a JSON array of \`TrackRecord\` for harmonic + BPM DJ mixing.
@@ -295,10 +309,12 @@ pub unsafe extern "C" fn ytm_core_dj_analyze_pcm_json(
     }
     // SAFETY: Caller provides a valid buffer of \`sample_count\` f32 samples.
     let mono = unsafe { std::slice::from_raw_parts(samples, sample_count) };
-    let analysis: DjAnalysis = dj::analyze_mono(mono, sample_rate, duration_ms);
+    let _ = duration_ms;
+    let full = dj::analyze(mono, sample_rate);
     if let (Some(h), Some(vid)) = (unsafe { handle.as_ref() }, cstr_to_str(video_id)) {
-        let _ = h.db.save_dj_analysis(vid, &analysis);
+        let _ = h.db.save_track_analysis(vid, &full);
     }
+    let analysis: DjAnalysis = full.summary();
     json_c_string(&analysis)
 }
 
@@ -306,7 +322,7 @@ pub unsafe extern "C" fn ytm_core_dj_analyze_pcm_json(
 #[unsafe(no_mangle)]
 pub extern "C" fn ytm_core_dj_filter_new(sample_rate: u32) -> *mut YtmDjFilterHandle {
     Box::into_raw(Box::new(YtmDjFilterHandle {
-        filter: DjDeckFilter::new(sample_rate),
+        filter: DeckDsp::new(sample_rate),
     }))
 }
 
@@ -329,15 +345,20 @@ pub unsafe extern "C" fn ytm_core_dj_filter_process(
         return;
     }
     let ch = channels.max(1);
-    let preset = DjPreset::from_u8(preset);
+    let spec = preset_of(preset);
     // SAFETY: Caller provides a mutable buffer of \`sample_count\` f32 samples.
     let buf = unsafe { std::slice::from_raw_parts_mut(samples, sample_count) };
     let frames = (sample_count / ch).max(1);
-    for (i, s) in buf.iter_mut().enumerate() {
-        let frame = i / ch;
-        let t = frame as f32 / frames as f32;
-        let p = (progress_start + (progress_end - progress_start) * t).clamp(0.0, 1.0);
-        *s = f.filter.process(*s, i % ch, p, incoming, preset);
+    for (frame, chunk) in buf.chunks_mut(ch).enumerate() {
+        if (frame as u32).is_multiple_of(dj::dsp::BLOCK) {
+            let t = frame as f32 / frames as f32;
+            let p = (progress_start + (progress_end - progress_start) * t).clamp(0.0, 1.0);
+            f.filter.set(dj::deck_params(&spec, p, incoming), frame == 0);
+        }
+        let last = chunk.len() - 1;
+        for (c, s) in chunk.iter_mut().enumerate() {
+            *s = f.filter.process(*s, c, c == last);
+        }
     }
 }
 

@@ -93,8 +93,6 @@ pub enum AudioEvent {
     /// The song's download failed, so playback stopped at `at` (or a seek to `at`
     /// couldn't be served). Reopening the song there resolves a fresh stream.
     Interrupted { generation: u64, at: Duration, failure: stream::DownloadFailure },
-    /// Local BPM/Camelot-key DJ analysis finished for playback `generation`.
-    DjAnalyzed { generation: u64, analysis: crate::library_db::DjAnalysis },
     Error(String),
 }
 
@@ -149,16 +147,17 @@ pub struct AudioStatus {
     remote: std::sync::Mutex<RemoteState>,
     /// Crossfade length in ms; 0 = off.
     crossfade_ms: AtomicU32,
-    /// Spotify-style DJ Mixing mode: beat-matched phrase transitions + per-deck bass swap / filter sweeps.
+    /// Songs mix into each other (DJ mixing): each song's analysed, and one runs into
+    /// the next as `dj_armed` says, or crossfades while that isn't worked out.
     dj_mix: AtomicBool,
-    /// Active DJ transition preset (`dj::DjPreset::as_u8`).
-    dj_preset: AtomicU8,
-    /// Planned DJ transition length in ms (phrase-aligned when beat-matched; 0 = use default).
-    dj_transition_ms: AtomicU32,
-    /// Detected BPM of the playing track (f32 bits; 0 = unknown).
-    dj_bpm: AtomicU32,
-    /// Detected Camelot key of the playing track (e.g. "8A").
-    dj_key: std::sync::Mutex<Option<String>>,
+    /// The transition worked out for the playing song into the next.
+    dj_armed: std::sync::Mutex<Option<dj::Armed>>,
+    /// The armed transition once the next song's asked for (`in_gen` set): kept apart,
+    /// as the UI arms the next one meanwhile.
+    dj_handoff: std::sync::Mutex<Option<dj::Armed>>,
+    /// Two songs are mixing (a transition's under way): their peaks can add up past full
+    /// scale, so the limiter's on meanwhile.
+    dj_live: Arc<AtomicBool>,
     /// The sleep timer waits for the song's end: nothing runs into the next song (no
     /// crossfade's `Ending`), so it plays out and ends with `Finished`. Anything that would
     /// start the next song early has to check this.
@@ -211,33 +210,17 @@ impl AudioStatus {
         self.dj_mix.load(Ordering::Relaxed)
     }
 
-    pub fn dj_preset(&self) -> dj::DjPreset {
-        dj::DjPreset::from_u8(self.dj_preset.load(Ordering::Relaxed))
+    /// The transition armed for playback `generation` going into the next song.
+    fn dj_armed_for(&self, generation: u64) -> Option<dj::Armed> {
+        self.dj_armed.lock().unwrap().clone().filter(|a| a.out_gen == generation && generation != 0)
     }
 
-    pub fn dj_bpm(&self) -> Option<f32> {
-        let v = f32::from_bits(self.dj_bpm.load(Ordering::Relaxed));
-        (v > 1.0).then_some(v)
-    }
-
-    pub fn dj_key(&self) -> Option<String> {
-        self.dj_key.lock().unwrap().clone()
-    }
-
-    /// Active crossfade/transition window in ms (uses DJ phrase length when DJ Mix is on).
+    /// The crossfade's length in ms, 0 when it's off. Mixing crosses over whenever no
+    /// transition is worked out (a song not analysed yet), over the crossfade's length
+    /// or `DJ_FALLBACK_MS`.
     pub fn effective_crossfade_ms(&self) -> u32 {
         let cf = self.crossfade_ms.load(Ordering::Relaxed);
-        if self.dj_mix() {
-            let planned = self.dj_transition_ms.load(Ordering::Relaxed);
-            if planned > 0 {
-                return planned;
-            }
-            if cf > 0 {
-                return cf;
-            }
-            return if self.dj_preset() == dj::DjPreset::QuickCut { 4_000 } else { 8_000 };
-        }
-        cf
+        if self.dj_mix() && cf == 0 { DJ_FALLBACK_MS } else { cf }
     }
 
     pub fn position(&self) -> Duration {
@@ -355,6 +338,9 @@ impl Ramp {
     }
 }
 
+/// Mixing crossfades over this long while no transition is worked out.
+const DJ_FALLBACK_MS: u32 = 6_000;
+
 /// In a fade-out's length: keep full volume and fade only over its last
 /// `QUICK_FADE_MS`, for a song that's already fading out by itself.
 const HOLD: u32 = 1 << 31;
@@ -423,8 +409,6 @@ struct Meter<S> {
     smooth: f32,
     /// Set up the first time the visualizer is on for this song.
     spectrum: Option<spectrum::Spectrum>,
-    /// Per-deck DJ transition filter (bass swap / HPF-LPF sweep), created lazily.
-    dj_filter: Option<dj::DjDeckFilter>,
     tail: Option<SeekTail>,
     /// Which channel of its frame the next sample out is.
     phase: usize,
@@ -438,7 +422,7 @@ impl<S: rodio::Source> Meter<S> {
         let mut m = Self {
             inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
             fade_out, seen_out: 0, ramp: None, gate: None, aborted: false,
-            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0, spectrum: None, dj_filter: None, tail: None, phase: 0,
+            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0, spectrum: None, tail: None, phase: 0,
         };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
@@ -528,22 +512,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         }
         let mut s = self.raw()? * self.cur_norm;
         if let Some(ramp) = &mut self.ramp {
-            if self.status.dj_mix.load(Ordering::Relaxed) {
-                let preset = self.status.dj_preset();
-                let sr = self.inner.sample_rate().get();
-                let filter = self.dj_filter.get_or_insert_with(|| dj::DjDeckFilter::new(sr));
-                let (progress, incoming) = match *ramp {
-                    Ramp::In { at, len } => (at as f32 / len.max(1) as f32, true),
-                    Ramp::Out { at, len, hold, .. } => {
-                        let active_len = len.saturating_sub(hold).max(1);
-                        let eff_at = at.saturating_sub(hold);
-                        (eff_at as f32 / active_len as f32, false)
-                    }
-                };
-                s = filter.process(s, self.phase, progress, incoming, preset);
-            } else {
-                s *= ramp.gain();
-            }
+            s *= ramp.gain();
             match ramp {
                 Ramp::In { at, len } => {
                     *at += 1;
@@ -685,26 +654,28 @@ impl AudioHandle {
         }
     }
 
-    /// Toggle Spotify-style DJ Mixing mode and active transition style.
-    pub fn set_dj_mix(&self, enabled: bool, preset: dj::DjPreset) {
-        self.status.dj_mix.store(enabled, Ordering::Relaxed);
-        self.status.dj_preset.store(preset.as_u8(), Ordering::Relaxed);
-        if enabled {
+    /// Songs mix into each other (DJ mixing), or not.
+    pub fn set_dj_mix(&self, on: bool) {
+        if self.status.dj_mix.swap(on, Ordering::Relaxed) != on && on {
+            // A song chained behind for gapless would start without the transition.
             self.send(AudioCmd::ClearNext);
-        } else {
-            self.status.dj_transition_ms.store(0, Ordering::Relaxed);
+        }
+        if !on {
+            self.set_dj_armed(None);
         }
     }
 
-    /// Apply a phrase-aligned DJ transition length for the upcoming handoff (0 = default).
-    pub fn set_dj_transition_ms(&self, ms: u32) {
-        self.status.dj_transition_ms.store(ms, Ordering::Relaxed);
+    /// The transition for the playing song into the next, or none (not worked out yet).
+    pub fn set_dj_armed(&self, armed: Option<dj::Armed>) {
+        *self.status.dj_armed.lock().unwrap() = armed;
     }
 
-    /// Publish cached BPM/key metadata immediately when a previously analyzed track starts.
-    pub fn set_dj_meta(&self, bpm: Option<f32>, key: Option<String>) {
-        self.status.dj_bpm.store(bpm.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
-        *self.status.dj_key.lock().unwrap() = key;
+    /// The next song's asked for, as playback `generation`, coming after `out_gen`: the
+    /// transition armed goes into it if it's the one it was worked out for and the song
+    /// playing is handed off to it (`handoff`), not cut. Before the handoff's sent.
+    pub fn dj_incoming(&self, out_gen: u64, in_id: &str, generation: u64, handoff: bool) {
+        let armed = self.status.dj_armed.lock().unwrap().take().filter(|a| handoff && a.out_gen == out_gen && a.in_id == in_id);
+        *self.status.dj_handoff.lock().unwrap() = armed.map(|a| dj::Armed { in_gen: generation, ..a });
     }
 
     /// Whether consecutive songs chain sample-accurately without a pause between them.
@@ -836,6 +807,10 @@ struct Fading {
     waiting: Option<(Instant, Option<Duration>)>,
     /// It was already fading out by itself (its outro) when the next song was asked for.
     outro: bool,
+    /// The transition it mixes into the next song with, if one was worked out.
+    dj: Option<Arc<dj::DjLink>>,
+    /// Where it's up to, on its own clock.
+    song_ms: Option<Arc<AtomicU64>>,
 }
 
 /// A song queued right behind the playing one in `player` for gapless handoff.
@@ -848,6 +823,7 @@ struct Queued {
     norm: Arc<AtomicU32>,
     cancelled: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
+    slot: dj::DeckSlot,
 }
 
 /// How far before a song ends to open and queue the next song's decoder for gapless playback.
@@ -1414,6 +1390,44 @@ fn silent_tail(quiet_from: &mut Option<Duration>, level: f32, pos: Duration, len
     pos.saturating_sub(*quiet_from.get_or_insert(pos)) >= SILENT_FOR
 }
 
+/// The song starting, mixed into from the one before: from where (its first downbeat),
+/// and its part.
+struct DjStart {
+    from: Duration,
+    job: dj::DeckJob,
+}
+
+/// Whether playback `generation`, starting, is mixed into from the song before (a
+/// transition was armed into it, and that song's waiting for it). If so, moves
+/// `decoder` on to where it comes in, and tells the outgoing song when to begin.
+#[allow(clippy::too_many_arguments)]
+fn dj_start(status: &AudioStatus, generation: u64, fading: &mut [Fading], decoder: &mut TrackDecoder, s: &Shared, ch: usize, rate: u32) -> Option<DjStart> {
+    let armed = status.dj_handoff.lock().unwrap().take().filter(|a| a.in_gen == generation)?;
+    let f = fading.iter_mut().find(|f| f.waiting.is_some() && f.dj.is_some())?;
+    let link = f.dj.clone()?;
+    let pos = f.song_ms.as_ref().map_or(0, |m| m.load(Ordering::Relaxed)) as f64;
+    let Some((start, len)) = dj::start_at(&armed.plan, pos, armed.out_end_ms) else {
+        log::debug!("audio: too little left of the song to mix, crossfading");
+        return None;
+    };
+    // Only as far as its start is in memory: this thread mustn't wait on the download.
+    let from = Duration::from_secs_f64(armed.plan.mix_in_ms / 1000.0);
+    if from > s.head_in_memory().saturating_sub(LEAD_MARGIN) {
+        log::debug!("audio: next song's first downbeat ({from:?}) isn't downloaded yet, crossfading");
+        return None;
+    }
+    let frames = (armed.plan.mix_in_ms * rate as f64 / 1000.0).round() as usize;
+    if decoder.by_ref().take(frames * ch).count() < frames * ch {
+        return None;
+    }
+    // It waits, at full volume, for the transition to begin.
+    f.waiting = None;
+    link.arm(start, len);
+    log::info!("audio: mixing into generation {generation} at {:.0} ms on the outgoing song (it's at {pos:.0}), over {len:.0} ms, {:?}, tempo x{:.4}", start, link.spec, link.ratio);
+    let factor = Some(Arc::new(AtomicU32::new((link.ratio as f32).to_bits())));
+    Some(DjStart { from, job: dj::DeckJob { link, incoming: true, factor } })
+}
+
 /// Empties the player without waiting on the device. rodio's `clear` waits for the device
 /// to skip what's in it, which never happens while the device is let go (a song paused that
 /// long), nor while a device that's gone still looks open (until `DeviceLost` arrives): a new
@@ -1447,7 +1461,7 @@ fn put_in<S: rodio::Source + Send + 'static>(player: &mut Player, mixer: &Mixer,
         // Its own `norm`: a volume change sets a fading song's from its `shared`, none here,
         // which would turn the playing one's normalization off.
         let norm = Arc::new(AtomicU32::new(norm.load(Ordering::Relaxed)));
-        fading.push(Fading { player: old, shared: None, norm, out: old_out, waiting: None, outro: false });
+        fading.push(Fading { player: old, shared: None, norm, out: old_out, waiting: None, outro: false, dj: None, song_ms: None });
     }
 }
 
@@ -1745,6 +1759,8 @@ struct Bridge {
     stereo: Option<stereo::Stereo>,
     /// Last, after the volume, so it only acts on what would really clip.
     limiter: limiter::Limiter,
+    /// Two songs are mixing: on meanwhile, whatever normalization says.
+    dj_live: Arc<AtomicBool>,
 }
 
 impl Bridge {
@@ -1755,7 +1771,7 @@ impl Bridge {
         let reverb = reverb::Reverb::new(status.reverb.clone(), rate);
         let stereo = stereo.then(|| stereo::Stereo::new(status.stereo.clone(), rate));
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
-        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter }
+        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter, dj_live: status.dj_live.clone() }
     }
 }
 
@@ -1767,6 +1783,9 @@ impl Iterator for Bridge {
         if channel == 0 {
             for (c, s) in self.frame.iter_mut().enumerate() {
                 *s = self.eq.process(self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0), c);
+            }
+            if self.dj_live.load(Ordering::Relaxed) {
+                self.limiter.boost();
             }
             // The room adds to the music's peaks.
             if self.reverb.process(&mut self.frame) {
@@ -1866,15 +1885,17 @@ fn run(
 
     // Generation of the source currently in the player (0 = nothing loaded).
     let mut current: u64 = 0;
-    // Generation most recently queued for local DJ BPM/key analysis.
-    let mut dj_analyzed_gen: u64 = 0;
+    // Where the playing song's part in a transition into the next goes (see `DjDeck`).
+    let mut deck_slot = dj::DeckSlot::default();
+    // A transition whose incoming song waits for the outgoing one to reach it.
+    let mut dj_waiting: Option<Arc<dj::DjLink>> = None;
     let mut shared: Option<Arc<Shared>> = None;
     // Where the playing song is up to, on its own clock (see `Tempo`).
     let mut song_ms = Arc::new(AtomicU64::new(0));
     // Earliest position in this track or after its latest seek.
     let mut position_start = Duration::ZERO;
     let song_pos = |ms: &AtomicU64| Duration::from_millis(ms.load(Ordering::Relaxed));
-    let tempo = |decoder, from, ms: &Arc<AtomicU64>| tempo::Tempo::new(decoder, status.speed.clone(), from, ms.clone());
+    let tempo = |decoder, from, ms: &Arc<AtomicU64>, slot: &dj::DeckSlot| dj::DjDeck::new(tempo::Tempo::new(decoder, status.speed.clone(), from, ms.clone()), ms.clone(), slot.clone());
     // Drops any staged or queued gapless track and resets staging state. With `discard`
     // true (the player itself is being cleared, replaced, or ran out), drops a queued entry
     // even if it just started; with `discard` false (ClearNext, Pause, Seek, DeviceLost),
@@ -1991,8 +2012,12 @@ fn run(
                 // Crossfaded into from its start, a song's silence before its music is
                 // skipped, so the fade lands on the music. Only as far as its start is in
                 // memory (a prefetched song's is): this thread mustn't wait on the download.
-                let lead = if at.is_zero() && !s.feed && fading.iter().any(|f| f.waiting.is_some()) {
-                    let (ch, rate) = (rodio::Source::channels(&decoder).get() as usize, rodio::Source::sample_rate(&decoder).get());
+                // Mixed into from the song before: from its first downbeat, in step with it.
+                let (ch, rate) = (rodio::Source::channels(&decoder).get() as usize, rodio::Source::sample_rate(&decoder).get());
+                let mix = if at.is_zero() && !s.feed { dj_start(&status, generation, &mut fading, &mut decoder, &s, ch, rate) } else { None };
+                let lead = if mix.is_some() {
+                    Duration::ZERO
+                } else if at.is_zero() && !s.feed && fading.iter().any(|f| f.waiting.is_some()) {
                     skip_lead(&mut decoder, ch, rate, s.head_in_memory().saturating_sub(LEAD_MARGIN).min(MAX_LEAD))
                 } else {
                     Duration::ZERO
@@ -2006,8 +2031,21 @@ fn run(
                 fade_out = Arc::new(AtomicU32::new(0));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 song_ms = Arc::new(AtomicU64::new(0));
-                position_start = at + lead;
-                player.append(Meter::new(tempo(decoder, position_start, &song_ms), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone()));
+                deck_slot = dj::DeckSlot::default();
+                dj_waiting = None;
+                match mix {
+                    Some(DjStart { from, job }) => {
+                        position_start = from;
+                        dj_waiting = Some(job.link.clone());
+                        let song = tempo::Tempo::with_factor(decoder, status.speed.clone(), from, song_ms.clone(), job.factor.clone());
+                        let deck = dj::DjDeck::new(song, song_ms.clone(), deck_slot.clone()).incoming(job);
+                        player.append(Meter::new(deck, status.clone(), 0, fade_out.clone()).with_norm(norm.clone()));
+                    }
+                    None => {
+                        position_start = at + lead;
+                        player.append(Meter::new(tempo(decoder, position_start, &song_ms, &deck_slot), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone()));
+                    }
+                }
                 player.play();
                 if let Some(destination::Stream::Chromecast(cast)) = &output.remote {
                     cast.track_ready();
@@ -2053,9 +2091,11 @@ fn run(
                 let (next_fade_out, next_norm) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(gain.to_bits())));
                 let (cancelled, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
                 let gate = GaplessGate { generation, cancelled: cancelled.clone(), prev_failed, started: started.clone(), tx: tx.clone() };
-                player.append(Meter::new(*next_tempo, status.clone(), 0, next_fade_out.clone()).with_norm(next_norm.clone()).with_gate(gate));
+                let next_slot = dj::DeckSlot::default();
+                let next_deck = dj::DjDeck::new(*next_tempo, next_song_ms.clone(), next_slot.clone());
+                player.append(Meter::new(next_deck, status.clone(), 0, next_fade_out.clone()).with_norm(next_norm.clone()).with_gate(gate));
                 log::debug!("audio: queued gapless generation {generation} behind {after} (norm {gain:.3})");
-                queued = Some(Queued { generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, cancelled, started });
+                queued = Some(Queued { generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, cancelled, started, slot: next_slot });
             }
             Ok(AudioCmd::ClearNext) => {
                 if clear_queued(&mut queued, &mut prepare_sent, false) {
@@ -2087,6 +2127,7 @@ fn run(
                 current = q.generation;
                 fade_out = q.fade_out;
                 song_ms = q.song_ms;
+                deck_slot = q.slot;
                 position_start = Duration::ZERO;
                 norm = q.norm;
                 seekable = false;
@@ -2125,7 +2166,7 @@ fn run(
                 }
                 song_ms = Arc::new(AtomicU64::new(0));
                 position_start = at;
-                let song = tempo(decoder, at, &song_ms);
+                let song = tempo(decoder, at, &song_ms, &deck_slot);
                 if casting {
                     output.flush();
                 }
@@ -2220,8 +2261,14 @@ fn run(
                 let left = end.map(|e| e.saturating_sub(pos).div_f32(status.speed()));
                 let outro = known.zip(end).is_some_and(|(t, e)| t.outro(e.saturating_sub(pos)));
                 log::debug!("audio: handing off from generation {current}, {left:?} left (ends {known:?}, in its outro: {outro})");
+                // Mixing into the next song: its deck is told its part, which it plays once
+                // the next one's in place (see `Start`).
+                let link = status.dj_handoff.lock().unwrap().clone().filter(|a| a.out_gen == current).map(|a| dj::DjLink::new(&a.plan, status.dj_live.clone()));
+                if let Some(link) = &link {
+                    let _ = deck_slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None });
+                }
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), outro });
+                fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), outro, dj: link, song_ms: Some(song_ms.clone()) });
                 current = 0;
                 prepared_seek = Prepared::default();
                 status.playing.store(false, Ordering::Relaxed);
@@ -2257,7 +2304,7 @@ fn run(
                     if current != 0 && !player.is_paused() && !player.empty() {
                         fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
                         let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                        fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, outro: false });
+                        fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, outro: false, dj: None, song_ms: None });
                     } else {
                         clear(&mut player, &output);
                     }
@@ -2567,6 +2614,14 @@ fn run(
                 log::debug!("audio: crossfade done");
             }
         }
+        // The song being mixed out of went (it ended early, or was cut over): the next
+        // one waits for it no longer.
+        if let Some(link) = &dj_waiting
+            && (link.begun() || fading.iter().all(|f| f.dj.as_ref().is_none_or(|d| !Arc::ptr_eq(d, link)) || f.player.empty()))
+        {
+            link.begin();
+            dj_waiting = None;
+        }
         if current != 0 {
             let pos = song_pos(&song_ms);
             let published = if status.cast_clock.load(Ordering::Relaxed) {
@@ -2602,28 +2657,22 @@ fn run(
                     }
                 });
             }
-            // Background local DJ analysis (BPM + Camelot key) once the track buffer is complete.
-            if status.dj_mix.load(Ordering::Relaxed)
-                && dj_analyzed_gen != current
-                && current != 0
-                && status.dj_bpm().is_none()
-                && let (Some(d), Some(s)) = (length, &shared)
-                && !s.feed
-                && s.is_complete()
+            // Mixing into the next song: it's asked for a little before the transition.
+            let armed = if status.dj_mix() { status.dj_armed_for(current) } else { None };
+            if let Some(a) = &armed
+                && !ending_sent
+                && !status.hushed.load(Ordering::Relaxed)
+                && !status.stop_at_end.load(Ordering::Relaxed)
+                && shared.as_ref().is_some_and(|s| s.error().is_none())
+                && pos.as_secs_f64() * 1000.0 + dj::LEAD.as_secs_f64() * 1000.0 * status.speed() as f64 >= a.plan.mix_out_ms
             {
-                dj_analyzed_gen = current;
-                let (s, st, ev, play_gen) = (s.clone(), status.clone(), events.clone(), current);
-                std::thread::spawn(move || {
-                    if let Some(analysis) = dj::analyze_shared(s, d) {
-                        if st.wanted_gen.load(Ordering::Relaxed) == play_gen {
-                            st.dj_bpm.store(analysis.bpm.to_bits(), Ordering::Relaxed);
-                            *st.dj_key.lock().unwrap() = Some(analysis.musical_key.clone());
-                        }
-                        let _ = ev.send(AudioEvent::DjAnalyzed { generation: play_gen, analysis });
-                    }
-                });
+                ending_sent = true;
+                log::debug!("audio: mixing into the next song at {:.0} ms", a.plan.mix_out_ms);
+                let _ = events.send(AudioEvent::Ending { generation: current });
+                wake();
             }
             if !ending_sent
+                && armed.is_none()
                 && fades
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
@@ -3155,6 +3204,8 @@ mod tests {
             out: Arc::new(AtomicU32::new(0)),
             waiting: Some((Instant::now(), Some(Duration::from_secs(left)))),
             outro,
+            dj: None,
+            song_ms: None,
         };
         // (Less a moment: the time since the handoff.)
         let about = |ms: u32| ms - 100..=ms;
@@ -3302,7 +3353,7 @@ mod tests {
         let slot = Arc::new(std::sync::Mutex::new(None));
         let (eq, stereo, limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), Some(stereo::Stereo::new(status.stereo.clone(), 48_000)), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let reverb = reverb::Reverb::new(status.reverb.clone(), 48_000);
-        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter };
+        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter, dj_live: status.dj_live.clone() };
         let (mut eq, mut limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let want = samples.iter().enumerate().map(|(n, s)| limiter.process(eq.process(*s, n % 2), n % 2));
         assert!(bridge.take(samples.len()).map(f32::to_bits).eq(want.map(f32::to_bits)));

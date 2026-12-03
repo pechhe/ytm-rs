@@ -572,19 +572,13 @@ impl App {
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         let _ = self.library_db.record_play(&shown);
-        let cur_dj = self.library_db.get_dj_analysis(&shown.id).ok().flatten();
-        self.audio.set_dj_meta(cur_dj.as_ref().map(|a| a.bpm), cur_dj.as_ref().map(|a| a.musical_key.clone()));
-        if self.dj_mix {
-            let next_dj = self.queue.index.and_then(|i| self.queue.entries.get(i + 1)).and_then(|e| self.library_db.get_dj_analysis(&e.track.id).ok().flatten());
-            let plan = crate::audio::dj::plan_transition(cur_dj.as_ref(), next_dj.as_ref(), self.dj_preset, self.crossfade_secs * 1000);
-            log::debug!("dj transition plan: {}", plan.summary());
-            self.audio.set_dj_mix(true, plan.preset);
-            self.audio.set_dj_transition_ms(plan.transition_ms);
-        }
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
-        // on); going back or picking a song cuts over.
-        self.audio.send(if self.handoff && from.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
+        // on); going back or picking a song cuts over. Mixing, it runs into the next as
+        // the transition armed for them says.
+        let handoff = self.handoff && from.is_zero();
+        self.dj_incoming(before, &track, handoff);
+        self.audio.send(if handoff { AudioCmd::Handoff } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -1023,7 +1017,7 @@ impl App {
         if let Some(t) = self.queue.upcoming()
             && self.staged.as_ref().is_none_or(|s| s.track.id != t.id)
         {
-            self.backend.request(Req::Prefetch { video_id: t.id.clone(), song_of: self.song_of(t) });
+            self.backend.request(Req::Prefetch { video_id: t.id.clone(), song_of: self.song_of(t), analyze: false });
         }
     }
 
@@ -1046,7 +1040,9 @@ impl App {
             return;
         }
         let ending = self.handoff;
-        self.handoff = ending || self.crossfade_skips;
+        // Mixing, a skip mixes too (over a few bars) into the song it's worked out for.
+        let mixes = self.current().is_some_and(|t| self.dj_mixes_into(t));
+        self.handoff = ending || self.crossfade_skips || mixes;
         self.play_current();
         self.handoff = ending;
     }
