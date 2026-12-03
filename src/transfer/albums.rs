@@ -29,14 +29,14 @@ pub(super) struct Albums(Mutex<HashMap<AlbumKey, AlbumSlot>>);
 
 impl Albums {
     /// No rows allows a title search; multiple rows are plausible and must go to review.
-    pub(super) async fn find(&self, api: &Api, track: &Track) -> Vec<YtTrack> {
+    pub(super) async fn find(&self, api: &Api, track: &Track, wait_for_retry: bool) -> Vec<YtTrack> {
         let (Some(album), Some(artist)) = (&track.album, track.artists.first()) else { return Vec::new() };
         let artist = primary_name(artist);
         let key = (norm(artist), exact_title(album), track.release_year);
         if key.0.is_empty() || key.1.is_empty() {
             return Vec::new();
         }
-        self.find_with(&key, track, || async {
+        self.find_with(&key, track, wait_for_retry, || async {
             let query = format!("{} {}", artist.trim(), album.trim());
             let cards = ytm::search_albums_in_english(api, &query).await?;
             let releases = album_ids(&cards, &key);
@@ -44,26 +44,32 @@ impl Albums {
         }).await
     }
 
-    async fn find_with<F: Future<Output = anyhow::Result<Vec<Collection>>>>(&self, key: &AlbumKey, track: &Track, load: impl FnOnce() -> F) -> Vec<YtTrack> {
+    async fn find_with<F: Future<Output = anyhow::Result<Vec<Collection>>>>(&self, key: &AlbumKey, track: &Track, wait_for_retry: bool, mut load: impl FnMut() -> F) -> Vec<YtTrack> {
         let slot = self.0.lock().unwrap().entry(key.clone()).or_default().clone();
         // Same-album requests share one in-flight load, including on the single retry.
         let mut state = slot.lock().await;
-        let retry = match &*state {
-            Lookup::Ready(albums) => return album_tracks(albums, key, track),
-            Lookup::Untried => false,
-            Lookup::RetryAt(at) if Instant::now() >= *at => true,
-            Lookup::RetryAt(_) | Lookup::Failed => return Vec::new(),
-        };
-        *state = match load().await {
-            Ok(albums) => Lookup::Ready(albums), // An empty search is a definitive miss.
-            Err(e) => {
-                log::debug!("transfer album lookup: {e:#}");
-                if retry { Lookup::Failed } else { Lookup::RetryAt(Instant::now() + RETRY_COOLDOWN) }
+        loop {
+            let retry = match &*state {
+                Lookup::Ready(albums) => return album_tracks(albums, key, track),
+                Lookup::Untried => false,
+                Lookup::RetryAt(at) if wait_for_retry || Instant::now() >= *at => {
+                    if Instant::now() < *at {
+                        tokio::time::sleep_until(*at).await;
+                    }
+                    true
+                }
+                Lookup::RetryAt(_) | Lookup::Failed => return Vec::new(),
+            };
+            *state = match load().await {
+                Ok(albums) => Lookup::Ready(albums), // An empty search is a definitive miss.
+                Err(e) => {
+                    log::debug!("transfer album lookup: {e:#}");
+                    if retry { Lookup::Failed } else { Lookup::RetryAt(Instant::now() + RETRY_COOLDOWN) }
+                }
+            };
+            if !wait_for_retry && matches!(*state, Lookup::RetryAt(_)) {
+                return Vec::new();
             }
-        };
-        match &*state {
-            Lookup::Ready(albums) => album_tracks(albums, key, track),
-            _ => Vec::new(),
         }
     }
 }
@@ -154,7 +160,7 @@ mod tests {
         use futures_util::{StreamExt, stream};
         let hits: Vec<_> = stream::iter(&tracks)
             .map(|track| {
-                albums.find_with(&key, track, || async {
+                albums.find_with(&key, track, false, || async {
                     lookups.fetch_add(1, Ordering::Relaxed);
                     tokio::task::yield_now().await;
                     let cards = ytm::parse_album_search(&search);
@@ -195,22 +201,45 @@ mod tests {
         let key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"), None);
         let track = &afterglow_tracks()[4];
         let failure = || async { anyhow::bail!("temporary search/browse failure") };
-        assert!(albums.find_with(&key, track, failure).await.is_empty());
-        assert!(albums.find_with(&key, track, || async { panic!("retried before cooldown") }).await.is_empty());
+        assert!(albums.find_with(&key, track, false, failure).await.is_empty());
+        assert!(albums.find_with(&key, track, false, || async { panic!("retried before cooldown") }).await.is_empty());
         tokio::time::advance(RETRY_COOLDOWN).await;
-        let hits = albums.find_with(&key, track, || async { Ok(vec![album_fixture("MPREb_SbChNsf7tlk")]) }).await;
+        let hits = albums.find_with(&key, track, false, || async { Ok(vec![album_fixture("MPREb_SbChNsf7tlk")]) }).await;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "1FlambHOszQ");
 
         let failed = Albums::default();
-        assert!(failed.find_with(&key, track, failure).await.is_empty());
+        assert!(failed.find_with(&key, track, false, failure).await.is_empty());
         tokio::time::advance(RETRY_COOLDOWN).await;
-        assert!(failed.find_with(&key, track, failure).await.is_empty());
+        assert!(failed.find_with(&key, track, false, failure).await.is_empty());
         let missed = Albums::default();
-        assert!(missed.find_with(&key, track, || async { Ok(Vec::new()) }).await.is_empty());
+        assert!(missed.find_with(&key, track, false, || async { Ok(Vec::new()) }).await.is_empty());
         tokio::time::advance(RETRY_COOLDOWN).await;
-        assert!(failed.find_with(&key, track, || async { panic!("third attempt") }).await.is_empty());
-        assert!(missed.find_with(&key, track, || async { panic!("retried a definitive miss") }).await.is_empty());
+        assert!(failed.find_with(&key, track, false, || async { panic!("third attempt") }).await.is_empty());
+        assert!(missed.find_with(&key, track, false, || async { panic!("retried a definitive miss") }).await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_waits_for_the_shared_album_retry() {
+        use std::future::ready;
+        use crate::transfer::candidates_with;
+
+        let albums = Albums::default();
+        let key = (norm("FKA twigs"), exact_title("EUSEXUA Afterglow"), None);
+        let track = &afterglow_tracks()[4];
+        let start = Instant::now();
+        let attempts = AtomicUsize::new(0);
+        albums.find_with(&key, track, false, || async { anyhow::bail!("initial failure") }).await;
+        let review = || candidates_with(track, |wait| albums.find_with(&key, track, wait, || async {
+            assert!(Instant::now() >= start + RETRY_COOLDOWN);
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![album_fixture("MPREb_SbChNsf7tlk")])
+        }), ready(Ok(vec![])), ready(Ok(vec![])));
+        let (a, b) = tokio::join!(review(), review());
+        for choices in [a, b] {
+            assert_eq!(choices.automatic_pick(track).map(|hit| hit.id.as_str()), Some("1FlambHOszQ"));
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
 
     #[test]

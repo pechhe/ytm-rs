@@ -1251,7 +1251,7 @@ fn plain_title(s: &str) -> &str {
 /// search. Signed-out results miss some major-label releases, so a song still not
 /// found surely gets one signed-in search before settling.
 async fn search_song(api: &Api, albums: &Albums, t: &Track) -> Result<Option<(YtTrack, bool)>> {
-    let rows = albums.find(api, t).await;
+    let rows = albums.find(api, t, false).await;
     match rows.as_slice() {
         [song] if !song.has_video() => Ok(Some((song.clone(), true))),
         // An album can list the official video without its song. Give the song
@@ -1336,7 +1336,18 @@ impl ReviewCandidates {
 /// Include the album rows even if neither of the review searches returns them.
 async fn candidates(api: &Api, albums: &Albums, t: &Track) -> ReviewCandidates {
     let q = queries(t).swap_remove(0);
-    let (album, songs, videos) = tokio::join!(albums.find(api, t), ytm::search_songs_in_english(api, &q, true), ytm::search_tracks_signed_in(api, &q, ytm::Filter::Videos));
+    candidates_with(t, |wait| albums.find(api, t, wait), ytm::search_songs_in_english(api, &q, true), ytm::search_tracks_signed_in(api, &q, ytm::Filter::Videos)).await
+}
+
+async fn candidates_with<A: Future<Output = Vec<YtTrack>>>(
+    t: &Track,
+    album: impl FnOnce(bool) -> A,
+    songs: impl Future<Output = Result<Vec<YtTrack>>>,
+    videos: impl Future<Output = Result<Vec<YtTrack>>>,
+) -> ReviewCandidates {
+    // These tracks are already doubtful: give a transient album lookup its
+    // single retry before committing them to review, alongside the searches.
+    let (album, songs, videos) = tokio::join!(album(true), songs, videos);
     rank_candidates(album, songs.unwrap_or_default(), videos.unwrap_or_default(), t)
 }
 
