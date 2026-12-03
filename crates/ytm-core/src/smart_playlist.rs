@@ -378,7 +378,7 @@ pub struct Frozen {
     /// The local day, YYYY-MM-DD.
     pub day: String,
     /// The playlist's `updated_at` when made: an edit makes it again.
-    pub revision: i64,
+    pub revision: String,
     pub ids: Vec<String>,
 }
 
@@ -543,9 +543,15 @@ pub fn evaluate_live(playlist: &SmartPlaylist, library: &Library, now_unix: i64)
     Evaluator::new(library, now_unix).live(playlist).unwrap_or_default()
 }
 
+/// Stable across processes and independent of timestamp precision. Only fields affecting
+/// the result are included, so renaming a list doesn't refresh its songs.
+pub fn definition_revision(p: &SmartPlaylist) -> String {
+    serde_json::to_string(&(p.match_all, &p.rules, p.sort_by, p.sort_desc, p.limit, &p.output)).expect("serializable playlist definition")
+}
+
 /// Whether `frozen` is `playlist`'s list for the day `now` is in.
 pub fn frozen_today(playlist: &SmartPlaylist, frozen: &Frozen, now: i64) -> bool {
-    frozen.revision == playlist.updated_at && crate::series::local_date(now).is_some_and(|d| d.format("%Y-%m-%d").to_string() == frozen.day)
+    frozen.revision == definition_revision(playlist) && crate::series::local_date(now).is_some_and(|d| d.format("%Y-%m-%d").to_string() == frozen.day)
 }
 
 /// Evaluates a batch against one immutable view of the library and time.
@@ -1494,13 +1500,13 @@ mod tests {
         p.updated_at = 7;
         let mut lib = Library::of_tracks(vec![track("a"), track("b")]);
         let day = crate::series::local_date(now).unwrap().format("%Y-%m-%d").to_string();
-        lib.frozen.insert(p.id.clone(), Frozen { day, revision: 7, ids: vec!["b".into(), "gone".into()] });
+        lib.frozen.insert(p.id.clone(), Frozen { day, revision: definition_revision(&p), ids: vec!["b".into(), "gone".into()] });
         // Today: what was made today, less songs no longer in the library.
         assert_eq!(ids(&p, &lib, now), ["b"]);
         assert_eq!(evaluate_live(&p, &lib, now).len(), 2);
         // Tomorrow, or once edited: made again.
         assert_eq!(ids(&p, &lib, now + 86_400), ["a", "b"]);
-        assert_eq!(ids(&SmartPlaylist { updated_at: 8, ..p.clone() }, &lib, now), ["a", "b"]);
+        assert_eq!(ids(&SmartPlaylist { limit: Some(2), ..p.clone() }, &lib, now), ["a", "b"]);
         // A live playlist never reads a frozen list.
         p.output.refresh = Refresh::Live;
         assert_eq!(ids(&p, &lib, now), ["a", "b"]);

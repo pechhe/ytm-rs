@@ -304,12 +304,13 @@ impl App {
         if !mine || id == LIKED_MUSIC || id == super::LIBRARY_SONGS || self.smart_ui.mirrors().contains(id) {
             return;
         }
+        let Some(scope) = self.backend.playlist_cache_scope() else { return };
         // Its songs join the library index, so rules can find them.
         for t in &o.c.tracks {
             let _ = crate::library_db::LibraryDbDesktopExt::upsert_ytm_track(&*self.library_db, t, false, None);
         }
         let ids: Vec<String> = o.c.tracks.iter().map(|t| t.id.clone()).collect();
-        match self.library_db.set_seen_playlist(id, &o.c.title, &ids) {
+        match self.library_db.set_seen_playlist(&scope, id, &o.c.title, &ids) {
             Ok(()) => self.smart_ui.mark_dirty(),
             Err(e) => log::warn!("keeping playlist {id} for smart rules: {e:#}"),
         }

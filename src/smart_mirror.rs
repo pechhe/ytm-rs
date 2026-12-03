@@ -88,6 +88,9 @@ impl Sync {
             self.scope = Some(remote.scope().await?);
         }
         let scope = self.scope.as_ref().unwrap();
+        let account = api.account().context("signed out")?;
+        anyhow::ensure!(api.epoch() == epoch, "account changed");
+        let cache_scope = (account.cache_id().to_owned(), account.channel().unwrap_or_default().to_owned());
         let now = now_unix();
         let day = series::local_date(now);
         let mut bindings: HashMap<_, _> = db.smart_mirrors(scope)?.into_iter().map(|m| (m.smart_id.clone(), m)).collect();
@@ -109,7 +112,7 @@ impl Sync {
                 }
             }
         }
-        let (playlists, library) = inputs(db, now).inspect_err(|e| log::warn!("skipping mirror sync: {e:#}")).unwrap_or_default();
+        let (playlists, library) = inputs(db, now, Some(&cache_scope)).inspect_err(|e| log::warn!("skipping mirror sync: {e:#}")).unwrap_or_default();
         let mut evaluator = Evaluator::new(&library, now);
         let mut more = false;
         let start = self.resume.take().and_then(|id| playlists.iter().position(|p| p.id == id)).unwrap_or(0);
@@ -165,8 +168,8 @@ pub(crate) fn can_add_manually(db: &LibraryDb, id: &str) -> bool {
     matches!(db.is_known_mirror(id).inspect_err(|e| log::warn!("checking add target: {e:#}")), Ok(false))
 }
 
-fn inputs(db: &LibraryDb, now: i64) -> Result<(Vec<SmartPlaylist>, Library)> {
-    let library = db.library(now)?;
+fn inputs(db: &LibraryDb, now: i64, scope: Option<&(String, String)>) -> Result<(Vec<SmartPlaylist>, Library)> {
+    let library = db.library_scoped(now, scope)?;
     let tracks = &library.tracks;
     let mut playlists = library.smart.clone();
     let series: Vec<SmartSeries> = db.list_smart_series()?;
@@ -647,10 +650,10 @@ mod tests {
         let mut p = crate::smart_playlist::starter_presets(0).remove(0);
         p.rules.clear();
         db.upsert_smart_playlist(&p).unwrap();
-        let (playlists, library) = inputs(&db, 0).unwrap();
+        let (playlists, library) = inputs(&db, 0, None).unwrap();
         let stored = playlists.iter().find(|playlist| playlist.id == p.id).unwrap();
         assert!(video_ids(stored, &mut Evaluator::new(&library, 0)).unwrap().is_empty());
         rusqlite::Connection::open(dir.0.join("library.db")).unwrap().execute("DROP TABLE tracks", []).unwrap();
-        assert!(inputs(&db, 0).is_err());
+        assert!(inputs(&db, 0, None).is_err());
     }
 }

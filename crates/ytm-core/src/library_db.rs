@@ -354,25 +354,37 @@ impl LibraryDb {
                 PRIMARY KEY (video_id, source, name)
             );
 
-            -- YouTube Music playlists as last seen whole here, for Playlist rules.
-            CREATE TABLE IF NOT EXISTS seen_playlists (
-                playlist_id TEXT PRIMARY KEY,
+            -- The previous cache has no trustworthy owner; never reuse it for any account.
+            DROP TABLE IF EXISTS seen_playlist_items;
+            DROP TABLE IF EXISTS seen_playlists;
+            DROP TABLE IF EXISTS smart_frozen;
+            CREATE TABLE IF NOT EXISTS scoped_seen_playlists (
+                account TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                playlist_id TEXT NOT NULL,
                 title TEXT NOT NULL,
-                seen_at INTEGER NOT NULL
+                seen_at INTEGER NOT NULL,
+                PRIMARY KEY (account, channel, playlist_id)
             );
-            CREATE TABLE IF NOT EXISTS seen_playlist_items (
+            CREATE TABLE IF NOT EXISTS scoped_seen_playlist_items (
+                account TEXT NOT NULL,
+                channel TEXT NOT NULL,
                 playlist_id TEXT NOT NULL,
                 position INTEGER NOT NULL,
                 video_id TEXT NOT NULL,
-                PRIMARY KEY (playlist_id, position)
+                PRIMARY KEY (account, channel, playlist_id, position)
             );
 
-            -- A once-a-day smart playlist's list for the day it was made.
-            CREATE TABLE IF NOT EXISTS smart_frozen (
-                playlist_id TEXT PRIMARY KEY,
+            -- Keep dates separately so crossing a date boundary in both directions
+            -- (e.g. travel) doesn't replace a list already made for that date.
+            CREATE TABLE IF NOT EXISTS scoped_smart_frozen (
+                account TEXT NOT NULL,
+                channel TEXT NOT NULL,
                 day TEXT NOT NULL,
-                revision INTEGER NOT NULL,
-                ids_json TEXT NOT NULL
+                playlist_id TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                ids_json TEXT NOT NULL,
+                PRIMARY KEY (account, channel, day, playlist_id)
             );
             ",
         )?;
@@ -775,7 +787,7 @@ impl LibraryDb {
     pub fn delete_smart_playlist(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM smart_playlists WHERE id = ?1", params![id])?;
-        conn.execute("DELETE FROM smart_frozen WHERE playlist_id = ?1", params![id])?;
+        conn.execute("DELETE FROM scoped_smart_frozen WHERE playlist_id = ?1", params![id])?;
         Ok(())
     }
 
@@ -784,15 +796,24 @@ impl LibraryDb {
     /// Everything rules are matched against. Once-a-day smart playlists not made yet
     /// today are made now, and kept as they are until tomorrow.
     pub fn library(&self, now: i64) -> Result<Library> {
-        let mut lib = Library { tracks: self.all_tracks()?, smart: self.list_smart_playlists()?, album_ratings: self.album_ratings()?, ..Default::default() };
+        self.library_scoped(now, None)
+    }
+
+    pub fn library_scoped(&self, now: i64, scope: Option<&(String, String)>) -> Result<Library> {
+        let (account, channel) = scope.map_or(("", ""), |s| (s.0.as_str(), s.1.as_str()));
+        let date = series::local_date(now).context("no local date")?;
+        let day = date.format("%Y-%m-%d").to_string();
+        let mut lib = Library { tracks: self.all_tracks()?, album_ratings: self.album_ratings()?, ..Default::default() };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        lib.smart = Self::read_smart_playlists(&tx)?;
         {
-            let conn = self.conn.lock().unwrap();
-            let mut stmt = conn.prepare("SELECT video_id, at FROM plays")?;
+            let mut stmt = tx.prepare("SELECT video_id, at FROM plays")?;
             for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (id, at) = row?;
                 lib.plays.entry(id).or_default().push(at);
             }
-            let mut stmt = conn.prepare("SELECT video_id, source, name FROM track_origins ORDER BY at")?;
+            let mut stmt = tx.prepare("SELECT video_id, source, name FROM track_origins ORDER BY at")?;
             for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
                 let (id, source, name) = row?;
                 if let Some(source) = Source::from_key(&source) {
@@ -800,14 +821,15 @@ impl LibraryDb {
                 }
             }
             // Copies of smart playlists aren't "my playlists".
-            let mut stmt = conn.prepare(
-                "SELECT p.playlist_id, p.title, i.video_id FROM seen_playlists AS p
-                 LEFT JOIN seen_playlist_items AS i USING(playlist_id)
-                 WHERE p.playlist_id NOT IN (SELECT playlist_id FROM local_smart_mirror_ids
+            let mut stmt = tx.prepare(
+                "SELECT p.playlist_id, p.title, i.video_id FROM scoped_seen_playlists AS p
+                 LEFT JOIN scoped_seen_playlist_items AS i USING(account, channel, playlist_id)
+                 WHERE p.account = ?1 AND p.channel = ?2
+                   AND p.playlist_id NOT IN (SELECT playlist_id FROM local_smart_mirror_ids
                      UNION SELECT playlist_id FROM local_smart_mirrors WHERE playlist_id IS NOT NULL)
                  ORDER BY p.seen_at, p.playlist_id",
             )?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))? {
+            for row in stmt.query_map(params![account, channel], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))? {
                 let (id, title, song) = row?;
                 if lib.playlists.last().is_none_or(|p| p.id != id) {
                     lib.playlists.push(SeenPlaylist { id, title, songs: HashSet::new() });
@@ -816,33 +838,30 @@ impl LibraryDb {
                     p.songs.insert(song);
                 }
             }
-            let mut stmt = conn.prepare("SELECT playlist_id, day, revision, ids_json FROM smart_frozen")?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))? {
-                let (id, day, revision, ids) = row?;
-                lib.frozen.insert(id, Frozen { day, revision, ids: serde_json::from_str(&ids).unwrap_or_default() });
+            let mut stmt = tx.prepare("SELECT playlist_id, revision, ids_json FROM scoped_smart_frozen WHERE account = ?1 AND channel = ?2 AND day = ?3")?;
+            for row in stmt.query_map(params![account, channel, day], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                let (id, revision, ids) = row?;
+                lib.frozen.insert(id, Frozen { day: day.clone(), revision, ids: serde_json::from_str(&ids)? });
             }
         }
-        let day = series::local_date(now).map(|d| d.format("%Y-%m-%d").to_string()).context("no local date")?;
-        let made: Vec<(String, Frozen)> = lib
-            .smart
-            .iter()
-            .filter(|p| p.output.refresh == Refresh::Daily && !lib.frozen.get(&p.id).is_some_and(|f| smart_playlist::frozen_today(p, f, now)))
-            .map(|p| {
-                let ids = smart_playlist::evaluate_live(p, &lib, now).into_iter().map(|t| t.video_id).collect();
-                (p.id.clone(), Frozen { day: day.clone(), revision: p.updated_at, ids })
-            })
-            .collect();
-        if !made.is_empty() {
-            let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
-            for (id, f) in &made {
-                tx.execute(
-                    "INSERT OR REPLACE INTO smart_frozen (playlist_id, day, revision, ids_json) VALUES (?1, ?2, ?3, ?4)",
-                    params![id, f.day, f.revision, serde_json::to_string(&f.ids)?],
-                )?;
-            }
-            tx.commit()?;
+        let mut evaluator = smart_playlist::Evaluator::new(&lib, now);
+        let mut made = Vec::new();
+        for p in lib.smart.iter().filter(|p| p.output.refresh == Refresh::Daily) {
+            if lib.frozen.get(&p.id).is_some_and(|f| smart_playlist::frozen_today(p, f, now)) { continue; }
+            // Corrupt graphs are reported by consumers; never persist their results.
+            let Ok(tracks) = evaluator.playlist(p) else { continue };
+            let ids = tracks.into_iter().map(|t| t.video_id).collect::<Vec<_>>();
+            let revision = smart_playlist::definition_revision(p);
+            tx.execute(
+                "INSERT OR REPLACE INTO scoped_smart_frozen (account, channel, day, playlist_id, revision, ids_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![account, channel, day, p.id, revision, serde_json::to_string(&ids)?],
+            )?;
+            made.push((p.id.clone(), Frozen { day: day.clone(), revision, ids }));
         }
+        if !made.is_empty() && let Some(cutoff) = date.checked_sub_days(chrono::Days::new(7)) {
+            tx.execute("DELETE FROM scoped_smart_frozen WHERE account = ?1 AND channel = ?2 AND day < ?3", params![account, channel, cutoff.format("%Y-%m-%d").to_string()])?;
+        }
+        tx.commit()?;
         lib.frozen.extend(made);
         Ok(lib)
     }
@@ -857,16 +876,16 @@ impl LibraryDb {
     }
 
     /// A YouTube Music playlist seen whole: its title and songs, replacing what was kept.
-    pub fn set_seen_playlist(&self, playlist_id: &str, title: &str, video_ids: &[String]) -> Result<()> {
+    pub fn set_seen_playlist(&self, scope: &(String, String), playlist_id: &str, title: &str, video_ids: &[String]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO seen_playlists (playlist_id, title, seen_at) VALUES (?1, ?2, ?3)",
-            params![playlist_id, title, now_unix()],
+            "INSERT OR REPLACE INTO scoped_seen_playlists (account, channel, playlist_id, title, seen_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![scope.0, scope.1, playlist_id, title, now_unix()],
         )?;
-        tx.execute("DELETE FROM seen_playlist_items WHERE playlist_id = ?1", params![playlist_id])?;
+        tx.execute("DELETE FROM scoped_seen_playlist_items WHERE account = ?1 AND channel = ?2 AND playlist_id = ?3", params![scope.0, scope.1, playlist_id])?;
         for (i, id) in video_ids.iter().enumerate() {
-            tx.execute("INSERT INTO seen_playlist_items (playlist_id, position, video_id) VALUES (?1, ?2, ?3)", params![playlist_id, i as i64, id])?;
+            tx.execute("INSERT INTO scoped_seen_playlist_items (account, channel, playlist_id, position, video_id) VALUES (?1, ?2, ?3, ?4, ?5)", params![scope.0, scope.1, playlist_id, i as i64, id])?;
         }
         tx.commit()?;
         Ok(())
@@ -1064,7 +1083,7 @@ impl LibraryDb {
                         removed.push(p.clone());
                     }
                     tx.execute("DELETE FROM smart_playlists WHERE id = ?1", [id])?;
-                    tx.execute("DELETE FROM smart_frozen WHERE playlist_id = ?1", [id])?;
+                    tx.execute("DELETE FROM scoped_smart_frozen WHERE playlist_id = ?1", [id])?;
                 }
                 Self::validate_smart_graph(&tx)?;
                 tx.commit()?;
@@ -1802,7 +1821,7 @@ mod tests {
         let template = smart_playlist::starter_presets(0).remove(0);
         let playlist = |id: &str, target: &str| SmartPlaylist {
             id: id.into(),
-            rules: vec![Node::Rule(Rule { field: RuleField::Playlist, op: RuleOp::IsTrue, value: target.into(), value2: String::new(), negate: true })],
+            rules: vec![Node::Rule(Rule { field: RuleField::Playlist, op: RuleOp::IsIn, value: target.into(), value2: String::new(), negate: true })],
             ..template.clone()
         };
         let a = playlist("sp-a", "sp-b");
@@ -1835,15 +1854,41 @@ mod tests {
         assert_eq!(db.all_tracks().unwrap()[0].skip_count, 1);
         db.record_origin("v1", Source::Spotify, "Night Drive").unwrap();
         db.record_origin("v1", Source::Spotify, "Night Drive").unwrap();
-        db.set_seen_playlist("PLx", "Mine", &["v1".into(), "v2".into()]).unwrap();
-        db.set_seen_playlist("PLx", "Mine", &["v2".into()]).unwrap();
-        let lib = db.library(now_unix()).unwrap();
+        let scope = ("a".to_owned(), "c".to_owned());
+        db.set_seen_playlist(&scope, "PLx", "Mine", &["v1".into(), "v2".into()]).unwrap();
+        db.set_seen_playlist(&scope, "PLx", "Mine", &["v2".into()]).unwrap();
+        let lib = db.library_scoped(now_unix(), Some(&scope)).unwrap();
         assert_eq!(lib.plays["v1"].len(), 2);
         assert_eq!(lib.origins["v1"], [Origin { source: Source::Spotify, name: "Night Drive".into() }]);
         assert_eq!(lib.playlists, [SeenPlaylist { id: "PLx".into(), title: "Mine".into(), songs: ["v2".to_owned()].into() }]);
         // A copy of a smart playlist isn't one of "my playlists".
-        db.record_mirror_create(&("a".into(), "c".into()), "sp-1", "PLx").unwrap();
-        assert!(db.library(now_unix()).unwrap().playlists.is_empty());
+        db.record_mirror_create(&scope, "sp-1", "PLx").unwrap();
+        assert!(db.library_scoped(now_unix(), Some(&scope)).unwrap().playlists.is_empty());
+    }
+
+    #[test]
+    fn membership_and_frozen_songs_are_scoped_to_account_and_channel() {
+        use smart_playlist::{Node, Refresh, Rule, RuleField, RuleOp};
+        let db = LibraryDb::open_in_memory().unwrap();
+        let a = ("a".into(), "c".into());
+        let b = ("b".into(), "c".into());
+        let d = ("a".into(), "d".into());
+        for (scope, song) in [(&a, "v1"), (&b, "v2"), (&d, "v3")] {
+            db.upsert_track(&TrackInput { video_id: song.into(), ..Default::default() }, None).unwrap();
+            db.set_seen_playlist(scope, "PLx", song, &[song.into()]).unwrap();
+        }
+        let mut p = smart_playlist::starter_presets(0).remove(0);
+        p.rules = vec![Node::Rule(Rule::new(RuleField::Playlist, RuleOp::IsIn, "PLx", ""))];
+        p.output.refresh = Refresh::Daily;
+        db.upsert_smart_playlist(&p).unwrap();
+        for (scope, song) in [(&a, "v1"), (&b, "v2"), (&d, "v3"), (&a, "v1")] {
+            let lib = db.library_scoped(0, Some(scope)).unwrap();
+            assert_eq!(lib.playlists[0].title, song);
+            assert_eq!(lib.frozen[&p.id].ids, [song]);
+        }
+        let offline = db.library(0).unwrap();
+        assert!(offline.playlists.is_empty());
+        assert!(offline.frozen[&p.id].ids.is_empty());
     }
 
     #[test]
@@ -1927,8 +1972,9 @@ mod tests {
         assert_eq!(songs(noon + 3600 * 6), ["a"]);
         // The next day it's made again.
         assert_eq!(songs(noon + 86_400).len(), 2);
-        // An edit makes it again at once.
-        p.updated_at += 1;
+        // Going back across the date boundary (e.g. on a timezone change) reuses that date.
+        assert_eq!(songs(noon), ["a"]);
+        // An edit in the same second makes it again at once.
         p.limit = Some(1);
         db.upsert_smart_playlist(&p).unwrap();
         assert_eq!(songs(noon + 86_400).len(), 1);

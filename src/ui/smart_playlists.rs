@@ -44,6 +44,7 @@ pub struct SmartPlaylistsState {
     tracks_ready: bool,
     mirror_view: crate::smart_mirror::View,
     mirror_epoch: Option<u64>,
+    account_scope: Option<(String, String)>,
     mirroring: bool,
 }
 
@@ -170,7 +171,7 @@ impl SmartPlaylistsState {
 
     fn reload(&mut self, db: &crate::library_db::LibraryDb, now: f64) {
         self.series = db.list_smart_series().unwrap_or_default();
-        self.tracks_ready = match db.library(now_unix()) {
+        self.tracks_ready = match db.library_scoped(now_unix(), self.account_scope.as_ref()) {
             Ok(library) => { self.library = library; true }
             Err(e) => { log::warn!("smart playlist library: {e:#}"); false }
         };
@@ -224,7 +225,10 @@ pub fn logic(app: &mut App, ctx: &egui::Context, now: f64) {
         s.mirror_view.duplicates.clear();
         s.mirror_view.more = false;
     }
-    let due = s.dirty || s.loaded_at.is_none_or(|t| now - t > RELOAD_EVERY);
+    let account_scope = app.backend.playlist_cache_scope();
+    let scope_changed = s.account_scope != account_scope;
+    s.account_scope = account_scope;
+    let due = scope_changed || changed_account || s.dirty || s.loaded_at.is_none_or(|t| now - t > RELOAD_EVERY);
     if due {
         s.reload(&app.library_db, now);
         let day = series::local_date(now_unix());
