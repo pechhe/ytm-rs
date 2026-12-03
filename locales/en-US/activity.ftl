@@ -38,6 +38,7 @@ status-dislike-failed = Couldn't dislike song
 status-undisliked = Dislike removed
 status-undislike-failed = Couldn't remove dislike
 status-unlike-failed = Couldn't remove like
+status-rating-save-failed = Couldn't save the rating to the local library
 status-explicit-skipped = Skipped an explicit song
 status-no-clean-tracks = Nothing to play that isn't explicit
 status-signed-in = Signed in

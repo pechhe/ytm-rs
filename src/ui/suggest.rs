@@ -147,6 +147,13 @@ pub(super) struct Row {
 }
 
 impl Suggest {
+    /// An offer is only for a song that is still liked.
+    pub(super) fn unoffer(&mut self, unliked: impl FnOnce(&str) -> bool) {
+        if self.prompt.as_ref().is_some_and(|p| unliked(&p.track.id)) {
+            self.prompt = None;
+        }
+    }
+
     pub fn new(db: &crate::library_db::LibraryDb, scope: Option<&(String, String)>) -> Self {
         let owner = scope.map_or_else(String::new, |(account, channel)| format!("{account}:{channel}"));
         let mut s = Self { owner, ..Self::default() };
@@ -435,7 +442,7 @@ impl App {
         self.suggest.rows_dirty = true;
     }
 
-    /// A song liked or loved by itself: offer the playlists it fits best, if any fit well.
+    /// A song newly liked by itself: offer the playlists it fits best, if any fit well.
     pub(super) fn offer_targets(&mut self, track: &Track) {
         if self.account_epoch != self.backend.api().epoch() || self.suggest.targets.is_empty() {
             return;
@@ -444,13 +451,6 @@ impl App {
         let facts = self.library_db.song_facts(&input).unwrap_or_else(|_| SongFacts { video_id: input.video_id.clone(), title: input.title.clone(), artist: input.artist.clone(), album: input.album.clone(), ..Default::default() });
         let suggestions = suggest::suggest(self.suggest.profiles(&self.library_db), &facts);
         self.suggest.prompt = (!suggestions.is_empty()).then(|| Prompt { track: track.clone(), suggestions, shown: -1.0, generation: self.generation, added: None });
-    }
-
-    /// Songs no longer liked: no offer for them.
-    pub(super) fn unoffer(&mut self, tracks: &[Track]) {
-        if self.suggest.prompt.as_ref().is_some_and(|p| tracks.iter().any(|t| t.id == p.track.id)) {
-            self.suggest.prompt = None;
-        }
     }
 
     /// Add the song to a target, as Add to playlist does. Its button says Added for a
@@ -893,6 +893,18 @@ mod tests {
         assert!(s.added["v"].missing_from_read);
         assert!(s.add_answered("v", 2, true));
         assert!(!s.added["v"].missing_from_read);
+    }
+
+    #[test]
+    fn unlike_only_clears_the_offer_for_that_song() {
+        let mut state = Suggest {
+            prompt: Some(Prompt { track: Track { id: "v".into(), ..Default::default() }, suggestions: vec![], shown: 0.5, generation: 1, added: None }),
+            ..Default::default()
+        };
+        state.unoffer(|id| id == "other");
+        assert!(state.prompt.is_some());
+        state.unoffer(|id| id == "v");
+        assert!(state.prompt.is_none());
     }
 
     #[test]

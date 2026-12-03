@@ -929,7 +929,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             }
             match dropped {
                 Some((id, t)) if id == "LM" => {
-                    app.actions.push(Action::Like(t, true));
+                    app.actions.push(Action::Like(t, true, app.account_epoch));
                     app.toast(crate::tr!("status-added-liked"));
                 }
                 Some((playlist_id, t)) => app.add_to_playlist(playlist_id, &[t], crate::ytm::Duplicates::Ask),
@@ -2371,7 +2371,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let show_like = !chrome.like_on_hover || liked || on_song || lresp.has_focus();
         let like_a = theme::anim_bool(ui.ctx(), lresp.id.with("show"), show_like, 0.15);
         let idle = theme::lerp_color(theme::text_dim(), theme::text(), lh);
-        let outline = theme::with_alpha(theme::lerp_color(idle, theme::RED, pop), like_a);
+        let outline = theme::with_alpha(theme::lerp_color(idle, super::ratings::liked_color(), pop), like_a);
         if let Some(action) = super::ratings::player_heart(app, ui, &lresp, lpos, size, pop, outline, like_a) {
             app.actions.push(action);
         }

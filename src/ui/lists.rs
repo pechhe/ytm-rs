@@ -57,6 +57,18 @@ pub struct Unliked {
     was: Vec<(String, Option<LikeEdit>)>,
 }
 
+impl Unliked {
+    pub fn take(&mut self, keep: &HashSet<String>) -> Self {
+        let mut rows: Vec<_> = self.rows.extract_if(.., |row| keep.contains(&row.track.id)).collect();
+        for row in &mut rows {
+            // If the anchor above this row is still out, its fallback position must
+            // account for the rows above it that haven't come back yet.
+            row.at -= self.rows.partition_point(|pending| pending.at < row.at);
+        }
+        Self { rows, was: self.was.extract_if(.., |(id, _)| keep.contains(id)).collect() }
+    }
+}
+
 /// An album or playlist page kept for going back to.
 pub struct Opened {
     pub c: Collection,
@@ -368,6 +380,17 @@ impl Lists {
         }
     }
 
+    /// A confirmed unlike, possibly of a counterpart the optimistic edit didn't know about.
+    pub fn confirm_unliked(&mut self, id: &str) {
+        let listed = self.get(LIKED_MUSIC).and_then(|o| o.c.tracks.iter().find(|t| t.id == id)).cloned();
+        if let Some(t) = listed {
+            self.set_liked(&[t], false);
+        }
+        if let Some((_, _, age)) = self.edits.likes.get_mut(id) {
+            age.confirmed = Some(Instant::now());
+        }
+    }
+
     /// Rows taken out of `list` here that stay after all (an Undo, before YouTube Music
     /// was told): loads list them again, and the kept copy has them back below the entry
     /// each was below, or failing that where it was.
@@ -400,6 +423,7 @@ impl Lists {
         let rows = self.get(LIKED_MUSIC).map_or_else(Vec::new, |o| {
             let mut at: Vec<usize> = tracks.iter().filter_map(|t| o.c.tracks.iter().position(|x| x.id == t.id)).collect();
             at.sort_unstable();
+            at.dedup();
             taken(&o.c, &at)
         });
         Unliked { rows, was: tracks.iter().map(|t| (t.id.clone(), self.edits.likes.get(&t.id).cloned())).collect() }
@@ -516,6 +540,10 @@ impl EditAge {
 impl RecentEdits {
     fn like(&mut self, id: &str, like: bool, track: Option<Track>) {
         self.likes.insert(id.to_owned(), (like, track, EditAge::new()));
+    }
+
+    pub fn like_track(&self, id: &str) -> Option<&Track> {
+        self.likes.get(id).and_then(|(_, track, _)| track.as_ref())
     }
 
     pub fn confirm_likes(&mut self, done: &[String], refused: &[String]) {
@@ -865,6 +893,20 @@ mod tests {
         lists.collection_mut("PL1").unwrap().set_ids.insert(0, Some("set-a".into()));
         lists.put_back("PL1", gone);
         assert_eq!(ids(&lists, "PL1"), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_partial_unlike_undo_restores_only_its_row_at_the_right_position() {
+        let mut lists = Lists::default();
+        let load = start(&mut lists, LIKED_MUSIC);
+        lists.arrived(load, collection(LIKED_MUSIC, &["x", "b", "a", "y"]), false, &[]).unwrap();
+        let tracks = [track("b"), track("a")];
+        let mut was = lists.unliking(&tracks);
+        lists.set_liked(&tracks, false);
+        lists.unlike_undone(was.take(&["a".into()].into()));
+        assert_eq!(ids(&lists, LIKED_MUSIC), ["x", "a", "y"]);
+        lists.unlike_undone(was);
+        assert_eq!(ids(&lists, LIKED_MUSIC), ["x", "b", "a", "y"]);
     }
 
     #[test]

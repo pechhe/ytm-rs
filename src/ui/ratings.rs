@@ -6,6 +6,7 @@ use std::time::Duration;
 use egui::{Color32, Context, Id, Key, LayerId, Order, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 
 use crate::backend::{Backend, Req};
+use crate::library_db::LibraryDb;
 use crate::model::Track;
 use crate::theme;
 use crate::ytm::SongRating;
@@ -141,6 +142,14 @@ pub(super) struct LikeGesture {
 // The input owner and target are both part of the identity. A new button or selection
 // starts from zero, even when it occupies the same place as the previous one.
 // The palette keeps focus in its search field and forwards the initial Enter press.
+fn unlike_settings(ctx: &Context) -> (bool, f64, u64) {
+    ctx.data(|d| d.get_temp(Id::unique("unlike-gesture-settings"))).unwrap_or_default()
+}
+
+pub(super) fn rating_epoch(ui: &Ui) -> u64 {
+    unlike_settings(ui.ctx()).2
+}
+
 pub(super) fn like_gesture(
     ui: &Ui,
     response: &Response,
@@ -149,7 +158,7 @@ pub(super) fn like_gesture(
     selected_enter_press: Option<bool>,
 ) -> LikeGesture {
     let ctx = ui.ctx();
-    let (enabled, seconds, account) = ctx.data(|d| d.get_temp::<(bool, f64, u64)>(Id::unique("unlike-gesture-settings"))).unwrap_or_default();
+    let (enabled, seconds, account) = unlike_settings(ctx);
     let target = response.id.with((target, account));
     let state = Id::unique("unlike-gesture");
     let pass = ctx.cumulative_pass_nr();
@@ -283,12 +292,86 @@ impl Heart {
     }
 
     /// A click on a song's heart: like it, love it, or take both away.
-    pub fn next(self, track: Track) -> Action {
+    pub fn next(self, track: Track, epoch: u64) -> Action {
         match self {
-            Self::None => Action::Like(track, true),
-            Self::Liked => Action::Love(track),
-            Self::Loved => Action::RemoveLike(track),
+            Self::None => Action::Like(track, true, epoch),
+            Self::Liked => Action::Love(track, epoch),
+            Self::Loved => Action::RemoveLike(track, epoch),
         }
+    }
+}
+
+/// Loves an unlike took away, with their dates, for its Undo to put back.
+pub(super) type Loves = Vec<(String, (Option<i64>, i64))>;
+
+/// The songs loved here: liked, and marked in library.db. Every change goes to both.
+pub struct Loved(std::sync::Arc<HashSet<String>>);
+
+impl Loved {
+    pub fn load(db: &LibraryDb) -> Self {
+        Self(std::sync::Arc::new(db.loved_ids().unwrap_or_default()))
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+
+    pub fn love(&mut self, db: &LibraryDb, track: &Track) -> anyhow::Result<()> {
+        let input = crate::library_db::track_input(track, crate::ytm::uploaded(&track.id));
+        db.set_loved(&input, true)?;
+        std::sync::Arc::make_mut(&mut self.0).insert(track.id.clone());
+        Ok(())
+    }
+
+    /// Not loved any more: whether any of `ids` were.
+    pub fn clear<'a>(&mut self, db: &LibraryDb, ids: impl IntoIterator<Item = &'a str>) -> anyhow::Result<bool> {
+        let ids: Vec<_> = ids.into_iter().filter(|id| self.contains(id)).collect();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        db.clear_loved(&ids)?;
+        let loved = std::sync::Arc::make_mut(&mut self.0);
+        for id in ids {
+            loved.remove(id);
+        }
+        Ok(true)
+    }
+
+    pub fn confirm_unliked(&mut self, db: &LibraryDb, ids: &[String]) -> anyhow::Result<()> {
+        db.clear_likes(ids)?;
+        self.forget(ids);
+        Ok(())
+    }
+
+    /// Reflect a rating cleared by the backend without writing it to SQLite again.
+    pub(super) fn forget(&mut self, ids: &[String]) {
+        if ids.iter().any(|id| self.contains(id)) {
+            let loved = std::sync::Arc::make_mut(&mut self.0);
+            for id in ids {
+                loved.remove(id);
+            }
+        }
+    }
+
+    /// What an Undo needs to love `ids` again as they were, dates and all.
+    pub fn saved(&self, db: &LibraryDb, ids: &[String]) -> anyhow::Result<Loves> {
+        let mut loves = Vec::new();
+        for id in ids.iter().filter(|id| self.contains(id)) {
+            if let Some(dates) = db.love_dates(id)? {
+                loves.push((id.clone(), dates));
+            }
+        }
+        Ok(loves)
+    }
+
+    /// Whether any came back.
+    pub fn put_back(&mut self, db: &LibraryDb, loves: &Loves) -> anyhow::Result<bool> {
+        if loves.is_empty() {
+            return Ok(false);
+        }
+        db.restore_love_dates(loves)?;
+        std::sync::Arc::make_mut(&mut self.0).extend(loves.iter().map(|(id, _)| id.clone()));
+        Ok(true)
     }
 }
 
@@ -302,18 +385,90 @@ fn loved_id() -> Id {
     Id::unique("loved-songs")
 }
 
-/// A loved song's heart: filled in like red, with a sparkle on its shoulder.
-pub(super) fn loved_heart(ui: &Ui, center: egui::Pos2, size: f32, alpha: f32) {
-    let ink = theme::with_alpha(theme::RED, alpha);
-    widgets::heart(ui, center, size, 1.0, ink, ink);
-    let at = center + vec2(size * 0.5, -size * 0.42);
-    sparkle(ui, at, size * 0.36, theme::with_alpha(theme::bg(), alpha));
-    sparkle(ui, at, size * 0.26, ink);
+/// A liked heart's color: a loved one's red ([`theme::RED`]), held back.
+pub(super) fn liked_color() -> Color32 {
+    // Less of the light on a light background, where it would fade into it.
+    theme::lerp_color(theme::RED, Color32::WHITE, if theme::light() { 0.22 } else { 0.4 })
 }
 
-/// A four-pointed star, `r` from its centre to a point.
-pub(super) fn sparkle(ui: &Ui, center: egui::Pos2, r: f32, color: Color32) {
-    ui.painter().add(star_mesh(center, r, 4, 0.34, color));
+/// How long the moment a song is loved lasts, in written seconds.
+const LOVE_MOMENT: f32 = 0.55;
+
+/// Written seconds since the heart `id` went from liked to loved, while that moment runs.
+/// A heart first drawn loved (a song come up, a row scrolled in, an Undo, loved while it
+/// was out of sight) has none, and with animations off none has. It only asks for frames
+/// while one runs.
+pub(super) fn love_moment(ui: &Ui, id: Id, heart: Heart) -> Option<f32> {
+    let ctx = ui.ctx();
+    let id = id.with("love-moment");
+    let now = ui.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let last = ctx.data(|d| d.get_temp::<(Heart, f64, u64)>(id)).filter(|&(_, _, at)| pass - at <= 1);
+    let start = match (last, heart) {
+        (Some((Heart::Liked, ..)), Heart::Loved) => now,
+        (Some((Heart::Loved, start, _)), Heart::Loved) => start,
+        _ => f64::NEG_INFINITY,
+    };
+    ctx.data_mut(|d| match heart {
+        Heart::None => d.remove::<(Heart, f64, u64)>(id),
+        _ => {
+            d.insert_temp(id, (heart, start, pass));
+        }
+    });
+    let t = ((now - start) / theme::secs(1.0)) as f32;
+    if theme::anim_off() || t >= LOVE_MOMENT {
+        return None;
+    }
+    ctx.request_repaint();
+    Some(t)
+}
+
+/// A loved song's heart: filled in red, with a sparkle on its shoulder. `moment`: written
+/// seconds into the moment it was loved ([`love_moment`]), from `liked`'s colour.
+pub(super) fn loved_heart(ui: &Ui, center: egui::Pos2, size: f32, alpha: f32, moment: Option<f32>, liked: Color32) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let t = moment.unwrap_or(f32::INFINITY);
+    let at = |len: f32| (t / len).clamp(0.0, 1.0);
+    let fade = |c: Color32, a: f32| theme::with_alpha(c, a * alpha);
+    let pop = 0.26 * (PI * at(0.25)).sin();
+    let red = theme::lerp_color(liked, theme::RED, theme::ease_out(at(0.12)));
+    let drawn = size * (1.0 + pop);
+    let ink = fade(red, 1.0);
+    widgets::heart(ui, center, drawn, 1.0, ink, ink);
+    if moment.is_some() {
+        // Six sparkles burst out from behind it, big and small, and fade.
+        let s = at(0.5);
+        for i in 0..6 {
+            let a = i as f32 * TAU / 6.0 - FRAC_PI_2 + PI / 6.0;
+            let p = center + vec2(a.cos(), a.sin()) * size * (0.45 + 0.75 * theme::ease_out(s));
+            let (r, c) = if i % 2 == 0 { (0.17, theme::RED) } else { (0.12, liked_color()) };
+            sparkle(ui, p, size * r * (1.0 - 0.5 * s), a, fade(c, (1.0 - s).powf(1.5)));
+        }
+    }
+    // The shoulder sparkle comes in past its size and back, turning.
+    let twinkle = at(0.3);
+    let grow = overshoot(twinkle);
+    let turn = (1.0 - theme::ease_out(twinkle)) * (PI / 4.0);
+    let shoulder = center + vec2(drawn * 0.5, -drawn * 0.42);
+    sparkle(ui, shoulder, drawn * 0.36 * grow, turn, fade(theme::bg(), 1.0));
+    sparkle(ui, shoulder, drawn * 0.26 * grow, turn, fade(red, 1.0));
+}
+
+/// Past 1 and back: the shoulder sparkle's way in.
+fn overshoot(t: f32) -> f32 {
+    const C: f32 = 2.2;
+    let u = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + (C + 1.0) * u * u * u + C * u * u
+}
+
+/// A four-pointed star, `r` from its centre to a point, turned `turn` radians.
+fn sparkle(ui: &Ui, center: egui::Pos2, r: f32, turn: f32, color: Color32) {
+    if r <= 0.0 || color.a() == 0 {
+        return;
+    }
+    let mut mesh = star_mesh(center, r, 4, 0.34, color);
+    mesh.rotate(egui::emath::Rot2::from_angle(turn), center);
+    ui.painter().add(mesh);
 }
 
 /// A star of `points` points, `r` from its centre to each and `inner` of that between
@@ -348,11 +503,13 @@ pub(super) fn star_points(center: egui::Pos2, r: f32, points: usize, inner: f32)
 #[allow(clippy::too_many_arguments)]
 pub(super) fn player_heart(app: &App, ui: &Ui, resp: &Response, center: egui::Pos2, size: f32, pop: f32, outline: Color32, alpha: f32) -> Option<Action> {
     let heart = Heart::of(app.heard_liked(), app.heard_loved());
+    let moment = love_moment(ui, resp.id, heart);
+    let liked = liked_color();
     if alpha > 0.0 {
         if heart == Heart::Loved {
-            loved_heart(ui, center, size, alpha);
+            loved_heart(ui, center, size, alpha, moment, liked);
         } else {
-            unlike_heart(ui, center, size, pop, outline, theme::with_alpha(theme::RED, alpha), 0.0);
+            unlike_heart(ui, center, size, pop, outline, theme::with_alpha(liked, alpha), 0.0);
         }
     }
     if !resp.clicked() {
@@ -360,7 +517,7 @@ pub(super) fn player_heart(app: &App, ui: &Ui, resp: &Response, center: egui::Po
     }
     match heart {
         Heart::None => app.heard_like_action(true),
-        Heart::Liked => app.playing_track().cloned().map(Action::Love),
+        Heart::Liked => app.playing_track().cloned().map(|track| Action::Love(track, app.account_epoch)),
         Heart::Loved => app.heard_like_action(false),
     }
 }
@@ -553,7 +710,8 @@ pub(super) fn player_button(app: &mut App, ui: &Ui, rect: Rect, track: &Track, s
     super::vector::dislike(ui, rect.center(), size, disliked, theme::with_alpha(color, a));
     widgets::focus_ring(ui, &resp, rect, rect.width() / 2.0);
     if resp.clicked() {
-        app.actions.push(if disliked { Action::RemoveDislike(track.id.clone()) } else { Action::Dislike(track.clone()) });
+        let epoch = app.account_epoch;
+        app.actions.push(if disliked { Action::RemoveDislike(track.id.clone(), epoch) } else { Action::Dislike(track.clone(), epoch) });
     }
 }
 
@@ -565,7 +723,7 @@ impl App {
 
     /// Leave the loved songs where widgets find them ([`is_loved`]).
     pub(super) fn publish_loved(&self, ctx: &Context) {
-        ctx.data_mut(|d| d.insert_temp(loved_id(), self.loved.clone()));
+        ctx.data_mut(|d| d.insert_temp(loved_id(), self.loved.0.clone()));
     }
 
     // Run during painting, so a logic-only tick cannot consume the visible
@@ -690,6 +848,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_heart_seen_going_from_liked_to_loved_has_its_moment() {
+        use egui::RawInput;
+
+        let ctx = Context::default();
+        let frame = |time: f64, heart: Option<Heart>| {
+            let mut moment = None;
+            ctx.run_ui(RawInput { time: Some(time), ..Default::default() }, |ui| {
+                moment = heart.and_then(|heart| love_moment(ui, Id::unique("heart"), heart));
+            })
+            .textures_delta
+            .clear();
+            moment
+        };
+        let length = f64::from(LOVE_MOMENT);
+        assert_eq!(frame(0.0, Some(Heart::Liked)), None);
+        assert_eq!(frame(1.0, Some(Heart::Loved)), Some(0.0));
+        assert!(frame(1.0 + length / 2.0, Some(Heart::Loved)).is_some_and(|t| (t - length as f32 / 2.0).abs() < 1e-3));
+        assert!(ctx.has_requested_repaint());
+        assert_eq!(frame(1.0 + length, Some(Heart::Loved)), None);
+        // Loved from the first look, or while out of sight: no moment.
+        assert_eq!(frame(5.0, Some(Heart::None)), None);
+        assert_eq!(frame(5.1, Some(Heart::Loved)), None);
+        assert_eq!(frame(6.0, Some(Heart::Liked)), None);
+        assert_eq!(frame(6.1, None), None);
+        assert_eq!(frame(6.2, Some(Heart::Loved)), None);
+    }
+
+    #[test]
     fn skipping_after_a_dislike_is_opt_in() {
         assert!(!Settings::load(|_| None).skip_disliked);
         for value in ["0", "1"] {
@@ -783,9 +969,12 @@ mod tests {
         let track = Track { id: "audio".into(), title: "Song".into(), stands_for: Some("video".into()), ..Default::default() };
         let opts = widgets::RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None };
         let look = &crate::preset::active().app.row_look;
+        let api = crate::ytmapi::Api::mocked(|_, _, _| panic!("the old click must not reach the new channel"));
         // The neutral rating is only known after the account's reply.
         for (rating, icons) in [(None, true), (Some(Indifferent), true), (Some(Like), true), (Some(Dislike), true), (Some(Indifferent), false)] {
+            api.switch_mock_account("old");
             let ctx = Context::default();
+            Settings::load(|_| None).share_unlike_settings(&ctx, api.epoch());
             crate::theme::install_fonts(&ctx, "", &[]);
             let ratings = rating.into_iter().map(|rating| ("video".to_owned(), rating)).collect();
             ctx.data_mut(|d| d.insert_temp(rows_id(), Rows { enabled: true, icons, ratings, ..Default::default() }));
@@ -822,13 +1011,16 @@ mod tests {
             frame(vec![click(true)]);
             let (_, _, _, played, acts) = frame(vec![click(false)]);
             match (rating, icons) {
-                (Some(Indifferent), true) => assert!(matches!(&acts[..], [Action::Like(t, true)] if t.id == "video" && t.stands_for.is_none())),
+                (Some(Indifferent), true) => assert!(matches!(&acts[..], [Action::Like(t, true, epoch)] if t.id == "video" && t.stands_for.is_none() && *epoch == api.epoch())),
                 // A liked song's heart loves it next (a loved one's then takes the like away).
-                (Some(Like), true) => assert!(matches!(&acts[..], [Action::Love(t)] if t.id == "video" && t.stands_for.is_none())),
-                (Some(Dislike), true) => assert!(matches!(&acts[..], [Action::RemoveDislike(id)] if id == "video")),
+                (Some(Like), true) => assert!(matches!(&acts[..], [Action::Love(t, epoch)] if t.id == "video" && t.stands_for.is_none() && *epoch == api.epoch())),
+                (Some(Dislike), true) => assert!(matches!(&acts[..], [Action::RemoveDislike(id, epoch)] if id == "video" && *epoch == api.epoch())),
                 _ => assert!(acts.is_empty()),
             }
             assert_eq!(played, rating.is_none() || !icons);
+            // Account responses are pumped before the actions queued by the click.
+            api.switch_mock_account("new");
+            assert!(acts.into_iter().all(|a| a.for_rating_epoch(api.epoch()).is_none()), "stale row click must not reach rating dispatch");
         }
     }
 }

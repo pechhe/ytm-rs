@@ -225,12 +225,19 @@ impl App {
     }
 
     fn on_resp(&mut self, r: Resp, now: f64) {
-        if let Resp::AddedToPlaylist { epoch, .. } | Resp::AlreadyInPlaylist { epoch, .. } = &r
-            && (*epoch != self.account_epoch || *epoch != self.backend.api().epoch())
-        {
-            return;
-        }
+        let Some(r) = r.for_playlist_add_epoch(self.account_epoch)
+            .and_then(|r| r.for_playlist_add_epoch(self.backend.api().epoch())) else { return };
+        let r = if let Resp::RatingWrite { stamp, response } = r {
+            if self.account_epoch != self.backend.api().epoch() {
+                return;
+            }
+            let Some(current) = self.backend.current_rating_response(stamp, *response) else { return };
+            current
+        } else {
+            r
+        };
         match r {
+            Resp::RatingWrite { .. } => unreachable!(),
             Resp::Home(page) => self.on_home(page),
             Resp::HomeMore(page) => {
                 if let Some(h) = &mut self.home {
@@ -569,23 +576,22 @@ impl App {
                     self.queue_tracks(tracks, next);
                 }
             }
-            Resp::Liked { video_id, like, other } => {
-                self.ratings.invalidate(&video_id);
-                if !self.unliking_soon(&video_id) {
-                    self.lists.edits.confirm_likes(std::slice::from_ref(&video_id), &[]);
-                    if let Some(cur) = self.current().filter(|t| t.id == video_id).cloned() {
-                        let _ = self.library_db.record_like_state(&cur, like);
-                        self.smart_ui.mark_dirty();
-                    }
-                    if like {
-                        self.liked.insert(video_id);
-                    }
+            Resp::Liked { video_ids, like, others } => {
+                let video_ids: Vec<_> = video_ids.into_iter().filter(|id| !self.unliking_soon(id)).collect();
+                self.persist_confirmed_likes(&video_ids, like);
+                for id in &video_ids {
+                    self.ratings.invalidate(id);
                 }
-                self.other_half_unliked(other);
+                self.lists.edits.confirm_likes(&video_ids, &[]);
+                if like {
+                    self.liked.extend(video_ids);
+                }
+                self.other_half_unliked(others);
             }
             Resp::Disliked { video_id, skip_generation, ok } => {
                 let id = std::slice::from_ref(&video_id);
                 if ok {
+                    self.persist_confirmed_likes(id, false);
                     self.ratings.confirm(&video_id, crate::ytm::SongRating::Dislike);
                     self.lists.edits.confirm_likes(id, &[]);
                     if self.rating_settings.dislike_notices {
@@ -612,6 +618,7 @@ impl App {
                             self.toast(crate::tr!("status-undisliked"));
                         }
                     } else {
+                        self.persist_confirmed_likes(std::slice::from_ref(&video_id), false);
                         self.liked.remove(&video_id);
                         self.lists.edits.forget_like_edit(&video_id);
                         // YouTube Music may list a video like under its matched audio track.
@@ -660,17 +667,22 @@ impl App {
                     self.toast(note);
                 }
             }
-            Resp::LikedMany { video_ids, failed, like, others } => {
+            Resp::LikedMany { mut video_ids, mut failed, like, others } => {
+                video_ids.retain(|id| !self.unliking_soon(id));
+                failed.retain(|id| !self.unliking_soon(id));
+                self.persist_confirmed_likes(&video_ids, like);
                 for id in &video_ids {
                     self.ratings.invalidate(id);
                 }
-                self.on_liked_many(video_ids, failed, like);
+                if !video_ids.is_empty() || !failed.is_empty() {
+                    self.on_liked_many(video_ids, failed, like);
+                }
                 self.other_half_unliked(others);
             }
-            Resp::PlaylistCreated { id, added, add_error } => {
+            Resp::PlaylistCreated { id, added, add_error, epoch } => {
                 self.request_library();
                 let songs = added.len();
-                self.like_added(&id, &added, false);
+                self.like_added(&id, &added, false, epoch);
                 self.toast(match songs {
                     0 => crate::tr!("status-playlist-created").to_owned(),
                     n => crate::tr!("status-new-playlist-tracks", count = n),
@@ -722,8 +734,8 @@ impl App {
                 }
                 self.toast(error);
             }
-            Resp::AddedToPlaylist { id, video_ids, attempt, added, sorted, error: None, .. } => {
-                self.like_added(&id, &added, sorted.is_some());
+            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added, sorted, error: None } => {
+                self.like_added(&id, &added, sorted.is_some(), epoch);
                 let members = sorted.as_deref().unwrap_or(&added);
                 self.sorted_into(&id, members);
                 self.lists.confirm_add(&id, &video_ids, members);
@@ -827,13 +839,13 @@ impl App {
                         // with the same channels: only which one is used changed.
                         let channels = self.channels.take().map(|c| crate::backend::Channels { current: page_id, epoch, ..c });
                         let asked = self.channels_asked;
-                        self.on_resp(Resp::LoggedIn(true), now);
+                        self.on_logged_in(true, epoch, now);
                         (self.channels, self.channels_asked) = (channels, asked);
                         self.toast(crate::tr!("status-switched-channel", name = name.as_str()));
                     }
                 }
             }
-            Resp::LoggedIn(v) => self.on_logged_in(v, now),
+            Resp::LoggedIn(v) => self.on_logged_in(v, self.backend.api().epoch(), now),
             // Only what the page was waiting for says why it failed, not some other request.
             Resp::Error(e) => {
                 if self.page_waiting() {
@@ -913,16 +925,39 @@ impl App {
         }
     }
 
+    fn persist_confirmed_likes(&mut self, ids: &[String], like: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let result = if like {
+            ids.iter().try_for_each(|id| {
+                let fallback;
+                let track = if let Some(track) = self.lists.edits.like_track(id) {
+                    track
+                } else {
+                    fallback = Track { id: id.clone(), ..Default::default() };
+                    &fallback
+                };
+                self.library_db.record_like_state(track, true)
+            })
+        } else {
+            self.suggest.unoffer(|id| ids.iter().any(|unliked| unliked == id));
+            self.loved.confirm_unliked(&self.library_db, ids)
+        };
+        self.smart_ui.mark_dirty();
+        if let Err(e) = result {
+            self.rating_db_error(e);
+        }
+    }
+
     /// Songs whose likes went along with their other versions': not liked here either.
-    fn other_half_unliked(&mut self, ids: impl IntoIterator<Item = String>) {
+    fn other_half_unliked(&mut self, mut ids: Vec<String>) {
+        ids.retain(|id| !self.unliking_soon(id));
+        self.persist_confirmed_likes(&ids, false);
         for id in ids {
             self.ratings.invalidate(&id);
             self.liked.remove(&id);
-            let listed = self.opened(super::LIKED_MUSIC).and_then(|o| o.c.tracks.iter().find(|t| t.id == id).cloned());
-            if let Some(t) = listed {
-                self.set_liked(&[t], false);
-                self.lists.edits.confirm_likes(std::slice::from_ref(&id), &[]);
-            }
+            self.lists.confirm_unliked(&id);
         }
     }
 
@@ -1116,8 +1151,11 @@ impl App {
 
     /// Signed in or out: what belonged to the last account goes, and the new one's home,
     /// library and likes load.
-    fn on_logged_in(&mut self, v: bool, now: f64) {
-        // An Undo made meanwhile was the last account's: it isn't sent as this one.
+    fn on_logged_in(&mut self, v: bool, epoch: u64, now: f64) {
+        // Report a late unlike as unsent rather than sending it to the new channel.
+        if self.account_epoch != epoch && !self.pending_unlikes().is_empty() {
+            self.settle();
+        }
         self.undo = None;
         // So is a question about adding to its playlist.
         if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. } | Dialog::PickPlaylist { .. })) {

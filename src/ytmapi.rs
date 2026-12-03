@@ -29,7 +29,12 @@ struct Web {
     at: u64,
 }
 
+#[cfg(test)]
+type MockCall = dyn Fn(&str, &Value, Option<&Session>) -> anyhow::Result<Value> + Send + Sync;
+
 pub struct Api {
+    #[cfg(test)]
+    mock_call: Option<Box<MockCall>>,
     file: PathBuf,
     web: tokio::sync::Mutex<Option<Web>>,
     account: RwLock<Option<Arc<Session>>>,
@@ -76,12 +81,18 @@ impl std::error::Error for Unavailable {}
 
 impl Api {
     pub fn new(data_dir: &Path) -> Self {
+        Self::with_account(data_dir, Session::load(data_dir))
+    }
+
+    fn with_account(data_dir: &Path, account: Option<Session>) -> Self {
         let file = data_dir.join("ytmapi.json");
         let web = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Web>(&b).ok());
         Self {
             file,
             web: tokio::sync::Mutex::new(web),
-            account: RwLock::new(Session::load(data_dir).map(Arc::new)),
+            account: RwLock::new(account.map(Arc::new)),
+            #[cfg(test)]
+            mock_call: None,
             epoch: Default::default(),
             tz: local_tz(),
             checked: Default::default(),
@@ -94,6 +105,21 @@ impl Api {
             restricted: Default::default(),
             locale: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mocked(call: impl Fn(&str, &Value, Option<&Session>) -> anyhow::Result<Value> + Send + Sync + 'static) -> Self {
+        let mut api = Self::with_account(Path::new(""), None);
+        api.mock_call = Some(Box::new(call));
+        api
+    }
+
+    #[cfg(test)]
+    pub(crate) fn switch_mock_account(&self, name: &str) {
+        assert!(self.mock_call.is_some());
+        let mut slot = self.account.write().unwrap();
+        *slot = Some(Arc::new(Session::new(name.into(), 0, None)));
+        self.epoch.fetch_add(1, Relaxed);
     }
 
     /// Restricted Mode: YouTube leaves out explicit songs and what else it finds mature.
@@ -435,6 +461,11 @@ impl Api {
     }
 
     async fn call_once(&self, endpoint: &str, body: &Value, account: Option<&Session>, fresh: bool, check: &(dyn Fn() -> anyhow::Result<()> + Sync)) -> anyhow::Result<Value> {
+        #[cfg(test)]
+        if let Some(call) = &self.mock_call {
+            check()?;
+            return call(endpoint, body, account);
+        }
         let mut web = self.web(fresh).await;
         if account.is_some() {
             self.wait_if_paused().await;

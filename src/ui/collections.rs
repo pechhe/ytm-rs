@@ -120,13 +120,13 @@ impl App {
     }
 
     /// Manually added songs are liked too, unless its "Adding songs likes them" is off.
-    pub(super) fn like_added(&mut self, playlist_id: &str, tracks: &[Track], from_suggestion: bool) {
+    pub(super) fn like_added(&mut self, playlist_id: &str, tracks: &[Track], from_suggestion: bool, epoch: u64) {
         if playlist_id == LIKED_MUSIC || self.like_on_add_off.contains(playlist_id) {
             return;
         }
         let unliked = likes_after_add(tracks, &self.liked, from_suggestion);
         if !unliked.is_empty() {
-            self.apply(Action::LikeMany(unliked, true));
+            self.apply(Action::LikeMany(unliked, true, epoch));
         }
     }
 
@@ -239,43 +239,6 @@ impl App {
         }
     }
 
-    /// Likes made here show at once, in the hearts and in Liked Music as kept. (A whole
-    /// reload asked for just before can still come back without them.)
-    pub(super) fn set_liked(&mut self, tracks: &[Track], like: bool) {
-        log::debug!("like={like}: {} songs, e.g. {:?}", tracks.len(), tracks.iter().take(3).map(|t| &t.id).collect::<Vec<_>>());
-        if like {
-            self.download_kept(LIKED_MUSIC, tracks);
-        }
-        for t in tracks {
-            if like {
-                self.liked.insert(t.id.clone());
-            } else {
-                self.liked.remove(&t.id);
-            }
-        }
-        // Not liked is not loved either.
-        let unloved: Vec<String> = tracks.iter().filter(|t| !like && self.loved.contains(&t.id)).map(|t| t.id.clone()).collect();
-        if !unloved.is_empty() {
-            if let Err(e) = self.library_db.clear_loved(&unloved) {
-                log::warn!("unlove: {e:#}");
-            }
-            let loved = std::sync::Arc::make_mut(&mut self.loved);
-            for id in &unloved {
-                loved.remove(id);
-            }
-            self.smart_ui.mark_dirty();
-        }
-        self.lists.set_liked(tracks, like);
-        if like {
-            self.note_likes(tracks);
-        } else {
-            self.unoffer(tracks);
-        }
-        // The rows moved: picks are by row number.
-        if self.page_list() == Some(LIKED_MUSIC) {
-            self.selection.clear();
-        }
-    }
 
     /// Play a kept album or playlist from the start; one still coming in fills the queue
     /// as the rest arrives.
@@ -509,7 +472,7 @@ impl App {
     }
 
     /// The backend checks its queue and the files before deciding what still needs to go.
-    fn download_kept(&mut self, id: &str, tracks: &[Track]) {
+    pub(super) fn download_kept(&mut self, id: &str, tracks: &[Track]) {
         if !self.wants_downloaded(id) {
             return;
         }

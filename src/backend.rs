@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Sender;
 use tokio::runtime::Runtime;
+use tokio::sync::watch;
 
 use crate::art::Art;
 use crate::audio::{AudioCmd, AudioHandle};
@@ -27,6 +28,249 @@ pub struct UnlikeVersions {
     pub stand_ins: HashMap<String, String>,
     /// Uploads that received a new rating while these unlikes were pending.
     pub keep: HashSet<String>,
+}
+
+type RatingDone = watch::Receiver<Vec<String>>;
+type PendingRating = (HashSet<String>, RatingDone);
+
+/// Reserve writes in the order the UI asks, not the order Tokio first polls them.
+/// An unlike that must discover its counterpart is a barrier: until it finishes it
+/// can affect any ID. Known pairs and unrelated single IDs need not wait on each other.
+#[derive(Default)]
+struct RatingWrites {
+    serial: u64,
+    latest: HashMap<String, u64>,
+    active: Vec<(RatingTargets, RatingDone)>,
+    epoch: u64,
+    pending_unlikes: (u64, HashSet<String>),
+}
+
+struct RatingTargets {
+    ids: HashSet<String>,
+    discovers_pair: bool,
+}
+
+impl RatingTargets {
+    fn of(req: &Req) -> Option<Self> {
+        let (ids, discovers_pair) = match req {
+            Req::Like { video_id, like } => ([video_id.clone()].into(), !like),
+            Req::Dislike { video_id, .. } | Req::RemoveRating { video_id, .. } | Req::EnsureLiked { video_id } => ([video_id.clone()].into(), false),
+            Req::UnlikeBoth { song, video } => ([song.clone(), video.clone()].into(), false),
+            Req::LikeMany { video_ids, like, versions } => {
+                let mut ids: HashSet<_> = video_ids.iter().cloned().collect();
+                let discovers = !like && video_ids.iter().any(|id| !versions.stand_ins.contains_key(id));
+                if !like {
+                    ids.extend(video_ids.iter().filter_map(|id| versions.stand_ins.get(id)).filter(|id| !versions.keep.contains(*id)).cloned());
+                }
+                (ids, discovers)
+            }
+            _ => return None,
+        };
+        Some(Self { ids, discovers_pair })
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.discovers_pair || other.discovers_pair || !self.ids.is_disjoint(&other.ids)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RatingStamp {
+    epoch: u64,
+    serial: u64,
+}
+
+/// The user-rating baseline for one transfer job, including its in-process pauses.
+pub(crate) struct TransferRatings {
+    writes: Arc<std::sync::Mutex<RatingWrites>>,
+    baseline: RatingStamp,
+}
+
+pub(crate) struct TransferLike {
+    pub done: watch::Sender<Vec<String>>,
+    pub waits: Vec<RatingDone>,
+}
+
+impl TransferRatings {
+    fn new(writes: Arc<std::sync::Mutex<RatingWrites>>, epoch: u64) -> Self {
+        let serial = writes.lock().unwrap().serial;
+        Self { writes, baseline: RatingStamp { epoch, serial } }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.baseline.epoch
+    }
+
+    pub(crate) fn user_changed(&self, id: &str) -> bool {
+        self.writes.lock().unwrap().user_changed(self.baseline, id)
+    }
+
+    pub(crate) fn try_like(&self, id: &str) -> Option<TransferLike> {
+        self.writes.lock().unwrap().reserve_transfer_like(self.baseline, id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mocked(epoch: u64) -> Self {
+        Self::new(Default::default(), epoch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_test(&self) -> Self {
+        Self::new(self.writes.clone(), self.epoch())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_batch_unlike(&self, id: &str) -> watch::Sender<Vec<String>> {
+        let req = Req::LikeMany { video_ids: vec![id.into()], like: false, versions: UnlikeVersions::default() };
+        self.writes.lock().unwrap().reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_unlike(&self, id: &str) -> watch::Sender<Vec<String>> {
+        let req = Req::UnlikeBoth { song: id.into(), video: "video".into() };
+        self.writes.lock().unwrap().reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_mock_unlike(&self, id: &str) -> Option<watch::Sender<Vec<String>>> {
+        let req = Req::Like { video_id: id.into(), like: false };
+        Some(self.writes.try_lock().ok()?.reserve(RatingTargets::of(&req).unwrap(), self.epoch()).done)
+    }
+}
+
+struct RatingTurn {
+    stamp: RatingStamp,
+    waits: Vec<RatingDone>,
+    // Publish failed IDs at completion; dropping also releases any waiters.
+    done: watch::Sender<Vec<String>>,
+}
+
+const RATING_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn request_now_wait(req: &Req) -> std::time::Duration {
+    match req {
+        Req::Like { like: false, .. } | Req::LikeMany { like: false, .. }
+        | Req::UnlikeBoth { .. } | Req::RemoveRating { was_disliked: false, .. } => RATING_DRAIN_WAIT,
+        _ => std::time::Duration::from_secs(3),
+    }
+}
+
+pub(crate) async fn wait_for_rating_writes(waits: Vec<RatingDone>) {
+    for mut previous in waits {
+        let _ = previous.changed().await;
+    }
+}
+
+/// Returns the IDs that failed or were still queued or in flight at the deadline.
+async fn drain_rating_writes(pending: Vec<PendingRating>) -> Vec<String> {
+    let waits = pending.iter().map(|(_, done)| done.clone()).collect();
+    let expired = tokio::time::timeout(RATING_DRAIN_WAIT, wait_for_rating_writes(waits)).await.is_err();
+    let mut ids = Vec::new();
+    for (targets, done) in pending {
+        if expired && matches!(done.has_changed(), Ok(false)) {
+            ids.extend(targets);
+        } else {
+            ids.extend(done.borrow().iter().cloned());
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn rating_failures(response: Option<&Resp>) -> &[String] {
+    match response {
+        Some(Resp::LikedMany { failed, .. }) => failed,
+        Some(Resp::Disliked { video_id, ok: false, .. } | Resp::RatingRemoved { video_id, ok: false, .. }) => std::slice::from_ref(video_id),
+        _ => &[],
+    }
+}
+
+fn report_closing_rating_failures(response: Option<&Resp>, warn: impl FnOnce(&[String])) {
+    let failed = rating_failures(response);
+    if !failed.is_empty() {
+        warn(failed);
+    }
+}
+
+impl RatingWrites {
+    fn pending(&self) -> Vec<PendingRating> {
+        self.active.iter().filter(|(_, done)| done.has_changed().is_ok())
+            .map(|(targets, done)| (targets.ids.clone(), done.clone())).collect()
+    }
+
+    fn reserve(&mut self, targets: RatingTargets, epoch: u64) -> RatingTurn {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.latest.clear();
+        }
+        self.serial += 1;
+        let stamp = RatingStamp { epoch, serial: self.serial };
+        self.latest.extend(targets.ids.iter().map(|id| (id.clone(), stamp.serial)));
+        self.active.retain(|(_, end)| end.has_changed().is_ok());
+        let waits = self.active.iter().filter(|(other, _)| targets.overlaps(other)).map(|(_, end)| end.clone()).collect();
+        let (done, end) = watch::channel(Vec::new());
+        self.active.push((targets, end));
+        RatingTurn { stamp, waits, done }
+    }
+
+    fn user_changed(&self, baseline: RatingStamp, id: &str) -> bool {
+        let (pending_epoch, pending) = &self.pending_unlikes;
+        (*pending_epoch == baseline.epoch && pending.contains(id))
+            || (self.epoch == baseline.epoch && self.latest.get(id).is_some_and(|serial| *serial > baseline.serial))
+    }
+
+    fn reserve_transfer_like(&mut self, baseline: RatingStamp, id: &str) -> Option<TransferLike> {
+        if self.user_changed(baseline, id) {
+            return None;
+        }
+        self.active.retain(|(_, end)| end.has_changed().is_ok());
+        if self.active.iter().any(|(other, _)| other.ids.contains(id)) {
+            return None;
+        }
+        // Take a turn behind discoveries already queued, so new ones can't overtake
+        // this song. This turn does not supersede user ratings or their generations.
+        let waits = self.active.iter().filter(|(other, _)| other.discovers_pair).map(|(_, end)| end.clone()).collect();
+        let targets = RatingTargets { ids: [id.to_owned()].into(), discovers_pair: false };
+        let (done, end) = watch::channel(Vec::new());
+        self.active.push((targets, end));
+        Some(TransferLike { done, waits })
+    }
+
+    fn remember_counterparts(&mut self, stamp: RatingStamp, response: &Resp) {
+        if stamp.epoch == self.epoch
+            && let Resp::Liked { like: false, others, .. } | Resp::LikedMany { like: false, others, .. } = response
+        {
+            for id in others {
+                let generation = self.latest.entry(id.clone()).or_default();
+                *generation = (*generation).max(stamp.serial);
+            }
+        }
+    }
+
+    fn current_response(&self, stamp: RatingStamp, epoch: u64, mut response: Resp) -> Option<Resp> {
+        if epoch != stamp.epoch {
+            return None;
+        }
+        let current = |id: &String| self.latest.get(id).is_none_or(|serial| *serial <= stamp.serial);
+        let relevant = match &mut response {
+            Resp::Liked { video_ids, others, .. } => {
+                video_ids.retain(current);
+                others.retain(current);
+                !video_ids.is_empty() || !others.is_empty()
+            }
+            Resp::LikedMany { video_ids, failed, others, .. } => {
+                video_ids.retain(current);
+                failed.retain(current);
+                others.retain(current);
+                !video_ids.is_empty() || !failed.is_empty() || !others.is_empty()
+            }
+            Resp::Disliked { video_id, .. } | Resp::RatingRemoved { video_id, .. } => current(video_id),
+            Resp::LikeProgress { taken, .. } => { taken.retain(current); true }
+            _ => true,
+        };
+        relevant.then_some(response)
+    }
 }
 
 pub enum Req {
@@ -126,6 +370,8 @@ pub enum Req {
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
     GaplessStarted { video_id: String, generation: u64 },
     Like { video_id: String, like: bool },
+    /// Love added to a liked song: reassert the like quietly after any earlier unlike.
+    EnsureLiked { video_id: String },
     /// Take away the likes of a music video and the song version standing in for it.
     UnlikeBoth { song: String, video: String },
     /// Several likes (or unlikes) one after another, for a selection.
@@ -202,7 +448,7 @@ impl Req {
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
             Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
-            Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
+            Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } | Req::EnsureLiked { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
             Req::RemoveRating { .. } => crate::tr!("backend-rating"),
             Req::CreatePlaylist { .. } | Req::SyncSmartMirrors { .. } => crate::tr!("transfer-create-playlist"),
@@ -227,7 +473,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Playlist { quiet: true, .. } | Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. })
+        matches!(self, Req::Playlist { quiet: true, .. } | Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. } | Req::EnsureLiked { .. })
     }
 }
 
@@ -504,6 +750,8 @@ pub enum PlaylistChange {
 }
 
 pub enum Resp {
+    /// Checked when consumed, since a newer click can arrive after this was sent.
+    RatingWrite { stamp: RatingStamp, response: Box<Resp> },
     Home(ytm::HomePage),
     HomeMore(ytm::HomePage),
     QuickPicksMore { seed: String, tracks: Vec<Track> },
@@ -574,7 +822,7 @@ pub enum Resp {
     /// What was asked to play (a `Req::PlayCollection`), its name, and its songs.
     PlayQueue { target: Target, title: String, tracks: Vec<Track> },
     /// `other`: its other version, whose like went with this one.
-    Liked { video_id: String, like: bool, other: Option<String> },
+    Liked { video_ids: Vec<String>, like: bool, others: Vec<String> },
     Disliked { video_id: String, skip_generation: Option<u64>, ok: bool },
     RatingRemoved { video_id: String, was_disliked: bool, ok: bool },
     SongRating { video_id: String, round: u64, rating: Option<ytm::SongRating> },
@@ -584,7 +832,7 @@ pub enum Resp {
     LikedMany { video_ids: Vec<String>, failed: Vec<String>, like: bool, others: Vec<String> },
     /// A subscribe or unsubscribe went through (`ok`), or didn't.
     Subscribed { channel_id: String, on: bool, ok: bool },
-    PlaylistCreated { id: String, added: Vec<Track>, add_error: Option<String> },
+    PlaylistCreated { id: String, added: Vec<Track>, add_error: Option<String>, epoch: u64 },
     /// A smart playlist's copy is in step (its id), or couldn't be made so.
     SmartMirrors { epoch: u64, view: Option<crate::smart_mirror::View> },
     SmartMirrorDuplicatesDeleted { epoch: u64, error: Option<String> },
@@ -648,6 +896,19 @@ impl CollectionAccount {
 }
 
 impl Resp {
+    /// The channel can change after the backend queues an answer but before the UI
+    /// acts on it (auto-liking a confirmed add or offering to retry duplicates).
+    pub(crate) fn for_playlist_add_epoch(self, current: u64) -> Option<Self> {
+        match &self {
+            Self::PlaylistCreated { epoch, .. } | Self::AddedToPlaylist { epoch, .. } | Self::AlreadyInPlaylist { epoch, .. }
+                if *epoch != current => {
+                    log::warn!("account or channel changed before applying playlist add response");
+                    None
+                }
+            _ => Some(self),
+        }
+    }
+
     /// An answer that belongs to the signed-in account and channel it was asked as.
     fn is_account_scoped(&self) -> bool {
         matches!(
@@ -664,6 +925,7 @@ impl Resp {
                 | Resp::Account { .. }
                 | Resp::Channels(_)
                 | Resp::ServerQueue(_)
+                | Resp::RatingWrite { .. }
                 | Resp::Liked { .. }
                 | Resp::Disliked { .. }
                 | Resp::RatingRemoved { .. }
@@ -731,6 +993,8 @@ pub const LIKE_GAP: std::time::Duration = std::time::Duration::from_millis(400);
 /// side, one undoes the other (a transfer skips songs as liked that an unlike run then
 /// takes out).
 pub static LIKES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(test)]
+pub(crate) static LIKES_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PLAYLIST_MOVES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 
@@ -745,10 +1009,12 @@ pub const LIKE_WAIT: std::time::Duration = std::time::Duration::from_millis(1500
 /// API (after its shared pause while the account is limited); one that hangs or fails is
 /// sent again, up to three times in all. An unlike removes the counterpart's like too,
 /// unless that version received a new rating.
-async fn like_one(api: &ytmapi::Api, id: &str, like: bool, versions: &UnlikeVersions, others: &mut Vec<String>) -> bool {
-    let epoch = api.epoch();
+async fn like_one(api: &ytmapi::Api, id: &str, like: bool, versions: &UnlikeVersions, others: &mut Vec<String>, epoch: u64) -> bool {
     for tries in 0..3 {
-        match tokio::time::timeout(LIKE_WAIT, ytm::set_like(api, id, like)).await {
+        if api.epoch() != epoch {
+            return false;
+        }
+        match tokio::time::timeout(LIKE_WAIT, ytm::set_like(api, epoch, id, like)).await {
             Ok(Ok(())) => {
                 // Outside that wait: it takes longer, and checking Liked Music afterwards
                 // catches a like that's still there.
@@ -757,7 +1023,8 @@ async fn like_one(api: &ytmapi::Api, id: &str, like: bool, versions: &UnlikeVers
                         Some(video) if versions.keep.contains(video) => Ok(None),
                         Some(video) => {
                             tokio::time::sleep(LIKE_GAP).await;
-                            ytm::set_like(api, video, false).await.map(|()| Some(video.clone()))
+                            if api.epoch() != epoch { return false; }
+                            ytm::set_like(api, epoch, video, false).await.map(|()| Some(video.clone()))
                         }
                         None => ytm::remove_other_half_like(api, id, epoch, &versions.keep).await,
                     };
@@ -795,12 +1062,12 @@ async fn like_one(api: &ytmapi::Api, id: &str, like: bool, versions: &UnlikeVers
 /// or the known stand-ins in Liked Music).
 pub async fn like_many(
     api: &ytmapi::Api,
+    epoch: u64,
     ids: Vec<String>,
     like: bool,
     versions: &UnlikeVersions,
     mut progress: impl FnMut(Option<&str>, usize),
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let epoch = api.epoch();
     let _turn = match LIKES.try_lock() {
         Ok(turn) => turn,
         Err(_) => {
@@ -817,7 +1084,8 @@ pub async fn like_many(
     let mut failed = Vec::new();
     let mut others = Vec::new();
     for (i, id) in ids.iter().enumerate() {
-        let taken = like_one(api, id, like, versions, &mut others).await;
+        if api.epoch() != epoch { return (Vec::new(), ids, Vec::new()); }
+        let taken = like_one(api, id, like, versions, &mut others, epoch).await;
         if !taken {
             failed.push(id.clone());
         }
@@ -831,6 +1099,7 @@ pub async fn like_many(
             break;
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if api.epoch() != epoch { return (Vec::new(), ids, Vec::new()); }
         let listed: std::collections::HashSet<String> = match ytm::playlist(api, "LM", true, None).await {
             Ok(lm) => lm.tracks.into_iter().map(|t| t.id).collect(),
             Err(e) => {
@@ -853,7 +1122,8 @@ pub async fn like_many(
         }
         // The second go is paced either way.
         for id in &left {
-            like_one(api, id, like, versions, &mut others).await;
+            if api.epoch() != epoch { return (Vec::new(), ids, Vec::new()); }
+            like_one(api, id, like, versions, &mut others, epoch).await;
             tokio::time::sleep(LIKE_GAP).await;
         }
     }
@@ -1165,6 +1435,14 @@ pub struct Backend {
     smart_mirrors: Arc<tokio::sync::Mutex<crate::smart_mirror::Sync>>,
     /// Albums and playlists being downloaded.
     batch: Arc<std::sync::Mutex<DownloadQueue>>,
+    rating_writes: Arc<std::sync::Mutex<RatingWrites>>,
+}
+
+fn tag_rating_response(stamp: Option<RatingStamp>, response: Resp) -> Resp {
+    match stamp {
+        Some(stamp) => Resp::RatingWrite { stamp, response: Box::new(response) },
+        None => response,
+    }
 }
 
 impl Backend {
@@ -1182,19 +1460,29 @@ impl Backend {
         std::fs::create_dir_all(&storage)?;
         let data_dir = storage;
         ytdlp::remove_leftover_cookies(&data_dir);
-        let http = crate::proxy::http();
-        let lyrics = Arc::new(lyrics::Client::new(http.clone(), &data_dir));
-        let translate = Arc::new(crate::translate::Client::new(http, &data_dir));
-        let jsc = Arc::new(jsc::Solver::new(&data_dir));
-        let api = Arc::new(ytmapi::Api::new(&data_dir));
+        let api = ytmapi::Api::new(&data_dir);
         if crate::proxy::needs_relay()
             && let Err(e) = rt.block_on(crate::proxy::start_relay())
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default(), smart_mirrors: Default::default() };
+        let backend = Self::with_api(rt, api, data_dir, tx, audio, wake);
         backend.keep_signed_in();
         Ok(backend)
+    }
+
+    fn with_api(rt: Runtime, api: ytmapi::Api, data_dir: PathBuf, tx: Sender<Resp>, audio: AudioHandle, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let http = crate::proxy::http();
+        let lyrics = Arc::new(lyrics::Client::new(http.clone(), &data_dir));
+        let translate = Arc::new(crate::translate::Client::new(http, &data_dir));
+        let jsc = Arc::new(jsc::Solver::new(&data_dir));
+        Self { rt: Arc::new(rt), api: Arc::new(api), tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default(), smart_mirrors: Default::default(), rating_writes: Default::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mocked(api: ytmapi::Api, data_dir: PathBuf) -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        Self::with_api(rt, api, data_dir, crossbeam_channel::unbounded().0, AudioHandle::disconnected(), Arc::new(|| {}))
     }
 
     /// Refresh the session's cookies every few minutes, as an open YouTube tab does:
@@ -1311,7 +1599,50 @@ impl Backend {
         rx
     }
 
+    fn rating_turn(&self, req: &Req, epoch: u64) -> Option<RatingTurn> {
+        let targets = RatingTargets::of(req)?;
+        Some(self.rating_writes.lock().unwrap().reserve(targets, epoch))
+    }
+
+    pub(crate) fn transfer_ratings(&self) -> TransferRatings {
+        TransferRatings::new(self.rating_writes.clone(), self.api.epoch())
+    }
+
+    pub fn set_pending_unlikes(&self, epoch: u64, ids: &[String]) {
+        self.rating_writes.lock().unwrap().pending_unlikes = (epoch, ids.iter().cloned().collect());
+    }
+
+    /// A rating queued for a previous account or channel must not reserve a turn
+    /// or change the current account's generations.
+    fn stale_rating(&self, req: &Req, epoch: u64) -> bool {
+        if self.api.epoch() != epoch && let Some(targets) = RatingTargets::of(req) {
+            log::warn!("{}: account or channel changed before sending ratings for {:?}", req.name(), targets.ids);
+            return true;
+        }
+        false
+    }
+
+    pub fn current_rating_response(&self, stamp: RatingStamp, response: Resp) -> Option<Resp> {
+        self.rating_writes.lock().unwrap().current_response(stamp, self.api.epoch(), response)
+    }
+
     pub fn request(&self, req: Req) {
+        let account = CollectionAccount::capture(&self.api);
+        self.dispatch(req, account.epoch, account);
+    }
+
+    pub fn request_at(&self, req: Req, epoch: u64) {
+        self.dispatch(req, epoch, CollectionAccount::capture(&self.api));
+    }
+
+    fn dispatch(&self, req: Req, epoch: u64, account: CollectionAccount) {
+        let epoch = match &req {
+            Req::AddToPlaylist { epoch, .. } => *epoch,
+            _ => epoch,
+        };
+        if self.stale_rating(&req, epoch) {
+            return;
+        }
         let (what, quiet) = (req.name(), req.quiet());
         let play_gen = match &req {
             Req::Play { generation, .. } => Some(*generation),
@@ -1345,14 +1676,20 @@ impl Backend {
         };
         let this = self.clone();
         let t0 = std::time::Instant::now();
-        let account = CollectionAccount::capture(&self.api);
-        let epoch = match &req {
-            Req::AddToPlaylist { epoch, .. } => *epoch,
-            _ => account.epoch,
-        };
         let request_account = account.clone();
+        let (stamp, waits, done) = match self.rating_turn(&req, epoch) {
+            Some(turn) => (Some(turn.stamp), turn.waits, Some(turn.done)),
+            None => (None, Vec::new(), None),
+        };
         let task = self.rt.spawn(async move {
-            let r = this.handle(req, request_account).await;
+            wait_for_rating_writes(waits).await;
+            if stamp.is_some() && this.stale_rating(&req, epoch) {
+                return None;
+            }
+            let r = this.handle(req, request_account, stamp).await;
+            if let (Some(stamp), Some(response)) = (stamp, &r) {
+                this.rating_writes.lock().unwrap().remember_counterparts(stamp, response);
+            }
             log::debug!("{what}: done in {:?}", t0.elapsed());
             r
         });
@@ -1374,6 +1711,8 @@ impl Backend {
             };
             // An album or playlist load that failed ends too, so its page stops waiting.
             end_failed_collection(&this.tx, &*this.wake, collection, account, resp.as_ref());
+            // Closing still needs the write outcome even when its UI response is stale.
+            let failed = rating_failures(resp.as_ref()).to_vec();
             // Asked as another sign-in or channel than the one now used: it isn't this one's.
             let resp = resp.filter(|r| {
                 let stale = this.api.epoch() != epoch && r.is_account_scoped();
@@ -1400,7 +1739,7 @@ impl Backend {
             let radio_failed = radio_ask.filter(|_| !matches!(resp, Some(Resp::Radio { .. })));
             if resp.is_some() || kept.is_some() || radio_failed.is_some() {
                 if let Some(resp) = resp {
-                    let _ = this.tx.send(resp);
+                    let _ = this.tx.send(tag_rating_response(stamp, resp));
                 }
                 if let Some(ask) = radio_failed {
                     let _ = this.tx.send(Resp::RadioFailed { ask });
@@ -1409,6 +1748,9 @@ impl Backend {
                     let _ = this.tx.send(Resp::KeptDownloadChecked(kept));
                 }
                 this.wake();
+            }
+            if let Some(done) = done && !failed.is_empty() {
+                let _ = done.send(failed);
             }
             if this.api.take_signed_out() {
                 this.check_session().await;
@@ -1474,18 +1816,93 @@ impl Backend {
         }
     }
 
-    /// A request answered before this returns (or given up on after a few seconds), its
-    /// answer dropped: for the app closing, which can't wait for one.
-    pub fn request_now(&self, req: Req) {
-        let what = req.name();
-        // In the runtime: a timeout made outside it panics.
-        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req, CollectionAccount::capture(&self.api))).await }).is_err() {
-            log::warn!("{what}: no answer before closing");
-        }
+    /// Before quit or an account change, give outstanding ratings one bounded window,
+    /// including any request whose undo notice has already disappeared. Return the IDs
+    /// cleared in SQLite by the direct settle, which has no UI response handler.
+    pub fn settle_now(&self, req: Option<(Req, Option<u64>)>, db: &crate::library_db::LibraryDb) -> Vec<String> {
+        let pending = self.rating_writes.lock().unwrap().pending();
+        self.rt.block_on(async {
+            let queued = async {
+                let unsent = drain_rating_writes(pending).await;
+                if !unsent.is_empty() {
+                    log::warn!("ratings failed or were not confirmed before closing: {unsent:?}");
+                }
+            };
+            let undo = async {
+                if let Some((req, epoch)) = req {
+                    self.request_now(req, epoch, db).await
+                } else {
+                    Vec::new()
+                }
+            };
+            tokio::join!(queued, undo).1
+        })
     }
 
-    async fn handle(&self, req: Req, account: CollectionAccount) -> Option<Resp> {
+    /// Finish the last undoable change inside the same closing window.
+    async fn request_now(&self, req: Req, epoch: Option<u64>, db: &crate::library_db::LibraryDb) -> Vec<String> {
+        let what = req.name();
+        let account = CollectionAccount::capture(&self.api);
+        let epoch = epoch.unwrap_or(account.epoch);
+        if self.stale_rating(&req, epoch) {
+            return Vec::new();
+        }
+        let wait = request_now_wait(&req);
+        let deadline = tokio::time::Instant::now() + wait;
+        let targets = RatingTargets::of(&req);
+        let turn = self.rating_turn(&req, epoch);
+        let mut started = false;
+        let mut cleared = Vec::new();
+        let run = async {
+            if let Some(turn) = turn {
+                wait_for_rating_writes(turn.waits).await;
+                if !self.stale_rating(&req, epoch) {
+                    started = true;
+                    let response = self.handle(req, account, Some(turn.stamp)).await;
+                    if let Some(response) = &response {
+                        self.rating_writes.lock().unwrap().remember_counterparts(turn.stamp, response);
+                    }
+                    report_closing_rating_failures(response.as_ref(), |failed| {
+                        log::warn!("{what}: failed to save ratings before closing: {failed:?}");
+                    });
+                    // An undo settled here has no UI success handler to update SQLite.
+                    if let Some(response) = response.and_then(|r| self.current_rating_response(turn.stamp, r)) {
+                        let ids = match response {
+                            Resp::Liked { mut video_ids, like: false, others }
+                            | Resp::LikedMany { mut video_ids, like: false, others, .. } => {
+                                video_ids.extend(others);
+                                video_ids
+                            }
+                            Resp::RatingRemoved { video_id, was_disliked: false, ok: true } => vec![video_id],
+                            _ => Vec::new(),
+                        };
+                        if !ids.is_empty() {
+                            match db.clear_likes_before(&ids, deadline.into_std()) {
+                                Ok(()) => cleared = ids,
+                                Err(e) => log::warn!("{what}: could not save confirmed unlikes before closing: {ids:?}: {e:#}"),
+                            }
+                        }
+                    }
+                }
+                drop(turn.done);
+            } else {
+                self.handle(req, account, None).await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, run).await.is_err() {
+            if let Some(targets) = targets {
+                let status = if started { "not all confirmed" } else { "unsent" };
+                log::warn!("{what}: ratings {status} at the {wait:?} deadline: {:?}", targets.ids);
+            } else {
+                log::warn!("{what}: no answer before closing");
+            }
+        }
+        cleared
+    }
+
+    async fn handle(&self, req: Req, account: CollectionAccount, stamp: Option<RatingStamp>) -> Option<Resp> {
         let api = &*self.api;
+        let rating_epoch = || stamp.expect("rating writes must be reserved").epoch;
         // Personalised pages ask as the account when signed in, like music.youtube.com.
         let me = self.is_logged_in();
         let (what, quiet) = (req.name(), req.quiet());
@@ -1722,11 +2139,11 @@ impl Backend {
                     return Ok(None);
                 }
                 Req::Like { video_id, like } => {
-                    let epoch = api.epoch();
-                    match ytm::set_like(api, &video_id, like).await {
+                    let epoch = rating_epoch();
+                    match ytm::set_like(api, epoch, &video_id, like).await {
                         Ok(_) => {
                             let other = if like { None } else { ytm::remove_other_half_like(api, &video_id, epoch, &HashSet::new()).await? };
-                            Resp::Liked { video_id, like, other }
+                            Resp::Liked { video_ids: vec![video_id], like, others: other.into_iter().collect() }
                         }
                         // Shown as done already: told apart, so it comes back as it was.
                         Err(e) => {
@@ -1735,17 +2152,17 @@ impl Backend {
                         }
                     }
                 }
+                Req::EnsureLiked { video_id } => {
+                    ytm::set_like(api, rating_epoch(), &video_id, true).await?;
+                    return Ok(None);
+                }
                 Req::UnlikeBoth { song, video } => {
-                    let epoch = api.epoch();
-                    let song_went = ytm::set_like(api, &song, false).await;
+                    let epoch = rating_epoch();
+                    let song_went = ytm::set_like(api, epoch, &song, false).await;
                     tokio::time::sleep(LIKE_GAP).await;
-                    if api.epoch() != epoch {
-                        return Ok(None);
-                    }
-                    let video_went = ytm::set_like(api, &video, false).await;
+                    let video_went = ytm::set_like(api, epoch, &video, false).await;
                     if song_went.is_ok() && video_went.is_ok() {
-                        let _ = self.tx.send(Resp::Liked { video_id: song, like: false, other: None });
-                        Resp::Liked { video_id: video, like: false, other: None }
+                        Resp::Liked { video_ids: vec![song, video], like: false, others: Vec::new() }
                     } else {
                         // Told apart, so what's still liked comes back with a reload.
                         log::warn!("unliking {song} and {video}: {song_went:?}, {video_went:?}");
@@ -1756,23 +2173,23 @@ impl Backend {
                         Resp::LikedMany { video_ids, failed, like: false, others: Vec::new() }
                     }
                 }
-                Req::LikeMany { video_ids, like, versions } => self.like_many(video_ids, like, versions).await?,
+                Req::LikeMany { video_ids, like, versions } => self.like_many(video_ids, like, versions, stamp.expect("rating writes must be reserved")).await?,
                 Req::Dislike { video_id, skip_generation } => {
-                    let result = ytm::dislike(api, &video_id).await;
+                    let result = ytm::dislike(api, rating_epoch(), &video_id).await;
                     if let Err(e) = &result {
                         log::warn!("disliking {video_id}: {e:#}");
                     }
                     Resp::Disliked { video_id, skip_generation, ok: result.is_ok() }
                 }
                 Req::RemoveRating { video_id, was_disliked } => {
-                    let result = ytm::set_like(api, &video_id, false).await;
+                    let result = ytm::set_like(api, rating_epoch(), &video_id, false).await;
                     if let Err(e) = &result {
                         log::warn!("removing rating of {video_id}: {e:#}");
                     }
                     Resp::RatingRemoved { video_id, was_disliked, ok: result.is_ok() }
                 }
                 Req::CreatePlaylist { title, tracks } => {
-                    let epoch = api.epoch();
+                    let epoch = account.epoch;
                     let id = ytm::create_playlist(api, &title, None).await?;
                     let result = if !tracks.is_empty() && api.epoch() == epoch {
                         let video_ids: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
@@ -1780,7 +2197,7 @@ impl Backend {
                     } else {
                         Ok(None)
                     };
-                    playlist_created_answer(id, tracks, result)
+                    playlist_created_answer(epoch, id, tracks, result)
                 }
                 Req::SyncSmartMirrors { db, epoch } => {
                     let view = crate::smart_mirror::update(&self.smart_mirrors, api, &db, epoch).await
@@ -3229,13 +3646,22 @@ impl Backend {
     /// Like or unlike a selection, one at a time, then check Liked Music and try again
     /// what didn't take. Unlikes still listed after that count as refused; likes aren't
     /// counted so (songs that can't be played are liked but not listed).
-    async fn like_many(&self, ids: Vec<String>, like: bool, versions: UnlikeVersions) -> anyhow::Result<Resp> {
+    async fn like_many(&self, ids: Vec<String>, like: bool, versions: UnlikeVersions, stamp: RatingStamp) -> anyhow::Result<Resp> {
         let total = ids.len();
-        let (done, failed, others) = like_many(&self.api, ids, like, &versions, |taken, n| {
-            let _ = self.tx.send(Resp::LikeProgress { taken: taken.into_iter().map(str::to_owned).collect(), done: n, total, like });
+        let (done, mut failed, others) = like_many(&self.api, stamp.epoch, ids, like, &versions, |taken, n| {
+            let progress = Resp::LikeProgress { taken: taken.into_iter().map(str::to_owned).collect(), done: n, total, like };
+            let _ = self.tx.send(tag_rating_response(Some(stamp), progress));
             self.wake();
         })
         .await;
+        if !like {
+            // Known counterparts were also taken out of the local list. If the write
+            // failed before they were removed, their optimistic edits must end too.
+            let failed_other: HashSet<_> = failed.iter().filter_map(|id| versions.stand_ins.get(id))
+                .filter(|id| !versions.keep.contains(*id) && !others.contains(*id) && !done.contains(*id) && !failed.contains(*id))
+                .cloned().collect();
+            failed.extend(failed_other);
+        }
         // Even when all were refused: the app stops waiting on them and shows them as they are.
         Ok(Resp::LikedMany { video_ids: done, failed, like, others })
     }
@@ -3360,13 +3786,13 @@ fn playlist_add_toast_translates_an_unconfirmed_reply() {
     assert!(matches!(answer, Resp::AddedToPlaylist { error: Some(error), .. } if error == expected));
 }
 
-fn playlist_created_answer(id: String, tracks: Vec<Track>, result: anyhow::Result<Option<HashSet<String>>>) -> Resp {
+fn playlist_created_answer(epoch: u64, id: String, tracks: Vec<Track>, result: anyhow::Result<Option<HashSet<String>>>) -> Resp {
     let (added, add_error) = match result {
         Ok(Some(ids)) => (confirmed_tracks(tracks, ids), None),
         Ok(None) => (Vec::new(), None),
         Err(e) => (Vec::new(), Some(playlist_add_error(crate::tr!("ui-add-playlist"), &e))),
     };
-    Resp::PlaylistCreated { id, added, add_error }
+    Resp::PlaylistCreated { id, added, add_error, epoch }
 }
 
 fn playlist_add_error(operation: &str, error: &anyhow::Error) -> String {
@@ -3382,9 +3808,9 @@ fn playlist_add_error(operation: &str, error: &anyhow::Error) -> String {
 #[test]
 fn initial_playlist_add_toast_translates_an_unconfirmed_reply() {
     let track = Track { id: "v".to_owned(), ..Default::default() };
-    let answer = playlist_created_answer("PLA".to_owned(), vec![track], Err(ytm::UnconfirmedPlaylistAdd.into()));
+    let answer = playlist_created_answer(0, "PLA".to_owned(), vec![track], Err(ytm::UnconfirmedPlaylistAdd.into()));
     let expected = crate::tr!("backend-error", operation = crate::tr!("ui-add-playlist"), error = crate::tr!("backend-playlist-add-unconfirmed"));
-    assert!(matches!(answer, Resp::PlaylistCreated { id, added, add_error: Some(error) } if id == "PLA" && added.is_empty() && error == expected));
+    assert!(matches!(answer, Resp::PlaylistCreated { id, added, add_error: Some(error), epoch: 0 } if id == "PLA" && added.is_empty() && error == expected));
 }
 
 fn confirmed_tracks(tracks: Vec<Track>, mut added: HashSet<String>) -> Vec<Track> {
@@ -3543,6 +3969,251 @@ fn unreachable(e: &anyhow::Error) -> bool {
 
 pub fn art_url(t: &Track) -> Option<String> {
     model::pick(&t.thumbs, 120).map(|u| sized(u, 544))
+}
+
+#[cfg(test)]
+mod rating_write_tests {
+    use super::*;
+
+    fn like(id: &str, like: bool) -> Req {
+        Req::Like { video_id: id.into(), like }
+    }
+
+    fn reserve(writes: &mut RatingWrites, req: Req, epoch: u64) -> RatingTurn {
+        writes.reserve(RatingTargets::of(&req).unwrap(), epoch)
+    }
+
+    #[test]
+    fn queued_playlist_add_answers_expire_on_channel_switch() {
+        let api = ytmapi::Api::mocked(|endpoint, _, _| Ok(match endpoint {
+            "playlist/create" => serde_json::json!({"status": "STATUS_SUCCEEDED", "playlistId": "PLnew"}),
+            "browse/edit_playlist" => serde_json::json!({"status": "STATUS_SUCCEEDED", "playlistEditResults": [
+                {"playlistEditVideoAddedResultData": {"setVideoId": "entry", "videoId": "song"}}
+            ]}),
+            _ => panic!("unexpected request: {endpoint}"),
+        }));
+        let dir = std::env::temp_dir().join(format!("ytm-playlist-add-{}", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let backend = Backend::with_api(rt, api, dir.clone(), tx, AudioHandle::disconnected(), Arc::new({
+            let changed = changed.clone();
+            move || changed.notify_one()
+        }));
+        let track = Track { id: "song".into(), ..Default::default() };
+        for create in [false, true] {
+            backend.api.switch_mock_account("old");
+            let asked = backend.api.epoch();
+            let req = if create {
+                Req::CreatePlaylist { title: "New playlist".into(), tracks: vec![track.clone()] }
+            } else {
+                Req::AddToPlaylist { epoch: asked, playlist_id: "PLold".into(), tracks: vec![track.clone()], kind: PlaylistAdd::Manual(ytm::Duplicates::Ask), db: db.clone() }
+            };
+            backend.request(req);
+            // The backend has accepted and enqueued the response; the UI has not read it.
+            backend.rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(1), changed.notified()).await.unwrap();
+            });
+            let answer = rx.try_recv().unwrap().for_playlist_add_epoch(asked).expect("still current before the switch");
+            match &answer {
+                Resp::PlaylistCreated { epoch, added, .. } | Resp::AddedToPlaylist { epoch, added, .. } => {
+                    assert_eq!(*epoch, asked);
+                    assert_eq!(added[0].id, "song");
+                }
+                _ => panic!("expected a confirmed playlist addition"),
+            }
+            backend.api.switch_mock_account("new");
+            assert!(answer.for_playlist_add_epoch(backend.api.epoch()).is_none(), "the UI must drop the old answer before auto-liking");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settling_unlikes_gives_the_rating_queue_and_transport_a_longer_bounded_window() {
+        let batch = Req::LikeMany { video_ids: vec!["song".into()], like: false, versions: Default::default() };
+        for req in [batch, like("song", false), Req::UnlikeBoth { song: "song".into(), video: "video".into() }, Req::RemoveRating { video_id: "song".into(), was_disliked: false }] {
+            let wait = request_now_wait(&req);
+            assert!(wait > request_now_wait(&like("song", true)));
+            assert!(wait <= std::time::Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn closing_batch_reports_just_the_failed_ids_even_before_the_deadline() {
+        let response = |failed: Vec<String>| Some(Resp::LikedMany {
+            video_ids: vec!["saved".into()], failed, like: false, others: Vec::new(),
+        });
+        let mut warned = Vec::new();
+        report_closing_rating_failures(response(vec!["refused".into(), "also-refused".into()]).as_ref(), |ids| warned.extend_from_slice(ids));
+        assert_eq!(warned, ["refused", "also-refused"]);
+        report_closing_rating_failures(response(Vec::new()).as_ref(), |_| panic!("successful batch must not warn"));
+    }
+
+    #[test]
+    fn closing_bounds_a_contended_sqlite_write_after_a_late_success() {
+        use crate::library_db::LibraryDbDesktopExt;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let answered = Arc::new(Mutex::new(None));
+        let api = ytmapi::Api::mocked({
+            let answered = answered.clone();
+            move |endpoint, body, _| {
+                assert_eq!(endpoint, "like/removelike");
+                assert_eq!(body["target"]["videoId"], "song");
+                *answered.lock().unwrap() = Some(Instant::now());
+                Ok(serde_json::json!({"status": "STATUS_SUCCEEDED"}))
+            }
+        });
+        api.switch_mock_account("channel");
+        let epoch = api.epoch();
+        let dir = std::env::temp_dir().join(format!("ytm-drain-sqlite-{}", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        let track = Track { id: "song".into(), ..Default::default() };
+        db.record_like_state(&track, true).unwrap();
+        let writer = rusqlite::Connection::open(dir.join("library.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let backend = Backend::mocked(api, dir.clone());
+        let earlier = reserve(&mut backend.rating_writes.lock().unwrap(), like("song", true), epoch);
+        let started = Instant::now();
+        let release = tokio::time::Instant::from_std(started + Duration::from_secs(9));
+        backend.rt.spawn(async move {
+            tokio::time::sleep_until(release).await;
+            drop(earlier.done);
+        });
+        let req = Req::RemoveRating { video_id: track.id, was_disliked: false };
+        let cleared = backend.settle_now(Some((req, Some(epoch))), &db);
+        let elapsed = started.elapsed();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(cleared.is_empty(), "the write was still contended at the deadline");
+        assert!(db.all_tracks().unwrap()[0].liked_at.is_some(), "an abandoned write must not change the rating");
+        drop(writer);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        let response_after = answered.lock().unwrap().expect("the unlike must be confirmed").duration_since(started);
+        assert!((Duration::from_secs(9)..RATING_DRAIN_WAIT).contains(&response_after), "reply arrived at {response_after:?}");
+        assert!(elapsed <= RATING_DRAIN_WAIT + Duration::from_millis(500), "closing took {elapsed:?}");
+    }
+
+    #[test]
+    fn closing_reports_failures_from_already_queued_batches() {
+        let api = ytmapi::Api::mocked(|endpoint, body, _| {
+            assert_eq!(endpoint, "like/like");
+            let status = if body["target"]["videoId"] == "refused" { "STATUS_FAILED" } else { "STATUS_SUCCEEDED" };
+            Ok(serde_json::json!({"status": status}))
+        });
+        api.switch_mock_account("channel");
+        let dir = std::env::temp_dir().join(format!("ytm-drain-{}", uuid::Uuid::new_v4()));
+        let backend = Backend::mocked(api, dir);
+        for id in ["saved", "refused"] {
+            backend.request(Req::LikeMany { video_ids: vec![id.into()], like: true, versions: Default::default() });
+        }
+        let pending = backend.rating_writes.lock().unwrap().pending();
+        assert_eq!(pending.len(), 2);
+        let unsent = backend.rt.block_on(async {
+            let _serial = LIKES_TEST.lock().await;
+            drain_rating_writes(pending).await
+        });
+        assert_eq!(unsent, ["refused"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_without_an_undo_waits_for_already_queued_unlikes() {
+        let mut writes = RatingWrites::default();
+        let active = reserve(&mut writes, like("other", true), 1);
+        let expired = reserve(&mut writes, like("song", false), 1);
+        let pending = writes.pending();
+        let mut drain = std::pin::pin!(drain_rating_writes(pending));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(drain.as_mut().poll(&mut cx).is_pending(), "closing must wait even without an undo request");
+        drop(active.done);
+        assert!(drain.as_mut().poll(&mut cx).is_pending(), "the queued write still has time to finish");
+        assert_eq!(drain.await, ["song"], "only the unfinished write is reported at the deadline");
+        drop(expired.done);
+        assert!(drain_rating_writes(writes.pending()).await.is_empty());
+    }
+
+    #[test]
+    fn a_transfer_respects_the_local_undo_and_a_later_ui_rating_waits_for_its_write() {
+        let mut writes = RatingWrites::default();
+        let baseline = RatingStamp { epoch: 1, serial: 0 };
+        writes.pending_unlikes = (1, ["song".to_owned()].into());
+        assert!(writes.reserve_transfer_like(baseline, "song").is_none());
+        writes.pending_unlikes.1.clear();
+        let transfer = writes.reserve_transfer_like(baseline, "song").expect("the unlike was undone");
+        assert!(transfer.waits.is_empty());
+        assert_eq!(writes.serial, baseline.serial, "a transfer is not a user rating");
+        let ui = reserve(&mut writes, like("song", false), 1);
+        let mut waiting = std::pin::pin!(wait_for_rating_writes(ui.waits));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(transfer);
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn rated_counterpart_waits_for_its_unlike_but_unrelated_songs_do_not() {
+        let mut writes = RatingWrites::default();
+        let first = reserve(&mut writes, Req::UnlikeBoth { song: "audio".into(), video: "video".into() }, 1);
+        let second = reserve(&mut writes, like("video", true), 1);
+        let unrelated = reserve(&mut writes, like("other", true), 1);
+        let mut waiting = std::pin::pin!(wait_for_rating_writes(second.waits));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(unrelated.waits.is_empty());
+        drop(first.done);
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn a_new_like_waits_while_an_unlike_could_discover_it() {
+        let mut writes = RatingWrites::default();
+        let first = reserve(&mut writes, like("video", false), 1);
+        let second = reserve(&mut writes, like("audio", true), 1);
+        let mut waiting = std::pin::pin!(wait_for_rating_writes(second.waits));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(first.done);
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+        let response = Resp::Liked { video_ids: vec!["video".into()], like: false, others: vec!["audio".into()] };
+        let Some(Resp::Liked { video_ids, others, .. }) = writes.current_response(first.stamp, 1, response) else { panic!("original video's unlike still applies") };
+        assert_eq!(video_ids, ["video"]);
+        assert!(others.is_empty(), "the newer audio like must survive the old acknowledgment");
+    }
+
+    #[test]
+    fn loving_liked_audio_reasserts_only_its_like_after_counterpart_discovery() {
+        let mut writes = RatingWrites::default();
+        let first = reserve(&mut writes, like("video", false), 1);
+        let love = Req::EnsureLiked { video_id: "audio".into() };
+        assert!(love.quiet());
+        let second = RatingTargets::of(&love).map(|targets| writes.reserve(targets, 1));
+        let response = Resp::Liked { video_ids: vec!["video".into()], like: false, others: vec!["audio".into()] };
+        let Some(Resp::Liked { video_ids, others, .. }) = writes.current_response(first.stamp, 1, response) else { panic!("the video unlike still applies") };
+        assert_eq!(video_ids, ["video"]);
+        assert!(others.is_empty(), "the old receipt cannot clear the new love");
+        let second = second.unwrap();
+        let mut waiting = std::pin::pin!(wait_for_rating_writes(second.waits));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(first.done);
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn superseded_unlike_and_old_account_acknowledgments_are_dropped_at_consumption() {
+        let mut writes = RatingWrites::default();
+        let first = reserve(&mut writes, like("song", false), 1);
+        let ack = || Resp::Liked { video_ids: vec!["song".into()], like: false, others: vec![] };
+        assert!(writes.current_response(first.stamp, 1, ack()).is_some());
+        drop(first.done);
+        // Even if the old acknowledgment was already sent, the UI has not consumed it.
+        let latest = reserve(&mut writes, like("song", true), 1);
+        assert!(writes.current_response(first.stamp, 1, ack()).is_none());
+        let accepted = Resp::Liked { video_ids: vec!["song".into()], like: true, others: vec![] };
+        assert!(writes.current_response(latest.stamp, 2, accepted).is_none());
+    }
 }
 
 #[cfg(test)]

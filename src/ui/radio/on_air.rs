@@ -207,7 +207,7 @@ fn result(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                 acts.push(Act::AddTo(t.clone()));
             }
             if widgets::icon_button(&mut row, icon::HEART, 17.0, crate::tr!("radio-like"), app.liked.contains(&t.id)).clicked() {
-                acts.push(Act::Like(t.clone()));
+                acts.push(Act::Like(t.clone(), super::super::ratings::rating_epoch(ui)));
             }
             row.add_space(4.0);
             if pill(&mut row, crate::tr!("radio-play-song"), Some(icon::PLAY), false).clicked() {

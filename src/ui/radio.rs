@@ -456,7 +456,7 @@ fn add_station(app: &mut App, url: String, name: String) {
 /// What a captured song's buttons ask for.
 enum Act {
     Play(Track),
-    Like(Track),
+    Like(Track, u64),
     AddTo(Track),
     Search(String),
     GoBack(i64),
@@ -487,10 +487,13 @@ fn apply(app: &mut App, act: Act) {
             pause_station_for_capture(app);
             app.play_list(vec![t], 0);
         }
-        Act::Like(t) => {
+        Act::Like(t, epoch) => {
             if !app.liked.contains(&t.id) {
-                app.set_liked(&[t], true);
-                app.toast(crate::tr!("radio-liked"));
+                let id = t.id.clone();
+                app.apply(Action::Like(t, true, epoch));
+                if app.liked.contains(&id) {
+                    app.toast(crate::tr!("radio-liked"));
+                }
             }
         }
         Act::AddTo(t) => app.actions.push(Action::AddToPlaylist(vec![t])),
@@ -678,7 +681,7 @@ fn capture_row(ui: &mut Ui, entry: &Capture, snap: &Snapshot, liked: &std::colle
             }
             let heart = widgets::icon_button(&mut row, icon::HEART, 16.0, crate::tr!("radio-like"), liked.contains(&t.id));
             if heart.clicked() {
-                acts.push(Act::Like(t.clone()));
+                acts.push(Act::Like(t.clone(), super::ratings::rating_epoch(ui)));
             }
             if widgets::icon_button(&mut row, icon::PLAY, 16.0, crate::tr!("radio-play-song"), false).clicked() {
                 acts.push(Act::Play(t.clone()));

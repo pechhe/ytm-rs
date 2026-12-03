@@ -8,11 +8,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use chrono::DateTime;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::series::{self, SmartSeries};
@@ -531,6 +531,9 @@ impl LibraryDb {
     }
 
     /// Record rich metadata from a Spotify import (preserving Spotify's added_at as liked_at).
+    /// `liked_at` runs after SQLite grants the write transaction, so a concurrent
+    /// local rating write cannot commit between this check and the import. The
+    /// callback must not access this database.
     #[allow(clippy::too_many_arguments)]
     pub fn record_spotify_import(
         &self,
@@ -540,14 +543,16 @@ impl LibraryDb {
         album: Option<&str>,
         duration_secs: Option<u32>,
         art_url: Option<&str>,
-        liked_at: Option<i64>,
+        liked_at: impl FnOnce() -> Option<i64>,
         release_year: Option<i32>,
         spotify_uri: Option<&str>,
         is_upload: bool,
     ) -> Result<()> {
         let now = now_unix();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let liked_at = liked_at();
+        tx.execute(
             "INSERT INTO tracks (
                 video_id, title, artist, album, duration_secs, art_url,
                 is_upload, liked_at, first_seen_at, release_year, source, spotify_uri
@@ -581,6 +586,7 @@ impl LibraryDb {
                 spotify_uri,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -615,25 +621,71 @@ impl LibraryDb {
         self.upsert_track(track, Some(liked))
     }
 
+    /// Clear both rating dates for confirmed unlikes, without adding unknown tracks.
+    pub fn clear_likes(&self, video_ids: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        Self::clear_likes_in(conn.transaction()?, video_ids, None)
+    }
+
+    /// Try to persist a confirmed unlike without letting a writer extend the closing window.
+    pub fn clear_likes_before(&self, video_ids: &[String], deadline: Instant) -> Result<()> {
+        // SQLite's busy timeout can't bound waiting for our in-process mutex.
+        let mut conn = self.conn.try_lock().map_err(|e| anyhow::anyhow!("library connection unavailable: {e}"))?;
+        let previous_ms: u64 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        let previous = Duration::from_millis(previous_ms);
+        let remaining = deadline.checked_duration_since(Instant::now()).context("rating save deadline reached")?;
+        conn.busy_timeout(previous.min(remaining))?;
+        // Take WAL's write lock up front so SQLite doesn't wait for it partway through the batch.
+        let saved = (|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            Self::clear_likes_in(tx, video_ids, Some(deadline))
+        })();
+        let restored = conn.busy_timeout(previous);
+        saved?;
+        restored?;
+        Ok(())
+    }
+
+    fn clear_likes_in(tx: rusqlite::Transaction<'_>, video_ids: &[String], deadline: Option<Instant>) -> Result<()> {
+        let check_deadline = || {
+            anyhow::ensure!(!deadline.is_some_and(|deadline| Instant::now() >= deadline), "rating save deadline reached");
+            Ok(())
+        };
+        {
+            let mut clear = tx.prepare("UPDATE tracks SET liked_at = NULL, loved_at = NULL WHERE video_id = ?1")?;
+            for id in video_ids {
+                check_deadline()?;
+                clear.execute(params![id])?;
+            }
+        }
+        check_deadline()?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Love a song (which likes it here too), or stop loving it (it stays liked).
     pub fn set_loved(&self, track: &TrackInput, loved: bool) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         if loved {
-            self.upsert_track(track, Some(true))?;
+            Self::write_track(&tx, track, Some(true))?;
         }
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        tx.execute(
             "UPDATE tracks SET loved_at = CASE WHEN ?2 = 1 THEN COALESCE(loved_at, ?3) ELSE NULL END WHERE video_id = ?1",
             params![track.video_id, loved as i32, now_unix()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Stop loving songs by id (their like went, wherever from).
-    pub fn clear_loved(&self, video_ids: &[String]) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+    pub fn clear_loved(&self, video_ids: &[&str]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         for id in video_ids {
-            conn.execute("UPDATE tracks SET loved_at = NULL WHERE video_id = ?1", params![id])?;
+            tx.execute("UPDATE tracks SET loved_at = NULL WHERE video_id = ?1", params![id])?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -643,8 +695,14 @@ impl LibraryDb {
         Ok(conn.query_row("SELECT liked_at, loved_at FROM tracks WHERE video_id = ?1 AND loved_at IS NOT NULL", params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
-    pub fn restore_love_dates(&self, id: &str, dates: (Option<i64>, i64)) -> Result<()> {
-        self.conn.lock().unwrap().execute("UPDATE tracks SET liked_at = ?2, loved_at = ?3 WHERE video_id = ?1", params![id, dates.0, dates.1])?;
+    pub fn restore_love_dates(&self, loves: &[(String, (Option<i64>, i64))]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (id, (liked, loved)) in loves {
+            let found = tx.execute("UPDATE tracks SET liked_at = ?2, loved_at = ?3 WHERE video_id = ?1", params![id, liked, loved])?;
+            anyhow::ensure!(found == 1, "cannot restore a love for missing track {id}");
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1870,7 +1928,7 @@ mod tests {
             Some("Club EP"),
             Some(245),
             Some("https://example.com/art.jpg"),
-            Some(ts),
+            || Some(ts),
             Some(2025),
             Some("spotify:track:abc"),
             false,
@@ -1966,12 +2024,12 @@ mod tests {
         let db = LibraryDb::open_in_memory().unwrap();
         let t = TrackInput { video_id: "love".into(), ..Default::default() };
         db.set_loved(&t, true).unwrap();
-        db.restore_love_dates("love", (Some(10), 20)).unwrap();
+        db.restore_love_dates(&[("love".into(), (Some(10), 20))]).unwrap();
         let dates = db.love_dates("love").unwrap().unwrap();
         db.record_like_input(&t, false).unwrap();
         assert!(!db.loved_ids().unwrap().contains("love"));
         assert!(db.all_tracks().unwrap()[0].liked_at.is_none());
-        db.restore_love_dates("love", dates).unwrap();
+        db.restore_love_dates(&[("love".into(), dates)]).unwrap();
         assert_eq!(db.love_dates("love").unwrap(), Some((Some(10), 20)));
         assert!(db.loved_ids().unwrap().contains("love"));
     }

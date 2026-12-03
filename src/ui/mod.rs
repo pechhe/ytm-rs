@@ -33,6 +33,8 @@ mod palette;
 mod playback;
 mod queue;
 mod ratings;
+#[cfg(test)]
+pub(crate) use ratings::Loved;
 mod responses;
 mod resume;
 mod row_drag;
@@ -294,16 +296,16 @@ pub enum Action {
     /// The Song/Video switch on a song: its music video in its place (`true`), or the
     /// song again.
     SongVideo(bool),
-    Like(Track, bool),
+    Like(Track, bool, u64),
     /// The heart of what's playing, in the player bar, the mini player and Now playing's menu.
-    LikeHeard { like: bool, video_id: String, generation: u64 },
+    LikeHeard { like: bool, video_id: String, generation: u64, epoch: u64 },
     /// Like (or unlike) a selection of songs.
-    LikeMany(Vec<Track>, bool),
-    Dislike(Track),
-    RemoveLike(Track),
+    LikeMany(Vec<Track>, bool, u64),
+    Dislike(Track, u64),
+    RemoveLike(Track, u64),
     /// Love a liked song (the heart's second click): marked here, and liked if it isn't.
-    Love(Track),
-    RemoveDislike(String),
+    Love(Track, u64),
+    RemoveDislike(String, u64),
     /// A playlist's "Adding songs likes them" switch.
     LikeOnAdd(String, bool),
     /// Sort liked songs into the playlist (id, title), or stop.
@@ -346,6 +348,20 @@ pub enum Action {
     TogglePlay,
     /// A song chosen on the search page as the Spotify transfer's match.
     TransferPick(Track),
+}
+
+impl Action {
+    fn for_rating_epoch(self, current: u64) -> Option<Self> {
+        match &self {
+            Self::Like(_, _, epoch) | Self::LikeHeard { epoch, .. } | Self::LikeMany(_, _, epoch)
+            | Self::Dislike(_, epoch) | Self::RemoveLike(_, epoch) | Self::Love(_, epoch) | Self::RemoveDislike(_, epoch)
+                if *epoch != current => {
+                    log::warn!("account or channel changed before applying queued song rating");
+                    None
+                }
+            _ => Some(self),
+        }
+    }
 }
 
 enum Unlike {
@@ -907,6 +923,7 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
+    /// Account and channel whose playlists and ratings the UI currently shows.
     account_epoch: u64,
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
@@ -914,7 +931,7 @@ pub struct App {
     /// Playlists to sort liked songs into, and what's suggested for them.
     pub(super) suggest: suggest::Suggest,
     /// Songs loved (the heart's second click): liked, and marked here.
-    pub(super) loved: Arc<HashSet<String>>,
+    pub(super) loved: ratings::Loved,
     /// Albums' star ratings (1-5), by browse id.
     pub(super) album_stars: HashMap<String, u8>,
     /// Playlists adding to which doesn't like the songs (it does, unless turned off).
@@ -1439,7 +1456,7 @@ impl App {
             logged_in,
             account_epoch,
             signing_in: Default::default(),
-            loved: Arc::new(library_db.loved_ids().unwrap_or_default()),
+            loved: ratings::Loved::load(&library_db),
             album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
             like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
             smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
@@ -2205,7 +2222,7 @@ impl eframe::App for App {
         if self.fullscreen && !(self.np_open && self.current().is_some()) && dev_var("YTM_FAKE_FULLSCREEN").is_none() {
             self.set_fullscreen(&ctx, false);
         }
-        self.rating_settings.share_unlike_settings(&ctx, self.backend.api().epoch());
+        self.rating_settings.share_unlike_settings(&ctx, self.account_epoch);
         crate::shader::set_glass_on(self.glass_on);
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
