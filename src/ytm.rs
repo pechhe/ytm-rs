@@ -886,7 +886,7 @@ pub async fn playlist_start(api: &Api, id: &str, auth: bool, limit: Option<usize
     // A podcast show's own page lists its episodes; a playlist's is "VL" and its id.
     let browse = if id.starts_with(SHOW_PREFIX) { id.to_owned() } else { format!("VL{id}") };
     let v = api.call("browse", json!({ "browseId": browse }), auth).await?;
-    let Some((mut pl, token, count)) = parse_playlist(&v, id) else {
+    let Some((mut pl, token)) = parse_playlist(&v, id) else {
         // A session Google has revoked still gets answers, just signed-out ones.
         anyhow::ensure!(!(auth && api.account().is_some() && crate::ytmapi::logged_out(&v)), "Your YouTube sign-in has expired");
         anyhow::bail!("YouTube Music returned an empty playlist");
@@ -894,7 +894,7 @@ pub async fn playlist_start(api: &Api, id: &str, auth: bool, limit: Option<usize
     // Mixes (RD…) continue without end: stop at the length the header gives, or at 500.
     // Other lists end, and their header lags behind an edit: it would cut off a song just
     // added, or liked.
-    let all = if id.starts_with("RD") { count.map_or(500, |c| c as usize) } else { usize::MAX };
+    let all = if id.starts_with("RD") { pl.count.map_or(500, |c| c as usize) } else { usize::MAX };
     let limit = limit.map_or(all, |l| l.min(all));
     pl.tracks.truncate(limit);
     pl.set_ids.truncate(limit);
@@ -934,8 +934,8 @@ pub async fn playlist_more(api: &Api, token: &str, auth: bool) -> anyhow::Result
     Ok(playlist_continuation(&v))
 }
 
-/// The page, the next page's token, and the song count from the header.
-fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>, Option<u64>)> {
+/// The first page and the next page's token. Count only a labeled subtitle or a complete list.
+fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>)> {
     let two = &v["contents"]["twoColumnBrowseResultsRenderer"];
     let h = header(two)?;
     let shelf = &two["secondaryContents"]["sectionListRenderer"]["contents"][0];
@@ -949,9 +949,10 @@ fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>, Op
         id: face["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"]["browseEndpoint"]["browseId"].as_str().map(str::to_owned),
     });
     let owners: Vec<Link> = owner.into_iter().chain(links(&h["straplineTextOne"])).collect();
-    let count = song_count(&h["secondSubtitle"]);
     let sub: Vec<String> = owners.first().map(|o| o.name.clone()).into_iter().collect();
-    let count = count.or(Some(tracks.len() as u64));
+    let count = song_count(&h["secondSubtitle"]).or_else(|| {
+        (token.is_none() && shelf["contents"].is_array()).then_some(tracks.len() as u64)
+    });
     let thumb = &h["thumbnail"];
     let thumb = if thumb["musicThumbnailRenderer"].is_null() { &thumb["croppedSquareThumbnailRenderer"] } else { &thumb["musicThumbnailRenderer"] };
     Some((
@@ -972,7 +973,6 @@ fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>, Op
             sorts: sorts(shelf),
         },
         token,
-        count,
     ))
 }
 
@@ -1298,31 +1298,44 @@ pub fn lyrics_names(t: &Track) -> (String, String) {
     (without_guests(&title).to_owned(), t.artists.first().map(|a| a.name.clone()).unwrap_or_default())
 }
 
-/// How many songs a playlist header's second subtitle says it has: "[views •] 39 songs
-/// [• duration]". In English by the word, in another language by where it stands.
+/// A subtitle can also contain views and duration. Never infer a count from position.
 fn song_count(subtitle: &Value) -> Option<u64> {
-    let parts: Vec<&str> = runs(subtitle).filter_map(|r| r["text"].as_str()).filter(|t| t.trim() != "•").collect();
-    let part = parts
-        .iter()
-        .find(|t| ["song", "track", "episode", "video"].iter().any(|w| t.contains(w)))
-        .or(parts.get(if parts.len() == 3 { 1 } else { 0 }))?;
-    // Some languages put words first ("عدد الأغاني: 125").
-    leading_int(&part[part.find(|c: char| c.is_ascii_digit())?..])
+    let subtitle = text(subtitle)?;
+    let mut counts = subtitle.split('•').filter_map(|part| {
+        let part = part.trim();
+        let number = if let Some(number) = part.strip_prefix("عدد الأغاني:").or_else(|| part.strip_suffix('曲')) {
+            number.trim()
+        } else {
+            let (number, unit) = part.rsplit_once(char::is_whitespace)?;
+            match unit.to_ascii_lowercase().as_str() {
+                "song" | "songs" | "track" | "tracks" | "titre" | "titres" => number.trim_end(),
+                _ => return None,
+            }
+        };
+        grouped_integer(number)
+    });
+    let count = counts.next()?;
+    counts.next().is_none().then_some(count)
 }
 
-/// The whole number `s` starts with, its digits grouped by commas, dots or spaces as a
-/// language writes them ("1,046", "1.046", "1 046"); `None` when it doesn't start with one.
-fn leading_int(s: &str) -> Option<u64> {
-    let mut digits = String::new();
-    let mut chars = s.trim_start().chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit() {
-            digits.push(c);
-        } else if digits.is_empty() || !matches!(c, ',' | '.' | ' ' | '\u{a0}' | '\u{202f}') || !chars.peek().is_some_and(char::is_ascii_digit) {
-            break;
-        }
+/// Parse a whole integer, optionally grouped as in "1,046", "1.046", or "1 046".
+fn grouped_integer(s: &str) -> Option<u64> {
+    let mut groups = s.split([',', '.', ' ', '\u{a0}', '\u{202f}']);
+    let first = groups.next()?;
+    if groups.clone().next().is_some() && !(1..=3).contains(&first.len()) {
+        return None;
     }
-    digits.parse().ok()
+    if !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut n: u64 = first.parse().ok()?;
+    for group in groups {
+        if group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        n = n.checked_mul(1000)?.checked_add(group.parse().ok()?)?;
+    }
+    Some(n)
 }
 
 /// A song or video by its id alone, as the queue lists it. `None`: there's no such thing.
@@ -3684,7 +3697,7 @@ mod tests {
 
     #[test]
     fn playlist_header_owner_count_and_next_page() {
-        let v = json!({"contents": {"twoColumnBrowseResultsRenderer": {
+        let mut v = json!({"contents": {"twoColumnBrowseResultsRenderer": {
             "tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicResponsiveHeaderRenderer": {
                 "title": {"runs": [{"text": "Official Videos"}]},
                 "secondSubtitle": {"runs": [{"text": "22M views"}, {"text": " • "}, {"text": "1,046 tracks"}]},
@@ -3695,12 +3708,24 @@ mod tests {
                 {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "NEXT"}}}}
             ]}}]}}
         }}});
-        let (p, token, count) = parse_playlist(&v, "PLx").unwrap();
-        assert_eq!(count, Some(1046));
+        let (p, token) = parse_playlist(&v, "PLx").unwrap();
+        assert_eq!(p.count, Some(1046));
         assert_eq!(p.byline(), "The Weeknd • 1046 songs");
         assert_eq!(p.artists[0].id.as_deref(), Some("UC0"));
         assert_eq!(p.tracks.len(), 1);
         assert_eq!(token.as_deref(), Some("NEXT"));
+
+        let two = &mut v["contents"]["twoColumnBrowseResultsRenderer"];
+        two["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"][0]["musicResponsiveHeaderRenderer"]["secondSubtitle"] =
+            json!({"runs": [{"text": "103 views"}]});
+        assert_eq!(parse_playlist(&v, "PLx").unwrap().0.count, None);
+
+        let shelf = &mut v["contents"]["twoColumnBrowseResultsRenderer"]["secondaryContents"]["sectionListRenderer"]["contents"][0]["musicPlaylistShelfRenderer"];
+        shelf["contents"].as_array_mut().unwrap().pop();
+        assert_eq!(parse_playlist(&v, "PLx").unwrap().0.count, Some(1));
+
+        v["contents"]["twoColumnBrowseResultsRenderer"]["secondaryContents"] = Value::Null;
+        assert_eq!(parse_playlist(&v, "PLx").unwrap().0.count, None);
     }
 
     fn release_grid_card(id: &str) -> Value {
@@ -4000,6 +4025,16 @@ mod tests {
         assert_eq!(count("2,5 mlr kali ditonton"), Some(2_500_000_000));
         // A fraction with no unit is no count.
         assert_eq!(count("1.5"), None);
+    }
+
+    #[test]
+    fn song_count_requires_an_explicit_unambiguous_label() {
+        let count = |s| song_count(&json!({"runs": [{"text": s}]}));
+        for subtitle in ["103 views", "103 views • 2 hours", "103", "103 video views", "103 tracks played", "12 songs • 13 tracks"] {
+            assert_eq!(count(subtitle), None, "{subtitle}");
+        }
+        assert_eq!(count("12 songs"), Some(12));
+        assert_eq!(count("12 tracks"), Some(12));
     }
 
     #[test]

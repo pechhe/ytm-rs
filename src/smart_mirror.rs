@@ -29,7 +29,7 @@ pub(crate) struct View {
 pub(crate) struct ExtraCopy {
     pub id: String,
     pub title: String,
-    pub count: usize,
+    pub count: Option<u64>,
 }
 
 #[derive(Default)]
@@ -219,12 +219,13 @@ async fn discover(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, S
                     if let Some(marker) = p.description.as_deref().unwrap_or_default().lines().find(|line| nonces.contains(*line)) {
                         db.record_mirror_copy(scope, id, marker, p.owned)?;
                         if p.owned {
-                            let title = p.title.clone();
-                            let count = match p.count {
-                                Some(count) => count as usize,
-                                None => remote.entries(*p, token).await?.len(),
-                            };
-                            extras.insert(id.clone(), ExtraCopy { id: id.clone(), title, count });
+                            // A count lookup can fail without invalidating the copy's identity.
+                            let extra = extras.entry(id.clone()).or_insert_with(|| ExtraCopy {
+                                id: id.clone(), title: p.title.clone(), count: p.count,
+                            });
+                            if let Some(token) = token.filter(|_| extra.count.is_none()) {
+                                extra.count = Some(remote.entries(*p, Some(token)).await?.len() as u64);
+                            }
                         }
                     } else {
                         db.clear_mirror_duplicate(scope, id)?;
@@ -327,6 +328,8 @@ mod tests {
         lost_reply: Cell<bool>,
         failed_read: Cell<bool>,
         failed_list: Cell<bool>,
+        continued_entries: Cell<Option<usize>>,
+        failed_entries: Cell<bool>,
         scans: Cell<usize>,
         add_lock: Option<&'a Mutex<Sync>>,
     }
@@ -358,13 +361,17 @@ mod tests {
                     id: id.to_owned(), title: "Mirror".into(), description: Some(description.clone()), owned: true,
                     is_album: false, save_id: None, mix: None, subtitle: String::new(), artists: vec![], thumbs: vec![],
                     tracks: vec![], set_ids: vec![], count: None, sorts: vec![],
-                }), None),
+                }), (self.continued_entries.get().is_some() || self.failed_entries.get()).then(|| "NEXT".into())),
                 Some((_, None)) => Inspection::Unavailable,
                 None => Inspection::Missing,
             })
         }
 
-        async fn entries(&self, _: Collection, _: Option<String>) -> Result<Vec<(String, Option<String>)>> { Ok(vec![]) }
+        async fn entries(&self, _: Collection, _: Option<String>) -> Result<Vec<(String, Option<String>)>> {
+            self.check_add_lock();
+            anyhow::ensure!(!self.failed_entries.get(), "playlist entries unavailable");
+            Ok((0..self.continued_entries.get().unwrap_or_default()).map(|i| (i.to_string(), None)).collect())
+        }
 
         async fn create(&self, _: &str, marker: &str) -> Result<String> {
             self.created.borrow_mut().push(marker.to_owned());
@@ -575,6 +582,29 @@ mod tests {
         assert!(pending.pending_delete && delete_bound(&remote, &pending).await.unwrap());
         assert_eq!(*remote.deleted.borrow(), ["PLcreated1"]);
         assert_eq!(remote.scans.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn extra_copy_count_uses_continued_entries_without_requiring_them() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let s = scope();
+        let smart = smart(&db);
+        let marker = new_marker();
+        db.record_mirror_nonce(&s, &smart, &marker).unwrap();
+        let remote = MockRemote::default();
+        remote.add("PLextra", Some(&marker));
+        remote.continued_entries.set(Some(2));
+        let nonces = db.mirror_nonces(&s).unwrap();
+        let mut extras = HashMap::new();
+        discover(&remote, &db, &s, &nonces, &mut extras).await.unwrap();
+        assert_eq!(extras["PLextra"].count, Some(2));
+
+        extras.clear();
+        remote.failed_entries.set(true);
+        assert!(discover(&remote, &db, &s, &nonces, &mut extras).await.is_err());
+        assert_eq!(extras["PLextra"].count, None);
+        assert_eq!(db.mirror_duplicates(&s).unwrap()[0].1, "PLextra");
     }
 
     #[tokio::test]
