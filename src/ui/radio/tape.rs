@@ -1,4 +1,4 @@
-//! Option c, "Tape": the three hours the buffer holds are the page. Songs captured are
+//! Tape: the three hours the buffer holds are the page. Songs captured are
 //! pinned on it by their covers at the moment they aired, a press on one goes back to it,
 //! and "What's this song?" pins its answer where playback is. Stations are a row of chips.
 
@@ -10,9 +10,9 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let accent = app.accent_color();
     ui.add_space(6.0);
     station_chips(app, ui, snap);
-    if app.radio_ui.opt.finding {
+    if app.radio_ui.finding {
         ui.add_space(12.0);
-        super::super::super::pages::settings_card(ui, |ui| {
+        super::super::pages::settings_card(ui, |ui| {
             ui.add_space(12.0);
             ui.horizontal_top(|ui| {
                 let w = ui.available_width();
@@ -35,36 +35,57 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     }
     ui.add_space(22.0);
     if snap.station.is_none() {
-        dim(ui, crate::tr!("radio-opt-pick"), 14.0);
+        dim(ui, crate::tr!("radio-pick"), 14.0);
         return;
     }
     header(app, ui, snap, accent);
-    ui.add_space(18.0);
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        capture_toggle(app, ui, snap);
+        if let Some(status) = capture_status(snap) {
+            dim(ui, &status, 13.0);
+        }
+    });
+    ui.add_space(8.0);
     tape(app, ui, snap, accent);
-    ui.add_space(30.0);
-    heading(ui, crate::tr!("radio-opt-heard"));
-    ui.add_space(6.0);
-    capture_list(app, ui, snap, 40);
+    if !app.radio_ui.captures.is_empty() {
+        ui.add_space(30.0);
+        heading(ui, crate::tr!("radio-heard"));
+        ui.add_space(6.0);
+        capture_list(app, ui, snap, 0);
+    }
 }
 
 fn station_chips(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let on_url = snap.station.as_ref().map(|s| s.url.clone());
     let mut pick = None;
+    let mut remove = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for s in all_stations(app) {
             let on = on_url.as_deref() == Some(&s.url);
-            if widgets::chip(ui, &s.name, on).clicked() {
+            let response = widgets::chip(ui, &s.name, on);
+            if s.added {
+                widgets::right_click_menu(&response).show(|ui| {
+                    widgets::menu_body(ui, 180.0);
+                    if widgets::menu_action(ui, Some(icon::X), crate::tr!("radio-remove")) {
+                        remove = Some(s.url.clone());
+                    }
+                });
+            }
+            if response.clicked() {
                 pick = Some(s);
             }
         }
         ui.add_space(4.0);
-        let open = app.radio_ui.opt.finding;
-        if pill(ui, crate::tr!("radio-opt-find-more"), Some(if open { icon::X } else { icon::SEARCH }), false).clicked() {
-            app.radio_ui.opt.finding = !open;
+        let open = app.radio_ui.finding;
+        if pill(ui, crate::tr!("radio-find"), Some(if open { icon::X } else { icon::SEARCH }), false).clicked() {
+            app.radio_ui.finding = !open;
         }
     });
-    if let Some(s) = pick {
+    if let Some(url) = remove {
+        remove_station(app, &url);
+    } else if let Some(s) = pick {
         pick_station(app, snap, s);
     }
 }
@@ -75,14 +96,18 @@ fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let name = station_name(snap);
     station_art(ui, art, &name, true, accent);
     let x = art.right() + 18.0;
-    let tw = rect.width() - 520.0;
+    let compact = rect.width() < 655.0;
+    let tw = rect.right() - x - if compact { 0.0 } else { 450.0 };
     widgets::text_at(ui, pos2(x, rect.top() + 6.0), &name, theme::bold(26.0), theme::text(), tw);
     widgets::text_at(ui, pos2(x, rect.top() + 40.0), &on_air(snap), theme::regular(14.5), theme::text_dim(), tw);
-    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 480.0, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let mut row = if compact {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)))
+    } else {
+        ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 450.0, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)))
+    };
     row.spacing_mut().item_spacing.x = 8.0;
-    if pill(&mut row, crate::tr!("radio-opt-whats-this"), Some(icon::MIC_VOCAL), true).clicked() {
-        identify(app, snap);
-    }
+    ask(app, &mut row, snap);
     let (label, glyph) = if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
     if pill(&mut row, label, Some(glyph), false).clicked() {
         toggle_pause(app, snap);
@@ -122,7 +147,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
             x += 10.0;
         }
         if gone.width() > 150.0 {
-            let g = widgets::galley(ui, crate::tr!("radio-opt-not-held"), theme::regular(12.5), theme::text_dim(), f32::INFINITY);
+            let g = widgets::galley(ui, crate::tr!("radio-not-held"), theme::regular(12.5), theme::text_dim(), f32::INFINITY);
             let r = Rect::from_center_size(gone.center(), g.size() + vec2(16.0, 8.0));
             p.rect_filled(r, r.height() / 2.0, theme::menu_fill_solid());
             p.galley(r.center() - g.size() / 2.0, g, theme::text_dim());
@@ -151,17 +176,21 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     }
     // Live, at the right end.
     live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, !snap.paused && pos >= live - LIVE_MS);
-    let g = widgets::galley(ui, crate::tr!("radio-opt-live"), theme::semibold(12.0), accent, f32::INFINITY);
+    let g = widgets::galley(ui, crate::tr!("radio-live"), theme::semibold(12.0), accent, f32::INFINITY);
     p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
 
     // Pins: each song's cover on a stem down to the band, staggered where they'd touch.
     let size = 46.0;
     let hover = ui.input(|i| i.pointer.hover_pos());
-    let result = app.radio_ui.opt.result.clone();
+    let result = snap.identified.as_deref();
     let mut lanes: [f32; 2] = [f32::MIN, f32::MIN];
     let mut acts = Vec::new();
     let mut tip = None;
-    let mut shown: Vec<&RadioCapture> = app.radio_ui.captures.iter().filter(|c| c.heard_at_ms >= start && c.heard_at_ms <= live).collect();
+    let mut shown: Vec<&RadioCapture> = tape_captures(app, snap).collect();
+    if shown.is_empty() {
+        let g = widgets::galley(ui, crate::tr!("radio-tape-empty"), theme::regular(14.0), theme::text_dim(), pins.width());
+        p.galley(pins.center() - g.size() / 2.0, g, theme::text_dim());
+    }
     shown.sort_by_key(|c| c.heard_at_ms);
     for c in shown {
         let x = x_of(c.heard_at_ms);
@@ -170,7 +199,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         let top = pins.bottom() - size - 18.0 - lane as f32 * (size + 26.0);
         let cover = Rect::from_min_size(pos2(x - size / 2.0, top), vec2(size, size));
         let near = hover.is_some_and(|h| cover.expand(4.0).contains(h));
-        let is_result = result.as_deref() == Some(c.id.as_str());
+        let is_result = result == Some(c.id.as_str());
         p.line_segment([pos2(x, cover.bottom()), pos2(x, band.top() + 6.0)], egui::Stroke::new(1.5, if near || is_result { theme::text() } else { theme::glass(0.3) }));
         p.circle_filled(pos2(x, band.top() + 6.0), 3.0, if near || is_result { theme::text() } else { theme::glass(0.5) });
         let track = track_of(c);
@@ -231,17 +260,17 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if pill(ui, crate::tr!("radio-back-30"), Some(icon::HISTORY), false).clicked() {
-            seek(app, pos - 30_000);
+            rewind_30(app, snap);
         }
         let behind = live - pos;
         if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
             go_live(app);
         }
         ui.add_space(8.0);
-        let text = if behind >= LIVE_MS { crate::tr!("radio-opt-behind-at", time = mmss(behind), at = clock(pos)) } else { crate::tr!("radio-opt-live").to_owned() };
+        let text = if behind >= LIVE_MS { crate::tr!("radio-behind-at", time = mmss(behind), at = clock(pos)) } else { crate::tr!("radio-live").to_owned() };
         ui.label(RichText::new(text).font(theme::semibold(13.5)).color(if behind >= LIVE_MS { theme::text() } else { accent }));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let held = crate::tr!("radio-opt-held", time = clock(from), length = length(live - from));
+            let held = crate::tr!("radio-held", time = clock(from), length = length(live - from));
             ui.label(RichText::new(held).font(theme::regular(12.5)).color(theme::text_dim()));
         });
     });

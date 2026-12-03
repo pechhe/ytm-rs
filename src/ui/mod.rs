@@ -1689,6 +1689,9 @@ impl App {
     /// each visit (things change outside the app: likes, other devices, new releases),
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
+        if self.page == Page::Radio {
+            self.radio_ui.enter();
+        }
         self.offline_play_pending = None;
         self.page_changed = -1.0; // stamped with the frame time on the next pass
         // Its marker was over the page that went.

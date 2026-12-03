@@ -38,7 +38,15 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     // Each page (each album, each search) keeps its own scroll position.
     // A search's Show all too, so closing it goes back to where the results were.
-    let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown())).auto_shrink(false);
+    let radio_view = (page == Page::Radio).then(|| {
+        ui.add_space(18.0 * (1.0 - t) + insets[0]);
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - 20.0).max(0.0));
+            super::radio::tabs(app, ui)
+        }).inner
+    });
+    let area = egui::ScrollArea::vertical().auto_shrink(false);
+    let mut area = if let Some(view) = radio_view { area.id_salt(("radio", view)) } else { area.id_salt(("page", &page, app.search_all_shown())) };
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
@@ -47,7 +55,9 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     let out = area.show(ui, |ui| {
         ui.set_max_width((ui.available_width() - 20.0).max(0.0));
-        ui.add_space(18.0 * (1.0 - t) + insets[0]);
+        if radio_view.is_none() {
+            ui.add_space(18.0 * (1.0 - t) + insets[0]);
+        }
         match &page {
             Page::Home => home(app, ui, now),
             Page::Explore => explore(app, ui, now),

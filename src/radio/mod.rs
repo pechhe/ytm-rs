@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use buffer::MAX_AGE as BUFFER_MAX_AGE;
 use buffer::Timeshift;
 pub use stations::Station;
 
@@ -70,6 +71,8 @@ struct Capture {
     asking: bool,
     problem: Option<CaptureProblem>,
     cool_down: Option<Instant>,
+    /// The last successfully saved answer to a manual identification.
+    identified: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +95,7 @@ pub struct Snapshot {
     pub capturing: bool,
     pub asking: bool,
     pub problem: Option<CaptureProblem>,
+    pub identified: Option<String>,
 }
 
 impl Snapshot {
@@ -185,7 +189,7 @@ impl Radio {
         let s = self.session.lock().unwrap();
         let c = self.capture.lock().unwrap();
         let Some(s) = s.as_ref() else {
-            return Snapshot { capturing: c.on, ..Default::default() };
+            return Snapshot { capturing: c.on, identified: c.identified.clone(), ..Default::default() };
         };
         let position = self.output.position_ms.load(Ordering::Relaxed);
         Snapshot {
@@ -197,6 +201,7 @@ impl Radio {
             capturing: c.on,
             asking: c.asking,
             problem: c.problem.clone(),
+            identified: c.identified.clone(),
         }
     }
 
@@ -326,6 +331,8 @@ impl Radio {
         };
         if let Err(e) = self.db.add_radio_capture(&capture) {
             log::warn!("radio: saving a capture: {e:#}");
+        } else if run.is_none() {
+            self.capture.lock().unwrap().identified = Some(capture.id);
         }
         self.captures_changed.fetch_add(1, Ordering::Relaxed);
         self.backend.wake();
