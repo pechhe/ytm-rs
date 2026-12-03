@@ -424,8 +424,8 @@ impl LibraryDb {
             }
         }
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('capture_origins_v1')", [])? != 0 {
-            for c in Self::read_radio_captures(&tx, i64::MAX)?.iter().rev() {
-                Self::index_capture(&tx, c)?;
+            for c in Self::read_radio_captures(&tx, i64::MAX)? {
+                Self::index_capture(&tx, &c, true)?;
             }
         }
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('spotify_match_flags_v1')", [])? != 0 {
@@ -954,9 +954,13 @@ impl LibraryDb {
     }
 
     /// A sure capture's song, indexed as from its station.
-    fn index_capture(conn: &Connection, c: &RadioCapture) -> Result<()> {
+    fn index_capture(conn: &Connection, c: &RadioCapture, backfill: bool) -> Result<()> {
         let Some(input) = c.track_json.as_deref().filter(|_| c.sure).and_then(capture_input) else { return Ok(()) };
-        Self::write_track(conn, &input, None)?;
+        // A replayed capture is older than the current library metadata, even
+        // when the origin index does not know about its station yet.
+        if !backfill || !conn.prepare("SELECT 1 FROM tracks WHERE video_id = ?1")?.exists([&input.video_id])? {
+            Self::write_track(conn, &input, None)?;
+        }
         conn.execute("INSERT OR IGNORE INTO track_origins (video_id, source, name, at) VALUES (?1, 'radio', ?2, ?3)", params![input.video_id, c.station.trim(), c.heard_at_ms / 1000])?;
         Ok(())
     }
@@ -1403,7 +1407,7 @@ impl LibraryDb {
             "INSERT OR REPLACE INTO radio_captures (id, station, heard_at_ms, title, artist, track_json, sure) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![c.id, c.station, c.heard_at_ms, c.title, c.artist, c.track_json, c.sure as i32],
         )?;
-        Self::index_capture(&tx, c)?;
+        Self::index_capture(&tx, c, false)?;
         tx.commit()?;
         Ok(())
     }
@@ -2074,6 +2078,27 @@ mod tests {
         assert_eq!(second.playlists[0].title, "Updated");
         assert_eq!(second.frozen[&p.id].ids, ["v1"]);
         assert_eq!(db.library_scoped(0, Some(&b)).unwrap().playlists[0].title, "v2");
+    }
+
+    #[test]
+    fn radio_origin_backfill_does_not_overwrite_existing_track_metadata() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        for (id, song) in [("capture-1", "existing"), ("capture-2", "missing")] {
+            db.add_radio_capture(&RadioCapture {
+                id: id.into(), station: "Radio".into(), heard_at_ms: 1000,
+                title: "Capture title".into(), artist: "Capture artist".into(), sure: true,
+                track_json: Some(serde_json::json!({ "id": song, "title": "Capture title", "artists": [{ "name": "Capture artist" }] }).to_string()),
+            }).unwrap();
+        }
+        db.upsert_track(&TrackInput { video_id: "existing".into(), title: "Current title".into(), artist: "Current artist".into(), ..Default::default() }, None).unwrap();
+        db.conn.lock().unwrap().execute_batch("DELETE FROM library_migrations WHERE name = 'capture_origins_v1';
+            DELETE FROM track_origins; DELETE FROM tracks WHERE video_id = 'missing';").unwrap();
+        let db = LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
+        let lib = db.library(now_unix()).unwrap();
+        let existing = lib.tracks.iter().find(|t| t.video_id == "existing").unwrap();
+        assert_eq!((existing.title.as_str(), existing.artist.as_str()), ("Current title", "Current artist"));
+        assert_eq!(lib.tracks.iter().find(|t| t.video_id == "missing").unwrap().title, "Capture title");
+        for id in ["existing", "missing"] { assert_eq!(lib.origins[id][0].name, "Radio"); }
     }
 
     #[test]
