@@ -104,7 +104,7 @@ impl App {
                 let fill = self.page_fill(&tracks);
                 self.play_shuffled(tracks, fill);
             }
-            Action::PlayRadioCapture(track) => radio::play_capture(self, track),
+            Action::PlayRadioCapture(track) => radio::open_capture(self, track),
             Action::TogglePlay => self.toggle(),
             Action::TransferPick(t) => transfer::use_pick(self, t),
             // A smart playlist's songs are here: at once.

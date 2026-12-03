@@ -463,18 +463,29 @@ enum Act {
     Remove(String),
 }
 
-pub(super) fn play_capture(app: &mut App, track: Track) {
+fn pause_station_for_capture(app: &mut App) {
     if let Some(s) = &mut app.radio_ui.sample {
         s.paused_at.get_or_insert(now_ms() - s.behind_ms);
     } else {
         app.radio.set_paused(true);
     }
-    app.play_list(vec![track], 0);
+}
+
+pub(super) fn open_capture(app: &mut App, track: Track) {
+    pause_station_for_capture(app);
+    if !app.playing() && app.playing_song().is(&track.id) {
+        app.toggle();
+    } else {
+        app.play_list(vec![track], 0);
+    }
 }
 
 fn apply(app: &mut App, act: Act) {
     match act {
-        Act::Play(t) => play_capture(app, t),
+        Act::Play(t) => {
+            pause_station_for_capture(app);
+            app.play_list(vec![t], 0);
+        }
         Act::Like(t) => {
             if !app.liked.contains(&t.id) {
                 app.set_liked(&[t], true);

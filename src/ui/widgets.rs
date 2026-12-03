@@ -921,7 +921,7 @@ pub(super) struct CardExtras<'a> {
     pub caption: Option<&'a str>,
     /// Appended after any standard menu entries, for both ⋮ and right-click.
     pub menu: Option<&'a mut dyn FnMut(&mut Ui)>,
-    /// What to open from either the card body or its play button, even when the target is loaded.
+    /// What to open from the card body or play icon, but never from the pause icon.
     pub open: Option<&'a dyn Fn() -> Action>,
 }
 
@@ -1038,7 +1038,9 @@ pub(super) fn card_with(ui: &mut Ui, c: CardView<'_>, width: f32, liked: bool, p
     };
 
     if play_hit || (resp.clicked() && !more_clicked) {
-        if let Some(open) = extras.open {
+        if play_hit && active == Some(true) {
+            acts.push(Action::TogglePlay);
+        } else if let Some(open) = extras.open {
             acts.push(open());
         } else if play_hit && active.is_some() {
             acts.push(Action::TogglePlay);
