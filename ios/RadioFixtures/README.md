@@ -15,6 +15,14 @@ xcrun simctl launch --terminate-running-process --console "$SIM" "$APP" --radio-
 
 The probe reports each fixture's seek, behind-live, stereo PCM, and mono fingerprint through `RADIO_PROBE` lines. It does not use network or player-account data. To exercise the stations and recognition, pass `--radio-live-check`; this saves successful captures to that installation's local SQLite database. A separate simulator bundle ID keeps the live run isolated from any existing library.
 
+To check HLS networking against an in-process loopback server on macOS (no simulator or external network), set `CARGO_TARGET_DIR` to an absolute build directory outside the checkout and run:
+
+```sh
+python3 ios/RadioFixtures/stream-probe.py
+```
+
+The server supplies segments 100 and 101, then returns HTTP 503 for 102. The probe checks the exact buffered bytes after every retry and that the retry budget is exhausted.
+
 To recreate the fixtures (macOS with FFmpeg):
 
 ```sh

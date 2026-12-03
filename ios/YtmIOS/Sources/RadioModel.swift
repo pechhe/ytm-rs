@@ -140,7 +140,7 @@ public final class RadioModel: ObservableObject {
         bufferRange = nil
         captureState = .idle
         interrupted = false
-        lastEdge = nil
+        lastFailedChunk = nil
         followingLive = true
         lastLiveRefresh = nil
         PlaybackSession.shared.release(.radio)
@@ -230,27 +230,24 @@ public final class RadioModel: ObservableObject {
     }
 
     private func receive(_ url: URL, ring: RadioRing) async {
-        var failures = 0
+        var retry = RadioStream.Retry()
+        var lastHLSSequence: UInt64?
         while !Task.isCancelled {
-            let before = ring.span()?.live_ms
+            let before = ring.seek(.max)
             do {
-                try await RadioStream.run(url: url, into: ring)
+                try await RadioStream.run(url: url, into: ring, lastHLSSequence: &lastHLSSequence)
                 if !Task.isCancelled { health = .ended }
                 return
             } catch {
                 if Task.isCancelled { return }
-                if ring.span()?.live_ms != before { failures = 0 }
-                failures += 1
-                let fatal: Bool
-                switch error {
-                case RadioError.unsupported: fatal = true
-                case RadioError.badResponse(let status): fatal = status == 401 || status == 403
-                default: fatal = false
-                }
                 let message = error.localizedDescription
-                if fatal || failures >= 6 { health = .failed(message); return }
+                guard let delay = retry.delay(after: error, previousChunk: before, ring: ring) else {
+                    health = .failed(message)
+                    return
+                }
+                lastFailedChunk = ring.seek(.max)
                 health = .reconnecting(message)
-                do { try await Task.sleep(for: .seconds(min(20, 1 << failures))) } catch { return }
+                do { try await Task.sleep(for: delay) } catch { return }
             }
         }
     }
@@ -281,15 +278,14 @@ public final class RadioModel: ObservableObject {
         else {
             switch health {
             case .connecting, .reconnecting:
-                if latest.live_ms != lastEdge { health = .ready }
+                if ring.seek(.max) != lastFailedChunk { health = .ready }
             default: break
             }
         }
-        lastEdge = latest.live_ms
         if changedTitle || isLive != oldLive { updateNowPlaying() }
     }
 
-    private var lastEdge: Int64?
+    private var lastFailedChunk: UInt64?
 
     private func interruption(began: Bool, resume: Bool) {
         interrupted = began || !resume

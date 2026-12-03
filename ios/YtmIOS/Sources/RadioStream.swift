@@ -141,21 +141,36 @@ enum RadioStream {
         return response
     }
 
-    static func run(url: URL, into ring: RadioRing) async throws {
+    struct Retry {
+        private(set) var failures = 0
+
+        mutating func delay(after error: Error, previousChunk: UInt64?, ring: RadioRing) -> Duration? {
+            // The wall-clock edge can stay put when a burst adds audio and shifts the anchor.
+            if ring.seek(.max) != previousChunk { failures = 0 }
+            failures += 1
+            switch error {
+            case RadioError.unsupported, RadioError.badResponse(401), RadioError.badResponse(403): return nil
+            default: break
+            }
+            return failures < 6 ? .seconds(min(20, 1 << failures)) : nil
+        }
+    }
+
+    static func run(url: URL, into ring: RadioRing, lastHLSSequence: inout UInt64?) async throws {
         let client = URLSession(configuration: config)
         defer { client.invalidateAndCancel() }
         var next = url
         for _ in 0..<6 {
             guard supported(next) else { throw RadioError.unsupported }
             if next.pathExtension.lowercased() == "m3u8" {
-                try await hls(next, client: client, ring: ring)
+                try await hls(next, client: client, ring: ring, lastAppended: &lastHLSSequence)
                 return
             }
             switch try await Body(ring).run(next) {
             case .ended: throw URLError(.networkConnectionLost)
             case .playlist(let base, let text, let pls):
                 if text.contains("#EXT-X-") {
-                    try await hls(base, client: client, ring: ring)
+                    try await hls(base, client: client, ring: ring, lastAppended: &lastHLSSequence)
                     return
                 }
                 let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -177,9 +192,8 @@ enum RadioStream {
         let ended: Bool?
     }
 
-    private static func hls(_ start: URL, client: URLSession, ring: RadioRing) async throws {
+    private static func hls(_ start: URL, client: URLSession, ring: RadioRing, lastAppended: inout UInt64?) async throws {
         var url = start
-        var next: UInt64?
         var variants = 0
         if ring.span() == nil { ring.hlsStarting() }
         while !Task.isCancelled {
@@ -198,20 +212,26 @@ enum RadioStream {
             }
             guard let first = pl.first, let segments = pl.segments, first <= UInt64.max - UInt64(segments.count) else { throw RadioError.unsupported }
             let latest = first + UInt64(segments.count)
-            let from = max(first, next ?? (latest - UInt64(min(3, segments.count))))
+            let from = max(first, lastAppended.map { $0 + 1 } ?? (latest - UInt64(min(3, segments.count))))
             // Stamp this batch together, as the segments describe contiguous audio that
             // was already available when we read the playlist.
             let arrival = RadioRing.now
-            for (offset, segment) in segments.enumerated().dropFirst(Int(min(from - first, UInt64(segments.count)))) {
-                try Task.checkCancellation()
-                guard supported(segment.url), (0.001...600).contains(segment.seconds) else { throw RadioError.unsupported }
-                let (bytes, res) = try await client.data(from: segment.url)
-                _ = try checked(res)
-                try ring.push(bytes, at: arrival, segment: Int64((segment.seconds * 1_000).rounded()))
-                next = first + UInt64(offset + 1)
-            }
-            if let longest = segments.map(\.seconds).filter(\.isFinite).max(), ring.span() != nil {
-                ring.hlsPrimed(longestSegment: longest)
+            do {
+                defer {
+                    // Let the player use what arrived even if the next segment failed.
+                    if let longest = segments.map(\.seconds).filter(\.isFinite).max(), ring.span() != nil {
+                        ring.hlsPrimed(longestSegment: longest)
+                    }
+                }
+                for (offset, segment) in segments.enumerated().dropFirst(Int(min(from - first, UInt64(segments.count)))) {
+                    try Task.checkCancellation()
+                    guard supported(segment.url), (0.001...600).contains(segment.seconds) else { throw RadioError.unsupported }
+                    let (bytes, res) = try await client.data(from: segment.url)
+                    _ = try checked(res)
+                    guard !bytes.isEmpty else { throw URLError(.zeroByteResource) }
+                    try ring.push(bytes, at: arrival, segment: Int64((segment.seconds * 1_000).rounded()))
+                    lastAppended = first + UInt64(offset)
+                }
             }
             if pl.ended == true { return }
             let delay = min(10, max(1, (pl.target ?? 6) / 2))
