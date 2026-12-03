@@ -74,6 +74,8 @@ use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::unbounded;
 
+pub const APP_NAME: &str = "Peach Music";
+
 /// Window size on first launch, and the smallest it may be (points).
 pub const DEFAULT_SIZE: [f32; 2] = [1200.0, 780.0];
 pub const MIN_SIZE: [f32; 2] = [760.0, 480.0];
@@ -102,6 +104,10 @@ fn main() -> eframe::Result {
     }
     // A relaunch: let the copy that started this one finish exiting.
     update::wait_for_predecessor();
+    // AppKit's default menu uses the process display name, not the bundle executable's name.
+    #[cfg(target_os = "macos")]
+    objc2_foundation::NSProcessInfo::processInfo().setProcessName(&objc2_foundation::NSString::from_str(APP_NAME));
+
     // Child-process modes for the webview windows (see login.rs / turnstile.rs).
     let mut args = std::env::args_os().skip(1);
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
@@ -148,7 +154,7 @@ fn main() -> eframe::Result {
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("YT Music")
+        .with_title(APP_NAME)
         .with_app_id("ytm-rs")
         .with_inner_size(DEFAULT_SIZE)
         .with_min_inner_size(MIN_SIZE)
