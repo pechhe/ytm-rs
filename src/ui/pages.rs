@@ -3982,7 +3982,7 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
         // The row only senses hover, so it's no extra Tab stop: the pill is the one for
         // the keyboard and screen readers.
         let (mut copy, mut on_pill) = (false, false);
-        let row = setting_row_response(ui, &format!("ytm-rs {version}"), Some(tr!("settings-about-tagline")), 210.0, |ui| {
+        let row = setting_row_response(ui, &tr!("window-app-version", name = crate::APP_NAME, version = version.as_str()), Some(tr!("settings-about-tagline")), 210.0, |ui| {
             let p = pill(ui, tr!("settings-copy"), Some(icon::COPY), false);
             (copy, on_pill) = (p.clicked(), p.contains_pointer());
         });
@@ -4036,8 +4036,8 @@ fn settings_sign_off(app: &mut App, ui: &mut Ui) {
     };
     ui.add_space(40.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
-    icon_at(ui, crate::appicon::get(app.app_icon), Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(44.0, 44.0)));
-    ui.painter().text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, "ytm-rs", theme::bold(17.0), theme::text());
+    crate::appicon::get(app.app_icon).paint_at(ui, Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(44.0, 44.0)));
+    ui.painter().text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, crate::APP_NAME, theme::bold(17.0), theme::text());
     ui.painter().text(pos2(rect.center().x, rect.top() + 82.0), Align2::CENTER_CENTER, text, theme::regular(13.0), theme::text_dim());
 }
 
@@ -4212,7 +4212,7 @@ fn app_icon_tile(ui: &mut Ui, v: &crate::appicon::Variant, w: f32, selected: boo
     painter.rect_filled(rect, 12.0, theme::glass(0.03 + 0.04 * h).lerp_to_gamma(theme::with_alpha(accent, 0.14), s));
     let ring = theme::glass(0.06).lerp_to_gamma(accent, s);
     painter.rect_stroke(rect, 12.0, egui::Stroke::new(2.0, ring), egui::StrokeKind::Inside);
-    icon_at(ui, v, Rect::from_center_size(pos2(rect.center().x, rect.top() + 46.0), Vec2::splat(56.0)));
+    v.paint_at(ui, Rect::from_center_size(pos2(rect.center().x, rect.top() + 46.0), Vec2::splat(56.0)));
     // Narrow tiles get a smaller label so "YouTube Music" still fits.
     let font = theme::semibold(if w >= 108.0 { 13.0 } else { 12.0 });
     let label = widgets::galley(ui, v.name(), font.clone(), theme::text(), w - 8.0);
@@ -4233,21 +4233,15 @@ fn icon_preview(ui: &mut Ui, v: &crate::appicon::Variant) {
     }
     let app = Rect::from_center_size(pos2(x + 20.0, rect.center().y), Vec2::splat(40.0));
     painter.rect_filled(app, 6.0, Color32::from_white_alpha(18));
-    icon_at(ui, v, Rect::from_center_size(app.center() - vec2(0.0, 3.0), Vec2::splat(24.0)));
+    v.paint_at(ui, Rect::from_center_size(app.center() - vec2(0.0, 3.0), Vec2::splat(24.0)));
     painter.rect_filled(Rect::from_center_size(pos2(app.center().x, app.bottom() - 5.0), vec2(14.0, 3.0)), 2.0, Color32::from_rgb(108, 180, 255));
     x = app.right() + 10.0;
     painter.vline(x, Rect::from_center_size(rect.center(), vec2(1.0, 24.0)).y_range(), egui::Stroke::new(1.0, Color32::from_white_alpha(30)));
-    icon_at(ui, v, Rect::from_center_size(pos2(x + 20.0, rect.center().y), Vec2::splat(16.0)));
+    v.paint_at(ui, Rect::from_center_size(pos2(x + 20.0, rect.center().y), Vec2::splat(16.0)));
     painter.text(pos2(x + 38.0, rect.center().y), Align2::LEFT_CENTER, "9:41 PM", theme::regular(12.0), Color32::from_gray(230));
 }
 
 /// Paint `v` into `rect`, from the ICO entry that fits its size in physical pixels.
-fn icon_at(ui: &Ui, v: &crate::appicon::Variant, rect: Rect) {
-    let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
-    let png = v.png(px);
-    egui::Image::from_bytes(format!("bytes://app-icon/{}-{}.png", v.id, png.len()), png).paint_at(ui, rect);
-}
-
 /// The font setting: the theme's own, a bundled face, or one installed on this PC.
 /// Returns the new choice ("" for the theme's).
 fn font_picker(ui: &mut Ui) -> Option<String> {

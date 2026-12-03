@@ -76,6 +76,7 @@
     "Plays next": {},
     "Position": {},
     "Previous": {},
+    "Peach Music": {},
     "Pull to sync this playlist from YouTube Music.": {},
     "Queue": {},
     "Remove from Liked Music": {},
@@ -88,6 +89,18 @@
     "Repeat off": {},
     "Repeat one": {},
     "Repeating this song": {},
+    "Rule group (%lld items)": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": { "stringUnit": { "state": "translated", "value": "Rule group (%lld item)" } },
+              "other": { "stringUnit": { "state": "translated", "value": "Rule group (%lld items)" } }
+            }
+          }
+        }
+      }
+    },
     "Rules": {},
     "Save": {},
     "Search": {},
@@ -110,6 +123,7 @@
     "Syncing...": {},
     "Tracks (%lld)": {},
     "Transition style": {},
+    "Unsupported rule": {},
     "Upload": {},
     "Uploaded Tracks": {},
     "Value (e.g. 30, 2025-06-01, 120, 8A)": {},
@@ -117,7 +131,57 @@
     "YouTube Music Account": {},
     "YouTube Music answered %lld.": {},
     "YouTube Music didn't make the change.": {},
-    "YouTube Music doesn't recognize this sign-in. Sign out and sign in again.": {}
+    "YouTube Music doesn't recognize this sign-in. Sign out and sign in again.": {},
+    "%@ s buffered": {},
+    "%@ · %@ s behind": {},
+    "%@: Advanced %lld ms in %@; %@; stream title: %@": {},
+    "%@: Buffer grew while paused: %@; playhead changed by %lld ms": {},
+    "%@: Returned to live: %@; %@ s behind live": {},
+    "%@: Rewound: %@; %@ s behind live": {},
+    "%@: capture %@": {},
+    "Back 30 seconds": {},
+    "Behind live": {},
+    "Capture": {},
+    "Capture failed: %@": {},
+    "Connecting to radio…": {},
+    "FAIL %@: %@": {},
+    "FAIL %@: Apple did not select HE-AAC (format %u)": {},
+    "FAIL: An interruption without resume did not preserve paused playback.": {},
+    "FAIL: Station not found: %@": {},
+    "Fixtures finished": {},
+    "Go Live": {},
+    "Identifying the song…": {},
+    "Listening…": {},
+    "Live": {},
+    "Live checks finished": {},
+    "Looking for a match on YouTube Music…": {},
+    "No": {},
+    "No song was recognized.": {},
+    "No station selected": {},
+    "No stream title": {},
+    "Not enough audio is buffered yet.": {},
+    "PASS %@: seek #%llu, behind 1500 ms, fingerprint %u ms, stereo PCM %lld frames at 48 kHz": {},
+    "PASS: An interruption without resume preserved the rewind position.": {},
+    "Paused": {},
+    "Playback": {},
+    "Probe Results": {},
+    "Radio Debug": {},
+    "Radio failed: %@": {},
+    "Radio is connected": {},
+    "Radio is idle": {},
+    "Ready to identify a song": {},
+    "Recognition is temporarily rate limited.": {},
+    "Reconnecting to radio: %@": {},
+    "Saved: %@ — %@ (matched on YouTube Music)": {},
+    "Saved: %@ — %@ (no YouTube Music match)": {},
+    "Stations": {},
+    "The radio audio could not be decoded (%d).": {},
+    "The radio library could not be saved.": {},
+    "The radio service returned HTTP %lld.": {},
+    "The radio stream ended.": {},
+    "Unsupported radio stream": {},
+    "What's This Song?": {},
+    "Yes": {}
   },
   "version": "1.0"
 }

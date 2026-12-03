@@ -299,7 +299,7 @@ impl App {
 
     /// An album or playlist (or a playlist's first page) came in. Only the load under way
     /// counts: one from before a sign-in change or a deletion is dropped.
-    pub(super) fn collection_in(&mut self, load: u64, c: Collection, more: bool) {
+    pub(super) fn collection_in(&mut self, load: u64, c: Collection, more: bool, scope: Option<&(String, String)>) {
         let id = c.id.clone();
         let mut keep = self.keep_lists();
         if self.wants_downloaded(&id) {
@@ -318,7 +318,7 @@ impl App {
         }
         if let Arrival::Done(done) = arrival {
             self.keep_sort_read(&id, load);
-            self.load_done(&id, done);
+            self.load_done(&id, done, scope);
         }
         self.sync_card_count(&id);
         // Its card's play button was pressed before it was here (in someone else's jam the host plays).
@@ -333,9 +333,30 @@ impl App {
         }
     }
 
+    /// One of my playlists, all of it in: its songs kept for smart playlists' Playlist
+    /// rules (Liked Music, Songs and the copies of smart playlists aside).
+    fn seen_whole(&mut self, id: &str, scope: Option<&(String, String)>) {
+        let Some(scope) = scope else { return };
+        let Some(o) = self.lists.get(id).filter(|o| o.complete && !o.c.is_album) else { return };
+        let mine = o.c.owned || self.library.as_ref().is_some_and(|l| l.playlists.iter().any(|c| matches!(&c.target, Target::Playlist(p) if p == id)));
+        if !mine || id == LIKED_MUSIC || id == super::LIBRARY_SONGS || self.smart_ui.mirrors().contains(id) {
+            return;
+        }
+        // Its songs join the library index, so rules can find them.
+        for t in &o.c.tracks {
+            let _ = crate::library_db::LibraryDbDesktopExt::upsert_ytm_track(&*self.library_db, t, false, None);
+        }
+        let ids: Vec<String> = o.c.tracks.iter().map(|t| t.id.clone()).collect();
+        match self.library_db.set_seen_playlist(scope, id, &o.c.title, &ids) {
+            Ok(()) => self.smart_ui.mark_dirty(),
+            Err(e) => log::warn!("keeping playlist {id} for smart rules: {e:#}"),
+        }
+    }
+
     /// A playlist's next page: onto the kept copy, and onto the queue when that was played
     /// before all of it was in. An empty last one also ends a load that failed.
-    pub(super) fn collection_more(&mut self, id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collection_more(&mut self, id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool, scope: Option<&(String, String)>) {
         let mut keep = self.keep_lists();
         if self.wants_downloaded(&id) {
             keep.push(id.clone());
@@ -356,14 +377,17 @@ impl App {
             if !failed {
                 self.keep_sort_read(&id, load);
             }
-            self.load_done(&id, done);
+            self.load_done(&id, done, scope);
         }
         self.sync_card_count(&id);
     }
 
     /// An album or playlist load ended. One that changed meanwhile loads again; one that
     /// failed before anything came leaves its page with the retry.
-    fn load_done(&mut self, id: &str, done: Done) {
+    fn load_done(&mut self, id: &str, done: Done, scope: Option<&(String, String)>) {
+        if !matches!(done, Done::NotKept) {
+            self.seen_whole(id, scope);
+        }
         match done {
             Done::Kept if self.wants_downloaded(id) && self.lists.get(id).is_some_and(|o| o.complete) => self.download_all_kept(id),
             Done::Kept => {}

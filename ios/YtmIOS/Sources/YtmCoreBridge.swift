@@ -49,34 +49,6 @@ public struct TrackInputDTO: Codable, Hashable {
     public let is_upload: Bool
 }
 
-public struct SmartRuleDTO: Codable, Identifiable, Hashable {
-    public var id: String { "\(field)-\(op)-\(value)-\(value2)" }
-    public var field: String
-    public var op: String
-    public var value: String
-    public var value2: String
-
-    public init(field: String, op: String, value: String, value2: String = "") {
-        self.field = field
-        self.op = op
-        self.value = value
-        self.value2 = value2
-    }
-}
-
-public struct SmartPlaylistDTO: Codable, Identifiable, Hashable {
-    public var id: String
-    public var name: String
-    public var match_all: Bool
-    public var rules: [SmartRuleDTO]
-    public var sort_by: String
-    public var sort_desc: Bool
-    public var limit: Int?
-    public var ytm_mirror_playlist_id: String?
-    public var created_at: Int64
-    public var updated_at: Int64
-}
-
 public struct PlaylistFolderDTO: Codable, Identifiable, Hashable {
     public let id: String
     public let name: String
@@ -176,6 +148,7 @@ public final class YtmCoreStore: ObservableObject {
     @Published public private(set) var tracks: [TrackRecordDTO] = []
     @Published public private(set) var smartPlaylists: [SmartPlaylistDTO] = []
     @Published public private(set) var folders: [PlaylistFolderDTO] = []
+    @Published private(set) var radioImportRevision = 0
 
     public init(directory: URL? = nil) {
         let dir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -195,6 +168,35 @@ public final class YtmCoreStore: ObservableObject {
         guard let ptr else { return nil }
         defer { ytm_core_free_string(ptr) }
         return String(cString: ptr)
+    }
+
+    func radioStations() -> [RadioStation] {
+        radioJSON([RadioStation].self, ytm_core_radio_stations_json(handle)) ?? []
+    }
+
+    func radioCaptures() -> [RadioCapture] {
+        guard let handle else { return [] }
+        return radioJSON([RadioCapture].self, ytm_core_radio_captures_json(handle, 500)) ?? []
+    }
+
+    func saveRadioStation(url: String, name: String) -> Bool {
+        guard let handle else { return false }
+        return url.withCString { u in name.withCString { ytm_core_radio_save_station(handle, u, $0) } }
+    }
+
+    func removeRadioStation(_ url: String) -> Bool {
+        guard let handle else { return false }
+        return url.withCString { ytm_core_radio_remove_station(handle, $0) }
+    }
+
+    func saveRadioCapture(_ capture: RadioCapture) -> Bool {
+        guard let handle, let data = try? encoder.encode(capture) else { return false }
+        return String(decoding: data, as: UTF8.self).withCString { ytm_core_radio_save_capture_json(handle, $0) }
+    }
+
+    func removeRadioCapture(_ id: String) -> Bool {
+        guard let handle else { return false }
+        return id.withCString { ytm_core_radio_remove_capture(handle, $0) }
     }
 
     public func refresh() {
@@ -278,11 +280,16 @@ public final class YtmCoreStore: ObservableObject {
         refresh()
     }
 
-    public func evaluateSmartPlaylist(_ sp: SmartPlaylistDTO, djOrder: Bool) -> [TrackRecordDTO] {
+    public func evaluateSmartPlaylist(_ sp: SmartPlaylistDTO, djOrder: Bool, accountScope: String?) -> [TrackRecordDTO] {
         guard let handle,
               let data = try? encoder.encode(sp),
               let json = String(data: data, encoding: .utf8),
-              let out = json.withCString({ takeString(ytm_core_evaluate_smart_playlist_json(handle, $0, djOrder)) }),
+              let out = json.withCString({ playlist in
+                  if let accountScope {
+                      return accountScope.withCString { takeString(ytm_core_evaluate_smart_playlist_json(handle, playlist, djOrder, $0)) }
+                  }
+                  return takeString(ytm_core_evaluate_smart_playlist_json(handle, playlist, djOrder, nil))
+              }),
               let outData = out.data(using: .utf8),
               let decoded = try? decoder.decode([TrackRecordDTO].self, from: outData)
         else { return [] }
@@ -390,6 +397,7 @@ public final class YtmCoreStore: ObservableObject {
         let count = json.withCString { ytm_core_merge_sync_json(handle, $0) }
         if count >= 0 {
             refresh()
+            radioImportRevision &+= 1
         }
         return count
     }

@@ -520,9 +520,9 @@ pub enum Resp {
     Canvas { video_id: String, clip: Option<String> },
     Suggest { query: String, round: u64, terms: Vec<ytm::Suggestion>, hits: Vec<Card> },
     /// An album or playlist; `more`: the rest of its songs follow in `CollectionMore`.
-    Collection { load: u64, c: Collection, more: bool },
+    Collection { load: u64, c: Collection, more: bool, account: CollectionAccount },
     /// The next page of a playlist sent as `Collection` with the same `load`.
-    CollectionMore { id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool },
+    CollectionMore { id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool, account: CollectionAccount },
     Artist(ArtistPage),
     ArtistReleases { id: String, asked: std::time::Instant, shelf: usize, page: Option<ArtistReleasePage> },
     Library(Library),
@@ -625,6 +625,28 @@ pub enum Resp {
     Reachable(bool),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionAccount {
+    epoch: u64,
+    scope: Option<(String, String)>,
+}
+
+impl CollectionAccount {
+    fn capture(api: &ytmapi::Api) -> Self {
+        let (epoch, session) = api.account_snapshot();
+        let scope = session.map(|a| (a.cache_id().to_owned(), a.channel().unwrap_or_default().to_owned()));
+        Self { epoch, scope }
+    }
+
+    fn is_current(&self, api: &ytmapi::Api) -> bool {
+        *self == Self::capture(api)
+    }
+
+    pub fn scope(&self) -> Option<&(String, String)> {
+        self.scope.as_ref()
+    }
+}
+
 impl Resp {
     /// An answer that belongs to the signed-in account and channel it was asked as.
     fn is_account_scoped(&self) -> bool {
@@ -662,8 +684,8 @@ impl Resp {
 
     /// An album or playlist load that ends without more songs: also sent when it fails,
     /// so the page stops waiting for it.
-    fn ended(id: String, load: u64) -> Self {
-        Resp::CollectionMore { id, load, tracks: Vec::new(), set_ids: Vec::new(), more: false, failed: true }
+    fn ended(id: String, load: u64, account: CollectionAccount) -> Self {
+        Resp::CollectionMore { id, load, tracks: Vec::new(), set_ids: Vec::new(), more: false, failed: true, account }
     }
 }
 
@@ -1323,12 +1345,14 @@ impl Backend {
         };
         let this = self.clone();
         let t0 = std::time::Instant::now();
+        let account = CollectionAccount::capture(&self.api);
         let epoch = match &req {
             Req::AddToPlaylist { epoch, .. } => *epoch,
-            _ => self.api.epoch(),
+            _ => account.epoch,
         };
+        let request_account = account.clone();
         let task = self.rt.spawn(async move {
-            let r = this.handle(req).await;
+            let r = this.handle(req, request_account).await;
             log::debug!("{what}: done in {:?}", t0.elapsed());
             r
         });
@@ -1349,7 +1373,7 @@ impl Backend {
                 Err(_) => None,
             };
             // An album or playlist load that failed ends too, so its page stops waiting.
-            end_failed_collection(&this.tx, &*this.wake, collection, resp.as_ref());
+            end_failed_collection(&this.tx, &*this.wake, collection, account, resp.as_ref());
             // Asked as another sign-in or channel than the one now used: it isn't this one's.
             let resp = resp.filter(|r| {
                 let stale = this.api.epoch() != epoch && r.is_account_scoped();
@@ -1455,12 +1479,12 @@ impl Backend {
     pub fn request_now(&self, req: Req) {
         let what = req.name();
         // In the runtime: a timeout made outside it panics.
-        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req)).await }).is_err() {
+        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req, CollectionAccount::capture(&self.api))).await }).is_err() {
             log::warn!("{what}: no answer before closing");
         }
     }
 
-    async fn handle(&self, req: Req) -> Option<Resp> {
+    async fn handle(&self, req: Req, account: CollectionAccount) -> Option<Resp> {
         let api = &*self.api;
         // Personalised pages ask as the account when signed in, like music.youtube.com.
         let me = self.is_logged_in();
@@ -1489,9 +1513,9 @@ impl Backend {
                     ytm::forget_search(api, &token).await?;
                     Resp::SearchForgotten
                 }
-                Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false },
-                Req::Playlist { id, load, stream: false, .. } => Resp::Collection { load, c: ytm::playlist(api, &id, me, None).await?, more: false },
-                Req::Playlist { id, load, stream: true, .. } => self.stream_playlist(id, load, me).await?,
+                Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false, account },
+                Req::Playlist { id, load, stream: false, .. } => Resp::Collection { load, c: ytm::playlist(api, &id, me, None).await?, more: false, account },
+                Req::Playlist { id, load, stream: true, .. } => self.stream_playlist(id, load, me, account).await?,
                 Req::Artist(id) => Resp::Artist(ytm::artist(api, &id, me).await?),
                 Req::ArtistReleases { id, asked, shelf, source } => {
                     let page = ytm::artist_releases(api, &source, me).await;
@@ -3218,10 +3242,10 @@ impl Backend {
 
     /// Send a playlist's first page right away, then each next page as it arrives
     /// (YouTube takes about half a second per page of 100). The last one is returned.
-    async fn stream_playlist(&self, id: String, load: u64, me: bool) -> anyhow::Result<Resp> {
+    async fn stream_playlist(&self, id: String, load: u64, me: bool, account: CollectionAccount) -> anyhow::Result<Resp> {
         let (c, mut token, limit) = ytm::playlist_start(&self.api, &id, me, None).await?;
         let mut have = c.tracks.len();
-        let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit };
+        let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit, account: account.clone() };
         while let Some(t) = token.take().filter(|_| have < limit) {
             let _ = self.tx.send(resp);
             self.wake();
@@ -3231,9 +3255,13 @@ impl Backend {
             set_ids.truncate(limit - have);
             have += tracks.len();
             token = next.filter(|_| !tracks.is_empty());
-            resp = Resp::CollectionMore { id: id.clone(), load, more: token.is_some() && have < limit, tracks, set_ids, failed: false };
+            resp = Resp::CollectionMore { id: id.clone(), load, more: token.is_some() && have < limit, tracks, set_ids, failed: false, account: account.clone() };
         }
         Ok(resp)
+    }
+
+    pub fn collection_account_is_current(&self, account: &CollectionAccount) -> bool {
+        account.is_current(&self.api)
     }
 
     pub fn playlist_cache_scope(&self) -> Option<(String, String)> {
@@ -3250,10 +3278,10 @@ impl Backend {
     }
 }
 
-fn end_failed_collection(tx: &Sender<Resp>, wake: &dyn Fn(), collection: Option<(String, u64)>, resp: Option<&Resp>) {
+fn end_failed_collection(tx: &Sender<Resp>, wake: &dyn Fn(), collection: Option<(String, u64)>, account: CollectionAccount, resp: Option<&Resp>) {
     if let Some((id, load)) = collection
         && !matches!(resp, Some(Resp::Collection { .. } | Resp::CollectionMore { .. }))
-        && tx.send(Resp::ended(id, load)).is_ok()
+        && tx.send(Resp::ended(id, load, account)).is_ok()
     {
         // A quiet read has no other response to wake an idle window and start its retry.
         wake();
@@ -3268,7 +3296,7 @@ fn a_quiet_collection_failure_wakes_the_app_after_queuing_the_end() {
     end_failed_collection(&tx, &|| {
         assert!(matches!(rx.try_recv(), Ok(Resp::CollectionMore { id, load: 7, more: false, failed: true, .. }) if id == "PL1"));
         woke.set(true);
-    }, Some(("PL1".into(), 7)), None);
+    }, Some(("PL1".into(), 7)), CollectionAccount { epoch: 0, scope: None }, None);
     assert!(woke.get());
 }
 
@@ -3838,6 +3866,30 @@ mod resolve_tests {
         let (file, size) = stream::probe_feed(&http, &feed.url, webmusic::UA).await.unwrap();
         println!("  -> {file}: {size} bytes");
         assert!(size > 0);
+    }
+}
+
+#[cfg(test)]
+mod collection_account_tests {
+    use super::*;
+
+    #[test]
+    fn queued_collection_pages_are_rejected_after_account_changes() {
+        let dir = std::env::temp_dir().join(format!("ytm-collection-account-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = ytmapi::Api::new(&dir);
+        let a = crate::webmusic::Session::new("SAPISID=test-a".into(), 0, None);
+        assert!(api.sign_in(a.clone()));
+        let queued = CollectionAccount::capture(&api);
+        assert!(queued.is_current(&api));
+        assert!(api.sign_in(crate::webmusic::Session::new("SAPISID=test-b".into(), 0, None)));
+        assert_ne!(queued.scope(), CollectionAccount::capture(&api).scope());
+        assert!(!queued.is_current(&api));
+        assert!(api.sign_in(a));
+        assert_eq!(queued.scope(), CollectionAccount::capture(&api).scope());
+        assert!(!queued.is_current(&api));
+        api.sign_out();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

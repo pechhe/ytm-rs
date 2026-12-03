@@ -309,7 +309,8 @@ impl App {
                     self.suggest_sel = None;
                 }
             }
-            Resp::Collection { load, c, more } => {
+            Resp::Collection { load, c, more, account } => {
+                if !self.backend.collection_account_is_current(&account) { return; }
                 // Index Liked Music & Saved Songs into local library.db for Smart Playlists.
                 if c.id == super::LIKED_MUSIC || c.id == super::LIBRARY_SONGS {
                     let liked_flag = if c.id == super::LIKED_MUSIC { Some(true) } else { None };
@@ -322,7 +323,7 @@ impl App {
                 let id = c.id.clone();
                 let rows = |app: &Self| app.opened(&id).map(|o| o.c.tracks.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
                 let before = rows(&*self);
-                self.collection_in(load, c, more);
+                self.collection_in(load, c, more, account.scope());
                 // A sort waiting for its order, from this load (an older one isn't kept).
                 let sorted = self.lists.get(&id).filter(|o| o.load == load).zip(self.sorting.get_mut(&id)).is_some_and(|(o, w)| w.arrived(&o.c.sorts, now));
                 if sorted {
@@ -332,8 +333,9 @@ impl App {
                     self.selection.clear();
                 }
             }
-            Resp::CollectionMore { id, load, tracks, set_ids, more, failed } => {
-                self.collection_more(id, load, tracks, set_ids, more, failed);
+            Resp::CollectionMore { id, load, tracks, set_ids, more, failed, account } => {
+                if !self.backend.collection_account_is_current(&account) { return; }
+                self.collection_more(id, load, tracks, set_ids, more, failed, account.scope());
             }
             Resp::Artist(mut a) => {
                 // A slow answer for an artist left meanwhile doesn't replace the one on screen.
