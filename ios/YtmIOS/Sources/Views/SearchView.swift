@@ -25,6 +25,7 @@ struct SearchView: View {
                             TrackRowView(track: track)
                                 .contentShape(Rectangle())
                                 .onTapGesture { player.playList(localMatches, startAt: idx) }
+                                .songContextMenu(track.toInput())
                         }
                     }
                 }
@@ -38,11 +39,15 @@ struct SearchView: View {
                                     player.playList([rec], startAt: 0)
                                 }
                             } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.title).foregroundStyle(.primary)
-                                    Text(item.artist).font(.caption).foregroundStyle(.secondary)
+                                HStack(spacing: 12) {
+                                    ArtworkView(url: item.art_url, placeholder: "music.note")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title).foregroundStyle(.primary).lineLimit(1)
+                                        Text(item.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
                                 }
                             }
+                            .songContextMenu(item)
                         }
                     }
                 }

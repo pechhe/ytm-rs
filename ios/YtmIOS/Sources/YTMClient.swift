@@ -45,23 +45,45 @@ public enum KeychainCookieStore {
     }
 }
 
+/// Where a song was picked from: one entry of a playlist.
+public struct PlaylistOrigin: Hashable {
+    public let playlistId: String
+    public let entry: PlaylistEntry
+}
+
 /// The signed-in YouTube Music account: sign-in, syncing its library into the shared
 /// store, search, and where songs play from.
 @MainActor
 public final class YTMClient: ObservableObject {
     @Published public private(set) var isSignedIn: Bool = false
     @Published public private(set) var isSyncing: Bool = false
-    /// The library's playlists, and each one's songs (video ids, in order).
+    /// The library's playlists, and each one's entries, in order.
     @Published public private(set) var playlists: [YtmPlaylistSummary] = []
-    @Published public private(set) var playlistTrackIds: [String: [String]] = [:]
+    @Published public private(set) var playlistEntries: [String: [PlaylistEntry]] = [:]
+    /// The playlists that are the account's own, which songs can go into and out of.
+    /// Nil until a sync has read them (a cache from before kept none).
+    @Published public private(set) var ownPlaylistIds: Set<String>?
     @Published public private(set) var searchResults: [TrackInputDTO] = []
     @Published public var lastStatus: String?
+    /// What a song menu's action did, shown for a moment.
+    @Published public var notice: String?
 
     private let api: YTMAPI
 
+    /// The song menus' changes to playlists (Liked Music among them), each with when
+    /// YouTube Music took it. A sync lays them over what it reads: one that began before
+    /// the change may have read the playlist without it, and would otherwise put a removed
+    /// song back. An edit goes once a sync that began at least `editLag` after it has finished.
+    private var recentEdits: [(playlistId: String, change: PlaylistChange, made: ContinuousClock.Instant)] = []
+    /// How long YouTube Music may go on listing a playlist as it was before an edit.
+    private static let editLag: Duration = .seconds(60)
+
     private struct Cache: Codable {
         var playlists: [YtmPlaylistSummary]
-        var trackIds: [String: [String]]
+        var entries: [String: [PlaylistEntry]]?
+        /// Video ids only, as caches from before entries were kept have them.
+        var trackIds: [String: [String]]?
+        var own: [String]?
     }
 
     private static var cacheURL: URL {
@@ -78,7 +100,16 @@ public final class YTMClient: ObservableObject {
         api.onCookiesChanged = { KeychainCookieStore.save($0) }
         if let data = try? Data(contentsOf: Self.cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
             playlists = cache.playlists
-            playlistTrackIds = cache.trackIds
+            playlistEntries = cache.entries
+                ?? (cache.trackIds ?? [:]).mapValues { $0.map { PlaylistEntry(videoId: $0, setVideoId: nil) } }
+            ownPlaylistIds = cache.own.map(Set.init)
+        }
+    }
+
+    private func saveCache() {
+        let cache = Cache(playlists: playlists, entries: playlistEntries, own: ownPlaylistIds.map { Array($0).sorted() })
+        if let data = try? JSONEncoder().encode(cache) {
+            try? data.write(to: Self.cacheURL, options: .atomic)
         }
     }
 
@@ -94,7 +125,9 @@ public final class YTMClient: ObservableObject {
         api.setCookie(nil)
         isSignedIn = false
         playlists = []
-        playlistTrackIds = [:]
+        playlistEntries = [:]
+        recentEdits = []
+        ownPlaylistIds = nil
         lastStatus = nil
         try? FileManager.default.removeItem(at: Self.cacheURL)
     }
@@ -115,6 +148,7 @@ public final class YTMClient: ObservableObject {
     /// Songs and uploads, into the shared store.
     public func syncLibrary(into store: YtmCoreStore) async {
         guard isSignedIn, !isSyncing else { return }
+        let started = ContinuousClock.now
         isSyncing = true
         defer { isSyncing = false }
         do {
@@ -131,14 +165,24 @@ public final class YTMClient: ObservableObject {
             }
             lastStatus = "Reading your playlists…"
             let lists = try await api.libraryPlaylists()
-            var ids: [String: [String]] = [:]
+            var entries: [String: [PlaylistEntry]] = [:]
+            var own = Set<String>()
             var songs = Set<String>()
             for (i, p) in lists.enumerated() {
                 lastStatus = "Reading \(p.title) (\(i + 1) of \(lists.count))…"
-                let tracks = try await api.playlistTracks(p.id)
-                store.upsertTracks(tracks.map { Self.input($0) }, liked: p.id == "LM" ? true : nil)
-                ids[p.id] = tracks.map(\.videoId)
-                songs.formUnion(ids[p.id] ?? [])
+                let (tracks, isOwn) = try await api.playlistTracks(p.id)
+                let read = tracks.map { PlaylistEntry(videoId: $0.videoId, setVideoId: $0.setVideoId) }
+                if p.id == "LM" {
+                    // A song un-liked here since stays un-liked.
+                    let liked = Set(withRecentEdits(read, of: p.id).map(\.videoId))
+                    store.upsertTracks(tracks.filter { liked.contains($0.videoId) }.map { Self.input($0) }, liked: true)
+                    store.upsertTracks(tracks.filter { !liked.contains($0.videoId) }.map { Self.input($0) })
+                } else {
+                    store.upsertTracks(tracks.map { Self.input($0) })
+                }
+                entries[p.id] = read
+                if isOwn, p.id != "LM" { own.insert(p.id) }
+                songs.formUnion(read.map(\.videoId))
             }
             lastStatus = "Reading your library's songs and uploads…"
             let saved = YTMAPI.tracks(in: try await api.browseList("FEmusic_liked_videos"))
@@ -148,11 +192,12 @@ public final class YTMClient: ObservableObject {
             songs.formUnion(saved.map(\.videoId))
             songs.formUnion(uploads.map(\.videoId))
 
+            // Edits from long enough before this sync began are in what it read.
+            recentEdits.removeAll { $0.made + Self.editLag <= started }
             playlists = lists
-            playlistTrackIds = ids
-            if let data = try? JSONEncoder().encode(Cache(playlists: lists, trackIds: ids)) {
-                try? data.write(to: Self.cacheURL, options: .atomic)
-            }
+            playlistEntries = Dictionary(uniqueKeysWithValues: entries.map { id, read in (id, withRecentEdits(read, of: id)) })
+            ownPlaylistIds = own
+            saveCache()
             lastStatus = "Synced \(lists.count) playlists, \(songs.count) songs"
         } catch {
             lastStatus = "Sync failed: \(error.localizedDescription)"
@@ -173,6 +218,101 @@ public final class YTMClient: ObservableObject {
             lastStatus = "Search failed: \(error.localizedDescription)"
         }
     }
+
+    // MARK: - Song menu actions
+
+    /// The playlists a song can be added to: the account's own (all but Liked Music
+    /// until a sync has said which are).
+    public var editablePlaylists: [YtmPlaylistSummary] {
+        playlists.filter { $0.id != "LM" && (ownPlaylistIds?.contains($0.id) ?? true) }
+    }
+
+    /// Whether `playlistId` is one of the account's own, so songs can come out of it.
+    public func isOwnPlaylist(_ playlistId: String) -> Bool {
+        playlistId != "LM" && (ownPlaylistIds?.contains(playlistId) ?? false)
+    }
+
+    /// Whether the entry `origin` names can come out of its playlist: one of the account's
+    /// own, with the entry's id known (a cache from before it was kept has none until a sync).
+    public func canRemove(_ origin: PlaylistOrigin) -> Bool {
+        origin.entry.setVideoId != nil && isOwnPlaylist(origin.playlistId)
+    }
+
+    /// `entries` as a sync read them, with the changes made here since laid over them.
+    private func withRecentEdits(_ entries: [PlaylistEntry], of playlistId: String) -> [PlaylistEntry] {
+        recentEdits.filter { $0.playlistId == playlistId }.reduce(entries) { $0.applying($1.change) }
+    }
+
+    /// Makes a change YouTube Music took here too, and keeps it for the syncs that follow.
+    private func record(_ change: PlaylistChange, in playlistId: String) {
+        if case let .removed(gone) = change {
+            // A song added here lately and taken out again isn't put back.
+            recentEdits.removeAll { edit in
+                guard edit.playlistId == playlistId, case let .added(entry, _) = edit.change, entry.videoId == gone.videoId else { return false }
+                return entry.setVideoId == nil || gone.setVideoId == nil || entry.setVideoId == gone.setVideoId
+            }
+        }
+        recentEdits.append((playlistId, change, ContinuousClock.now))
+        if let entries = playlistEntries[playlistId] {
+            playlistEntries[playlistId] = entries.applying(change)
+        }
+        saveCache()
+    }
+
+    /// Likes or un-likes a song, here and on YouTube Music.
+    public func setLiked(_ track: TrackInputDTO, _ like: Bool, store: YtmCoreStore) async {
+        do {
+            try await api.setLike(videoId: track.video_id, like: like)
+            store.upsertTrack(track, liked: like)
+            let entry = PlaylistEntry(videoId: track.video_id, setVideoId: nil)
+            record(like ? .added(entry, atStart: true) : .removed(entry), in: "LM")
+            notice = like ? String(localized: "Added to Liked Music") : String(localized: "Removed from Liked Music")
+        } catch {
+            notice = like
+                ? String(localized: "Couldn't like \(track.title): \(error.localizedDescription)")
+                : String(localized: "Couldn't unlike \(track.title): \(error.localizedDescription)")
+        }
+    }
+
+    public func add(_ track: TrackInputDTO, to playlist: YtmPlaylistSummary, store: YtmCoreStore) async {
+        do {
+            let setVideoId = try await api.addToPlaylist(playlist.id, videoId: track.video_id)
+            store.upsertTrack(track)
+            // Without an entry named, the song was there already (or isn't told apart).
+            record(.added(PlaylistEntry(videoId: track.video_id, setVideoId: setVideoId), atStart: false), in: playlist.id)
+            notice = String(localized: "Added to \(playlist.title)")
+        } catch {
+            notice = String(localized: "Couldn't add to \(playlist.title): \(error.localizedDescription)")
+        }
+    }
+
+    /// Takes the entry `origin` names out of its playlist. True when YouTube Music did.
+    /// Never without the entry's id: YouTube Music would take every copy of the song.
+    @discardableResult
+    public func remove(_ origin: PlaylistOrigin) async -> Bool {
+        guard let setVideoId = origin.entry.setVideoId else { return false }
+        let title = playlists.first { $0.id == origin.playlistId }?.title
+        do {
+            try await api.removeFromPlaylist(origin.playlistId, videoId: origin.entry.videoId, setVideoId: setVideoId)
+            record(.removed(origin.entry), in: origin.playlistId)
+            notice = title.map { String(localized: "Removed from \($0)") } ?? String(localized: "Removed from the playlist")
+            return true
+        } catch {
+            notice = title.map { String(localized: "Couldn't remove from \($0): \(error.localizedDescription)") }
+                ?? String(localized: "Couldn't remove from the playlist: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    #if DEBUG
+    /// Screenshot runs (`-YtmDemo`): playlists to show without signing in. Never saved.
+    public func showDemoPlaylists(_ lists: [YtmPlaylistSummary], entries: [String: [PlaylistEntry]]) {
+        isSignedIn = true
+        playlists = lists
+        playlistEntries = entries
+        ownPlaylistIds = Set(lists.map(\.id).filter { $0 != "LM" })
+    }
+    #endif
 
     /// Where a song's audio plays from.
     public func streamURL(videoId: String) async throws -> URL {
