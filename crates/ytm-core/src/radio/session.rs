@@ -33,6 +33,14 @@ pub struct RadioSpan {
 }
 
 impl RadioSession {
+    #[cfg(test)]
+    pub(crate) fn poison_ingest_for_test(&self) {
+        let _ = std::panic::catch_unwind(|| {
+            let _lock = self.ingest.lock().unwrap();
+            panic!("test: poison ingest lock");
+        });
+    }
+
     pub fn start_body(&self, content_type: &str, meta_interval: usize) {
         let mut input = self.ingest.lock().unwrap();
         let title = input.title.take();

@@ -88,11 +88,13 @@ bool ytm_radio_start_body(const YtmRadioSession *handle, const char *content_typ
 bool ytm_radio_push(const YtmRadioSession *handle, const uint8_t *data, size_t size, int64_t arrival_ms, int64_t segment_ms);
 bool ytm_radio_set_title(const YtmRadioSession *handle, const char *title);
 char *ytm_radio_title(const YtmRadioSession *handle);
+// On success, initializes *span. The caller need not initialize it first.
 bool ytm_radio_span_at(const YtmRadioSession *handle, int64_t position_ms, YtmRadioSpan *span);
 // Resolve a position to an independent read cursor; UINT64_MAX if empty.
 uint64_t ytm_radio_seek(const YtmRadioSession *handle, int64_t position_ms);
 // Returns bytes needed, without copying if capacity is insufficient; 0 if not yet held.
-// If sequence has aged out, info describes the oldest remaining block instead.
+// A non-null info is initialized on success. If sequence has aged out, it
+// describes the oldest remaining block instead.
 size_t ytm_radio_read(const YtmRadioSession *handle, uint64_t sequence, uint8_t *data, size_t capacity, YtmRadioBlock *info);
 // Pass the selected stream window, decoded to mono 16 kHz float PCM.
 char *ytm_radio_fingerprint_json(const float *mono_16k, size_t frames);
