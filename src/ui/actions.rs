@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{LinkUse, Req, UnlikeVersions};
 use crate::link::Link;
 use crate::model::{Target, Track};
+use crate::smart_playlist::is_smart_id;
 
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
@@ -105,6 +106,20 @@ impl App {
             }
             Action::TogglePlay => self.toggle(),
             Action::TransferPick(t) => transfer::use_pick(self, t),
+            // A smart playlist's songs are here: at once.
+            Action::PlayCollection(Target::Playlist(id), shuffle) if is_smart_id(&id) => {
+                let tracks = self.smart_ui.songs(&id);
+                if tracks.is_empty() {
+                    return;
+                }
+                self.queue_source = None;
+                if shuffle { self.play_shuffled(tracks, None) } else { self.play_list(tracks, 0) }
+            }
+            Action::QueueCollection(Target::Playlist(id), next) if is_smart_id(&id) => {
+                let tracks = self.smart_ui.songs(&id);
+                self.queue_tracks(tracks, next);
+            }
+            Action::Open(Target::Playlist(id)) if is_smart_id(&id) => self.go(Page::Smart(id)),
             // Kept already: at once. A playlist that isn't starts with its first page.
             Action::PlayCollection(Target::Album(id) | Target::Playlist(id), shuffle) if self.opened(&id).is_some() => self.play_opened(id, shuffle),
             Action::PlayCollection(target, shuffle) => {
@@ -148,6 +163,7 @@ impl App {
             Action::Open(Target::Playlist(id)) if id == LIBRARY_SONGS => self.go(Page::Library(LibTab::Saved)),
             Action::Open(Target::Playlist(id)) => self.go(Page::Playlist(id)),
             Action::Open(Target::Artist(id)) => self.go(Page::Artist(id)),
+            Action::Open(Target::SmartSeries(id)) => self.go(Page::SmartSeries(id)),
             Action::OpenLink(link, queue) => self.open_link(link, queue),
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
@@ -292,6 +308,41 @@ impl App {
                 self.backend.request(Req::RemoveRating { video_id, was_disliked: true });
             }
             Action::RemoveLike(track) => self.request_unlike(Unlike::Rating(track)),
+            Action::Love(track) => {
+                if !self.logged_in {
+                    self.toast(crate::tr!("status-sign-in-like"));
+                    return;
+                }
+                if !self.liked.contains(&track.id) {
+                    self.apply(Action::Like(track.clone(), true));
+                }
+                let input = crate::library_db::track_input(&track, crate::ytm::uploaded(&track.id));
+                if let Err(e) = self.library_db.set_loved(&input, true) {
+                    log::warn!("love {}: {e:#}", track.id);
+                }
+                std::sync::Arc::make_mut(&mut self.loved).insert(track.id);
+                self.smart_ui.mark_dirty();
+            }
+            Action::LikeOnAdd(id, on) => {
+                if let Err(e) = self.library_db.set_like_on_add(&id, on) {
+                    log::warn!("playlist {id}: {e:#}");
+                }
+                if on {
+                    self.like_on_add_off.remove(&id);
+                } else {
+                    self.like_on_add_off.insert(id);
+                }
+            }
+            Action::RateAlbum { id, title, artist, stars } => {
+                if let Err(e) = self.library_db.set_album_rating(&id, &title, &artist, stars) {
+                    log::warn!("rate album {id}: {e:#}");
+                }
+                if stars == 0 {
+                    self.album_stars.remove(&id);
+                } else {
+                    self.album_stars.insert(id, stars.min(5));
+                }
+            }
             Action::Share(target) => {
                 self.share_pending = Some(share_url(&target));
                 self.toast(crate::tr!("status-link-copied"));
@@ -373,7 +424,10 @@ impl App {
                 }
             }
             Action::NewPlaylist(tracks) => {
-                if self.logged_in { self.dialog = Some(Dialog::NewPlaylist { title: String::new(), tracks }); }
+                // Signed out, only a smart one can be made: it's kept here.
+                if self.logged_in || tracks.is_empty() {
+                    self.dialog = Some(Dialog::NewPlaylist { title: String::new(), smart: !self.logged_in, tracks });
+                }
                 else { self.toast(crate::tr!("status-sign-in-create")); }
             }
             Action::SortPlaylist(id, actions) => {
@@ -795,7 +849,7 @@ impl App {
 /// Whether a link to it opens for others: an uploaded album's or artist's page opens
 /// only for the account that uploaded it.
 pub(super) fn shareable(target: &Target) -> bool {
-    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id))
+    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id)) && !matches!(target, Target::Playlist(id) if is_smart_id(id)) && !matches!(target, Target::SmartSeries(_))
 }
 
 fn share_url(target: &Target) -> String {
@@ -804,6 +858,7 @@ fn share_url(target: &Target) -> String {
         Target::Playlist(id) => format!("https://music.youtube.com/playlist?list={}", crate::ytm::list_id(id)),
         Target::Album(id) => format!("https://music.youtube.com/browse/{id}"),
         Target::Artist(id) => format!("https://music.youtube.com/channel/{id}"),
+        Target::SmartSeries(_) => String::new(),
     }
 }
 

@@ -183,7 +183,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                             l.playlists
                                 .iter()
                                 .filter_map(|c| match &c.target {
-                                    Target::Playlist(id) if id.starts_with("PL") => Some((id.clone(), c.title.clone())),
+                                    Target::Playlist(id) if id.starts_with("PL") && !app.smart_ui.is_mirror(&c.target) => Some((id.clone(), c.title.clone())),
                                     _ => None,
                                 })
                                 .collect()

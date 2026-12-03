@@ -24,7 +24,6 @@ struct SmartPlaylistsView: View {
     @EnvironmentObject private var player: DjAudioEngine
 
     @State private var editingPlaylist: SmartPlaylistDTO?
-    @State private var djOrder = false
     @State private var showingSyncImporter = false
     @State private var showingSyncExporter = false
     @State private var exportDoc: JsonSyncDocument?
@@ -43,7 +42,7 @@ struct SmartPlaylistsView: View {
 
                 Section("Smart Playlists") {
                     ForEach(store.smartPlaylists) { sp in
-                        let matches = store.evaluateSmartPlaylist(sp, djOrder: djOrder)
+                        let matches = store.evaluateSmartPlaylist(sp, djOrder: false)
                         NavigationLink {
                             SmartPlaylistDetailView(playlist: sp)
                         } label: {
@@ -149,17 +148,14 @@ struct SmartPlaylistDetailView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var player: DjAudioEngine
     let playlist: SmartPlaylistDTO
-    @State private var djOrder = false
 
     var body: some View {
-        let matches = store.evaluateSmartPlaylist(playlist, djOrder: djOrder)
+        let matches = store.evaluateSmartPlaylist(playlist, djOrder: false)
         List {
             Section {
-                Toggle("Harmonic DJ Mix Ordering", isOn: $djOrder)
                 if !matches.isEmpty {
                     Button {
-                        if djOrder { player.djMixEnabled = true }
-                        player.playList(matches, startAt: 0)
+                        player.playList(matches, startAt: 0, context: playlist.name)
                     } label: {
                         Label("Play \(matches.count) Tracks", systemImage: "play.fill")
                             .fontWeight(.semibold)
@@ -176,8 +172,9 @@ struct SmartPlaylistDetailView: View {
                         TrackRowView(track: track)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                player.playList(matches, startAt: idx)
+                                player.playList(matches, startAt: idx, context: playlist.name)
                             }
+                            .songContextMenu(track.toInput())
                     }
                 }
             }

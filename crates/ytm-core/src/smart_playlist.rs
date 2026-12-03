@@ -38,9 +38,14 @@ pub struct Rule {
     pub value2: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RuleField {
     LikedDate,
+    /// When the song was loved (the heart's second click).
+    LovedDate,
+    /// Not liked, liked (but not loved) or loved: `value` is a comma-separated set of
+    /// [`LikeLevel::key`]s, so one rule can say "liked or loved".
+    LikeLevel,
     PlayCount,
     SkipCount,
     LastPlayed,
@@ -57,6 +62,8 @@ pub enum RuleField {
 impl RuleField {
     pub const ALL: &'static [RuleField] = &[
         RuleField::LikedDate,
+        RuleField::LovedDate,
+        RuleField::LikeLevel,
         RuleField::PlayCount,
         RuleField::SkipCount,
         RuleField::LastPlayed,
@@ -70,26 +77,10 @@ impl RuleField {
         RuleField::IsUpload,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LikedDate => "Date Liked",
-            Self::PlayCount => "Play Count",
-            Self::SkipCount => "Skip Count",
-            Self::LastPlayed => "Last Played",
-            Self::Title => "Title",
-            Self::Artist => "Artist",
-            Self::Album => "Album",
-            Self::DurationSecs => "Duration (sec)",
-            Self::ReleaseYear => "Release Year",
-            Self::Bpm => "BPM",
-            Self::MusicalKey => "Musical Key",
-            Self::IsUpload => "Uploaded Track",
-        }
-    }
 
     pub fn allowed_ops(self) -> &'static [RuleOp] {
         match self {
-            Self::LikedDate => &[
+            Self::LikedDate | Self::LovedDate => &[
                 RuleOp::InLastDays,
                 RuleOp::NotInLastDays,
                 RuleOp::Between,
@@ -122,13 +113,32 @@ impl RuleField {
                 RuleOp::HarmonicCompatible,
             ],
             Self::IsUpload => &[RuleOp::IsTrue, RuleOp::IsFalse],
+            Self::LikeLevel => &[RuleOp::IsAnyOf],
+        }
+    }
+
+    /// The fields that hold a date: the ones a date window (and a series) can go by.
+    pub const DATES: &'static [RuleField] = &[RuleField::LikedDate, RuleField::LovedDate, RuleField::LastPlayed];
+
+    pub fn is_date(self) -> bool {
+        Self::DATES.contains(&self)
+    }
+
+    /// A date field's value for a track (UTC seconds); `None` for other fields too.
+    pub fn timestamp(self, track: &TrackRecord) -> Option<i64> {
+        match self {
+            Self::LikedDate => track.liked_at,
+            Self::LovedDate => track.loved_at,
+            Self::LastPlayed => track.last_played_at,
+            _ => None,
         }
     }
 
     pub fn default_rule(self) -> Rule {
         let op = self.allowed_ops()[0];
         let (value, value2) = match self {
-            Self::LikedDate => ("30".to_owned(), String::new()),
+            Self::LikedDate | Self::LovedDate => ("30".to_owned(), String::new()),
+            Self::LikeLevel => (LikeLevel::LIKED_OR_LOVED.to_owned(), String::new()),
             Self::LastPlayed => ("30".to_owned(), String::new()),
             Self::PlayCount => ("3".to_owned(), String::new()),
             Self::SkipCount => ("0".to_owned(), String::new()),
@@ -160,28 +170,64 @@ pub enum RuleOp {
     HarmonicCompatible,
     IsTrue,
     IsFalse,
+    /// The value is one of a comma-separated set (Like Level).
+    IsAnyOf,
+}
+
+/// Whether a playlist id is a smart playlist's (or a series', or one of its windows'),
+/// kept here rather than on YouTube Music: `sp-…` and `ss-…` (YouTube Music's own ids
+/// never start so).
+pub fn is_smart_id(id: &str) -> bool {
+    id.starts_with("sp-") || id.starts_with("ss-")
+}
+
+/// How much a song is liked. Loved implies liked: "Liked" alone is liked but not loved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LikeLevel {
+    NotLiked,
+    Liked,
+    Loved,
+}
+
+impl LikeLevel {
+    pub const ALL: [LikeLevel; 3] = [LikeLevel::NotLiked, LikeLevel::Liked, LikeLevel::Loved];
+    /// The common choice, and Like Level's default.
+    pub const LIKED_OR_LOVED: &'static str = "liked,loved";
+
+    pub fn of(track: &TrackRecord) -> Self {
+        if track.loved_at.is_some() {
+            Self::Loved
+        } else if track.liked_at.is_some() {
+            Self::Liked
+        } else {
+            Self::NotLiked
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::NotLiked => "not_liked",
+            Self::Liked => "liked",
+            Self::Loved => "loved",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.key().eq_ignore_ascii_case(key.trim()))
+    }
+
+    /// The levels a Like Level rule's value names.
+    pub fn set(value: &str) -> Vec<Self> {
+        value.split(',').filter_map(Self::from_key).collect()
+    }
+
+    /// A rule value naming exactly `levels`, in their usual order.
+    pub fn value(levels: &[Self]) -> String {
+        Self::ALL.into_iter().filter(|l| levels.contains(l)).map(Self::key).collect::<Vec<_>>().join(",")
+    }
 }
 
 impl RuleOp {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::InLastDays => "in the last (days)",
-            Self::NotInLastDays => "not in the last (days)",
-            Self::Between => "between",
-            Self::After => "after",
-            Self::Before => "before",
-            Self::IsSet => "is liked",
-            Self::IsNotSet => "is empty / never",
-            Self::GreaterOrEqual => "is at least",
-            Self::LessOrEqual => "is at most",
-            Self::Equals => "equals",
-            Self::Contains => "contains",
-            Self::NotContains => "does not contain",
-            Self::HarmonicCompatible => "compatible with key",
-            Self::IsTrue => "is yes",
-            Self::IsFalse => "is no",
-        }
-    }
 
     pub fn needs_value(self) -> bool {
         !matches!(self, Self::IsSet | Self::IsNotSet | Self::IsTrue | Self::IsFalse)
@@ -195,6 +241,7 @@ impl RuleOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortBy {
     LikedDate,
+    LovedDate,
     PlayCount,
     LastPlayed,
     Title,
@@ -207,6 +254,7 @@ pub enum SortBy {
 impl SortBy {
     pub const ALL: &'static [SortBy] = &[
         SortBy::LikedDate,
+        SortBy::LovedDate,
         SortBy::PlayCount,
         SortBy::LastPlayed,
         SortBy::Title,
@@ -216,18 +264,6 @@ impl SortBy {
         SortBy::ReleaseYear,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LikedDate => "Date Liked",
-            Self::PlayCount => "Play Count",
-            Self::LastPlayed => "Last Played",
-            Self::Title => "Title",
-            Self::Artist => "Artist",
-            Self::Bpm => "BPM",
-            Self::DurationSecs => "Duration",
-            Self::ReleaseYear => "Release Year",
-        }
-    }
 }
 
 /// Starter Apple Music-style Smart Playlists seeded on first run.
@@ -323,6 +359,7 @@ pub fn evaluate(playlist: &SmartPlaylist, tracks: &[TrackRecord], now_unix: i64)
     matched.sort_by(|a, b| {
         let ord = match playlist.sort_by {
             SortBy::LikedDate => a.liked_at.cmp(&b.liked_at),
+            SortBy::LovedDate => a.loved_at.cmp(&b.loved_at),
             SortBy::PlayCount => a.play_count.cmp(&b.play_count),
             SortBy::LastPlayed => a.last_played_at.cmp(&b.last_played_at),
             SortBy::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
@@ -345,20 +382,32 @@ pub fn evaluate(playlist: &SmartPlaylist, tracks: &[TrackRecord], now_unix: i64)
 }
 
 fn matches_playlist(playlist: &SmartPlaylist, track: &TrackRecord, now_unix: i64) -> bool {
-    if playlist.rules.is_empty() {
-        return true;
+    let mut rules = playlist.rules.as_slice();
+    // The generated first rule is the window, not one of the optional match-any rules.
+    if let Some(start) = crate::series::member_start(&playlist.id)
+        && let Some((window, rest)) = rules.split_first()
+        && window.field.is_date() && window.op == RuleOp::Between
+        && NaiveDate::parse_from_str(&window.value, "%Y-%m-%d").ok() == Some(start)
+    {
+        let end = NaiveDate::parse_from_str(&window.value2, "%Y-%m-%d").ok();
+        let date = window.field.timestamp(track).and_then(crate::series::local_date);
+        if !date.zip(end).is_some_and(|(d, e)| (start..=e).contains(&d)) {
+            return false;
+        }
+        rules = rest;
     }
     if playlist.match_all {
-        playlist.rules.iter().all(|r| matches_rule(r, track, now_unix))
+        rules.iter().all(|r| matches_rule(r, track, now_unix))
     } else {
-        playlist.rules.iter().any(|r| matches_rule(r, track, now_unix))
+        rules.is_empty() || rules.iter().any(|r| matches_rule(r, track, now_unix))
     }
 }
 
 fn matches_rule(rule: &Rule, track: &TrackRecord, now_unix: i64) -> bool {
     match rule.field {
-        RuleField::LikedDate => matches_timestamp(track.liked_at, rule, now_unix, false),
+        RuleField::LikedDate | RuleField::LovedDate => matches_timestamp(rule.field.timestamp(track), rule, now_unix, false),
         RuleField::LastPlayed => matches_timestamp(track.last_played_at, rule, now_unix, true),
+        RuleField::LikeLevel => LikeLevel::set(&rule.value).contains(&LikeLevel::of(track)),
         RuleField::PlayCount => matches_number(Some(track.play_count as f64), rule),
         RuleField::SkipCount => matches_number(Some(track.skip_count as f64), rule),
         RuleField::DurationSecs => matches_number(track.duration_secs.map(|d| d as f64), rule),
@@ -534,6 +583,7 @@ mod tests {
             art_url: None,
             is_upload: false,
             liked_at,
+            loved_at: None,
             first_seen_at: 1_700_000_000,
             play_count: 5,
             skip_count: 0,
@@ -580,5 +630,33 @@ mod tests {
         assert!(camelot_compatible("8A", "9A"));
         assert!(camelot_compatible("8A", "8B"));
         assert!(!camelot_compatible("8A", "2B"));
+    }
+
+    #[test]
+    fn like_level_treats_loved_as_liked_too() {
+        let now = parse_date_start("2026-03-01").unwrap();
+        let mut loved = sample_track("loved", Some(now - 100), None, None);
+        loved.loved_at = Some(now - 50);
+        let tracks = vec![sample_track("none", None, None, None), sample_track("liked", Some(now - 100), None, None), loved];
+        let ids = |value: &str| {
+            let sp = SmartPlaylist {
+                id: "t".into(),
+                name: "t".into(),
+                match_all: true,
+                rules: vec![Rule { field: RuleField::LikeLevel, op: RuleOp::IsAnyOf, value: value.into(), value2: String::new() }],
+                sort_by: SortBy::Title,
+                sort_desc: false,
+                limit: None,
+                ytm_mirror_playlist_id: None,
+                created_at: now,
+                updated_at: now,
+            };
+            evaluate(&sp, &tracks, now).into_iter().map(|t| t.video_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids("loved"), ["loved"]);
+        assert_eq!(ids("liked"), ["liked"]);
+        assert_eq!(ids(LikeLevel::LIKED_OR_LOVED), ["liked", "loved"]);
+        assert_eq!(ids("not_liked"), ["none"]);
+        assert_eq!(LikeLevel::value(&[LikeLevel::Loved, LikeLevel::Liked]), "liked,loved");
     }
 }

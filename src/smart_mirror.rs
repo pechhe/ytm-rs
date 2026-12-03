@@ -1,0 +1,647 @@
+//! Automatic mirror writes require a create receipt for the exact playlist ID.
+//! Description markers only identify hidden copies and candidates for confirmed cleanup.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use tokio::sync::Mutex;
+use ytm_core::series::{self, SmartSeries};
+
+use crate::backend::Collection;
+use crate::library_db::{LibraryDb, SmartMirror, TrackRecord, now_unix};
+use crate::smart_playlist::{SmartPlaylist, evaluate};
+use crate::ytm::{mirror::{Inspection, Remote}, playlist_title};
+use crate::ytmapi::Api;
+
+const RETRY: i64 = 600;
+
+#[derive(Default)]
+pub(crate) struct View {
+    pub bound: HashMap<String, String>,
+    pub hidden: HashSet<String>,
+    pub more: bool,
+    pub duplicates: HashMap<String, Vec<ExtraCopy>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ExtraCopy {
+    pub id: String,
+    pub title: String,
+    pub count: Option<u64>,
+}
+
+#[derive(Default)]
+struct Discovery {
+    completed: Option<Option<NaiveDate>>,
+    failures: usize,
+    retry_at: i64,
+    extras: HashMap<String, ExtraCopy>,
+}
+
+pub(crate) trait MirrorRemote {
+    async fn playlist_ids(&self) -> Result<Vec<String>>;
+    async fn inspect(&self, id: &str) -> Result<Inspection>;
+    async fn entries(&self, playlist: Collection, token: Option<String>) -> Result<Vec<(String, Option<String>)>>;
+    async fn create(&self, title: &str, marker: &str) -> Result<String>;
+    async fn edit(&self, id: &str, description: &str, title: Option<&str>, gone: &[(String, String)], new: &[String]) -> Result<()>;
+    async fn delete(&self, id: &str) -> Result<()>;
+}
+
+#[derive(Default)]
+pub(crate) struct Sync {
+    epoch: Option<u64>,
+    scope: Option<(String, String)>,
+    inspected: HashMap<String, (u64, Option<NaiveDate>)>,
+    retry_at: HashMap<String, i64>,
+    resume: Option<String>,
+    discovery: HashMap<(String, String), Discovery>,
+}
+
+pub(crate) async fn update(state: &Mutex<Sync>, api: &Api, db: &LibraryDb, epoch: u64) -> Result<View> {
+    let remote = Remote { api, epoch };
+    let (mut view, scope) = state.lock().await.run(&remote, db).await?;
+    let now = now_unix();
+    if let Err(e) = scan_if_due(state, &remote, db, &scope, series::local_date(now), now).await {
+        log::warn!("scanning for extra smart mirror copies: {e:#}");
+    }
+    view.hidden = db.known_mirror_ids()?;
+    if let Some(discovery) = state.lock().await.discovery.get(&scope) {
+        for (smart, id, _) in db.mirror_duplicates(&scope)? {
+            if let Some(extra) = discovery.extras.get(&id) {
+                view.duplicates.entry(smart).or_default().push(extra.clone());
+            }
+        }
+    }
+    Ok(view)
+}
+
+impl Sync {
+    async fn run(&mut self, remote: &Remote<'_>, db: &LibraryDb) -> Result<(View, (String, String))> {
+        let Remote { api, epoch } = *remote;
+        anyhow::ensure!(api.epoch() == epoch, "account changed");
+        if self.epoch != Some(epoch) {
+            *self = Self { epoch: Some(epoch), discovery: std::mem::take(&mut self.discovery), ..Self::default() };
+        }
+        if self.scope.is_none() {
+            self.scope = Some(remote.scope().await?);
+        }
+        let scope = self.scope.as_ref().unwrap();
+        let now = now_unix();
+        let day = series::local_date(now);
+        let mut bindings: HashMap<_, _> = db.smart_mirrors(scope)?.into_iter().map(|m| (m.smart_id.clone(), m)).collect();
+        let mut used = 0;
+        const BUDGET: usize = 2;
+        for m in bindings.values().filter(|m| m.pending_delete) {
+            if used >= BUDGET { break; }
+            if self.retry_at.get(&m.smart_id).is_some_and(|at| now < *at) { continue; }
+            used += 1;
+            match delete_bound(remote, m).await.and_then(|done| {
+                if done { db.forget_smart_mirror(scope, &m.smart_id)?; }
+                Ok(done)
+            }) {
+                Ok(true) => { self.retry_at.remove(&m.smart_id); self.inspected.remove(&m.smart_id); }
+                Ok(false) => { self.retry_at.insert(m.smart_id.clone(), now + RETRY); }
+                Err(e) => {
+                    log::warn!("pending mirror deletion {}: {e:#}", m.smart_id);
+                    self.retry_at.insert(m.smart_id.clone(), now + RETRY);
+                }
+            }
+        }
+        let (playlists, tracks) = inputs(db, now).inspect_err(|e| log::warn!("skipping mirror sync: {e:#}")).unwrap_or_default();
+        let mut more = false;
+        let start = self.resume.take().and_then(|id| playlists.iter().position(|p| p.id == id)).unwrap_or(0);
+        for p in playlists[start..].iter().chain(&playlists[..start]) {
+            if used >= BUDGET {
+                self.resume = Some(p.id.clone());
+                break;
+            }
+            if self.retry_at.get(&p.id).is_some_and(|at| now < *at) { continue; }
+            let title = playlist_title(&p.name);
+            let ids = video_ids(p, &tracks, now);
+            let hash = hash(&title, &ids);
+            if self.inspected.get(&p.id) == Some(&(hash, day)) { continue; }
+            used += 1;
+            match sync(remote, db, scope, &p.id, bindings.remove(&p.id).as_ref(), &title, &ids).await {
+                Ok(Progress::Synced) => { self.inspected.insert(p.id.clone(), (hash, day)); self.retry_at.remove(&p.id); }
+                Ok(Progress::Created) => {
+                    self.inspected.remove(&p.id);
+                    self.retry_at.remove(&p.id);
+                    more = true;
+                }
+                Ok(Progress::Waiting) => { self.retry_at.insert(p.id.clone(), now + RETRY); }
+                Err(e) => {
+                    log::warn!("smart playlist {} mirror: {e:#}", p.id);
+                    self.retry_at.insert(p.id.clone(), now + RETRY);
+                }
+            }
+        }
+        let mut view = View { more: more || used == BUDGET, ..View::default() };
+        for m in db.smart_mirrors(scope)? {
+            if !m.pending_delete && self.inspected.contains_key(&m.smart_id) {
+                view.bound.insert(m.smart_id, m.playlist_id);
+            }
+        }
+        Ok((view, scope.clone()))
+    }
+
+    pub async fn delete_duplicates(&self, api: &Api, db: &LibraryDb, epoch: u64, smart: &str, ids: &[String]) -> Result<()> {
+        anyhow::ensure!(api.epoch() == epoch && self.epoch == Some(epoch), "account changed");
+        let scope = self.scope.as_ref().context("account not verified")?;
+        delete_duplicates(&Remote { api, epoch }, db, scope, smart, ids).await
+    }
+}
+
+pub(crate) fn can_add_manually(db: &LibraryDb, id: &str) -> bool {
+    matches!(db.is_known_mirror(id).inspect_err(|e| log::warn!("checking add target: {e:#}")), Ok(false))
+}
+
+fn inputs(db: &LibraryDb, now: i64) -> Result<(Vec<SmartPlaylist>, Vec<TrackRecord>)> {
+    let tracks = db.all_tracks()?;
+    let mut playlists = db.list_smart_playlists()?;
+    let series: Vec<SmartSeries> = db.list_smart_series()?;
+    let valid: HashSet<_> = series.iter().filter(|s| {
+        let earliest = tracks.iter().filter_map(|t| s.field.timestamp(t)).min();
+        s.windows_back(now, earliest).is_ok()
+    }).map(|s| s.id.as_str()).collect();
+    playlists.retain(|p| series::series_of(&p.id).is_none_or(|id| valid.contains(id)));
+    Ok((playlists, tracks))
+}
+
+fn video_ids(p: &SmartPlaylist, tracks: &[TrackRecord], now: i64) -> Vec<String> {
+    evaluate(p, tracks, now).into_iter().filter(|t| t.source != "spotify").map(|t| t.video_id).collect()
+}
+
+fn new_marker() -> String {
+    format!("ytm-rs smart mirror: {}", uuid::Uuid::new_v4())
+}
+
+fn hash(title: &str, ids: &[String]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    title.hash(&mut h);
+    ids.hash(&mut h);
+    h.finish()
+}
+
+async fn scan_if_due(state: &Mutex<Sync>, remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), day: Option<NaiveDate>, now: i64) -> Result<()> {
+    let nonces = db.mirror_nonces(scope)?;
+    if nonces.is_empty() { return Ok(()); }
+    if state.lock().await.discovery.get(scope).is_some_and(|scan| scan.completed == Some(day) || now < scan.retry_at) {
+        return Ok(());
+    }
+    // Do not hold the Add lock during library requests, including continuations.
+    let start = std::time::Instant::now();
+    let mut extras = HashMap::new();
+    let result = discover(remote, db, scope, &nonces, &mut extras).await;
+    let mut state = state.lock().await;
+    let scan = state.discovery.entry(scope.clone()).or_default();
+    scan.extras = extras;
+    if result.is_ok() {
+        scan.completed = Some(day);
+        scan.failures = 0;
+        scan.retry_at = 0;
+    } else {
+        const DELAYS: [i64; 4] = [60, 300, 900, 3600];
+        scan.retry_at = now + start.elapsed().as_secs() as i64 + DELAYS[scan.failures];
+        scan.failures = (scan.failures + 1).min(DELAYS.len() - 1);
+    }
+    result
+}
+
+async fn discover(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), nonces: &HashSet<String>, extras: &mut HashMap<String, ExtraCopy>) -> Result<()> {
+    let bound: HashSet<_> = db.smart_mirrors(scope)?.into_iter().map(|m| m.playlist_id).collect();
+    let mut failure = Ok(());
+    for id in remote.playlist_ids().await?.into_iter().collect::<HashSet<_>>().difference(&bound) {
+        let result = async {
+            match remote.inspect(id).await? {
+                Inspection::Found(p, token) => {
+                    if let Some(marker) = p.description.as_deref().unwrap_or_default().lines().find(|line| nonces.contains(*line)) {
+                        db.record_mirror_copy(scope, id, marker, p.owned)?;
+                        if p.owned {
+                            // A count lookup can fail without invalidating the copy's identity.
+                            let extra = extras.entry(id.clone()).or_insert_with(|| ExtraCopy {
+                                id: id.clone(), title: p.title.clone(), count: p.count,
+                            });
+                            if let Some(token) = token.filter(|_| extra.count.is_none()) {
+                                extra.count = Some(remote.entries(*p, Some(token)).await?.len() as u64);
+                            }
+                        }
+                    } else {
+                        db.clear_mirror_duplicate(scope, id)?;
+                    }
+                }
+                Inspection::Missing => db.clear_mirror_duplicate(scope, id)?,
+                Inspection::Unavailable => anyhow::bail!("playlist unavailable"),
+            }
+            Ok(())
+        }.await.with_context(|| format!("inspecting possible extra mirror {id}"));
+        failure = failure.and(result);
+    }
+    failure
+}
+
+async fn delete_bound(remote: &impl MirrorRemote, mirror: &SmartMirror) -> Result<bool> {
+    let id = &mirror.playlist_id;
+    match remote.inspect(id).await? {
+        Inspection::Found(p, _) if p.owned => { remote.delete(id).await?; Ok(true) }
+        Inspection::Missing => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+async fn delete_duplicates(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), smart: &str, ids: &[String]) -> Result<()> {
+    let nonces = db.mirror_nonces(scope)?;
+    for (owner, id, marker) in db.mirror_duplicates(scope)? {
+        if owner != smart || !ids.contains(&id) { continue; }
+        match remote.inspect(&id).await? {
+            Inspection::Found(p, _) if p.owned && p.description.as_deref().is_some_and(|d| d.lines().any(|line| line == marker)) => {
+                remote.delete(&id).await?;
+                db.clear_mirror_duplicate(scope, &id)?;
+            }
+            Inspection::Missing => db.clear_mirror_duplicate(scope, &id)?,
+            Inspection::Found(p, _) => {
+                if let Some(marker) = p.description.as_deref().unwrap_or_default().lines().find(|line| nonces.contains(*line)) {
+                    db.record_mirror_copy(scope, &id, marker, p.owned)?;
+                } else {
+                    db.clear_mirror_duplicate(scope, &id)?;
+                }
+            }
+            Inspection::Unavailable => anyhow::bail!("cannot verify extra mirror {id}"),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum Progress { Synced, Created, Waiting }
+
+async fn sync(remote: &impl MirrorRemote, db: &LibraryDb, scope: &(String, String), smart: &str, bound: Option<&SmartMirror>, title: &str, ids: &[String]) -> Result<Progress> {
+    if let Some(m) = bound {
+        let id = &m.playlist_id;
+        match remote.inspect(id).await? {
+            Inspection::Found(playlist, token) if playlist.owned => {
+                let new_title = (playlist.title != title).then_some(title);
+                let description = playlist.description.clone().unwrap_or_default();
+                let entries = remote.entries(*playlist, token).await?;
+                let wanted: HashSet<_> = ids.iter().map(String::as_str).collect();
+                let gone = entries.iter().filter(|(t, _)| !wanted.contains(t.as_str())).map(|(t, set)| {
+                    Ok((t.clone(), set.clone().context("missing mirror playlist entry ID")?))
+                }).collect::<Result<Vec<_>>>()?;
+                anyhow::ensure!(!mass_removal(gone.len(), entries.len()), "skipping mass removal of {} of {} entries", gone.len(), entries.len());
+                let have: HashSet<_> = entries.iter().map(|(t, _)| t.as_str()).collect();
+                let mut seen = HashSet::new();
+                let new: Vec<_> = ids.iter().filter(|v| !have.contains(v.as_str()) && seen.insert(v.as_str())).cloned().collect();
+                remote.edit(id, &description, new_title, &gone, &new).await?;
+                return Ok(Progress::Synced);
+            }
+            Inspection::Missing => db.forget_smart_mirror(scope, smart)?,
+            _ => return Ok(Progress::Waiting),
+        }
+    }
+    let marker = new_marker();
+    // A lost reply can leave a copy even though no receipt was recorded.
+    db.record_mirror_nonce(scope, smart, &marker)?;
+    let id = remote.create(title, &marker).await?;
+    db.record_mirror_create(scope, smart, &id)?;
+    Ok(Progress::Created)
+}
+
+fn mass_removal(removed: usize, total: usize) -> bool {
+    removed > 20 && removed > total / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MockRemote<'a> {
+        rows: RefCell<Vec<(String, Option<String>)>>,
+        created: RefCell<Vec<String>>,
+        deleted: RefCell<Vec<String>>,
+        edited: RefCell<Vec<String>>,
+        inspected: RefCell<Vec<String>>,
+        lost_reply: Cell<bool>,
+        failed_read: Cell<bool>,
+        failed_list: Cell<bool>,
+        continued_entries: Cell<Option<usize>>,
+        failed_entries: Cell<bool>,
+        scans: Cell<usize>,
+        add_lock: Option<&'a Mutex<Sync>>,
+    }
+
+    impl MockRemote<'_> {
+        fn add(&self, id: &str, description: Option<&str>) {
+            self.rows.borrow_mut().push((id.to_owned(), description.map(str::to_owned)));
+        }
+
+        fn check_add_lock(&self) {
+            if let Some(lock) = self.add_lock { assert!(lock.try_lock().is_ok()); }
+        }
+    }
+
+    impl MirrorRemote for MockRemote<'_> {
+        async fn playlist_ids(&self) -> Result<Vec<String>> {
+            self.check_add_lock();
+            self.scans.set(self.scans.get() + 1);
+            anyhow::ensure!(!self.failed_list.get(), "library unavailable");
+            Ok(self.rows.borrow().iter().map(|(id, _)| id.clone()).collect())
+        }
+
+        async fn inspect(&self, id: &str) -> Result<Inspection> {
+            self.check_add_lock();
+            self.inspected.borrow_mut().push(id.to_owned());
+            anyhow::ensure!(!self.failed_read.get(), "network error");
+            Ok(match self.rows.borrow().iter().find(|(p, _)| p == id) {
+                Some((_, Some(description))) => Inspection::Found(Box::new(Collection {
+                    id: id.to_owned(), title: "Mirror".into(), description: Some(description.clone()), owned: true,
+                    is_album: false, save_id: None, mix: None, subtitle: String::new(), artists: vec![], thumbs: vec![],
+                    tracks: vec![], set_ids: vec![], count: None, sorts: vec![],
+                }), (self.continued_entries.get().is_some() || self.failed_entries.get()).then(|| "NEXT".into())),
+                Some((_, None)) => Inspection::Unavailable,
+                None => Inspection::Missing,
+            })
+        }
+
+        async fn entries(&self, _: Collection, _: Option<String>) -> Result<Vec<(String, Option<String>)>> {
+            self.check_add_lock();
+            anyhow::ensure!(!self.failed_entries.get(), "playlist entries unavailable");
+            Ok((0..self.continued_entries.get().unwrap_or_default()).map(|i| (i.to_string(), None)).collect())
+        }
+
+        async fn create(&self, _: &str, marker: &str) -> Result<String> {
+            self.created.borrow_mut().push(marker.to_owned());
+            let id = format!("PLcreated{}", self.created.borrow().len());
+            anyhow::ensure!(!self.lost_reply.replace(false), "create reply lost");
+            self.add(&id, Some(marker));
+            Ok(id)
+        }
+
+        async fn edit(&self, id: &str, _: &str, _: Option<&str>, _: &[(String, String)], _: &[String]) -> Result<()> {
+            self.edited.borrow_mut().push(id.to_owned());
+            Ok(())
+        }
+
+        async fn delete(&self, id: &str) -> Result<()> {
+            self.deleted.borrow_mut().push(id.to_owned());
+            self.rows.borrow_mut().retain(|(p, _)| p != id);
+            Ok(())
+        }
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("ytm-mirror-{}-scratch", uuid::Uuid::new_v4())))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn scope() -> (String, String) { ("account".to_owned(), "channel".to_owned()) }
+
+    fn smart(db: &LibraryDb) -> String { db.list_smart_playlists().unwrap().remove(0).id }
+
+    async fn sync_one(remote: &MockRemote<'_>, db: &LibraryDb, smart: &str) -> Result<Progress> {
+        let s = scope();
+        let bound = db.smart_mirrors(&s)?.into_iter().find(|m| m.smart_id == smart);
+        sync(remote, db, &s, smart, bound.as_ref(), "Renamed", &["wanted".into()]).await
+    }
+
+    #[tokio::test]
+    async fn copied_marker_never_authorizes_edit_even_for_a_legacy_binding() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let smart = smart(&db);
+        let marker = new_marker();
+        let s = scope();
+        rusqlite::Connection::open(dir.0.join("library.db")).unwrap().execute(
+            "INSERT INTO local_smart_mirrors (account, channel, smart_id, playlist_id, marker) VALUES (?1, ?2, ?3, 'PLhandmade', ?4)",
+            rusqlite::params![s.0, s.1, smart, marker],
+        ).unwrap();
+        drop(db);
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let remote = MockRemote::default();
+        remote.add("PLhandmade", Some(&marker));
+        scan_if_due(&Mutex::default(), &remote, &db, &s, None, 0).await.unwrap();
+        assert_eq!(db.mirror_duplicates(&s).unwrap(), [(smart.clone(), "PLhandmade".into(), marker)]);
+        assert_eq!(sync_one(&remote, &db, &smart).await.unwrap(), Progress::Created);
+        // The receipt, not the presence of our marker, authorizes editing the new ID.
+        remote.rows.borrow_mut().retain(|(id, _)| id != "PLcreated1");
+        remote.add("PLcreated1", Some("changed description"));
+        assert_eq!(sync_one(&remote, &db, &smart).await.unwrap(), Progress::Synced);
+        assert_eq!(*remote.edited.borrow(), ["PLcreated1"]);
+        assert!(remote.deleted.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_bound_is_checked_directly_and_recreated_with_a_receipt() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let smart = smart(&db);
+        let s = scope();
+        db.record_mirror_create(&s, &smart, "PLgone").unwrap();
+        let remote = MockRemote::default();
+        assert_eq!(sync_one(&remote, &db, &smart).await.unwrap(), Progress::Created);
+        assert_eq!(*remote.inspected.borrow(), ["PLgone"]);
+        assert_eq!(remote.scans.get(), 0);
+        assert_eq!(db.smart_mirrors(&s).unwrap()[0].playlist_id, "PLcreated1");
+        assert!(remote.edited.borrow().is_empty() && remote.deleted.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inconclusive_bound_check_does_not_write_or_scan() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let smart = smart(&db);
+        let s = scope();
+        db.record_mirror_create(&s, &smart, "PLunavailable").unwrap();
+        let remote = MockRemote::default();
+        remote.add("PLunavailable", None);
+        assert_eq!(sync_one(&remote, &db, &smart).await.unwrap(), Progress::Waiting);
+        remote.failed_read.set(true);
+        assert!(sync_one(&remote, &db, &smart).await.is_err());
+        assert_eq!(db.smart_mirrors(&s).unwrap()[0].playlist_id, "PLunavailable");
+        assert_eq!(remote.scans.get(), 0);
+        assert!(remote.created.borrow().is_empty() && remote.edited.borrow().is_empty() && remote.deleted.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_copy_from_old_nonce_stays_hidden_and_blocked_after_restart() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let smart = smart(&db);
+        let s = scope();
+        let remote = MockRemote::default();
+        remote.lost_reply.set(true);
+        assert!(sync_one(&remote, &db, &smart).await.is_err());
+        assert!(db.smart_mirrors(&s).unwrap().is_empty());
+        assert_eq!(sync_one(&remote, &db, &smart).await.unwrap(), Progress::Created);
+        drop(db);
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let old = remote.created.borrow()[0].clone();
+        remote.add("PLlate", Some(&old));
+        scan_if_due(&Mutex::default(), &remote, &db, &s, None, 0).await.unwrap();
+        assert_eq!(db.mirror_duplicates(&s).unwrap(), [(smart, "PLlate".into(), old)]);
+        drop(db);
+        let db = LibraryDb::open(&dir.0).unwrap();
+        assert!(db.known_mirror_ids().unwrap().contains("PLlate"));
+        assert!(!can_add_manually(&db, "PLlate"));
+        assert!(!can_add_manually(&db, "PLcreated2"));
+        assert!(can_add_manually(&db, "PLother"));
+    }
+
+    #[tokio::test]
+    async fn scan_runs_once_per_day_without_holding_the_add_lock() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let state = Mutex::default();
+        let s = scope();
+        let remote = MockRemote { add_lock: Some(&state), ..MockRemote::default() };
+        let marker = new_marker();
+        db.record_mirror_nonce(&s, &smart(&db), &marker).unwrap();
+        remote.add("PLextra", Some(&marker));
+        for day in [None, None, NaiveDate::from_ymd_opt(2026, 1, 1)] {
+            scan_if_due(&state, &remote, &db, &s, day, 0).await.unwrap();
+        }
+        assert_eq!(remote.scans.get(), 2);
+        assert_eq!(*remote.inspected.borrow(), ["PLextra", "PLextra"]);
+    }
+
+    #[tokio::test]
+    async fn failed_and_partial_discovery_retry_with_backoff_and_hide_a_late_copy() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let s = scope();
+        let state = Mutex::default();
+        let remote = MockRemote::default();
+        let marker = new_marker();
+        db.record_mirror_nonce(&s, &smart(&db), &marker).unwrap();
+        remote.failed_list.set(true);
+        assert!(scan_if_due(&state, &remote, &db, &s, None, 0).await.is_err());
+        remote.failed_list.set(false);
+        remote.add("PLunavailable", None);
+        remote.add("PLlate", Some(&marker));
+        scan_if_due(&state, &remote, &db, &s, None, 59).await.unwrap();
+        assert_eq!(remote.scans.get(), 1);
+        assert!(can_add_manually(&db, "PLlate"));
+        assert!(scan_if_due(&state, &remote, &db, &s, None, 60).await.is_err());
+        assert!(db.known_mirror_ids().unwrap().contains("PLlate"));
+        assert!(!can_add_manually(&db, "PLlate"));
+        remote.rows.borrow_mut().retain(|(id, _)| id != "PLunavailable");
+        scan_if_due(&state, &remote, &db, &s, None, 359).await.unwrap();
+        assert_eq!(remote.scans.get(), 2);
+        for now in [360, 361] {
+            scan_if_due(&state, &remote, &db, &s, None, now).await.unwrap();
+        }
+        assert_eq!(remote.scans.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn disproven_marker_only_id_is_released_but_receipt_stays_protected() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let s = scope();
+        let smart = smart(&db);
+        let marker = new_marker();
+        db.record_mirror_nonce(&s, &smart, &marker).unwrap();
+        db.record_mirror_create(&s, &smart, "PLreceipt").unwrap();
+        db.forget_smart_mirror(&s, &smart).unwrap(); // Even an unbound receipt stays protected.
+        let remote = MockRemote::default();
+        for id in ["PLreleased", "PLreceipt"] { remote.add(id, Some(&marker)); }
+        let state = Mutex::default();
+        scan_if_due(&state, &remote, &db, &s, None, 0).await.unwrap();
+        assert!(!can_add_manually(&db, "PLreleased"));
+        remote.rows.borrow_mut().clear();
+        for id in ["PLreleased", "PLreceipt"] { remote.add(id, Some("ordinary playlist")); }
+        scan_if_due(&state, &remote, &db, &s, NaiveDate::from_ymd_opt(2026, 1, 1), 86400).await.unwrap();
+        assert_eq!(db.known_mirror_ids().unwrap(), HashSet::from(["PLreceipt".into()]));
+        assert!(can_add_manually(&db, "PLreleased"));
+        assert!(!can_add_manually(&db, "PLreceipt"));
+        assert!(db.mirror_duplicates(&s).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_cleanup_only_deletes_the_receipted_playlist() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let smart = smart(&db);
+        let s = scope();
+        let remote = MockRemote::default();
+        sync_one(&remote, &db, &smart).await.unwrap();
+        remote.add("PLextra", Some(&remote.created.borrow()[0]));
+        db.delete_smart_playlist(&smart).unwrap();
+        let pending = db.smart_mirrors(&s).unwrap().remove(0);
+        assert!(pending.pending_delete && delete_bound(&remote, &pending).await.unwrap());
+        assert_eq!(*remote.deleted.borrow(), ["PLcreated1"]);
+        assert_eq!(remote.scans.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn extra_copy_count_uses_continued_entries_without_requiring_them() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let s = scope();
+        let smart = smart(&db);
+        let marker = new_marker();
+        db.record_mirror_nonce(&s, &smart, &marker).unwrap();
+        let remote = MockRemote::default();
+        remote.add("PLextra", Some(&marker));
+        remote.continued_entries.set(Some(2));
+        let nonces = db.mirror_nonces(&s).unwrap();
+        let mut extras = HashMap::new();
+        discover(&remote, &db, &s, &nonces, &mut extras).await.unwrap();
+        assert_eq!(extras["PLextra"].count, Some(2));
+
+        extras.clear();
+        remote.failed_entries.set(true);
+        assert!(discover(&remote, &db, &s, &nonces, &mut extras).await.is_err());
+        assert_eq!(extras["PLextra"].count, None);
+        assert_eq!(db.mirror_duplicates(&s).unwrap()[0].1, "PLextra");
+    }
+
+    #[tokio::test]
+    async fn confirmed_extra_deletion_only_targets_selected_duplicates_not_the_binding() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let smart = smart(&db);
+        let s = scope();
+        let remote = MockRemote::default();
+        sync_one(&remote, &db, &smart).await.unwrap();
+        for id in ["PLselected", "PLunselected"] { remote.add(id, Some(&remote.created.borrow()[0])); }
+        scan_if_due(&Mutex::default(), &remote, &db, &s, None, 0).await.unwrap();
+        delete_duplicates(&remote, &db, &s, &smart, &["PLcreated1".into(), "PLselected".into()]).await.unwrap();
+        assert_eq!(*remote.deleted.borrow(), ["PLselected"]);
+        assert_eq!(db.mirror_duplicates(&s).unwrap()[0].1, "PLunselected");
+    }
+
+    #[test]
+    fn mass_removal_requires_more_than_both_limits() {
+        assert!(!mass_removal(20, 20));
+        assert!(!mass_removal(21, 42));
+        assert!(!mass_removal(21, 100));
+        assert!(mass_removal(21, 41));
+        assert!(mass_removal(51, 100));
+    }
+
+    #[test]
+    fn track_read_error_cannot_be_an_empty_match() {
+        let dir = Scratch::new();
+        let db = LibraryDb::open(&dir.0).unwrap();
+        let mut p = crate::smart_playlist::starter_presets(0).remove(0);
+        p.rules.clear();
+        db.upsert_smart_playlist(&p).unwrap();
+        let (playlists, tracks) = inputs(&db, 0).unwrap();
+        let stored = playlists.iter().find(|playlist| playlist.id == p.id).unwrap();
+        assert!(video_ids(stored, &tracks, 0).is_empty());
+        rusqlite::Connection::open(dir.0.join("library.db")).unwrap().execute("DROP TABLE tracks", []).unwrap();
+        assert!(inputs(&db, 0).is_err());
+    }
+}

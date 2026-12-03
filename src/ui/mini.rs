@@ -1164,19 +1164,14 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         let liked = app.heard_liked();
         let lpos = pos2(cx - gap * if show_dislike { 3.0 } else { 2.0 }, cy);
         let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with(("mini-like", &t.id, app.generation)), Sense::click());
-        let name = if liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like") };
-        let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let gesture = super::ratings::like_gesture(ui, &lresp, (), liked, None);
+        let name = super::ratings::Heart::of(liked, app.heard_loved()).name();
+        let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name);
         let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
         let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
         ui.painter().circle_filled(lpos, 16.0, theme::glass(0.1 * lh));
         let size = RATING_ICON_SIZE * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
         let outline = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), theme::RED, pop);
-        super::ratings::unlike_heart(ui, lpos, size, pop, outline, theme::RED, gesture.progress);
-        if gesture.hint {
-            super::ratings::unlike_hint(ui, &lresp);
-        }
-        if gesture.activate && let Some(action) = app.heard_like_action(!liked) {
+        if let Some(action) = super::ratings::player_heart(app, ui, &lresp, lpos, size, pop, outline, 1.0) {
             app.actions.push(action);
         }
         if show_dislike {
@@ -1965,19 +1960,14 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         let liked = app.heard_liked();
         let lpos = pos2(rt - if show_dislike { 44.0 } else { 8.0 }, art.center().y);
         let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with(("card-like", &t.id, app.generation)), Sense::click());
-        let name = if liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like") };
-        let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let gesture = super::ratings::like_gesture(ui, &lresp, (), liked, None);
+        let name = super::ratings::Heart::of(liked, app.heard_loved()).name();
+        let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name);
         let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
         let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
         ui.painter().circle_filled(lpos, 16.0, theme::glass(0.1 * lh));
         let size = RATING_ICON_SIZE * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
         let outline = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), theme::RED, pop);
-        super::ratings::unlike_heart(ui, lpos, size, pop, outline, theme::RED, gesture.progress);
-        if gesture.hint {
-            super::ratings::unlike_hint(ui, &lresp);
-        }
-        if gesture.activate && let Some(action) = app.heard_like_action(!liked) {
+        if let Some(action) = super::ratings::player_heart(app, ui, &lresp, lpos, size, pop, outline, 1.0) {
             app.actions.push(action);
         }
         if show_dislike {

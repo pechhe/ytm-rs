@@ -1,17 +1,8 @@
-smart-title = Smart Playlists
-smart-subtitle = { $count } locally indexed songs with dates, play counts, uploads, and DJ metadata
-smart-new = New Smart Playlist
 smart-default-name = My Smart Playlist
 smart-matched-count = { $count } songs
-smart-delete = Delete
 smart-edit-rules = Edit rules
-smart-sync-ytm = Save to YouTube Music
-smart-sync-started = Creating YouTube Music playlist "{ $name }"…
 smart-dj-order = DJ Mix order
 smart-no-matches = No locally indexed songs match these rules yet. Play songs, visit Liked Music, or import from Spotify / Google Takeout to populate metadata.
-smart-liked-on = Liked { $date }
-smart-plays = { $count } plays
-smart-upload-badge = Upload
 smart-takeout-title = Backfill historical dates (Google Takeout)
 smart-takeout-likes = Liked videos CSV
 smart-takeout-likes-desc = Import YouTube Takeout "Liked videos.csv" to backfill exact historical liked dates.
@@ -27,6 +18,106 @@ smart-match-any = Match any rule
 smart-add-rule = + Add rule
 smart-sort-by = Sort by:
 smart-save = Save
+smart-card-subtitle = Smart playlist • { $count ->
+    [one] 1 song
+   *[other] { $count } songs
+}
+smart-gone = This smart playlist was deleted.
+smart-series-gone = This series was deleted.
+smart-series-count = { $count ->
+    [one] 1 playlist
+   *[other] { $count } playlists
+}
+smart-kind = Smart playlist
+smart-in-series = Part of { $name }
+smart-copied = Copied to YouTube Music
+smart-extra-copies =
+    { $count ->
+        [one] 1 extra copy on YouTube Music
+       *[other] { $count } extra copies on YouTube Music
+    }
+smart-delete-extra-title = Delete extra copies?
+smart-delete-extra-body = This permanently deletes these extra playlists from YouTube Music. Your smart playlist and its main copy are kept.
+smart-extra-open = Open
+smart-extra-track-count = { $count ->
+    [one] 1 track
+   *[other] { $count } tracks
+}
+smart-add-blocked = Can't add songs to a smart playlist copy.
+smart-copying = Syncing to YouTube Music…
+smart-local = Kept on this Mac
+smart-delete-series = Delete series
+smart-ai-platform = Describing a playlist needs macOS 26 or later.
+smart-ai-device = Describing a playlist needs a Mac that supports Apple Intelligence.
+smart-ai-off = Turn on Apple Intelligence in System Settings to describe a playlist.
+smart-ai-downloading = Apple Intelligence is still downloading. Try again in a while.
+smart-ai-other = Apple Intelligence isn't available right now.
+smart-ai-failed = Couldn't turn that into rules. Try saying it another way, or set the rules below.
+smart-describe = Describe it
+smart-describe-hint = Like "songs I liked each season, named Winter 2026 and so on"
+smart-describing = Working it out…
+smart-describe-go = Make rules
+smart-series = One playlist per period
+smart-series-desc = Makes a playlist for each stretch of time, from now back to your first song, and adds the next when it starts.
+smart-series-makes = Makes { $count ->
+    [one] 1 playlist
+   *[other] { $count } playlists
+}: { $names }
+smart-series-invalid-anchor = Enter a valid start date in YYYY-MM-DD format.
+smart-series-out-of-range = These dates are outside the supported range.
+smart-series-too-many = This would make { $count } playlists; the most is { $max }.
+smart-series-read-error = Couldn't read the library to preview this series.
+smart-series-save-error = Couldn't save this series.
+smart-series-by = By
+smart-series-every = every
+smart-series-from = starting
+smart-series-labels = Labels in turn
+smart-series-labels-hint = Winter, Spring, Summer, Fall
+smart-series-names = Named
+smart-series-year = Year from
+smart-unit-days = days
+smart-unit-weeks = weeks
+smart-unit-months = months
+smart-unit-years = years
+smart-year-midpoint = Middle of the period
+smart-year-start = Start of the period
+smart-year-end = End of the period
+smart-level-liked-or-loved = Liked or loved
+smart-level-or = or
+smart-level-not-liked = Not liked
+smart-level-liked = Liked
+smart-level-loved = Loved
+smart-field-liked-date = Date Liked
+smart-field-loved-date = Date Loved
+smart-field-like-level = Like Level
+smart-field-play-count = Play Count
+smart-field-skip-count = Skip Count
+smart-field-last-played = Last Played
+smart-field-title = Title
+smart-field-artist = Artist
+smart-field-album = Album
+smart-field-duration-secs = Duration (sec)
+smart-field-release-year = Release Year
+smart-field-bpm = BPM
+smart-field-musical-key = Musical Key
+smart-field-is-upload = Uploaded Track
+smart-op-in-last-days = in the last (days)
+smart-op-not-in-last-days = not in the last (days)
+smart-op-between = between
+smart-op-after = after
+smart-op-before = before
+smart-op-is-set = is liked
+smart-op-is-not-set = is empty / never
+smart-op-greater-or-equal = is at least
+smart-op-less-or-equal = is at most
+smart-op-equals = equals
+smart-op-contains = contains
+smart-op-not-contains = does not contain
+smart-op-harmonic-compatible = compatible with key
+smart-op-is-true = is yes
+smart-op-is-false = is no
+smart-op-is-any-of = is
+smart-sort-duration-secs = Duration
 
 uploader-nav = Uploader
 uploader-title = Upload to Library
@@ -43,6 +134,7 @@ uploader-inbox-choose = Choose folder…
 uploader-pending-title = Processing on YouTube Music ({ $count } pending)
 uploader-check-now = Check now
 
+folder-heading-count = { $name } ({ $count })
 folder-new = New folder
 folder-name-hint = Folder name…
 folder-delete = Delete folder

@@ -141,23 +141,13 @@ struct LibraryView: View {
                             TrackRowView(track: track)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    player.playList(filteredTracks, startAt: idx)
+                                    player.playList(filteredTracks, startAt: idx, context: "Library")
                                 }
+                                .songContextMenu(track.toInput())
                         }
                     }
                 } header: {
-                    HStack {
-                        Text("Tracks (\(filteredTracks.count))")
-                        Spacer()
-                        if !filteredTracks.isEmpty {
-                            Button("DJ Mix Play") {
-                                let ordered = store.orderForDjMix(filteredTracks)
-                                player.djMixEnabled = true
-                                player.playList(ordered, startAt: 0)
-                            }
-                            .font(.caption.weight(.semibold))
-                        }
-                    }
+                    Text("Tracks (\(filteredTracks.count))")
                 }
             }
             .navigationTitle("Library")
@@ -284,15 +274,18 @@ struct PlaylistDetailView: View {
     let playlistId: String
     let title: String
 
-    private var tracks: [TrackRecordDTO] {
+    /// Each entry, as the queue takes it: its song, and where in this playlist it is.
+    private var items: [QueueItem] {
         let byId = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
-        return (client.playlistTrackIds[playlistId] ?? []).compactMap { byId[$0] }
+        return (client.playlistEntries[playlistId] ?? []).compactMap { entry in
+            byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: playlistId, entry: entry)) }
+        }
     }
 
     var body: some View {
-        let tracks = self.tracks
+        let items = self.items
         List {
-            if tracks.isEmpty {
+            if items.isEmpty {
                 ContentUnavailableView(
                     "No Songs Yet",
                     systemImage: "music.note.list",
@@ -300,22 +293,18 @@ struct PlaylistDetailView: View {
                 )
             } else {
                 Section {
-                    ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
-                        TrackRowView(track: track)
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                        TrackRowView(track: item.track)
                             .contentShape(Rectangle())
-                            .onTapGesture { player.playList(tracks, startAt: idx) }
+                            .onTapGesture { player.playList(items, startAt: idx, context: title) }
+                            .songContextMenu(item.track.toInput(), from: item.origin)
                     }
                 } header: {
                     HStack {
-                        Text("\(tracks.count) songs")
+                        Text("\(items.count) songs")
                         Spacer()
-                        Button("Shuffle") { player.playList(tracks.shuffled(), startAt: 0) }
+                        Button("Shuffle") { player.playList(items.shuffled(), startAt: 0, context: title) }
                             .font(.caption.weight(.semibold))
-                        Button("DJ Mix Play") {
-                            player.djMixEnabled = true
-                            player.playList(store.orderForDjMix(tracks), startAt: 0)
-                        }
-                        .font(.caption.weight(.semibold))
                     }
                 }
             }
@@ -323,23 +312,5 @@ struct PlaylistDetailView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await client.syncLibrary(into: store) }
-    }
-}
-
-/// A song's or playlist's cover, or a symbol while there's none.
-struct ArtworkView: View {
-    let url: String?
-    let placeholder: String
-
-    var body: some View {
-        let box = RoundedRectangle(cornerRadius: 6)
-        AsyncImage(url: url.flatMap(URL.init(string:))) { image in
-            image.resizable().scaledToFill()
-        } placeholder: {
-            box.fill(Color.secondary.opacity(0.18))
-                .overlay(Image(systemName: placeholder).foregroundStyle(.pink))
-        }
-        .frame(width: 44, height: 44)
-        .clipShape(box)
     }
 }

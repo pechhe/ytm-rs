@@ -58,7 +58,8 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Library(tab) => library(app, ui, *tab, now),
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
-            Page::SmartPlaylists => super::smart_playlists::page(app, ui, now),
+            Page::Smart(id) => super::smart_playlists::page(app, ui, id, now),
+            Page::SmartSeries(id) => smart_series(app, ui, id),
             Page::Uploader => super::uploader_ui::page(app, ui),
             Page::Radio => super::radio::page(app, ui),
             Page::Jam => super::jam::page(app, ui),
@@ -849,6 +850,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 title: t.title.clone(),
                 subtitle: format!("{} • {}", tr!("ui-song"), t.artist_line()),
                 thumbs: t.thumbs.clone(),
+                cover_kind: Default::default(),
                 target: Target::Song(t.clone()),
                 round: false,
                 links: t.artists.clone(),
@@ -1301,6 +1303,14 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                                 acts.push(Action::SaveCollection(save_id, !saved));
                             }
                     }
+                    // Rated here, on this computer: 1-5 stars, the one it has again clears it.
+                    if is_album {
+                        let stars = app.album_stars.get(id).copied().unwrap_or(0);
+                        if let Some(n) = album_stars(ui, stars) {
+                            let artist = c.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                            acts.push(Action::RateAlbum { id: id.to_owned(), title: c.title.clone(), artist, stars: if n == stars { 0 } else { n } });
+                        }
+                    }
                     if let Some((.., true)) = run {
                         // Cancelled: the songs on their way finish first.
                         pill(ui, crate::tr!("ui-stopping"), None, false);
@@ -1322,6 +1332,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     }
                     // Only your own playlists can be edited or deleted (mixes and others' playlists can't).
                     let own = app.logged_in && !auto && !is_album && c.owned;
+                    // Songs added to it from here are liked too, unless this is off.
                     let more = widgets::more_pill(ui, crate::tr!("ui-more-options"));
                     widgets::menu_popup(&more).show(|ui| {
                         widgets::menu_body(ui, 190.0);
@@ -1360,6 +1371,18 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             if !beside {
                 ui.add_space(10.0);
                 find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, false);
+            }
+            // Songs added to your own playlist from here are liked too, unless this is off.
+            if app.logged_in && !matches!(id, "LM" | "SE") && !is_album && c.owned {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut on = !app.like_on_add_off.contains(id);
+                    if toggle(ui, &mut on, tr!("playlist-like-on-add")).changed() {
+                        acts.push(Action::LikeOnAdd(id.to_owned(), on));
+                    }
+                    ui.label(RichText::new(tr!("playlist-like-on-add")).font(theme::regular(13.5)).color(theme::text_dim()));
+                });
             }
         });
     });
@@ -1625,6 +1648,61 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
 
 // ------------------------------------------------------------------ library
 
+/// The library's fixed-size cards still wrap at the same widths, but only the rows
+/// intersecting the clip need widgets. Reserve the full grid for scrolling.
+fn library_grid(ui: &mut Ui, len: usize, mut card: impl FnMut(&mut Ui, usize)) {
+    if len == 0 {
+        ui.horizontal_wrapped(|_| {});
+        return;
+    }
+    let spacing = vec2(20.0, 22.0);
+    let width = ui.available_width();
+    let cols = (((width + spacing.x) / (CARD + spacing.x)) as usize).max(1);
+    let rows = len.div_ceil(cols);
+    let card_h = widgets::card_height(CARD);
+    let stride = card_h + spacing.y;
+    let (_, grid) = ui.allocate_space(vec2(cols.min(len) as f32 * (CARD + spacing.x) - spacing.x, rows as f32 * stride - spacing.y));
+    // Allow the same 16-point entrance rise as the cards' drawing below.
+    let clip = ui.clip_rect().expand2(vec2(0.0, 16.0));
+    let first = (((clip.top() - grid.top()) / stride).floor() as usize).min(rows);
+    let end = (((clip.bottom() - grid.top()) / stride).ceil() as usize).clamp(first, rows);
+    for row in first..end {
+        let start = row * cols;
+        let y = grid.top() + row as f32 * stride;
+        let rect = Rect::from_min_size(pos2(grid.left(), y), vec2(width, card_h));
+        let mut line = ui.new_child(egui::UiBuilder::new().id_salt(row).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        line.spacing_mut().item_spacing = spacing;
+        for i in start..(start + cols).min(len) {
+            card(&mut line, i);
+        }
+    }
+}
+
+/// Library cards in `order`, laid out by `library_grid`. `pinned`: on Library › Playlists,
+/// where playlists are pinned.
+fn library_cards(ui: &mut Ui, cards: &[Card], order: &[usize], pinned: Option<&[String]>, acts: &mut Vec<Action>) {
+    let g = arrive::group(ui, "library-grid");
+    library_grid(ui, order.len(), |ui, k| {
+        let i = order[k];
+        let pin = pinned.map(|p| matches!(&cards[i].target, Target::Playlist(id) if p.contains(id)));
+        arrive::item(ui, g, k, 16.0, |ui| card(ui, &cards[i], CARD, false, pin, acts));
+    });
+}
+
+fn smart_series(app: &mut App, ui: &mut Ui, id: &str) {
+    let Some(name) = app.smart_ui.series_name(id) else {
+        ui.label(RichText::new(tr!("smart-series-gone")).color(theme::text_dim()));
+        return;
+    };
+    let cards: Vec<_> = app.smart_ui.series_cards(id).cloned().collect();
+    page_title(ui, name);
+    ui.add_space(8.0);
+    ui.label(RichText::new(tr!("smart-series-count", count = cards.len())).color(theme::text_dim()));
+    ui.add_space(14.0);
+    let order: Vec<usize> = (0..cards.len()).collect();
+    library_cards(ui, &cards, &order, None, &mut app.actions);
+}
+
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     page_title(ui, tr!("nav-library"));
     ui.add_space(12.0);
@@ -1644,8 +1722,9 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
     });
     ui.add_space(12.0);
-    // Downloads are on this computer; the rest is the account's.
-    if !app.logged_in && tab != LibTab::Downloads {
+    // Downloads and smart playlists are on this computer.
+    let local_playlists = !app.logged_in && tab == LibTab::Playlists && !app.smart_ui.playlists.is_empty();
+    if !app.logged_in && tab != LibTab::Downloads && !local_playlists {
         ui.add_space(10.0);
         widgets::note(ui, crate::tr!("nav-library-sign-in"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
         ui.add_space(12.0);
@@ -1654,17 +1733,6 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
         return;
     }
-    // `pinned`: on Library › Playlists, where playlists are pinned.
-    let grid = |ui: &mut Ui, cards: &[Card], order: &[usize], pinned: Option<&[String]>, acts: &mut Vec<Action>| {
-        let g = arrive::group(ui, "library-grid");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
-            for (k, &i) in order.iter().enumerate() {
-                let pin = pinned.map(|p| matches!(&cards[i].target, Target::Playlist(id) if p.contains(id)));
-                arrive::item(ui, g, k, 16.0, |ui| card(ui, &cards[i], CARD, false, pin, acts));
-            }
-        });
-    };
     let rows = Rows::new(app, now);
     let plain = |_: usize, _: &Track| None;
     match tab {
@@ -1793,16 +1861,21 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
         }
         _ => {
-            if app.library.is_none() {
+            if app.library.is_none() && !local_playlists {
                 placeholder(app, ui, now, 2, CARD);
                 return;
             }
-            let Some(lib) = &app.library else { return };
-            let cards = match tab {
-                LibTab::Playlists => &lib.playlists,
-                LibTab::Albums => &lib.albums,
-                LibTab::Artists => &lib.artists,
-                LibTab::Podcasts => &lib.podcasts,
+            // Smart playlists with the others, standing for their copies.
+            let lib = app.library.as_ref().filter(|_| app.logged_in);
+            let with_smart;
+            let cards: &[Card] = match tab {
+                LibTab::Playlists => {
+                    with_smart = app.smart_ui.library_cards(lib.map_or(&[][..], |lib| &lib.playlists));
+                    &with_smart
+                }
+                LibTab::Albums => lib.map_or(&[], |lib| &lib.albums),
+                LibTab::Artists => lib.map_or(&[], |lib| &lib.artists),
+                LibTab::Podcasts => lib.map_or(&[], |lib| &lib.podcasts),
                 LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
             };
             let page = &app.page;
@@ -1817,9 +1890,52 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             ui.add_space(14.0);
             let pinned = (tab == LibTab::Playlists).then_some(app.pinned.as_slice());
             let order = super::collections::pinned_first(pinned.unwrap_or_default(), cards, app.find.cards(page, cards));
-            grid(ui, cards, &order, pinned, &mut app.actions);
+            library_cards(ui, cards, &order, pinned, &mut app.actions);
         }
     }
+}
+
+/// An album's star rating, as five stars the height of a pill: the pointer on one lights
+/// it and those before it. Returns the star clicked (1-5).
+fn album_stars(ui: &mut Ui, stars: u8) -> Option<u8> {
+    const STEP: f32 = 26.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(STEP * 5.0 + 8.0, 38.0), Sense::hover());
+    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    let mut hovered = None;
+    let mut clicked = None;
+    let mut resps = Vec::new();
+    for i in 1..=5u8 {
+        let center = pos2(rect.left() + 4.0 + STEP * (f32::from(i) - 0.5), rect.center().y);
+        let name = if i == stars { tr!("album-rating-clear").to_owned() } else { tr!("album-rate", stars = i) };
+        let resp = widgets::named(ui.interact(Rect::from_center_size(center, Vec2::splat(STEP)), ui.scope_id().with(("album-star", i)), Sense::click()), &name)
+            .on_hover_text(&name)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            hovered = Some(i);
+        }
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+        resps.push((center, resp));
+    }
+    for (i, (center, resp)) in (1..=5u8).zip(resps) {
+        let lit = hovered.map_or(i <= stars, |h| i <= h);
+        let points = super::ratings::star_points(center, 9.5, 5, 0.45);
+        if lit {
+            let ink = if hovered.is_some() && i > stars { theme::with_alpha(accent, 0.6) } else { accent };
+            ui.painter().add(super::ratings::star_mesh(center, 9.5, 5, 0.45, ink));
+        } else {
+            ui.painter().add(egui::Shape::closed_line(points, egui::Stroke::new(1.4, theme::text_dim())));
+        }
+        widgets::focus_ring(ui, &resp, Rect::from_center_size(center, Vec2::splat(STEP - 2.0)), 6.0);
+    }
+    clicked
+}
+
+/// A smart playlist's songs, listed as any playlist's are.
+pub(super) fn song_list(app: &mut App, ui: &mut Ui, tracks: &[Track], now: f64) {
+    let rows = Rows::new(app, now);
+    list(ui, &rows, &app.liked, tracks, true, |_, _| None, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
 }
 
 // ------------------------------------------------------------------ settings
@@ -2320,6 +2436,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         }
         SettingsTab::Advanced => {
             settings_advanced(app, ui);
+            super::smart_playlists::settings(app, ui);
             settings_section(ui, tr!("settings-network"), None, None, |ui| network(app, ui));
             // Last, as most apps keep it.
             settings_storage(app, ui);
@@ -5049,6 +5166,53 @@ fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, ac
     resp.on_hover_ui(|ui| {
         ui.add(egui::Label::new(egui::RichText::new(tr!("extra-theme-source", source = p.source.as_str())).font(theme::regular(12.0)).color(theme::text_dim())).extend());
     })
+}
+
+#[cfg(test)]
+mod library_grid_tests {
+    use super::*;
+
+    #[test]
+    fn only_visible_cards_are_built_without_changing_wrapping_or_end_position() {
+        for width in [150.0, 379.5, 380.0, 610.0] {
+            for len in [0, 1, 30] {
+                let measure = |virtualized: bool| {
+                    let ctx = egui::Context::default();
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 9000.0));
+                    let mut rects = Vec::new();
+                    let mut bottom = 0.0;
+                    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    ctx.run_ui(raw, |ui| {
+                        ui.set_clip_rect(Rect::from_min_max(pos2(0.0, 490.0), pos2(width, 800.0)));
+                        let mut item = |ui: &mut Ui, i| {
+                            let (rect, _) = ui.allocate_exact_size(vec2(CARD, widgets::card_height(CARD)), Sense::click());
+                            rects.push((i, rect));
+                        };
+                        if virtualized {
+                            library_grid(ui, len, item);
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
+                                for i in 0..len {
+                                    item(ui, i);
+                                }
+                            });
+                        }
+                        bottom = ui.cursor().top();
+                    }).textures_delta.clear();
+                    (rects, bottom)
+                };
+                let (old, old_bottom) = measure(false);
+                let (new, new_bottom) = measure(true);
+                assert_eq!(old_bottom, new_bottom, "width {width}, len {len}");
+                assert!(new.iter().all(|&(i, rect)| old[i] == (i, rect)), "width {width}, len {len}");
+                assert!(old.iter().filter(|(_, r)| r.top() < 800.0 && r.bottom() > 490.0).all(|item| new.contains(item)));
+                if len == 30 {
+                    assert!(new.len() < len / 2);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

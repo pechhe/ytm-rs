@@ -598,7 +598,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
         _ => crate::tr!("nav-listen-together").to_owned(),
     };
-    nav(ui, icon::SPARKLES, crate::tr!("smart-title"), Page::SmartPlaylists, p == Page::SmartPlaylists, &mut go_to);
     nav(ui, icon::RADIO, crate::tr!("radio-title"), Page::Radio, p == Page::Radio, &mut go_to);
     nav(ui, icon::UPLOAD, crate::tr!("uploader-nav"), Page::Uploader, p == Page::Uploader, &mut go_to);
     nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
@@ -626,7 +625,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let list_h = (ui.available_height() - bottom_h).max(0.0);
     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
-        if !app.logged_in {
+        if !app.logged_in && app.smart_ui.playlists.is_empty() {
             // In a low window it scrolls, as the playlists do, rather than run under Settings: no
             // taller than the room left (a scroll area is 64 pt at least, unless told otherwise).
             // The note and the rail's icon scroll apart: the note's offset would clip the icon.
@@ -673,18 +672,20 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 if resp.clicked() {
                     app.actions.push(Action::NewPlaylist(Vec::new()));
                 }
-                let fld = Rect::from_center_size(pos2(head.right() - 34.0, head.top() + 7.0), Vec2::splat(22.0));
-                let fresp = named(ui.interact(fld, ui.scope_id().with("new-folder"), Sense::click()), crate::tr!("folder-new"))
-                    .on_hover_text(crate::tr!("folder-new"))
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let fcol = if fresp.hovered() { theme::text() } else { theme::text_faint() };
-                icon_at(ui, fld.center(), icon::FOLDER_OPEN, 14.0, theme::with_alpha(fcol, a));
-                if fresp.clicked() {
-                    app.new_folder_open = !app.new_folder_open;
+                if app.logged_in {
+                    let fld = Rect::from_center_size(pos2(head.right() - 34.0, head.top() + 7.0), Vec2::splat(22.0));
+                    let fresp = named(ui.interact(fld, ui.scope_id().with("new-folder"), Sense::click()), crate::tr!("folder-new"))
+                        .on_hover_text(crate::tr!("folder-new"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let fcol = if fresp.hovered() { theme::text() } else { theme::text_faint() };
+                    icon_at(ui, fld.center(), icon::FOLDER_OPEN, 14.0, theme::with_alpha(fcol, a));
+                    if fresp.clicked() {
+                        app.new_folder_open = !app.new_folder_open;
+                    }
                 }
             }
         }
-        if app.new_folder_open && a > 0.2 {
+        if app.logged_in && app.new_folder_open && a > 0.2 {
             ui.horizontal(|ui| {
                 let resp = ui.add(egui::TextEdit::singleline(&mut app.new_folder_name).desired_width((ui.available_width() - 48.0).max(80.0)).hint_text(crate::tr!("folder-name-hint")));
                 let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || widgets::pill(ui, "+", None, true).clicked();
@@ -701,7 +702,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         // No taller than the room left, however low the window.
         egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).min_scrolled_height(0.0).scroll_bar_visibility(bars).show(ui, |ui| {
             // Last launch's list until the library arrives.
-            let Some(playlists) = app.library.as_ref().map(|l| &l.playlists).or(app.sidebar_cache.as_ref()) else {
+            let remote_cards = app.logged_in.then(|| app.library.as_ref().map(|l| l.playlists.as_slice()).or(app.sidebar_cache.as_deref())).flatten();
+            if remote_cards.is_none() && app.smart_ui.playlists.is_empty() {
                 // The spinner animates every frame: give up on a request that never answered.
                 if app.library_requested.elapsed() < std::time::Duration::from_secs(20) {
                     ui.horizontal(|ui| {
@@ -717,9 +719,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 return;
-            };
+            }
+            // Smart playlists with the others, standing for their copies on YouTube Music.
+            let merged = app.smart_ui.with_smart(remote_cards.unwrap_or_default());
+            let playlists = &merged;
             // Native Playlist Folders (imported from Spotify or user-created).
-            let folders = app.folders_cache.clone();
+            let folders = if app.logged_in { app.folders_cache.clone() } else { Vec::new() };
             let mut toggle_folder: Option<String> = None;
             let mut delete_folder: Option<String> = None;
             let mut assign_folder: Option<(Option<String>, String)> = None;
@@ -744,34 +749,66 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     }
                 }
             }
+            // A series' playlists go under a heading of its own (its name, how many), after
+            // the folders' (`folders.len()` on).
+            let mut series_heads: Vec<(String, String, usize)> = Vec::new();
             for &pi in &ordered_indices {
                 let in_folder = matches!(&playlists[pi].target, Target::Playlist(id) if assigned_ids.contains(id.as_str()));
-                if !in_folder {
+                if in_folder {
+                    continue;
+                }
+                let series = match &playlists[pi].target {
+                    Target::Playlist(id) => crate::smart_playlist::is_smart_id(id).then(|| ytm_core::series::series_of(id)).flatten(),
+                    _ => None,
+                };
+                let Some(sid) = series else {
                     display_rows.push((None, Some(pi), 0.0));
+                    continue;
+                };
+                if !series_heads.iter().any(|(id, ..)| id == sid) {
+                    let count = playlists.iter().filter(|c| matches!(&c.target, Target::Playlist(id) if ytm_core::series::series_of(id) == Some(sid))).count();
+                    let name = app.smart_ui.series_name(sid).unwrap_or(sid).to_owned();
+                    series_heads.push((sid.to_owned(), name, count));
+                    display_rows.push((Some(folders.len() + series_heads.len() - 1), None, 0.0));
+                }
+                if app.smart_ui.open_series.contains(sid) {
+                    display_rows.push((None, Some(pi), 14.0));
                 }
             }
+            let mut toggle_series: Option<String> = None;
 
             // A song dragged out of a list goes into the playlist it's let go on: your own
             // playlists (the ones "Add to playlist" offers) and Liked Music.
             row_drag::scroll_targets(ui, &app.row_drag);
             let mut dropped = None;
+            let heading = |ui: &mut Ui, name: &str, count, open, glyph| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                if !ui.is_rect_visible(rect) {
+                    return None;
+                }
+                let resp = named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("fh"), resp.hovered(), 0.12);
+                ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
+                let chev = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+                icon_at(ui, pos2(rect.left() + icon_x - 8.0, rect.center().y), chev, 12.0, theme::with_alpha(theme::text_faint(), a.max(0.4)));
+                icon_at(ui, pos2(rect.left() + icon_x + 8.0, rect.center().y), glyph, 16.0, theme::with_alpha(accent, a.max(0.6)));
+                if a > 0.0 {
+                    let label = crate::tr!("folder-heading-count", name = name, count = count);
+                    text_at(ui, pos2(rect.left() + icon_x + 24.0, rect.center().y - 8.0), &label, theme::semibold(13.0), theme::with_alpha(theme::text(), a), (full_w - 64.0).max(40.0));
+                }
+                Some(resp)
+            };
             for (folder_idx, playlist_idx, indent) in display_rows {
+                if let Some((sid, name, count)) = folder_idx.and_then(|fi| fi.checked_sub(folders.len())).and_then(|si| series_heads.get(si)) {
+                    let Some(resp) = heading(ui, name, *count, app.smart_ui.open_series.contains(sid), icon::SPARKLES) else { continue };
+                    if resp.clicked() {
+                        toggle_series = Some(sid.clone());
+                    }
+                    continue;
+                }
                 if let Some(fi) = folder_idx {
                     let f = &folders[fi];
-                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let resp = named(resp, &f.name).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let h = theme::anim_bool(ui.ctx(), resp.id.with("fh"), resp.hovered(), 0.12);
-                    ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
-                    let chev = if f.collapsed { icon::CHEVRON_RIGHT } else { icon::CHEVRON_DOWN };
-                    icon_at(ui, pos2(rect.left() + icon_x - 8.0, rect.center().y), chev, 12.0, theme::with_alpha(theme::text_faint(), a.max(0.4)));
-                    icon_at(ui, pos2(rect.left() + icon_x + 8.0, rect.center().y), icon::FOLDER_OPEN, 16.0, theme::with_alpha(accent, a.max(0.6)));
-                    if a > 0.0 {
-                        let label = format!("{} ({})", f.name, f.playlist_ids.len());
-                        text_at(ui, pos2(rect.left() + icon_x + 24.0, rect.center().y - 8.0), &label, theme::semibold(13.0), theme::with_alpha(theme::text(), a), (full_w - 64.0).max(40.0));
-                    }
+                    let Some(resp) = heading(ui, &f.name, f.playlist_ids.len(), !f.collapsed, icon::FOLDER_OPEN) else { continue };
                     if resp.clicked() {
                         toggle_folder = Some(f.id.clone());
                     }
@@ -800,7 +837,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     resp = resp.on_hover_text(&c.title);
                 }
                 let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-                let selected = matches!(&c.target, Target::Playlist(id) if app.page == Page::Playlist(id.clone()));
+                let selected = matches!(&c.target, Target::Playlist(id) if app.page == Page::Playlist(id.clone()) || app.page == Page::Smart(id.clone()));
                 let pinned = matches!(&c.target, Target::Playlist(id) if app.pinned.contains(id));
                 ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h + if selected { 0.08 } else { 0.0 }));
                 if matches!(over, Some(row_drag::Over::Held)) {
@@ -834,7 +871,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 // Under the nav's icons, which centre on their row on a labelled rail.
                 let img_x = if item.rail_labels && t > 0.5 { rect.shrink2(vec2(item.side_margin, 0.0)).center().x } else { rect.left() + icon_x };
                 let img = Rect::from_center_size(pos2(img_x, rect.center().y), Vec2::splat(36.0));
-                paint_cover(ui, img, &c.thumbs, theme::thumb_radius(), 1.0);
+                widgets::paint_card_cover(ui, img, c, theme::thumb_radius(), 1.0);
                 if let Target::Album(id) | Target::Playlist(id) = &c.target {
                     widgets::download_veil(ui, img, theme::thumb_radius(), id);
                 }
@@ -871,6 +908,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     ui.data_mut(|d| d.insert_temp(first, c.target.clone()));
                     app.actions.push(Action::Open(c.target.clone()));
                 }
+            }
+            if let Some(sid) = toggle_series
+                && !app.smart_ui.open_series.remove(&sid)
+            {
+                app.smart_ui.open_series.insert(sid);
             }
             if let Some(fid) = toggle_folder {
                 let _ = app.library_db.toggle_folder_collapsed(&fid);
@@ -1557,7 +1599,7 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
     let item_radius = app.look().app.search_look.item_radius;
     let resp = match app.link_preview.as_ref().filter(|(l, _)| *l == link).map(|(_, song)| song.as_ref()) {
         Some(Ok(t)) if !(app.hide_explicit && t.explicit) => {
-            let c = Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: Vec::new(), album: None };
+            let c = Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), cover_kind: Default::default(), target: Target::Song(t.clone()), round: false, links: Vec::new(), album: None };
             hit_row(ui, item_radius, &c, &format!("{} • {hint}", t.artist_line()), true)
         }
         // Not looked up yet, or nothing to show for it.
@@ -1565,7 +1607,7 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
             let (glyph, label) = match &link {
                 Link::Song { .. } | Link::Page(Target::Song(_)) => (icon::MUSIC, crate::tr!("link-play-song")),
                 Link::Page(Target::Album(_)) => (icon::DISC_3, crate::tr!("link-open-album")),
-                Link::Page(Target::Playlist(_)) => (icon::LIST_MUSIC, crate::tr!("link-open-playlist")),
+                Link::Page(Target::Playlist(_) | Target::SmartSeries(_)) => (icon::LIST_MUSIC, crate::tr!("link-open-playlist")),
                 Link::Page(Target::Artist(_)) => (icon::USER, crate::tr!("link-open-artist")),
                 Link::Resolve(_) => (icon::LINK, crate::tr!("link-open")),
                 Link::Jam(_) => (icon::USERS, crate::tr!("nav-listen-together")),
@@ -2320,11 +2362,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             widgets::context_popup(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| widgets::song_menu(ui, t, None, liked, None, &mut app.actions));
         }
         let lresp = ui.interact(lr, ui.scope_id().with(("like", &t.id, app.generation)), Sense::click());
-        let like_name = if liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like") };
-        let lresp = named(lresp, like_name).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let gesture = super::ratings::like_gesture(ui, &lresp, (), liked, None);
-        // Named on hover like the bar's other buttons, but not over "hold to remove".
-        let lresp = if gesture.hint { lresp } else { lresp.on_hover_text(like_name) };
+        let like_name = super::ratings::Heart::of(liked, app.heard_loved()).name();
+        let lresp = named(lresp, like_name).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(like_name);
         let lh = theme::anim_bool(ui.ctx(), lresp.id.with("h"), lresp.hovered(), 0.15);
         let pop = theme::anim_bool(ui.ctx(), ("liked", &t.id), liked, 0.3);
         ui.painter().circle_filled(lpos, 18.0, theme::glass(0.1 * lh));
@@ -2335,13 +2374,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let like_a = theme::anim_bool(ui.ctx(), lresp.id.with("show"), show_like, 0.15);
         let idle = theme::lerp_color(theme::text_dim(), theme::text(), lh);
         let outline = theme::with_alpha(theme::lerp_color(idle, theme::RED, pop), like_a);
-        if like_a > 0.0 {
-            super::ratings::unlike_heart(ui, lpos, size, pop, outline, theme::with_alpha(theme::RED, like_a), gesture.progress);
-        }
-        if gesture.hint {
-            super::ratings::unlike_hint(ui, &lresp);
-        }
-        if gesture.activate && let Some(action) = app.heard_like_action(!liked) {
+        if let Some(action) = super::ratings::player_heart(app, ui, &lresp, lpos, size, pop, outline, like_a) {
             app.actions.push(action);
         }
         if show_dislike {

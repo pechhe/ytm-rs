@@ -139,12 +139,16 @@ pub enum Req {
     LikeMany { video_ids: Vec<String>, like: bool, versions: UnlikeVersions },
     Dislike { video_id: String, skip_generation: Option<u64> },
     RemoveRating { video_id: String, was_disliked: bool },
-    CreatePlaylist { title: String, video_ids: Vec<String> },
+    CreatePlaylist { title: String, tracks: Vec<Track> },
+    /// A smart playlist's copy on YouTube Music made (`mirror` none) or brought in step:
+    /// its name and songs. `hash` comes back with the answer, for what was copied.
+    SyncSmartMirrors { db: Arc<crate::library_db::LibraryDb>, epoch: u64 },
+    DeleteMirrorDuplicates { db: Arc<crate::library_db::LibraryDb>, epoch: u64, smart: String, ids: Vec<String> },
     /// `cover`: its picture changed too.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
     SortPlaylist { id: String, actions: serde_json::Value },
-    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates },
+    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates, db: Arc<crate::library_db::LibraryDb> },
     /// Which of the account's playlists have the song, for the Add to playlist dialog's ticks.
     PlaylistsWith(String),
     /// `(videoId, setVideoId)` entries to take out of the playlist (a song without its
@@ -208,7 +212,8 @@ impl Req {
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
             Req::RemoveRating { .. } => crate::tr!("backend-rating"),
-            Req::CreatePlaylist { .. } => crate::tr!("transfer-create-playlist"),
+            Req::CreatePlaylist { .. } | Req::SyncSmartMirrors { .. } => crate::tr!("transfer-create-playlist"),
+            Req::DeleteMirrorDuplicates { .. } => crate::tr!("ui-delete"),
             Req::EditPlaylist { .. } => crate::tr!("dialog-edit-playlist"),
             Req::SortPlaylist { .. } => crate::tr!("ui-sort"),
             Req::AddToPlaylist { .. } | Req::PlaylistsWith(_) => crate::tr!("ui-add-playlist"),
@@ -229,7 +234,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::DjAnalyze { .. } | Req::DjPreview { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable)
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::DjAnalyze { .. } | Req::DjPreview { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. })
     }
 }
 
@@ -586,14 +591,17 @@ pub enum Resp {
     LikedMany { video_ids: Vec<String>, failed: Vec<String>, like: bool, others: Vec<String> },
     /// A subscribe or unsubscribe went through (`ok`), or didn't.
     Subscribed { channel_id: String, on: bool, ok: bool },
-    PlaylistCreated { id: String, songs: usize },
+    PlaylistCreated { id: String, added: Vec<Track>, add_error: Option<String> },
+    /// A smart playlist's copy is in step (its id), or couldn't be made so.
+    SmartMirrors { epoch: u64, view: Option<crate::smart_mirror::View> },
+    SmartMirrorDuplicatesDeleted { epoch: u64, error: Option<String> },
     PlaylistChanged { id: String, change: PlaylistChange },
     /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
     /// already.
     RemoveFailed { id: String, video_ids: Vec<String>, error: String },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
-    AddedToPlaylist { id: String, video_ids: Vec<String>, error: Option<String> },
+    AddedToPlaylist { id: String, video_ids: Vec<String>, added: Vec<Track>, error: Option<String> },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
     AlreadyInPlaylist { id: String, tracks: Vec<Track> },
     /// The playlists that have the song (`None`: YouTube Music didn't say).
@@ -651,6 +659,7 @@ impl Resp {
                 | Resp::SongRating { .. }
                 | Resp::LikeProgress { .. }
                 | Resp::LikedMany { .. }
+                | Resp::PlaylistCreated { .. }
                 | Resp::AddedToPlaylist { .. }
                 | Resp::AlreadyInPlaylist { .. }
                 | Resp::PlaylistsWith { .. }
@@ -695,7 +704,7 @@ fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> Sea
             Target::Album(_) => r.albums.push(c),
             Target::Playlist(id) if ytm::list_id(id) != id => r.podcasts.push(c),
             Target::Playlist(_) => r.playlists.push(c),
-            Target::Song(_) => {}
+            Target::Song(_) | Target::SmartSeries(_) => {}
         }
     }
     r
@@ -1142,6 +1151,7 @@ pub struct Backend {
     /// video and whether the account has Premium (which gets YouTube's own pairs). One
     /// cell each, so a prefetch and the play of the same video share a lookup.
     songs: Arc<std::sync::Mutex<std::collections::HashMap<String, SongCell>>>,
+    smart_mirrors: Arc<tokio::sync::Mutex<crate::smart_mirror::Sync>>,
     /// Albums and playlists being downloaded.
     batch: Arc<std::sync::Mutex<DownloadQueue>>,
 }
@@ -1171,7 +1181,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default(), smart_mirrors: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1423,6 +1433,7 @@ impl Backend {
             Target::Playlist(id) => ytm::playlist(api, id, me, None).await.map(|c| (c.title, c.tracks))?,
             Target::Artist(id) => ytm::artist(api, id, false).await.map(|a| (a.name, a.top))?,
             Target::Song(t) => (t.title.clone(), vec![t.clone()]),
+            Target::SmartSeries(_) => anyhow::bail!("a smart series is not a playlist"),
         })
     }
 
@@ -1770,13 +1781,30 @@ impl Backend {
                     }
                     Resp::RatingRemoved { video_id, was_disliked, ok: result.is_ok() }
                 }
-                Req::CreatePlaylist { title, video_ids } => {
-                    let id = match video_ids.as_slice() {
-                        [] => ytm::create_playlist(api, &title, None).await?,
-                        [one] => ytm::create_playlist(api, &title, Some(one)).await?,
-                        many => ytm::create_playlist_with(api, &title, many).await?,
-                    };
-                    Resp::PlaylistCreated { id, songs: video_ids.len() }
+                Req::CreatePlaylist { title, tracks } => {
+                    let epoch = api.epoch();
+                    let id = ytm::create_playlist(api, &title, None).await?;
+                    let mut added = Vec::new();
+                    let mut add_error = None;
+                    if !tracks.is_empty() && api.epoch() == epoch {
+                        let video_ids: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
+                        match ytm::add_videos_confirmed(api, &id, &video_ids, ytm::Duplicates::Skip).await {
+                            Ok(Some(ids)) => added = confirmed_tracks(tracks, ids),
+                            Ok(None) => {}
+                            Err(e) => add_error = Some(crate::tr!("backend-error", operation = crate::tr!("ui-add-playlist"), error = e.to_string())),
+                        }
+                    }
+                    Resp::PlaylistCreated { id, added, add_error }
+                }
+                Req::SyncSmartMirrors { db, epoch } => {
+                    let view = crate::smart_mirror::update(&self.smart_mirrors, api, &db, epoch).await
+                        .inspect_err(|e| log::warn!("smart mirror sync: {e:#}")).ok();
+                    Resp::SmartMirrors { epoch, view }
+                }
+                Req::DeleteMirrorDuplicates { db, epoch, smart, ids } => {
+                    let error = self.smart_mirrors.lock().await.delete_duplicates(api, &db, epoch, &smart, &ids).await
+                        .err().map(|e| crate::tr!("backend-error", operation = what, error = e.to_string()));
+                    Resp::SmartMirrorDuplicatesDeleted { epoch, error }
                 }
                 Req::EditPlaylist { id, title, description, privacy, cover } => {
                     ytm::edit_playlist(api, &id, &title, &description, privacy.as_deref()).await?;
@@ -1809,15 +1837,24 @@ impl Backend {
                         Resp::PlaylistChanged { id, change: PlaylistChange::SortFailed }
                     }
                 },
-                Req::AddToPlaylist { playlist_id, tracks, duplicates } => {
+                Req::AddToPlaylist { playlist_id, tracks, duplicates, db } => {
+                    // Serialize the last check with mirror creation even if the UI is stale.
+                    // The discovery scan does not hold this lock.
+                    let _mirror_sync = self.smart_mirrors.lock().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                    if !crate::smart_mirror::can_add_manually(&db, &playlist_id) {
+                        return Ok(Some(Resp::AddedToPlaylist {
+                            id: playlist_id, video_ids, added: Vec::new(),
+                            error: Some(crate::tr!("smart-add-blocked").to_owned()),
+                        }));
+                    }
                     // A failure says which songs too, so they stop showing in the playlist.
-                    match ytm::add_videos(api, &playlist_id, &video_ids, duplicates).await {
-                        Ok(true) => Resp::AddedToPlaylist { id: playlist_id, video_ids, error: None },
-                        Ok(false) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
+                    match ytm::add_videos_confirmed(api, &playlist_id, &video_ids, duplicates).await {
+                        Ok(Some(ids)) => Resp::AddedToPlaylist { id: playlist_id, video_ids, added: confirmed_tracks(tracks, ids), error: None },
+                        Ok(None) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
                         Err(e) => {
                             log::warn!("{what} failed: {e:#}");
-                            Resp::AddedToPlaylist { id: playlist_id, video_ids, error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
+                            Resp::AddedToPlaylist { id: playlist_id, video_ids, added: Vec::new(), error: Some(crate::tr!("backend-error", operation = what, error = e.to_string())) }
                         }
                     }
                 }
@@ -3294,6 +3331,12 @@ impl Backend {
     }
 }
 
+/// Make a smart playlist's copy on YouTube Music (a private playlist), or bring the one
+/// it has in step: songs it no longer has out, new ones in, and its name. Its id.
+fn confirmed_tracks(tracks: Vec<Track>, mut added: HashSet<String>) -> Vec<Track> {
+    tracks.into_iter().filter(|track| added.remove(&track.id)).collect()
+}
+
 /// Test instances (`YTM_BACKGROUND`) keep plays out of the account's history unless
 /// `YTM_REPORT_PLAYS` is set.
 fn reports_plays() -> bool {
@@ -3497,7 +3540,7 @@ mod artist_pic_tests {
 
     fn artist(name: &str, id: &str, url: &str) -> Card {
         let thumbs = vec![Thumb { url: url.into(), width: 120, height: 120 }];
-        Card { title: name.into(), subtitle: String::new(), thumbs, target: Target::Artist(id.into()), round: true, links: Vec::new(), album: None }
+        Card { title: name.into(), subtitle: String::new(), thumbs, cover_kind: Default::default(), target: Target::Artist(id.into()), round: true, links: Vec::new(), album: None }
     }
 
     #[test]
@@ -3681,6 +3724,7 @@ mod explore_tests {
             title: title.into(),
             subtitle: subtitle.into(),
             thumbs: vec![],
+            cover_kind: Default::default(),
             target,
             round: false,
             links: artist_id.map(|id| model::Link { name: "Artist".into(), id: Some(id.into()) }).into_iter().collect(),
