@@ -1,6 +1,6 @@
 //! What clicks and keys ask for: the actions pages queue up, and keyboard shortcuts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::backend::{LinkUse, Req, UnlikeVersions};
@@ -12,6 +12,41 @@ use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
 use super::{Action, App, Dialog, LibTab, NpTab, Page, SongCredits, Unlike, jam, palette, transfer};
+
+fn selection_unlike(mut tracks: Vec<Track>, liked: &HashSet<String>) -> Option<(Vec<Track>, Req)> {
+    let (mut seen, mut stand_ins) = (HashSet::new(), HashMap::new());
+    tracks.retain(|t| {
+        if !liked.contains(&t.id) { return false; }
+        // Duplicate rows can carry different metadata for the same upload.
+        if let Some(video) = &t.stands_for {
+            stand_ins.insert(t.id.clone(), video.clone());
+        }
+        seen.insert(t.id.clone())
+    });
+    if tracks.is_empty() { return None; }
+    let versions = UnlikeVersions { stand_ins, ..Default::default() };
+    let send = Req::LikeMany { video_ids: tracks.iter().map(|t| t.id.clone()).collect(), like: false, versions };
+    Some((tracks, send))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_duplicate_rows_send_one_unlike_for_the_song() {
+        let song = Track { id: "song".into(), ..Default::default() };
+        let duplicate = Track { stands_for: Some("video".into()), ..song.clone() };
+        let extra = Track { id: "extra".into(), ..Default::default() };
+        let unliked = Track { id: "untouched".into(), ..Default::default() };
+        let liked = ["song".into(), "extra".into()].into();
+        let (tracks, req) = selection_unlike(vec![song, extra, duplicate, unliked], &liked).unwrap();
+        let Req::LikeMany { video_ids, like: false, versions } = req else { panic!("expected a batch unlike") };
+        assert_eq!(video_ids, ["song", "extra"]);
+        assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["song", "extra"]);
+        assert_eq!(versions.stand_ins.get("song").map(String::as_str), Some("video"));
+    }
+}
 
 impl App {
     pub(super) fn heard_like_action(&self, like: bool) -> Option<Action> {
@@ -48,12 +83,9 @@ impl App {
     }
 
     fn unlike_selection(&mut self, tracks: Vec<Track>) {
-        let tracks: Vec<Track> = tracks.into_iter().filter(|t| self.liked.contains(&t.id)).collect();
-        if tracks.is_empty() { return; }
-        let stand_ins = tracks.iter().filter_map(|t| Some((t.id.clone(), t.stands_for.clone()?))).collect();
-        let versions = UnlikeVersions { stand_ins, ..Default::default() };
-        let send = Req::LikeMany { video_ids: tracks.iter().map(|t| t.id.clone()).collect(), like: false, versions };
-        self.unlike_soon(tracks, send);
+        if let Some((tracks, send)) = selection_unlike(tracks, &self.liked) {
+            self.unlike_soon(tracks, send);
+        }
     }
 
     pub(super) fn apply(&mut self, a: Action) {
