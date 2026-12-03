@@ -10,8 +10,8 @@ use tokio::sync::Mutex;
 use ytm_core::series::{self, SmartSeries};
 
 use crate::backend::Collection;
-use crate::library_db::{LibraryDb, SmartMirror, TrackRecord, now_unix};
-use crate::smart_playlist::{SmartPlaylist, evaluate};
+use crate::library_db::{LibraryDb, SmartMirror, now_unix};
+use crate::smart_playlist::{Library, SmartPlaylist, evaluate};
 use crate::ytm::{mirror::{Inspection, Remote}, playlist_title};
 use crate::ytmapi::Api;
 
@@ -109,7 +109,7 @@ impl Sync {
                 }
             }
         }
-        let (playlists, tracks) = inputs(db, now).inspect_err(|e| log::warn!("skipping mirror sync: {e:#}")).unwrap_or_default();
+        let (playlists, library) = inputs(db, now).inspect_err(|e| log::warn!("skipping mirror sync: {e:#}")).unwrap_or_default();
         let mut more = false;
         let start = self.resume.take().and_then(|id| playlists.iter().position(|p| p.id == id)).unwrap_or(0);
         for p in playlists[start..].iter().chain(&playlists[..start]) {
@@ -119,7 +119,7 @@ impl Sync {
             }
             if self.retry_at.get(&p.id).is_some_and(|at| now < *at) { continue; }
             let title = playlist_title(&p.name);
-            let ids = video_ids(p, &tracks, now);
+            let ids = video_ids(p, &library, now);
             let hash = hash(&title, &ids);
             if self.inspected.get(&p.id) == Some(&(hash, day)) { continue; }
             used += 1;
@@ -157,20 +157,21 @@ pub(crate) fn can_add_manually(db: &LibraryDb, id: &str) -> bool {
     matches!(db.is_known_mirror(id).inspect_err(|e| log::warn!("checking add target: {e:#}")), Ok(false))
 }
 
-fn inputs(db: &LibraryDb, now: i64) -> Result<(Vec<SmartPlaylist>, Vec<TrackRecord>)> {
-    let tracks = db.all_tracks()?;
-    let mut playlists = db.list_smart_playlists()?;
+fn inputs(db: &LibraryDb, now: i64) -> Result<(Vec<SmartPlaylist>, Library)> {
+    let library = db.library(now)?;
+    let tracks = &library.tracks;
+    let mut playlists = library.smart.clone();
     let series: Vec<SmartSeries> = db.list_smart_series()?;
     let valid: HashSet<_> = series.iter().filter(|s| {
         let earliest = tracks.iter().filter_map(|t| s.field.timestamp(t)).min();
         s.windows_back(now, earliest).is_ok()
     }).map(|s| s.id.as_str()).collect();
     playlists.retain(|p| series::series_of(&p.id).is_none_or(|id| valid.contains(id)));
-    Ok((playlists, tracks))
+    Ok((playlists, library))
 }
 
-fn video_ids(p: &SmartPlaylist, tracks: &[TrackRecord], now: i64) -> Vec<String> {
-    evaluate(p, tracks, now).into_iter().filter(|t| t.source != "spotify").map(|t| t.video_id).collect()
+fn video_ids(p: &SmartPlaylist, library: &Library, now: i64) -> Vec<String> {
+    evaluate(p, library, now).into_iter().filter(|t| t.source != "spotify").map(|t| t.video_id).collect()
 }
 
 fn new_marker() -> String {
@@ -638,9 +639,9 @@ mod tests {
         let mut p = crate::smart_playlist::starter_presets(0).remove(0);
         p.rules.clear();
         db.upsert_smart_playlist(&p).unwrap();
-        let (playlists, tracks) = inputs(&db, 0).unwrap();
+        let (playlists, library) = inputs(&db, 0).unwrap();
         let stored = playlists.iter().find(|playlist| playlist.id == p.id).unwrap();
-        assert!(video_ids(stored, &tracks, 0).is_empty());
+        assert!(video_ids(stored, &library, 0).is_empty());
         rusqlite::Connection::open(dir.0.join("library.db")).unwrap().execute("DROP TABLE tracks", []).unwrap();
         assert!(inputs(&db, 0).is_err());
     }

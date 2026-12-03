@@ -4,8 +4,8 @@
 //! `ytm_core::recipe` turns into a smart playlist or a series. Elsewhere, or built
 //! without the bridge, it's unavailable and the rules are edited by hand.
 
-use ytm_core::library_db::TrackRecord;
 use ytm_core::recipe::Recipe;
+use ytm_core::smart_playlist::Library;
 
 /// Why the model can't be used, by the bridge's reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,16 +54,16 @@ pub struct Described {
     pub asked: Vec<String>,
 }
 
-/// Ask the model for a recipe for `prompt`, its tools answered from `tracks`. Blocks for
+/// Ask the model for a recipe for `prompt`, its tools answered from `library`. Blocks for
 /// a few seconds: run it off the UI thread.
-pub fn describe(prompt: &str, tracks: Vec<TrackRecord>, now: i64) -> Result<Described, String> {
+pub fn describe(prompt: &str, library: Library, now: i64) -> Result<Described, String> {
     #[cfg(ytm_ai)]
     {
-        bridge::describe(prompt, tracks, now)
+        bridge::describe(prompt, library, now)
     }
     #[cfg(not(ytm_ai))]
     {
-        let _ = (prompt, tracks, now);
+        let _ = (prompt, library, now);
         Err("unavailable".to_owned())
     }
 }
@@ -74,7 +74,6 @@ mod bridge {
     use std::sync::Mutex;
 
     use super::Described;
-    use ytm_core::library_db::TrackRecord;
     use ytm_core::recipe::{self, Recipe};
 
     const MAX_TOOL_CALLS: usize = 4;
@@ -90,7 +89,7 @@ mod bridge {
 
     /// What the tools answer from, for one description.
     struct Library {
-        tracks: Vec<TrackRecord>,
+        lib: super::Library,
         now: i64,
         asked: Mutex<Vec<String>>,
     }
@@ -105,11 +104,11 @@ mod bridge {
         // questions the bridge stops it and asks again without tools, given the facts.
         let asked = library.asked.lock().unwrap().len();
         let answer = if name == "facts" {
-            recipe::library_facts(&library.tracks, library.now)
+            recipe::library_facts(&library.lib, library.now)
         } else if asked >= MAX_TOOL_CALLS {
             r#"{"stop":true}"#.to_owned()
         } else {
-            recipe::answer_tool(&name, &args, &library.tracks, library.now)
+            recipe::answer_tool(&name, &args, &library.lib, library.now)
         };
         log::info!("describe: tool {name}({args}) -> {answer}");
         library.asked.lock().unwrap().push(format!("{name}({args}) -> {answer}"));
@@ -127,8 +126,8 @@ mod bridge {
     /// `Recipe::problem`) is asked for again, the model's answers varying from one to the next.
     const ATTEMPTS: usize = 3;
 
-    pub fn describe(prompt: &str, tracks: Vec<TrackRecord>, now: i64) -> Result<Described, String> {
-        let mut library = Library { tracks, now, asked: Mutex::new(Vec::new()) };
+    pub fn describe(prompt: &str, lib: super::Library, now: i64) -> Result<Described, String> {
+        let mut library = Library { lib, now, asked: Mutex::new(Vec::new()) };
         let mut last = Err("no answer".to_owned());
         for _ in 0..ATTEMPTS {
             last = generate(prompt, &library);
@@ -166,7 +165,7 @@ mod bridge {
             return Err(e.to_owned());
         }
         let recipe: Recipe = serde_json::from_value(v["recipe"].clone()).map_err(|e| e.to_string())?;
-        Ok(recipe.grounded(&prompt.to_string_lossy(), &library.tracks))
+        Ok(recipe.grounded(&prompt.to_string_lossy(), &library.lib))
     }
 }
 
@@ -211,13 +210,15 @@ mod tests {
                 intro_cue_ms: None,
                 source: "ytm".into(),
                 spotify_uri: None,
+                first_played_at: None,
+                album_id: None,
             })
             .collect::<Vec<_>>();
         let prompt = "a playlist which captures liked songs for winter 2026, and when spring 2026 comes along a new one, and the same going back in time";
         let runs: usize = std::env::var("YTM_AI_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
         for _ in 0..runs {
             let started = std::time::Instant::now();
-            let d = super::describe(prompt, tracks.clone(), now).expect("the model answers");
+            let d = super::describe(prompt, ytm_core::smart_playlist::Library::of_tracks(tracks.clone()), now).expect("the model answers");
             eprintln!("{:.1}s, asked {:#?}\nrecipe {:#?}", started.elapsed().as_secs_f32(), d.asked, d.recipe);
             let Ok(Built::Series(s)) = d.recipe.build("series-test", now) else { panic!("not a series: {:?}", d.recipe) };
             let names: Vec<String> = s.expand(&tracks, now).unwrap().into_iter().map(|p| p.name).collect();

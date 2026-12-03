@@ -140,7 +140,7 @@ pub unsafe extern "C" fn ytm_core_list_smart_playlists_json(handle: *const YtmCo
     }
 }
 
-/// Save (insert or update) a Smart Playlist from JSON.
+/// Save (insert or update) a Smart Playlist from JSON; false if it can't be saved.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_upsert_smart_playlist_json(
     handle: *const YtmCoreHandle,
@@ -152,6 +152,13 @@ pub unsafe extern "C" fn ytm_core_upsert_smart_playlist_json(
     let Ok(sp) = serde_json::from_str::<SmartPlaylist>(json) else {
         return false;
     };
+    // A playlist whose Playlist rules come back round to it can't be saved.
+    let Ok(all) = h.db.list_smart_playlists() else {
+        return false;
+    };
+    if smart_playlist::dependency_cycle(&sp.id, &sp.rules, &all).is_some() {
+        return false;
+    }
     h.db.upsert_smart_playlist(&sp).is_ok()
 }
 
@@ -177,11 +184,12 @@ pub unsafe extern "C" fn ytm_core_evaluate_smart_playlist_json(
     let Ok(sp) = serde_json::from_str::<SmartPlaylist>(json) else {
         return std::ptr::null_mut();
     };
-    let Ok(tracks) = h.db.all_tracks() else {
+    let now = now_unix();
+    let Ok(library) = h.db.library(now) else {
         return std::ptr::null_mut();
     };
-    let mut matched = smart_playlist::evaluate(&sp, &tracks, now_unix());
-    if dj_order {
+    let mut matched = smart_playlist::evaluate(&sp, &library, now);
+    if dj_order && !sp.output.dj_order {
         matched = dj::order_for_dj_mix(&matched);
     }
     json_c_string(&matched)

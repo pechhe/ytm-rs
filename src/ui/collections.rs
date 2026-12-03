@@ -296,6 +296,25 @@ impl App {
         }
     }
 
+    /// One of my playlists, all of it in: its songs kept for smart playlists' Playlist
+    /// rules (Liked Music, Songs and the copies of smart playlists aside).
+    fn seen_whole(&mut self, id: &str) {
+        let Some(o) = self.lists.get(id).filter(|o| o.complete && !o.c.is_album) else { return };
+        let mine = o.c.owned || self.library.as_ref().is_some_and(|l| l.playlists.iter().any(|c| matches!(&c.target, Target::Playlist(p) if p == id)));
+        if !mine || id == LIKED_MUSIC || id == super::LIBRARY_SONGS || self.smart_ui.mirrors().contains(id) {
+            return;
+        }
+        // Its songs join the library index, so rules can find them.
+        for t in &o.c.tracks {
+            let _ = crate::library_db::LibraryDbDesktopExt::upsert_ytm_track(&*self.library_db, t, false, None);
+        }
+        let ids: Vec<String> = o.c.tracks.iter().map(|t| t.id.clone()).collect();
+        match self.library_db.set_seen_playlist(id, &o.c.title, &ids) {
+            Ok(()) => self.smart_ui.mark_dirty(),
+            Err(e) => log::warn!("keeping playlist {id} for smart rules: {e:#}"),
+        }
+    }
+
     /// A playlist's next page: onto the kept copy, and onto the queue when that was played
     /// before all of it was in. An empty last one also ends a load that failed.
     pub(super) fn collection_more(&mut self, id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool) {
@@ -324,6 +343,9 @@ impl App {
     /// An album or playlist load ended. One that changed meanwhile loads again; one that
     /// failed before anything came leaves its page with the retry.
     fn load_done(&mut self, id: &str, done: Done) {
+        if !matches!(done, Done::NotKept) {
+            self.seen_whole(id);
+        }
         match done {
             Done::Kept if self.wants_downloaded(id) && self.lists.get(id).is_some_and(|o| o.complete) => self.download_all_kept(id),
             Done::Kept => {}
