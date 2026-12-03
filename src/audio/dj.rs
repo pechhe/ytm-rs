@@ -137,10 +137,13 @@ pub struct DjLink {
     /// Up from when it begins until the incoming song's done with it (or gone): two
     /// songs are playing together, so the limiter's on.
     live: Arc<AtomicBool>,
+    /// The listener's speed: the transition's lengths are on the outgoing song's clock,
+    /// and the decks count the frames heard, which go by that much faster.
+    speed: Arc<tempo::Speed>,
 }
 
 impl DjLink {
-    pub fn new(plan: &Plan, live: Arc<AtomicBool>) -> Arc<Self> {
+    pub fn new(plan: &Plan, live: Arc<AtomicBool>, speed: Arc<tempo::Speed>) -> Arc<Self> {
         Arc::new(Self {
             spec: plan.spec,
             start_ms: AtomicU64::new(plan.mix_out_ms.to_bits()),
@@ -150,6 +153,7 @@ impl DjLink {
             ratio: plan.ratio,
             ease_ms: plan.out_beat_ms * 4.0 * EASE_BARS,
             live,
+            speed,
         })
     }
 
@@ -235,8 +239,23 @@ impl<S: rodio::Source> DjDeck<S> {
         self
     }
 
-    fn frames(&self, ms: f64) -> u64 {
-        (ms.max(0.0) * self.sr as f64 / 1000.0).round() as u64
+    /// The frames heard while the outgoing song's clock goes on `ms`.
+    fn frames(&self, ms: f64, speed: f32) -> u64 {
+        (ms.max(0.0) / speed.max(0.01) as f64 * self.sr as f64 / 1000.0).round() as u64
+    }
+
+    /// Moved somewhere else in the song (a seek): the transition it was playing its part
+    /// in no longer lines up, so it plays on as it is, at its own tempo.
+    fn leave_transition(&mut self) {
+        self.took_slot = true;
+        if let Some(run) = self.run.take() {
+            if let Some(f) = &run.job.factor {
+                f.store(1f32.to_bits(), Ordering::Relaxed);
+            }
+            if run.job.incoming && !run.done {
+                run.job.link.over();
+            }
+        }
     }
 
     /// At the start of a frame: whether it's waiting (silent), and whether it's over.
@@ -257,7 +276,8 @@ impl<S: rodio::Source> DjDeck<S> {
         let pos = self.song_ms.load(Ordering::Relaxed) as f64;
         let (len, ease) = {
             let link = &self.run.as_ref().unwrap().job.link;
-            (self.frames(link.len_ms()), self.frames(link.ease_ms))
+            let speed = link.speed.get();
+            (self.frames(link.len_ms(), speed), self.frames(link.ease_ms, speed))
         };
         let run = self.run.as_mut().unwrap();
         if run.done {
@@ -376,33 +396,33 @@ impl<S: rodio::Source> rodio::Source for DjDeck<S> {
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
     }
+    /// Out of any transition first, so what's read from the new spot is at its own tempo.
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.leave_transition();
         self.inner.try_seek(pos)
     }
 }
 
 /// Where a transition planned to begin at `plan.mix_out_ms` begins when the next song
 /// is in place with the outgoing one at `pos_ms`, and how long it lasts: as planned if
-/// that's still ahead; from the next downbeat, over at most `SKIP_BARS`, if it's a skip
-/// or the next song came late. None if there's less than a bar of music left.
+/// that's still ahead; from the next downbeat, over at most `SKIP_BARS` (cut short to
+/// the music that's left), if it's a skip. If the next song came late, as planned a
+/// whole number of phrases on, so it lands on a phrase as chosen. None if it doesn't fit
+/// in the music that's left.
 pub fn start_at(plan: &Plan, pos_ms: f64, music_end_ms: f64) -> Option<(f64, f64)> {
     // Room for the incoming deck's first block to be pulled before it begins.
     const SAFETY_MS: f64 = 150.0;
     let bar = plan.out_beat_ms * 4.0;
-    let (start, len) = if pos_ms + SAFETY_MS <= plan.mix_out_ms {
+    if pos_ms + SAFETY_MS <= plan.mix_out_ms && plan.mix_out_ms - pos_ms > LEAD.as_millis() as f64 + 1_000.0 {
         // Well before it: a skip, not the song running into the next.
-        if plan.mix_out_ms - pos_ms > LEAD.as_millis() as f64 + 1_000.0 {
-            (plan.out_downbeat_after(pos_ms + SAFETY_MS), plan.len_ms.min(bar * SKIP_BARS))
-        } else {
-            (plan.mix_out_ms, plan.len_ms)
-        }
-    } else {
-        (plan.out_downbeat_after(pos_ms + SAFETY_MS), plan.len_ms)
-    };
-    // Cut short to the music that's left, in whole bars.
-    let room = ((music_end_ms - start) / bar).floor() * bar;
-    let len = len.min(room);
-    (len >= bar).then_some((start, len))
+        let start = plan.out_downbeat_after(pos_ms + SAFETY_MS);
+        let room = ((music_end_ms - start) / bar).floor() * bar;
+        let len = plan.len_ms.min(bar * SKIP_BARS).min(room);
+        return (len >= bar).then_some((start, len));
+    }
+    let start = plan.phrase_start_after(pos_ms + SAFETY_MS);
+    // Only whole: cut short, a cut would land off its phrase.
+    (start + plan.len_ms <= music_end_ms + 1.0).then_some((start, plan.len_ms))
 }
 
 /// Mixes `out` into `inn` as the engine would, from `from_ms` on the outgoing song to
@@ -410,55 +430,95 @@ pub fn start_at(plan: &Plan, pos_ms: f64, music_end_ms: f64) -> Option<(f64, f64
 /// Returns the mix (through the limiter, a couple of ms behind) and each deck's own part
 /// (for measuring), all at `channels`.
 pub fn render_mix(out: &[f32], inn: &[f32], channels: u16, rate: u32, plan: &Plan, from_ms: f64, after_ms: f64) -> Rendered {
-    use rodio::buffer::SamplesBuffer;
+    render_mix_at(out, inn, channels, rate, plan, from_ms, after_ms, 1.0)
+}
+
+/// `render_mix` with the listener's speed at `speed`.
+#[allow(clippy::too_many_arguments)]
+fn render_mix_at(out: &[f32], inn: &[f32], channels: u16, rate: u32, plan: &Plan, from_ms: f64, after_ms: f64, speed: f32) -> Rendered {
     let ch = channels as usize;
-    let nz_ch = std::num::NonZero::new(channels).unwrap();
-    let nz_sr = std::num::NonZero::new(rate).unwrap();
-    let frame_at = |ms: f64| ((ms * rate as f64 / 1000.0).round() as usize).min(out.len() / ch);
-    let speed = Arc::new(tempo::Speed::default());
-    let live = Arc::new(AtomicBool::new(false));
-    let link = DjLink::new(plan, live.clone());
-    // As the device's output has it (see `Bridge`): on while the songs are mixing.
-    let mut limiter = super::limiter::Limiter::new(Arc::new(AtomicBool::new(false)), rate, channels);
-    let (start, len) = (plan.mix_out_ms, plan.len_ms);
-    link.arm(start, len);
-
-    let out_from = frame_at(from_ms);
-    let out_ms = Arc::new(AtomicU64::new(0));
-    let out_slot: DeckSlot = Default::default();
-    let _ = out_slot.set(DeckJob { link: link.clone(), incoming: false, factor: None });
-    let out_src = SamplesBuffer::new(nz_ch, nz_sr, out[out_from * ch..].to_vec());
-    let out_tempo = tempo::Tempo::new(out_src, speed.clone(), Duration::from_secs_f64(out_from as f64 / rate as f64), out_ms.clone());
-    let mut out_deck = DjDeck::new(out_tempo, out_ms, out_slot);
-
-    let in_from = ((plan.mix_in_ms * rate as f64 / 1000.0).round() as usize).min(inn.len() / ch);
-    let in_ms = Arc::new(AtomicU64::new(0));
-    let factor = Arc::new(AtomicU32::new((plan.ratio as f32).to_bits()));
-    let job = DeckJob { link: link.clone(), incoming: true, factor: Some(factor.clone()) };
-    let in_src = SamplesBuffer::new(nz_ch, nz_sr, inn[in_from * ch..].to_vec());
-    let in_tempo = tempo::Tempo::with_factor(in_src, speed, Duration::from_secs_f64(in_from as f64 / rate as f64), in_ms.clone(), Some(factor));
-    let mut in_deck = DjDeck::new(in_tempo, in_ms.clone(), Default::default()).incoming(job);
-
-    let total = ((start + len + after_ms - from_ms).max(0.0) * rate as f64 / 1000.0) as usize * ch;
-    let mut r = Rendered { mix: Vec::with_capacity(total), out: Vec::with_capacity(total), inn: Vec::with_capacity(total), begun_at: None, in_ms_at_end: 0 };
+    let mut d = Decks::new(out, inn, channels, rate, plan, from_ms, speed);
+    // The transition's end is heard `len_ms / speed` after it begins.
+    let total = (((plan.mix_out_ms - from_ms) + plan.len_ms + after_ms * speed as f64).max(0.0) / speed as f64 * rate as f64 / 1000.0) as usize * ch;
+    let mut r = Rendered { mix: Vec::with_capacity(total), out: Vec::with_capacity(total), inn: Vec::with_capacity(total), begun_at: None, in_ms_at_end: 0, out_ended_at: None };
     for i in 0..total {
-        // In the mixer's order: the outgoing song was there first.
-        let a = out_deck.next().unwrap_or(0.0);
-        let b = in_deck.next().unwrap_or(0.0);
-        if r.begun_at.is_none() && link.begun() {
+        let (a, b, m) = d.next(i % ch);
+        if r.begun_at.is_none() && d.link.begun() {
             r.begun_at = Some(i / ch);
         }
-        if i % ch == 0 && live.load(Ordering::Relaxed) {
-            limiter.boost();
+        if r.out_ended_at.is_none() && d.out_ended {
+            r.out_ended_at = Some((i / ch, d.out_ms.load(Ordering::Relaxed)));
         }
         r.out.push(a);
         r.inn.push(b);
-        r.mix.push(limiter.process(a + b, i % ch));
+        r.mix.push(m);
     }
-    r.in_ms_at_end = in_ms.load(Ordering::Relaxed);
+    r.in_ms_at_end = d.in_ms.load(Ordering::Relaxed);
     r
 }
 
+/// Both decks of a transition, set up as the engine sets them up, and the limiter after
+/// them, pulled a sample at a time.
+struct Decks {
+    out: DjDeck<tempo::Tempo<rodio::buffer::SamplesBuffer>>,
+    inn: DjDeck<tempo::Tempo<rodio::buffer::SamplesBuffer>>,
+    link: Arc<DjLink>,
+    live: Arc<AtomicBool>,
+    limiter: super::limiter::Limiter,
+    out_ms: Arc<AtomicU64>,
+    in_ms: Arc<AtomicU64>,
+    /// The incoming song's tempo factor.
+    factor: Arc<AtomicU32>,
+    /// The outgoing deck has played its last.
+    out_ended: bool,
+}
+
+impl Decks {
+    #[allow(clippy::too_many_arguments)]
+    fn new(out: &[f32], inn: &[f32], channels: u16, rate: u32, plan: &Plan, from_ms: f64, speed: f32) -> Self {
+        use rodio::buffer::SamplesBuffer;
+        let ch = channels as usize;
+        let nz_ch = std::num::NonZero::new(channels).unwrap();
+        let nz_sr = std::num::NonZero::new(rate).unwrap();
+        let frame_at = |ms: f64| ((ms * rate as f64 / 1000.0).round() as usize).min(out.len() / ch);
+        let listener = Arc::new(tempo::Speed::default());
+        listener.set(speed);
+        let live = Arc::new(AtomicBool::new(false));
+        let link = DjLink::new(plan, live.clone(), listener.clone());
+        // As the device's output has it (see `Bridge`): on while the songs are mixing.
+        let limiter = super::limiter::Limiter::new(Arc::new(AtomicBool::new(false)), rate, channels);
+        link.arm(plan.mix_out_ms, plan.len_ms);
+
+        let out_from = frame_at(from_ms);
+        let out_ms = Arc::new(AtomicU64::new(0));
+        let out_slot: DeckSlot = Default::default();
+        let _ = out_slot.set(DeckJob { link: link.clone(), incoming: false, factor: None });
+        let out_src = SamplesBuffer::new(nz_ch, nz_sr, out[out_from * ch..].to_vec());
+        let out_tempo = tempo::Tempo::new(out_src, listener.clone(), Duration::from_secs_f64(out_from as f64 / rate as f64), out_ms.clone());
+        let out_deck = DjDeck::new(out_tempo, out_ms.clone(), out_slot);
+
+        let in_from = ((plan.mix_in_ms * rate as f64 / 1000.0).round() as usize).min(inn.len() / ch);
+        let in_ms = Arc::new(AtomicU64::new(0));
+        let factor = Arc::new(AtomicU32::new((plan.ratio as f32).to_bits()));
+        let job = DeckJob { link: link.clone(), incoming: true, factor: Some(factor.clone()) };
+        let in_src = SamplesBuffer::new(nz_ch, nz_sr, inn[in_from * ch..].to_vec());
+        let in_tempo = tempo::Tempo::with_factor(in_src, listener, Duration::from_secs_f64(in_from as f64 / rate as f64), in_ms.clone(), Some(factor.clone()));
+        let in_deck = DjDeck::new(in_tempo, in_ms.clone(), Default::default()).incoming(job);
+        Self { out: out_deck, inn: in_deck, link, live, limiter, out_ms, in_ms, factor, out_ended: false }
+    }
+
+    /// The next sample (channel `c` of its frame) of each deck, and of the mix.
+    fn next(&mut self, c: usize) -> (f32, f32, f32) {
+        // In the mixer's order: the outgoing song was there first.
+        let a = self.out.next();
+        self.out_ended |= a.is_none();
+        let (a, b) = (a.unwrap_or(0.0), self.inn.next().unwrap_or(0.0));
+        if c == 0 && self.live.load(Ordering::Relaxed) {
+            self.limiter.boost();
+        }
+        (a, b, self.limiter.process(a + b, c))
+    }
+}
 
 /// A rendered mix, and each deck's part of it.
 pub struct Rendered {
@@ -468,6 +528,8 @@ pub struct Rendered {
     /// The frame the transition began on.
     pub begun_at: Option<usize>,
     pub in_ms_at_end: u64,
+    /// The frame the outgoing song's part ended on, and where on its clock (ms) that was.
+    pub out_ended_at: Option<(usize, u64)>,
 }
 
 /// Measurements of a rendered transition.
@@ -716,6 +778,149 @@ mod tests {
                 println!("decks.wav: begun at frame {:?}, mix_out {:.1} mix_in {:.1} ratio {:.5} out beat {:.3} in beat {:.3} from {from:.1}", timing.begun_at, p.mix_out_ms, p.mix_in_ms, p.ratio, p.out_beat_ms, ab.beat_ms());
             }
         }
+    }
+
+    /// Counts the allocations (and frees) made on a thread while it's counting.
+    mod counting {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        pub struct Counting;
+
+        thread_local! {
+            static ON: Cell<bool> = const { Cell::new(false) };
+            static COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn note() {
+            let _ = ON.try_with(|on| {
+                if on.get() {
+                    let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+                }
+            });
+        }
+
+        // SAFETY: passes everything straight on to the system's allocator.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+                note();
+                unsafe { System.alloc(l) }
+            }
+            unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+                note();
+                unsafe { System.alloc_zeroed(l) }
+            }
+            unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+                note();
+                unsafe { System.realloc(p, l, size) }
+            }
+            unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+                note();
+                unsafe { System.dealloc(p, l) }
+            }
+        }
+
+        /// Runs `f`: what it returns, and how many times it allocated or freed on this thread.
+        pub fn count<R>(f: impl FnOnce() -> R) -> (R, usize) {
+            COUNT.with(|c| c.set(0));
+            ON.with(|on| on.set(true));
+            let r = f();
+            ON.with(|on| on.set(false));
+            (r, COUNT.with(Cell::get))
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: counting::Counting = counting::Counting;
+
+    #[test]
+    fn nothing_allocates_while_a_stretched_transition_plays() {
+        let sr = 44_100;
+        let a = track(124.0, sr, 0.2, 48, 55.0);
+        let b = track(120.4, sr, 0.9, 48, 62.0);
+        let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), sr), analyze(&mono(&mut b.iter().copied(), 2), sr));
+        let p = plan(&aa, &ab, TransitionSpec::preset(Preset::Blend, true));
+        assert!((p.ratio - 1.03).abs() < 0.005, "ratio {}", p.ratio);
+        let mut d = Decks::new(&a, &b, 2, sr, &p, p.mix_out_ms - 1_000.0, 1.0);
+        // Set up and run up to just before it begins: the device's thread does neither.
+        let samples = |ms: f64| (ms * sr as f64 / 1000.0) as usize * 2;
+        for i in 0..samples(900.0) {
+            d.next(i % 2);
+        }
+        assert!(!d.link.begun());
+        // Through it, and the incoming song easing back to its own tempo after.
+        let ease = p.out_beat_ms * 4.0 * EASE_BARS;
+        let (peak, n) = counting::count(|| (0..samples(100.0 + p.len_ms + ease + 1_000.0)).map(|i| d.next(i % 2).2.abs()).fold(0.0f32, f32::max));
+        assert!(d.link.begun() && d.out_ended && peak > 0.1);
+        assert_eq!(f32::from_bits(d.factor.load(Ordering::Relaxed)), 1.0, "eased back");
+        assert_eq!(n, 0, "allocations on the device's thread");
+    }
+
+    /// A plan for a constant level into another: `spec` from 2 s on the outgoing song,
+    /// over 4 bars of 500 ms beats, the incoming song at `ratio` from its start.
+    fn flat_plan(spec: TransitionSpec, ratio: f64) -> Plan {
+        Plan { spec, mix_out_ms: 2_000.0, len_ms: 8_000.0, mix_in_ms: 0.0, out_beat_ms: 500.0, out_anchor_ms: 0.0, in_beat_ms: 500.0 * ratio, in_anchor_ms: 0.0, ratio }
+    }
+
+    #[test]
+    fn a_cut_lands_on_its_phrase_and_ends_on_time_at_any_speed() {
+        let sr = 44_100;
+        let flat = vec![0.5f32; sr as usize * 2 * 20];
+        let p = flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0);
+        for speed in [1.0f32, 1.05, 1.5] {
+            let r = render_mix_at(&flat, &flat, 2, sr, &p, 0.0, 1_000.0, speed);
+            let begun = r.begun_at.expect("began");
+            let (end, end_ms) = r.out_ended_at.expect("the outgoing song's part ended");
+            // Where it began and ended on the outgoing song's clock, and how long it's heard.
+            let song_ms = |frame: usize| p.mix_out_ms + (frame - begun) as f64 * 1000.0 / sr as f64 * speed as f64;
+            assert!((begun as f64 * 1000.0 / sr as f64 * speed as f64 - p.mix_out_ms).abs() < 2.0, "{speed}x: began at frame {begun}");
+            assert!((end_ms as f64 - (p.mix_out_ms + p.len_ms)).abs() < 3.0, "{speed}x: ended at {end_ms} ms on its clock");
+            let heard = (end - begun) as f64 * 1000.0 / sr as f64;
+            assert!((heard - p.len_ms / speed as f64).abs() < 2.0, "{speed}x: heard for {heard} ms");
+            // The cut, half way through: on the phrase, within a sixteenth of a beat.
+            let cut = (begun..end).find(|&f| r.out[f * 2] < 0.25).expect("cut");
+            let at = song_ms(cut) - (p.mix_out_ms + p.len_ms / 2.0);
+            assert!((0.0..=p.out_beat_ms / 16.0 + 2.0).contains(&at), "{speed}x: cut {at:+.1} ms from the phrase");
+            assert!(r.inn[(cut + sr as usize / 20) * 2] > 0.45, "{speed}x: the next song's in after the cut");
+        }
+    }
+
+    #[test]
+    fn a_late_next_song_mixes_a_whole_phrase_on() {
+        let p = Plan { mix_out_ms: 60_000.0, ..flat_plan(TransitionSpec::preset(Preset::Cut, true), 1.0) };
+        let phrase = 500.0 * 4.0 * transition::PHRASE_BARS;
+        // In time: as planned.
+        assert_eq!(start_at(&p, 58_000.0, 200_000.0), Some((60_000.0, 8_000.0)));
+        // Late by a beat: a whole phrase on, so the cut lands on a phrase, not the next downbeat.
+        assert_eq!(start_at(&p, 60_500.0, 200_000.0), Some((60_000.0 + phrase, 8_000.0)));
+        assert_eq!(start_at(&p, 60_000.0 + phrase + 10.0, 200_000.0), Some((60_000.0 + 2.0 * phrase, 8_000.0)));
+        // No room for it a phrase on: none (the engine cuts over instead).
+        assert_eq!(start_at(&p, 60_500.0, 60_000.0 + phrase + 7_000.0), None);
+        // A skip well before: from the next downbeat, over at most `SKIP_BARS`.
+        let skip = Plan { spec: TransitionSpec::preset(Preset::Blend, true), len_ms: 32_000.0, ..p };
+        assert_eq!(start_at(&skip, 30_100.0, 200_000.0), Some((32_000.0, 8_000.0)));
+    }
+
+    #[test]
+    fn a_seek_takes_the_incoming_song_out_of_the_transition() {
+        let sr = 44_100;
+        let flat = vec![0.5f32; sr as usize * 2 * 20];
+        let p = flat_plan(TransitionSpec::preset(Preset::Blend, true), 1.05);
+        let mut d = Decks::new(&flat, &flat, 2, sr, &p, 1_000.0, 1.0);
+        // A second into it: mixing, at the outgoing song's tempo, the bass swapped out.
+        for i in 0..sr as usize * 2 * 2 {
+            d.next(i % 2);
+        }
+        assert!(d.link.begun() && d.live.load(Ordering::Relaxed));
+        assert_eq!(f32::from_bits(d.factor.load(Ordering::Relaxed)), 1.05);
+        rodio::Source::try_seek(&mut d.inn, Duration::from_secs(5)).unwrap();
+        // At its own tempo, untouched, from there; no longer mixing.
+        assert_eq!(f32::from_bits(d.factor.load(Ordering::Relaxed)), 1.0);
+        assert!(!d.live.load(Ordering::Relaxed));
+        let after: Vec<f32> = (0..sr as usize).map(|i| d.next(i % 2).1).collect();
+        assert!(after.iter().all(|&s| s == 0.5), "{:?}", &after[..8]);
+        // Half a second on from there.
+        assert!(d.in_ms.load(Ordering::Relaxed).abs_diff(5_500) < 20, "at {} ms", d.in_ms.load(Ordering::Relaxed));
     }
 
     #[test]

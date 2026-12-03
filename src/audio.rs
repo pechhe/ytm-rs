@@ -2263,7 +2263,7 @@ fn run(
                 log::debug!("audio: handing off from generation {current}, {left:?} left (ends {known:?}, in its outro: {outro})");
                 // Mixing into the next song: its deck is told its part, which it plays once
                 // the next one's in place (see `Start`).
-                let link = status.dj_handoff.lock().unwrap().clone().filter(|a| a.out_gen == current).map(|a| dj::DjLink::new(&a.plan, status.dj_live.clone()));
+                let link = status.dj_handoff.lock().unwrap().clone().filter(|a| a.out_gen == current).map(|a| dj::DjLink::new(&a.plan, status.dj_live.clone(), status.speed.clone()));
                 if let Some(link) = &link {
                     let _ = deck_slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None });
                 }

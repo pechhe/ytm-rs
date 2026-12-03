@@ -275,7 +275,17 @@ impl Plan {
         let bar = self.out_beat_ms * 4.0;
         self.out_anchor_ms + ((ms - self.out_anchor_ms) / bar - 1e-6).ceil() * bar
     }
+
+    /// Where it would start at or after `ms` and land on its phrases as planned: where
+    /// it's planned to, or a whole number of phrases on.
+    pub fn phrase_start_after(&self, ms: f64) -> f64 {
+        let phrase = self.out_beat_ms * 4.0 * PHRASE_BARS;
+        self.mix_out_ms + ((ms - self.mix_out_ms) / phrase - 1e-6).ceil().max(0.0) * phrase
+    }
 }
+
+/// Bars in a phrase: songs' sections change on these (see `TrackAnalysis::phrases`).
+pub const PHRASE_BARS: f64 = 8.0;
 
 /// The transition `spec` describes, from `out` into `inn`. Auto's lanes come from the songs.
 pub fn plan(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec) -> Plan {

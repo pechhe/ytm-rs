@@ -512,17 +512,16 @@ impl<S: rodio::Source> Tempo<S> {
         // From far enough back that a hit right at the start is seen rising.
         let start = from.saturating_sub(BEFORE * step);
         let to = (to + step).min(self.frames());
-        let mut recent = std::collections::VecDeque::with_capacity(BEFORE);
-        let mut at = start;
+        // The last `BEFORE` energies, round and round: nothing allocates on the device's thread.
+        let mut recent = [0.0f32; BEFORE];
+        let (mut seen, mut at) = (0, start);
         while at + step <= to {
             let e = energy(at);
-            if recent.len() == BEFORE && at + step > from && e > HIT_RISE * (recent.iter().sum::<f32>() / BEFORE as f32).max(floor) {
+            if seen >= BEFORE && at + step > from && e > HIT_RISE * (recent.iter().sum::<f32>() / BEFORE as f32).max(floor) {
                 return true;
             }
-            if recent.len() == BEFORE {
-                recent.pop_front();
-            }
-            recent.push_back(e);
+            recent[seen % BEFORE] = e;
+            seen += 1;
             at += step;
         }
         false
