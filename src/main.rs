@@ -47,6 +47,7 @@ mod node;
 mod notify;
 mod opus;
 mod preset;
+mod radio;
 mod recognize;
 mod remote;
 mod shader;

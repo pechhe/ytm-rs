@@ -43,6 +43,7 @@ mod titlebar;
 pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
 #[cfg(target_os = "macos")]
 pub use titlebar::set_view as set_titlebar_view;
+mod radio;
 mod smart_playlists;
 mod transfer;
 mod uploader_ui;
@@ -95,6 +96,8 @@ pub enum Page {
     SmartPlaylists,
     /// Seamless Upload Manager & watched inbox.
     Uploader,
+    /// Live radio, with rewind and song capture.
+    Radio,
     /// Listen together.
     Jam,
 }
@@ -890,6 +893,9 @@ pub struct App {
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
+    /// Live radio: the station playing, its buffer and song capture.
+    pub(super) radio: Arc<crate::radio::Radio>,
+    pub(super) radio_ui: radio::RadioUi,
     pub(super) uploader_ui: uploader_ui::UploaderState,
     /// Spotify-style DJ Mixing mode + transition preset.
     pub(super) dj_mix: bool,
@@ -1080,6 +1086,7 @@ impl App {
         let library_db = crate::library_db::LibraryDb::open(backend.data_dir())
             .expect("opening local library.db");
         let folders_cache = library_db.list_folders().unwrap_or_default();
+        let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());
         let dj_mix = get("dj_mix").is_some_and(|v| v == "1");
         let dj_preset = crate::audio::dj::DjPreset::from_u8(get("dj_preset").and_then(|v| v.parse().ok()).unwrap_or(0));
         let mut uploader_ui = uploader_ui::UploaderState::default();
@@ -1406,6 +1413,8 @@ impl App {
             signing_in: Default::default(),
             library_db,
             smart_ui: Default::default(),
+            radio,
+            radio_ui: Default::default(),
             uploader_ui,
             dj_mix,
             dj_preset,
@@ -1471,12 +1480,23 @@ impl App {
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
+            Ok("radio") => app.go(Page::Radio),
             Ok(p) if p.starts_with("album:") => app.go(Page::Album(p[6..].to_owned())),
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),
             Ok(p) if p.starts_with("playlist:") => app.go(Page::Playlist(p[9..].to_owned())),
             Ok(p) if p.starts_with("search:") => app.go(Page::Search(p[7..].to_owned())),
             _ => {}
+        }
+        // Dev hook: YTM_RADIO=<station name> tunes in to that preset; YTM_RADIO_CAPTURE=1
+        // switches song capture on.
+        if let Some(name) = dev_var("YTM_RADIO")
+            && let Some(station) = crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))
+        {
+            app.radio.play(station);
+        }
+        if dev_var("YTM_RADIO_CAPTURE") == Some("1") {
+            app.radio.set_capture(true);
         }
         // YTM_UPLOAD=<file>[|<file>…] uploads those files as if they had been picked together.
         if let Some(f) = std::env::var("YTM_UPLOAD").ok().filter(|f| !f.is_empty()) {
@@ -1984,6 +2004,7 @@ impl eframe::App for App {
             }
         }
         uploader_ui::poll_inbox(self, now);
+        radio::logic(self);
         if now - self.folders_refresh_at > 4.0 {
             self.folders_cache = self.library_db.list_folders().unwrap_or_default();
             self.folders_refresh_at = now;

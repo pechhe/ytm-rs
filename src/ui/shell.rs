@@ -599,6 +599,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         _ => crate::tr!("nav-listen-together").to_owned(),
     };
     nav(ui, icon::SPARKLES, crate::tr!("smart-title"), Page::SmartPlaylists, p == Page::SmartPlaylists, &mut go_to);
+    nav(ui, icon::RADIO, crate::tr!("radio-title"), Page::Radio, p == Page::Radio, &mut go_to);
     nav(ui, icon::UPLOAD, crate::tr!("uploader-nav"), Page::Uploader, p == Page::Uploader, &mut go_to);
     nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
 

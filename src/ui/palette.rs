@@ -173,6 +173,7 @@ fn entries(app: &App) -> Vec<Entry> {
     }
     add(Group::Pages, Command::Go(Page::Jam), crate::tr!("nav-listen-together"), "", icon::USERS);
     add(Group::Pages, Command::Go(Page::SmartPlaylists), crate::tr!("smart-title"), "", icon::SPARKLES);
+    add(Group::Pages, Command::Go(Page::Radio), crate::tr!("radio-title"), "", icon::RADIO);
     add(Group::Pages, Command::Go(Page::Uploader), crate::tr!("uploader-title"), "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Transfer), crate::tr!("transfer-title"), "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Settings), crate::tr!("settings-title"), "", icon::SETTINGS);

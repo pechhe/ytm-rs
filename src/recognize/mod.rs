@@ -258,6 +258,12 @@ impl Recognizer {
     }
 }
 
+/// What Shazam makes of `audio` (mono, at `rate`): for audio that isn't recorded off the
+/// sound card, such as a radio station's own stream.
+pub async fn identify(http: &reqwest::Client, audio: Vec<f32>, rate: u32) -> Result<Option<Heard>, Problem> {
+    ask(http, audio, rate, || false).await
+}
+
 /// What Shazam makes of `audio`. Not sent should the run be closed while it's fingerprinted.
 async fn ask(http: &reqwest::Client, audio: Vec<f32>, rate: u32, closed: impl Fn() -> bool) -> Result<Option<Heard>, Problem> {
     let sig = tokio::task::spawn_blocking(move || Signature::from_samples(&to_16k(audio, rate))).await.map_err(|_| Problem::NoAnswer)?;

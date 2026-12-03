@@ -103,6 +103,29 @@ pub struct PendingUpload {
     pub status: String,
 }
 
+/// A song heard on the radio by song capture: where, when (ms since the epoch, the
+/// moment its audio was heard) and what it was, with its YouTube Music match as JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RadioCapture {
+    pub id: String,
+    pub station: String,
+    pub heard_at_ms: i64,
+    pub title: String,
+    pub artist: String,
+    /// The app's own track record of the YouTube Music match, if one was found.
+    pub track_json: Option<String>,
+    /// The match is sure (else it's only the top search hit).
+    pub sure: bool,
+}
+
+/// A station added by the user (from search, or a stream address).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RadioStation {
+    pub url: String,
+    pub name: String,
+    pub added_at: i64,
+}
+
 /// Summary of a Google Takeout import run.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TakeoutImportStats {
@@ -202,6 +225,23 @@ impl LibraryDb {
                 liked_at INTEGER,
                 created_at INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'processing'
+            );
+
+            CREATE TABLE IF NOT EXISTS radio_captures (
+                id TEXT PRIMARY KEY,
+                station TEXT NOT NULL,
+                heard_at_ms INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                track_json TEXT,
+                sure INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS radio_captures_heard ON radio_captures(heard_at_ms);
+
+            CREATE TABLE IF NOT EXISTS radio_stations (
+                url TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                added_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -674,6 +714,69 @@ impl LibraryDb {
         Ok(())
     }
 
+    // ---- Radio ----
+
+    pub fn add_radio_capture(&self, c: &RadioCapture) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO radio_captures (id, station, heard_at_ms, title, artist, track_json, sure) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![c.id, c.station, c.heard_at_ms, c.title, c.artist, c.track_json, c.sure as i32],
+        )?;
+        Ok(())
+    }
+
+    /// The newest first.
+    pub fn radio_captures(&self, limit: usize) -> Result<Vec<RadioCapture>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, station, heard_at_ms, title, artist, track_json, sure FROM radio_captures ORDER BY heard_at_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(RadioCapture {
+                    id: r.get(0)?,
+                    station: r.get(1)?,
+                    heard_at_ms: r.get(2)?,
+                    title: r.get(3)?,
+                    artist: r.get(4)?,
+                    track_json: r.get(5)?,
+                    sure: r.get::<_, i32>(6)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_radio_capture(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM radio_captures WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn add_radio_station(&self, url: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO radio_stations (url, name, added_at) VALUES (?1, ?2, ?3)",
+            params![url, name, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    pub fn radio_stations(&self) -> Result<Vec<RadioStation>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT url, name, added_at FROM radio_stations ORDER BY added_at ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok(RadioStation { url: r.get(0)?, name: r.get(1)?, added_at: r.get(2)? }))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_radio_station(&self, url: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM radio_stations WHERE url = ?1", params![url])?;
+        Ok(())
+    }
+
     pub fn set_liked_at(&self, video_id: &str, liked_at: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -952,5 +1055,25 @@ mod tests {
         let folders = db.list_folders().unwrap();
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0].playlist_ids, vec!["PL123"]);
+    }
+
+    #[test]
+    fn radio_captures_and_stations_roundtrip() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        for (id, at) in [("a", 1_000), ("b", 3_000), ("c", 2_000)] {
+            let c = RadioCapture { id: id.into(), station: "NTS 1".into(), heard_at_ms: at, title: id.into(), artist: "X".into(), track_json: None, sure: id == "b" };
+            db.add_radio_capture(&c).unwrap();
+        }
+        let got = db.radio_captures(2).unwrap();
+        assert_eq!(got.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert!(got[0].sure);
+        db.remove_radio_capture("b").unwrap();
+        assert_eq!(db.radio_captures(10).unwrap().len(), 2);
+
+        db.add_radio_station("https://a/stream", "A").unwrap();
+        db.add_radio_station("https://a/stream", "A renamed").unwrap();
+        assert_eq!(db.radio_stations().unwrap()[0].name, "A renamed");
+        db.remove_radio_station("https://a/stream").unwrap();
+        assert!(db.radio_stations().unwrap().is_empty());
     }
 }

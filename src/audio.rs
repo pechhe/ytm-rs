@@ -638,6 +638,11 @@ impl AudioHandle {
         f32::from_bits(self.status.volume.load(Ordering::Relaxed))
     }
 
+    /// The slider's level as a gain, on its curve: for the radio's own player.
+    pub fn slider_gain(&self) -> f32 {
+        slider_gain(&self.status, self.volume())
+    }
+
     /// How the network speakers picked are doing.
     pub fn remote_state(&self) -> RemoteState {
         self.status.remote.lock().unwrap().clone()
