@@ -6,8 +6,6 @@ use egui::{Rect, Sense, Ui, pos2, vec2};
 
 use super::*;
 
-/// Room under the page for the live bar.
-const BAR_H: f32 = 156.0;
 const COMPACT_W: f32 = 745.0;
 
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
@@ -42,9 +40,6 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     heading(ui, crate::tr!("radio-heard"));
     ui.add_space(12.0);
     heard_grid(app, ui, snap);
-    if snap.station.is_some() {
-        ui.add_space(BAR_H + 20.0);
-    }
 }
 
 fn grid_cols(w: f32, min: f32, gap: f32) -> (usize, f32) {
@@ -191,11 +186,8 @@ fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     }
 }
 
-/// The live bar: over the bottom of the page, whatever's scrolled to.
-pub(super) fn live_bar(app: &mut App, ctx: &egui::Context, area: Rect, snap: &Snapshot) {
-    if snap.station.is_none() {
-        return;
-    }
+/// The live bar is pinned to the page bottom; return its measured bounds for the viewport.
+pub(super) fn live_bar(app: &mut App, ctx: &egui::Context, area: Rect, snap: &Snapshot) -> Rect {
     let accent = app.accent_color();
     let w = (area.width() - 48.0).min(1160.0);
     egui::Area::new(egui::Id::unique("radio-live-bar"))
@@ -218,7 +210,7 @@ pub(super) fn live_bar(app: &mut App, ctx: &egui::Context, area: Rect, snap: &Sn
                         }
                     });
                 });
-        });
+        }).response.rect
 }
 
 fn bar_body(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {

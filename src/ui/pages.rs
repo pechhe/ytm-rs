@@ -45,8 +45,14 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             super::radio::tabs(app, ui)
         }).inner
     });
+    let radio_snap = radio_view.map(|_| super::radio::prepare(app, ui));
+    let stations_bar_top = radio_snap.as_ref().and_then(|snap| super::radio::stations_bar_top(app, ui, snap));
     let area = egui::ScrollArea::vertical().auto_shrink(false);
     let mut area = if let Some(view) = radio_view { area.id_salt(("radio", view)) } else { area.id_salt(("page", &page, app.search_all_shown())) };
+    if let Some(top) = stations_bar_top {
+        // Keep the scroll clip (not just the end of its content) clear of the pinned bar.
+        area = area.max_height((top - 14.0 - ui.cursor().top()).max(0.0));
+    }
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
@@ -71,16 +77,13 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Smart(id) => super::smart_playlists::page(app, ui, id, now),
             Page::SmartSeries(id) => smart_series(app, ui, id),
             Page::Uploader => super::uploader_ui::page(app, ui),
-            Page::Radio => super::radio::page(app, ui),
+            Page::Radio => super::radio::page(app, ui, radio_snap.as_ref().expect("radio snapshot")),
             Page::Jam => super::jam::page(app, ui),
         }
-        ui.add_space(40.0 + insets[1]);
+        ui.add_space(40.0 + if stations_bar_top.is_some() { 0.0 } else { insets[1] });
     });
     app.page_scrolled = out.state.clamped_offset().y;
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
-    if page == Page::Radio {
-        super::radio::overlay(app, ui.ctx(), out.inner_rect);
-    }
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
     if page == Page::Home {
         let remaining = out.content_size.y - (out.state.clamped_offset().y + out.inner_rect.height());

@@ -117,24 +117,27 @@ fn centered(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     });
 }
 
-pub(super) fn page(app: &mut App, ui: &mut Ui) {
+pub(super) fn prepare(app: &mut App, ui: &Ui) -> Snapshot {
     refresh(app);
     let snap = snapshot(app);
     if snap.station.is_some() || app.radio_ui.searching {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
+    snap
+}
+
+pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     centered(ui, |ui| match app.radio_ui.view {
-        View::OnAir => on_air::page(app, ui, &snap),
-        View::Stations => stations::page(app, ui, &snap),
-        View::Tape => tape::page(app, ui, &snap),
+        View::OnAir => on_air::page(app, ui, snap),
+        View::Stations => stations::page(app, ui, snap),
+        View::Tape => tape::page(app, ui, snap),
     });
 }
 
-pub(super) fn overlay(app: &mut App, ctx: &egui::Context, area: Rect) {
-    if app.radio_ui.view == View::Stations {
-        let snap = app.radio_ui.sample.as_ref().map_or_else(|| app.radio.snapshot(), |s| s.snapshot(now_ms()));
-        stations::live_bar(app, ctx, area, &snap);
-    }
+pub(super) fn stations_bar_top(app: &mut App, ui: &Ui, snap: &Snapshot) -> Option<f32> {
+    (app.radio_ui.view == View::Stations && snap.station.is_some()).then(|| {
+        stations::live_bar(app, ui.ctx(), ui.available_rect_before_wrap(), snap).top()
+    })
 }
 
 fn now_ms() -> i64 {
