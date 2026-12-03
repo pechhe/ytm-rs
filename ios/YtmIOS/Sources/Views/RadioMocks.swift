@@ -184,7 +184,7 @@ struct CaptureRow: View {
             CaptureCover(capture: capture)
             VStack(alignment: .leading, spacing: 2) {
                 Text(capture.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(capture.matched ? capture.artist : "\(capture.artist) · not on YouTube Music")
+                (capture.matched ? Text(verbatim: capture.artist) : Text("\(capture.artist) · not on YouTube Music"))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
