@@ -368,11 +368,18 @@ fn requests_cadence(words: &[&str]) -> bool {
     false
 }
 
-/// Distinct named windows can ask for another playlist without saying “each”.
+/// Two named dates can filter one playlist unless the request asks for more than one.
 fn requests_named_windows(words: &[&str]) -> bool {
-    words.iter().any(|w| matches!(*w, "playlist" | "playlists"))
-        && words.windows(2).any(|pair| matches!(pair, ["new", "one" | "playlist"]))
-        && named_windows(&words.join(" ")).len() > 1
+    let Some(first) = words.iter().position(|w| matches!(*w, "playlist" | "playlists")) else { return false };
+    let rest = &words[first + 1..];
+    if rest.windows(2).any(|pair| matches!(pair, ["new" | "another", "playlist"]))
+        || rest.windows(3).any(|phrase| matches!(phrase, ["new", "one", "for" | "when"]))
+    {
+        return named_windows(&words.join(" ")).len() > 1;
+    }
+    words.windows(2).enumerate().any(|(i, pair)| {
+        pair == ["playlists", "for"] && named_windows(&words[i + 2..].join(" ")).len() > 1
+    })
 }
 
 /// The windows a description names, a word and a year ("winter 2026"), lowercase; not
@@ -725,6 +732,18 @@ mod tests {
     }
 
     #[test]
+    fn named_windows_alone_do_not_request_a_series() {
+        let recipe = Recipe { series: Some(RecipeSeries::default()), ..Default::default() };
+        let lib = Library::default();
+        let unexpected_series: Vec<_> = [
+            "Make one new playlist for winter 2026, and include tracks from spring 2026",
+            "Create a new playlist for winter 2026, then add songs from spring 2026",
+            "Make a new playlist for winter 2026 and spring 2026",
+        ].into_iter().filter(|prompt| recipe.grounded(prompt, &lib).series.is_some()).collect();
+        assert!(unexpected_series.is_empty(), "unexpected series: {unexpected_series:?}");
+    }
+
+    #[test]
     fn series_requires_an_explicit_period_and_invalid_group_links_are_rejected() {
         let mut recipe = Recipe {
             series: Some(RecipeSeries { field: "LikedDate".into(), unit: "months".into(), ..Default::default() }),
@@ -741,6 +760,8 @@ mod tests {
         assert!(recipe.grounded("make a playlist for every calendar month", &lib).series.is_some());
         assert!(recipe.grounded("a playlist for winter 2026 and a new one for spring 2026", &lib).series.is_some());
         assert!(recipe.grounded("Make a playlist for winter 2026, and a new one for spring 2026", &lib).series.is_some());
+        assert!(recipe.grounded("Make a playlist for winter 2026, and another playlist for spring 2026", &lib).series.is_some());
+        assert!(recipe.grounded("Make playlists for winter 2026 and spring 2026", &lib).series.is_some());
         assert!(recipe.grounded("Instead of making one playlist, make a new playlist for each month", &lib).series.is_some());
         recipe.rules[0].group = 2;
         assert!(recipe.grounded("a playlist for every month", &lib).build("sp-1", now).is_err());
