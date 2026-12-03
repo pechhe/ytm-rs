@@ -1425,10 +1425,10 @@ fn same_artist(hit: &YtTrack, artist: &str) -> bool {
         norm(s.get(..4).filter(|p| p.eq_ignore_ascii_case("the ")).map_or(s, |_| &s[4..]))
     };
     let (want, line) = (name(artist), norm(&hit.artist_line()));
-    let members: Vec<String> = artist.split(" & ").flat_map(|p| p.split(" and ")).flat_map(|p| p.split(", ")).map(name).collect();
+    let members: Vec<String> = recording::artist_names(artist).map(name).collect();
     !want.is_empty()
         && (line.contains(&want)
-            || hit.artists.iter().map(|a| name(&a.name)).any(|got| similar(&want, &got) || (members.len() > 1 && members.contains(&got))))
+            || hit.artists.iter().map(|a| name(recording::primary_name(&a.name))).any(|got| similar(&want, &got) || (members.len() > 1 && members.contains(&got))))
 }
 
 /// One side names the artist in Latin letters and the other doesn't ("Junko Yagami" and
@@ -1663,6 +1663,26 @@ mod tests {
         let title_only = track_of("Levitating feat. DaBaby", &["Dua Lipa"], 203);
         assert!(matches(&hit("Levitating", "Dua Lipa, DaBaby"), &title_only));
         assert!(!matches(&hit("Levitating", "Dua Lipa, DaBaby & Third Artist"), &duet));
+    }
+
+    #[test]
+    fn compound_result_credits_cannot_add_an_uncredited_guest() {
+        let solo = track_of("Levitating", &["Dua Lipa"], 203);
+        let duet = track_of("Levitating", &["Dua Lipa", "DaBaby"], 203);
+        for byline in ["Dua Lipa and DaBaby", "Dua Lipa & DaBaby", "Dua Lipa X DaBaby", "Dua Lipa, DaBaby"] {
+            let combined = hit("Levitating", byline);
+            assert!(!matches(&combined, &solo), "{byline}");
+            assert!(matches(&combined, &duet), "{byline}");
+            let compound = track_of("Levitating", &[byline], 203);
+            assert!(matches(&combined, &compound), "{byline}");
+            assert!(matches(&hit("Levitating", "Dua Lipa"), &compound), "{byline}");
+            assert!(matches(&hit("Levitating", "Dua Lipa feat. DaBaby"), &compound), "{byline}");
+        }
+        assert!(!matches(&hit("Levitating", "DaBaby and Dua Lipa"), &solo));
+        assert!(!matches(&hit("Levitating", "Dua Lipa Jr. and DaBaby"), &solo));
+        let mut linked = hit("Levitating", "Dua Lipa and DaBaby");
+        linked.artists[0].id = Some("linked-act".into());
+        assert!(!matches(&linked, &solo));
     }
 
     #[test]

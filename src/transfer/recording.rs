@@ -43,6 +43,19 @@ pub(super) fn same_recording(hit: &YtTrack, track: &Track) -> bool {
     }
     source.guests.remove(&main);
 
+    // A shorter name for a compound act can match, but it cannot introduce
+    // guests outside that act or replace an explicitly credited guest.
+    let act: BTreeSet<_> = track
+        .artists
+        .first()
+        .into_iter()
+        .flat_map(|name| artist_names(primary_name(name)))
+        .map(norm)
+        .collect();
+    let known = |name: &str| {
+        let name = norm(name);
+        name == main || act.contains(&name) || source.guests.contains(&name)
+    };
     let mut byline = Vec::new();
     for link in &hit.artists {
         let name = if let Some((name, guests)) = inline_credit(&link.name) {
@@ -51,15 +64,30 @@ pub(super) fn same_recording(hit: &YtTrack, track: &Track) -> bool {
         } else {
             &link.name
         };
-        // Keep real artist links intact: e.g. "Tyler, The Creator" is one artist.
-        // For a flattened byline, also keep a known compound primary name intact.
-        if link.id.is_some() || norm(name) == main {
+        let parts = credit_separators(name);
+        if known(name) {
             byline.push(norm(name));
-        } else if let Some((primary, rest)) = main_prefix(name, &main) {
-            byline.push(norm(primary));
-            byline.extend(names(rest).map(norm));
+        } else if let Some((at, width)) = parts.clone().find(|&(at, _)| {
+            let prefix = &name[..at];
+            known(prefix)
+                || hit
+                    .artists
+                    .iter()
+                    .any(|a| norm(primary_name(&a.name)) == norm(prefix))
+        }) {
+            byline.push(norm(&name[..at]));
+            let rest = &name[at + width..];
+            if known(rest) {
+                byline.push(norm(rest));
+            } else {
+                byline.extend(artist_names(rest).map(norm));
+            }
+        } else if parts.count() == 0 {
+            byline.push(norm(name));
         } else {
-            byline.extend(names(name).map(norm));
+            // Without a known prefix, a flattened credit isn't evidence of
+            // the same act. Exact compound names were already kept intact.
+            return false;
         }
     }
     if !byline.is_empty() {
@@ -71,6 +99,9 @@ pub(super) fn same_recording(hit: &YtTrack, track: &Track) -> bool {
         result.guests.remove(&primary_name);
     }
     result.guests.remove(&main);
+    result
+        .guests
+        .retain(|name| !act.contains(name) || source.guests.contains(name));
     source.guests == result.guests
 }
 
@@ -81,10 +112,35 @@ fn names(s: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
-fn main_prefix<'a>(name: &'a str, main: &str) -> Option<(&'a str, &'a str)> {
-    name.match_indices([',', ';', '&']).find_map(|(at, sep)| {
-        (norm(&name[..at]) == main).then_some((&name[..at], &name[at + sep.len()..]))
-    })
+fn credit_separators(name: &str) -> impl Iterator<Item = (usize, usize)> + Clone + '_ {
+    name.match_indices([',', ';', '&', ' '])
+        .filter_map(|(at, sep)| {
+            let tail = &name[at..];
+            let width = if sep != " " {
+                1
+            } else if tail
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(" and "))
+            {
+                5
+            } else if tail.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(" x ")) {
+                3
+            } else {
+                return None;
+            };
+            Some((at, width))
+        })
+}
+
+pub(super) fn artist_names(name: &str) -> impl Iterator<Item = &str> {
+    credit_separators(name)
+        .chain([(name.len(), 0)])
+        .scan(0, move |start, (at, width)| {
+            let part = name.get(*start..at).unwrap_or_default().trim();
+            *start = (*start).max(at + width);
+            Some(part)
+        })
+        .filter(|part| !part.is_empty())
 }
 
 fn credit(s: &str) -> Option<&str> {
