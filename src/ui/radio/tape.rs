@@ -36,18 +36,18 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     ui.add_space(22.0);
     if snap.station.is_none() {
         dim(ui, crate::tr!("radio-pick"), 14.0);
-        return;
+    } else {
+        header(app, ui, snap, accent);
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            capture_toggle(app, ui, snap);
+            if let Some(status) = capture_status(snap) {
+                dim(ui, &status, 13.0);
+            }
+        });
+        ui.add_space(8.0);
+        tape(app, ui, snap, accent);
     }
-    header(app, ui, snap, accent);
-    ui.add_space(10.0);
-    ui.horizontal_wrapped(|ui| {
-        capture_toggle(app, ui, snap);
-        if let Some(status) = capture_status(snap) {
-            dim(ui, &status, 13.0);
-        }
-    });
-    ui.add_space(8.0);
-    tape(app, ui, snap, accent);
     if !app.radio_ui.captures.is_empty() {
         ui.add_space(30.0);
         heading(ui, crate::tr!("radio-heard"));
