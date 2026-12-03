@@ -810,24 +810,16 @@ type Prepared = Arc<std::sync::Mutex<Option<Receiver<anyhow::Result<TrackDecoder
 
 /// Build a decoder for `j` (it may wait for the download) and hand it to the audio thread.
 /// `pending`: the seek asked for since, if any.
-fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
-    if j.shared.seek_needs_fresh_stream() {
-        // At DJ EOF the retained buffer outlives the download. Opening a decoder
-        // over it can fail at the header, or appear to seek but run into a hole.
-        // Use the same fresh load as a playback interruption, at the seek target.
-        let SeekJob { shared, pos, live, generation, seek, .. } = j;
-        let at = live.map_or(pos, |(p, at)| p + at.elapsed());
-        let failure = shared.failure().unwrap_or_else(|| stream::DownloadFailure {
-            reason: "the retained stream window cannot be refilled".to_owned(),
-            offer_backup: false,
-        });
-        let event = AudioEvent::Interrupted { generation, at, failure };
-        let _ = tx.send(AudioCmd::SeekFailed { generation, seek, event });
-        return;
-    }
+fn build_seek(
+    mut j: SeekJob,
+    pending: &std::sync::Mutex<Option<SeekJob>>,
+    tx: &Sender<AudioCmd>,
+    open: impl FnOnce(Arc<Shared>, bool) -> anyhow::Result<TrackDecoder>,
+) {
     let seekable = !j.pos.is_zero();
     let prepared = if seekable { j.prepared.lock().unwrap().take() } else { None };
-    let decoder = prepared.and_then(|rx| rx.recv().ok()).unwrap_or_else(|| stream::decoder(j.shared.clone(), seekable));
+    let decoder = prepared.and_then(|rx| rx.recv().ok()).unwrap_or_else(|| open(j.shared.clone(), seekable));
+    let cancelled = decoder.as_ref().is_err_and(stream::DownloadCancelled::in_open_error);
     // That may have waited a long time (the download, the index). A seek in the same song
     // asked for meanwhile takes this decoder, which can go anywhere, rather than have it
     // dropped as stale and another built.
@@ -851,9 +843,17 @@ fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &
             let _ = tx.send(AudioCmd::Replace { generation, seek, decoder, at: pos, seekable });
         }
         Err(e) => {
-            let event = match shared.failure() {
-                Some(failure) => AudioEvent::Interrupted { generation, at: pos, failure },
-                None => AudioEvent::Error(crate::tr!("audio-seek-failed", error = e)),
+            let failure = shared.failure();
+            let event = if cancelled {
+                // At DJ EOF a stopped download can leave holes without a recorded failure.
+                // Reload at the seek target rather than letting the exhausted deck finish.
+                let at = live.map_or(pos, |(p, at)| p + at.elapsed());
+                let failure = failure.unwrap_or(stream::DownloadFailure { reason: e, offer_backup: false });
+                AudioEvent::Interrupted { generation, at, failure }
+            } else if let Some(failure) = failure {
+                AudioEvent::Interrupted { generation, at: pos, failure }
+            } else {
+                AudioEvent::Error(crate::tr!("audio-seek-failed", error = e))
             };
             let _ = tx.send(AudioCmd::SeekFailed { generation, seek, event });
         }
@@ -2729,7 +2729,7 @@ fn run(
                             loop {
                                 let next = job.lock().unwrap().take();
                                 match next {
-                                    Some(j) => build_seek(j, &job, &tx),
+                                    Some(j) => build_seek(j, &job, &tx, stream::seek_decoder),
                                     None => {
                                         busy.store(false, Ordering::Release);
                                         // A seek that came in just now finds `busy` already false, or is taken here.
@@ -3713,7 +3713,7 @@ mod tests {
     fn seeking_canceled_preroll_reopens_the_outgoing_song_even_after_eof() {
         let shared = Shared::from_bytes(include_bytes!("testdata/opus.webm").to_vec(), 1_000, None);
         let pos = Duration::from_millis(250);
-        let AudioCmd::Replace { generation: 1, at, mut decoder, .. } = seek_after_canceled_eof(shared, pos) else { panic!("seek must rebuild A's decoder") };
+        let AudioCmd::Replace { generation: 1, at, mut decoder, .. } = seek_after_canceled_eof(shared, pos, stream::seek_decoder) else { panic!("seek must rebuild A's decoder") };
         assert_eq!(at, pos);
         assert!(decoder.next().is_some());
     }
@@ -3721,14 +3721,41 @@ mod tests {
     #[test]
     fn seeking_canceled_preroll_with_an_evicted_window_reopens_a_at_the_target() {
         let pos = Duration::from_millis(250);
+        let (shared, last_reader) = Shared::test_windowed_last_reader();
+        drop(last_reader);
         assert!(matches!(
-            seek_after_canceled_eof(Shared::test_windowed_eof(), pos),
+            seek_after_canceled_eof(shared, pos, stream::seek_decoder),
             AudioCmd::SeekFailed { seek: 1, event: AudioEvent::Interrupted { generation: 1, at, failure }, .. }
                 if at == pos && !failure.offer_backup
         ), "the normal recovery path must reload A at the target, not just report a seek error");
     }
 
-    fn seek_after_canceled_eof(shared: Arc<Shared>, pos: Duration) -> AudioCmd {
+    #[test]
+    fn seeking_canceled_preroll_reloads_a_when_the_last_reader_retires_at_open() {
+        let pos = Duration::from_millis(250);
+        // Exercise both the guarded open and the fallback for a decoder that
+        // encounters cancellation while opening (e.g. a prepared decoder).
+        for open in [stream::seek_decoder as fn(_, _) -> _, stream::decoder] {
+            let (shared, last_reader) = Shared::test_windowed_last_reader();
+            let cmd = seek_after_canceled_eof(shared, pos, |shared, seekable| {
+                // A's source can be reclaimed after the worker starts, just before decoder open.
+                drop(last_reader);
+                assert!(shared.failure().is_none());
+                open(shared, seekable)
+            });
+            assert!(matches!(
+                cmd,
+                AudioCmd::SeekFailed { seek: 1, event: AudioEvent::Interrupted { generation: 1, at, failure }, .. }
+                    if at == pos && !failure.offer_backup
+            ), "retiring the last reader must reload A at the target");
+        }
+    }
+
+    fn seek_after_canceled_eof(
+        shared: Arc<Shared>,
+        pos: Duration,
+        open: impl FnOnce(Arc<Shared>, bool) -> anyhow::Result<TrackDecoder>,
+    ) -> AudioCmd {
         let status = AudioStatus::default();
         status.dj_mode.store(DjMode::Mix as u8, Ordering::Relaxed);
         status.wanted_gen.store(2, Ordering::Relaxed);
@@ -3752,7 +3779,7 @@ mod tests {
         assert!(restored.player.empty());
         let shared = restored.shared.take().expect("the ended song still needs a source for seeking");
         let (tx, rx) = unbounded();
-        build_seek(SeekJob { shared, prepared: p.prepared_seek, pos, live: None, generation: p.request.out_gen, seek: 1 }, &Default::default(), &tx);
+        build_seek(SeekJob { shared, prepared: p.prepared_seek, pos, live: None, generation: p.request.out_gen, seek: 1 }, &Default::default(), &tx, open);
         rx.try_recv().unwrap()
     }
 
