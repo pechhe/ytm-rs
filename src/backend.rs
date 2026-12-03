@@ -1789,8 +1789,9 @@ impl Backend {
     }
 
     /// Before quit or an account change, give outstanding ratings one bounded window,
-    /// including any request whose undo notice has already disappeared.
-    pub fn settle_now(&self, req: Option<(Req, Option<u64>)>, db: &crate::library_db::LibraryDb) {
+    /// including any request whose undo notice has already disappeared. Return the IDs
+    /// cleared in SQLite by the direct settle, which has no UI response handler.
+    pub fn settle_now(&self, req: Option<(Req, Option<u64>)>, db: &crate::library_db::LibraryDb) -> Vec<String> {
         let pending = self.rating_writes.lock().unwrap().pending();
         self.rt.block_on(async {
             let queued = async {
@@ -1801,24 +1802,27 @@ impl Backend {
             };
             let undo = async {
                 if let Some((req, epoch)) = req {
-                    self.request_now(req, epoch, db).await;
+                    self.request_now(req, epoch, db).await
+                } else {
+                    Vec::new()
                 }
             };
-            tokio::join!(queued, undo);
-        });
+            tokio::join!(queued, undo).1
+        })
     }
 
     /// Finish the last undoable change inside the same closing window.
-    async fn request_now(&self, req: Req, epoch: Option<u64>, db: &crate::library_db::LibraryDb) {
+    async fn request_now(&self, req: Req, epoch: Option<u64>, db: &crate::library_db::LibraryDb) -> Vec<String> {
         let what = req.name();
         let epoch = epoch.unwrap_or_else(|| self.api.epoch());
         if self.stale_rating(&req, epoch) {
-            return;
+            return Vec::new();
         }
         let wait = request_now_wait(&req);
         let targets = RatingTargets::of(&req);
         let turn = self.rating_turn(&req, epoch);
         let mut started = false;
+        let mut cleared = Vec::new();
         let run = async {
             if let Some(turn) = turn {
                 wait_for_rating_writes(turn.waits).await;
@@ -1833,19 +1837,20 @@ impl Backend {
                     });
                     // An undo settled here has no UI success handler to update SQLite.
                     if let Some(response) = response.and_then(|r| self.current_rating_response(turn.stamp, r)) {
-                        let saved = match response {
+                        let ids = match response {
                             Resp::Liked { mut video_ids, like: false, others }
                             | Resp::LikedMany { mut video_ids, like: false, others, .. } => {
                                 video_ids.extend(others);
-                                db.clear_likes(&video_ids)
+                                video_ids
                             }
-                            Resp::RatingRemoved { video_id, was_disliked: false, ok: true } => {
-                                db.clear_likes(&[video_id])
-                            }
-                            _ => Ok(()),
+                            Resp::RatingRemoved { video_id, was_disliked: false, ok: true } => vec![video_id],
+                            _ => Vec::new(),
                         };
-                        if let Err(e) = saved {
-                            log::warn!("{what}: saving song ratings before closing: {e:#}");
+                        if !ids.is_empty() {
+                            match db.clear_likes(&ids) {
+                                Ok(()) => cleared = ids,
+                                Err(e) => log::warn!("{what}: saving song ratings before closing: {e:#}"),
+                            }
                         }
                     }
                 }
@@ -1862,6 +1867,7 @@ impl Backend {
                 log::warn!("{what}: no answer before closing");
             }
         }
+        cleared
     }
 
     async fn handle(&self, req: Req, epoch: u64, stamp: Option<RatingStamp>) -> Option<Resp> {

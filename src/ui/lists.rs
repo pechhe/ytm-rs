@@ -368,6 +368,17 @@ impl Lists {
         }
     }
 
+    /// A confirmed unlike, possibly of a counterpart the optimistic edit didn't know about.
+    pub fn confirm_unliked(&mut self, id: &str) {
+        let listed = self.get(LIKED_MUSIC).and_then(|o| o.c.tracks.iter().find(|t| t.id == id)).cloned();
+        if let Some(t) = listed {
+            self.set_liked(&[t], false);
+        }
+        if let Some((_, _, age)) = self.edits.likes.get_mut(id) {
+            age.confirmed = Some(Instant::now());
+        }
+    }
+
     /// Rows taken out of `list` here that stay after all (an Undo, before YouTube Music
     /// was told): loads list them again, and the kept copy has them back below the entry
     /// each was below, or failing that where it was.

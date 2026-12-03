@@ -99,6 +99,16 @@ struct LikeState<'a> {
 }
 
 impl LikeState<'_> {
+    fn settle_now(&mut self, backend: &crate::backend::Backend, req: Option<(Req, Option<u64>)>) -> Vec<String> {
+        let cleared = backend.settle_now(req, self.db);
+        self.loved.forget(&cleared);
+        for id in &cleared {
+            self.liked.remove(id);
+            self.lists.confirm_unliked(id);
+        }
+        cleared
+    }
+
     fn snapshot(&self, tracks: &[Track], send: Req, epoch: u64) -> anyhow::Result<PendingUnlike> {
         let targets: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
         Ok(PendingUnlike {
@@ -310,7 +320,14 @@ impl App {
             self.toast = None;
         }
         let req = self.take_undo_request();
-        self.backend.settle_now(req, &self.library_db);
+        let backend = self.backend.clone();
+        let cleared = self.like_state().settle_now(&backend, req);
+        if !cleared.is_empty() {
+            self.smart_ui.mark_dirty();
+            for id in &cleared {
+                self.ratings.invalidate(id);
+            }
+        }
         self.sync_pending_unlikes();
     }
 
@@ -676,6 +693,44 @@ mod tests {
 
         backend.settle_now(Undo::Unlike(pending).into_req(), &h.db);
         assert_eq!(LikeLevel::of(&h.db.all_tracks().unwrap()[0]), LikeLevel::NotLiked);
+    }
+
+    #[test]
+    fn unlike_settled_before_a_channel_switch_clears_the_discovered_counterparts_heart() {
+        use serde_json::json;
+
+        let mut h = Hearts::new();
+        let api = crate::ytmapi::Api::mocked(|endpoint, body, _| match endpoint {
+            "like/removelike" => Ok(json!({"status": "STATUS_SUCCEEDED"})),
+            "next" => {
+                assert_eq!(body["videoId"], "video");
+                Ok(json!({"contents": {"singleColumnMusicWatchNextResultsRenderer": {"tabbedRenderer": {"watchNextTabbedResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"musicQueueRenderer": {"content": {"playlistPanelRenderer": {"contents": [{
+                    "playlistPanelVideoWrapperRenderer": {
+                        "primaryRenderer": {"playlistPanelVideoRenderer": {"videoId": "video"}},
+                        "counterpart": [{"counterpartRenderer": {"playlistPanelVideoRenderer": {"videoId": "audio"}}}],
+                    },
+                }]}}}}}}]}}}}}))
+            }
+            _ => panic!("unexpected request: {endpoint}"),
+        });
+        api.switch_mock_account("old-channel");
+        let backend = crate::backend::Backend::mocked(api, h.dir.clone());
+        let (audio, video) = (song("audio"), song("video"));
+        h.love(&audio);
+        h.love(&video);
+        let req = Req::Like { video_id: video.id.clone(), like: false };
+        let epoch = backend.api().epoch();
+        let UnlikeWrite::AfterNotice(pending) = h.state().begin_unlike(&[video], req, true, epoch).unwrap().0 else {
+            panic!("expected an undo notice");
+        };
+        assert_eq!(h.heart(&["audio"]), Heart::Loved);
+
+        h.state().settle_now(&backend, Undo::Unlike(pending).into_req());
+        backend.api().switch_mock_account("new-channel");
+        assert_eq!(h.db.love_dates("audio").unwrap(), None, "settling must discover and unlike the audio");
+        assert_eq!(h.heart(&["audio"]), Heart::None);
+        h.liked.insert(audio.id);
+        assert_eq!(h.heart(&["audio"]), Heart::Liked, "a like on the new channel is not a love");
     }
 
     #[test]

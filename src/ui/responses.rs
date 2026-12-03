@@ -950,11 +950,7 @@ impl App {
         for id in ids {
             self.ratings.invalidate(&id);
             self.liked.remove(&id);
-            let listed = self.opened(super::LIKED_MUSIC).and_then(|o| o.c.tracks.iter().find(|t| t.id == id).cloned());
-            if let Some(t) = listed {
-                self.lists.set_liked(&[t], false);
-            }
-            self.lists.edits.confirm_likes(std::slice::from_ref(&id), &[]);
+            self.lists.confirm_unliked(&id);
         }
     }
 

@@ -339,13 +339,18 @@ impl Loved {
 
     pub fn confirm_unliked(&mut self, db: &LibraryDb, ids: &[String]) -> anyhow::Result<()> {
         db.clear_likes(ids)?;
+        self.forget(ids);
+        Ok(())
+    }
+
+    /// Reflect a rating cleared by the backend without writing it to SQLite again.
+    pub(super) fn forget(&mut self, ids: &[String]) {
         if ids.iter().any(|id| self.contains(id)) {
             let loved = std::sync::Arc::make_mut(&mut self.0);
             for id in ids {
                 loved.remove(id);
             }
         }
-        Ok(())
     }
 
     /// What an Undo needs to love `ids` again as they were, dates and all.
