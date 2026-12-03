@@ -601,7 +601,7 @@ fn pill_button(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool, lab
 
 /// A [`pill`]'s body under what's in it, filled with `fill` (`h`: how hovered it is):
 /// the rect it's drawn in, a little smaller while pressed.
-pub fn pill_body(ui: &Ui, resp: &Response, rect: Rect, fill: Color32, primary: bool, h: f32) -> Rect {
+fn pill_body(ui: &Ui, resp: &Response, rect: Rect, fill: Color32, primary: bool, h: f32) -> Rect {
     let c = &crate::preset::active().app.controls;
     let r = rect.shrink(if resp.is_pointer_button_down_on() { (1.0 - c.press_scale) * 10.0 } else { 0.0 });
     if let Some([y, blur, a]) = c.shadow {

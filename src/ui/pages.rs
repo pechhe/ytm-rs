@@ -1326,7 +1326,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
                     }
                     if let Some(on) = dj
-                        && super::dj::playlist_switch(ui, on)
+                        && pill(ui, crate::tr!("dj-playlist-switch"), Some(icon::DISC_3), on).on_hover_text(crate::tr!("dj-playlist-switch-tip")).clicked()
                     {
                         acts.push(Action::DjPlaylist(id.to_owned(), !on));
                     }
