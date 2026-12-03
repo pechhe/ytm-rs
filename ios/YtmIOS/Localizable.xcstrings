@@ -88,6 +88,18 @@
     "Repeat off": {},
     "Repeat one": {},
     "Repeating this song": {},
+    "Rule group (%lld items)": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": { "stringUnit": { "state": "translated", "value": "Rule group (%lld item)" } },
+              "other": { "stringUnit": { "state": "translated", "value": "Rule group (%lld items)" } }
+            }
+          }
+        }
+      }
+    },
     "Rules": {},
     "Save": {},
     "Search": {},
@@ -110,6 +122,7 @@
     "Syncing...": {},
     "Tracks (%lld)": {},
     "Transition style": {},
+    "Unsupported rule": {},
     "Upload": {},
     "Uploaded Tracks": {},
     "Value (e.g. 30, 2025-06-01, 120, 8A)": {},

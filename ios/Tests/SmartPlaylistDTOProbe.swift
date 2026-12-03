@@ -29,5 +29,26 @@ struct SmartPlaylistDTOProbe {
             .replacingOccurrences(of: #""name":"Nested""#, with: #""name":"Edited""#).utf8))
         precondition(actual == expected)
         print("Flat edits and nested smart playlist JSON round-trip without losing fields.")
+        try verifyRuleLabels()
+    }
+
+    private enum MissingRuleLabel: Error { case unsupportedRule, groupPlural }
+
+    private static func verifyRuleLabels() throws {
+        let catalog = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("YtmIOS/Localizable.xcstrings")
+        let json = try JSONDecoder().decode(SmartJSON.self, from: Data(contentsOf: catalog))
+        guard case let .object(root) = json, case let .object(strings) = root["strings"], strings["Unsupported rule"] != nil else {
+            throw MissingRuleLabel.unsupportedRule
+        }
+        guard case let .object(label) = strings["Rule group (%lld items)"],
+              case let .object(localizations) = label["localizations"], case let .object(english) = localizations["en"],
+              case let .object(variations) = english["variations"], case let .object(plural) = variations["plural"],
+              case let .object(one) = plural["one"], case let .object(other) = plural["other"],
+              case let .object(oneUnit) = one["stringUnit"], case let .object(otherUnit) = other["stringUnit"],
+              oneUnit["value"] == .string("Rule group (%lld item)"), otherUnit["value"] == .string("Rule group (%lld items)") else {
+            throw MissingRuleLabel.groupPlural
+        }
+        print("Rule group labels support singular and plural; Unsupported rule is in the catalog.")
     }
 }
