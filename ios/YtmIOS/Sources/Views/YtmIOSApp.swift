@@ -90,6 +90,8 @@ enum Demo {
     static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
     /// `-YtmDemoStation <name>`: the station `-YtmDemoRadio` tunes in, rather than the first.
     static var station: String? { UserDefaults.standard.string(forKey: "YtmDemoStation") }
+    /// `-YtmDemoRadioPage stations|tape`: the Radio page shown, rather than On air.
+    static var radioPage: String? { UserDefaults.standard.string(forKey: "YtmDemoRadioPage") }
 
     /// The station, at an address that can't resolve.
     static func brokenStation(_ station: RadioStation) -> RadioStation {

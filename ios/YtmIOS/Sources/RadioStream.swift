@@ -212,7 +212,8 @@ enum RadioStream {
         return response
     }
 
-    private static func download(_ url: URL, client: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {
+    /// `url`'s body, refused once it's more than `limit` bytes, said or found.
+    static func download(_ url: URL, client: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {
         let (body, response) = try await client.bytes(from: url)
         do {
             let http = try checked(response)
