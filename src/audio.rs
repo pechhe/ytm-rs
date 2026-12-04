@@ -1194,21 +1194,66 @@ const INSTANT_PAUSE_AFTER: Duration = Duration::from_millis(INSTANT_FADE_MS as u
 #[derive(Default)]
 struct PlayIntent(Option<(u64, bool)>);
 
+/// The engine's playback, as a generation-gated play intent finds it.
+#[derive(Clone, Copy, Default)]
+struct Playback {
+    /// What the player holds (0: nothing).
+    current: u64,
+    /// The generation last asked for.
+    wanted: u64,
+    /// A DJ mix not heard yet: the song mixing out, which the UI still shows, and the one
+    /// mixing in.
+    preroll: Option<(u64, u64)>,
+}
+
+impl Playback {
+    /// Whether `generation` is what's heard now and, if so, the generation whose Start
+    /// may still come in under it.
+    fn heard(self, generation: u64) -> Option<Option<u64>> {
+        if generation == 0 {
+            return None;
+        }
+        match self.preroll {
+            Some((out, incoming)) if incoming == self.wanted && (generation == out || generation == incoming) => {
+                Some((self.current != incoming).then_some(incoming))
+            }
+            _ => (generation == self.current && generation == self.wanted).then_some(None),
+        }
+    }
+}
+
 impl PlayIntent {
     // Resolve on dequeue: the playback generation can change after the UI queues a command.
-    fn dispatch(&mut self, command: AudioCmd, loaded: u64, wanted: u64) -> Option<AudioCmd> {
+    fn dispatch(&mut self, command: AudioCmd, playback: Playback) -> Option<AudioCmd> {
         match command {
-            AudioCmd::PauseFor(generation) => (generation != 0 && generation == loaded && generation == wanted).then_some(AudioCmd::Pause),
-            AudioCmd::SetPlayingFor { generation, playing } if generation != 0 && generation == wanted => {
-                if generation == loaded {
-                    Some(if playing { AudioCmd::Resume } else { AudioCmd::Pause })
-                } else {
-                    self.0 = Some((generation, playing));
-                    None
+            AudioCmd::PauseFor(generation) => {
+                let incoming = playback.heard(generation)?;
+                self.hold(incoming, false);
+                Some(AudioCmd::Pause)
+            }
+            AudioCmd::SetPlayingFor { generation, playing } => {
+                let command = if playing { AudioCmd::Resume } else { AudioCmd::Pause };
+                match playback.heard(generation) {
+                    Some(incoming) => {
+                        self.hold(incoming, playing);
+                        Some(command)
+                    }
+                    None if generation != 0 && generation == playback.wanted => {
+                        self.0 = Some((generation, playing));
+                        None
+                    }
+                    None => None,
                 }
             }
-            AudioCmd::SetPlayingFor { .. } => None,
             command => Some(command),
+        }
+    }
+
+    /// A Start still to come under what's heard keeps the intent applied to it: an explicit
+    /// skip's Start would otherwise lift the pause.
+    fn hold(&mut self, incoming: Option<u64>, playing: bool) {
+        if let Some(generation) = incoming {
+            self.0 = Some((generation, playing));
         }
     }
 
@@ -2341,10 +2386,13 @@ fn run(
         let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
         // Generation-gated play intents resolve here, before anything reads the command.
         let cmd = match rx.recv_timeout(timeout) {
-            Ok(command) => match play_intent.dispatch(command, current, status.wanted_gen.load(Ordering::Acquire)) {
-                Some(command) => Ok(command),
-                None => continue,
-            },
+            Ok(command) => {
+                let playback = Playback { current, wanted: status.wanted_gen.load(Ordering::Acquire), preroll: dj_preroll.as_ref().filter(|p| !p.link.heard()).map(|p| (p.request.out_gen, p.request.in_gen)) };
+                match play_intent.dispatch(command, playback) {
+                    Some(command) => Ok(command),
+                    None => continue,
+                }
+            }
             other => other,
         };
         let seeking = matches!(cmd, Ok(AudioCmd::Seek(_) | AudioCmd::SeekLive { .. }));
@@ -3414,8 +3462,9 @@ mod tests {
         tx.send(AudioCmd::PauseFor(generation.load(Ordering::Relaxed))).unwrap();
         tx.send(AudioCmd::PauseFor(13)).unwrap();
         generation.store(13, Ordering::Release);
-        assert!(owner.dispatch(rx.try_recv().unwrap(), 12, generation.load(Ordering::Acquire)).is_none());
-        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), 13, generation.load(Ordering::Acquire)), Some(AudioCmd::Pause)));
+        let at = |current| Playback { current, wanted: generation.load(Ordering::Acquire), preroll: None };
+        assert!(owner.dispatch(rx.try_recv().unwrap(), at(12)).is_none());
+        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), at(13)), Some(AudioCmd::Pause)));
     }
 
     #[test]
@@ -3425,15 +3474,40 @@ mod tests {
         for playing in [false, true] {
             tx.send(AudioCmd::SetPlayingFor { generation: 12, playing }).unwrap();
         }
-        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), 12, 12), Some(AudioCmd::Pause)));
-        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), 12, 12), Some(AudioCmd::Resume)));
+        let loaded = Playback { current: 12, wanted: 12, preroll: None };
+        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), loaded), Some(AudioCmd::Pause)));
+        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), loaded), Some(AudioCmd::Resume)));
         for playing in [true, false] {
             tx.send(AudioCmd::SetPlayingFor { generation: 13, playing }).unwrap();
         }
         for cmd in rx.try_iter() {
-            assert!(owner.dispatch(cmd, 12, 13).is_none());
+            assert!(owner.dispatch(cmd, Playback { current: 12, wanted: 13, preroll: None }).is_none());
         }
         assert!(owner.start_paused(13, false));
+    }
+
+    /// Mixing into B, the UI still shows A (and the paired device sees A): its Pause and
+    /// a handoff's pause act on the mix now, and B's Start, still to come, stays paused.
+    #[test]
+    fn play_intents_for_the_song_mixing_out_act_on_the_mix() {
+        let mut owner = PlayIntent::default();
+        let prerolling = Playback { current: 0, wanted: 13, preroll: Some((12, 13)) };
+        assert!(matches!(owner.dispatch(AudioCmd::SetPlayingFor { generation: 12, playing: false }, prerolling), Some(AudioCmd::Pause)));
+        assert!(owner.start_paused(13, false), "an explicit skip's Start doesn't lift the pause");
+        assert!(matches!(owner.dispatch(AudioCmd::PauseFor(12), prerolling), Some(AudioCmd::Pause)));
+        assert!(matches!(owner.dispatch(AudioCmd::SetPlayingFor { generation: 12, playing: true }, prerolling), Some(AudioCmd::Resume)));
+        assert!(!owner.start_paused(13, true), "the latest intent wins");
+        // B started under A: no Start is left to hold an intent for.
+        let mixing = Playback { current: 13, wanted: 13, preroll: Some((12, 13)) };
+        assert!(matches!(owner.dispatch(AudioCmd::PauseFor(12), mixing), Some(AudioCmd::Pause)));
+        assert!(!owner.start_paused(13, false));
+        // Heard, B is what's playing: a pause for A is stale.
+        let heard = Playback { current: 13, wanted: 13, preroll: None };
+        assert!(owner.dispatch(AudioCmd::PauseFor(12), heard).is_none());
+        assert!(owner.dispatch(AudioCmd::SetPlayingFor { generation: 12, playing: false }, heard).is_none());
+        // Skipped past the mix: neither song is asked for any more.
+        let skipped = Playback { current: 13, wanted: 14, preroll: Some((12, 13)) };
+        assert!(owner.dispatch(AudioCmd::PauseFor(12), skipped).is_none());
     }
 
     #[test]
