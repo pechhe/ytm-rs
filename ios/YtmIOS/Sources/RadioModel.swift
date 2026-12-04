@@ -18,6 +18,11 @@ public final class RadioModel: ObservableObject {
 
     @Published public private(set) var stations: [RadioStation] = []
     @Published public private(set) var currentStation: RadioStation?
+    /// Counts station starts, including the same station tuned again; not a logo found
+    /// for the station on.
+    public private(set) var tunes = 0
+    /// The logo the other device sent for the station on (see `tune`).
+    private var handedLogo: String?
     @Published public private(set) var nowPlaying: String?
     /// The lock screen follows: a stream that gives up with nothing left to play is shown
     /// stopped there at once, held audio or not.
@@ -92,10 +97,12 @@ public final class RadioModel: ObservableObject {
     }
 
     /// The station list, read again: the station on takes a logo found for it since it
-    /// was tuned in, for On air, the tape and the player.
+    /// was tuned in, for On air, the tape and the player, in place of none or of the one
+    /// the other device sent. It's the same tune still.
     private func stationsChanged(_ list: [RadioStation]) {
         stations = list
-        if let on = currentStation, on.logo == nil, let logo = list.first(where: { $0.url == on.url })?.logo {
+        if let on = currentStation, on.logo == nil || on.logo == handedLogo,
+           let logo = list.first(where: { $0.url == on.url })?.logo, !logo.isEmpty, logo != on.logo {
             currentStation?.logo = logo
         }
     }
@@ -161,8 +168,14 @@ public final class RadioModel: ObservableObject {
         stations = store.radioStations()
     }
 
-    public func tune(_ station: RadioStation) {
+    /// Tunes `station` in. `handedLogo` is the logo the other device sent with it, if it
+    /// was handed over: drawn while the station has none of its own here, until one is found.
+    public func tune(_ station: RadioStation, handedLogo: String? = nil) {
         stop()
+        var station = station
+        if station.logo?.isEmpty ?? true { station.logo = handedLogo }
+        self.handedLogo = handedLogo
+        tunes += 1
         currentStation = station
         do {
             // The radio is the player from here, whether or not the station plays: a song
@@ -213,7 +226,7 @@ public final class RadioModel: ObservableObject {
 
     /// Tunes the station in afresh: what was held ended with the stream.
     public func retry() {
-        if let currentStation { tune(currentStation) }
+        if let currentStation { tune(currentStation, handedLogo: handedLogo) }
     }
 
     /// The transport's middle button: Retry once the stream has given up, else play or pause.
@@ -239,6 +252,7 @@ public final class RadioModel: ObservableObject {
         output = nil
         ring = nil
         currentStation = nil
+        handedLogo = nil
         nowPlaying = nil
         health = .idle
         isPaused = false
@@ -521,6 +535,29 @@ public final class RadioModel: ObservableObject {
             (300_000, false, false, false),  // held, but it can't be decoded
         ]
         return cases.allSatisfy { Self.audioLeft(behindMs: $0.0, queued: $0.1, decodable: $0.2) == $0.3 }
+    }
+
+    /// A station handed over that's kept here without a logo: it draws the one the other
+    /// device sent, until one is found for it here, which takes its place on the same tune.
+    /// A station with a logo of its own here keeps it, and Retry keeps the one sent.
+    func handedLogoProbe() -> Bool {
+        let saved = stations
+        stop()
+        defer { stop(); stations = saved }
+        let (sent, found) = ("https://peer.example/logo.png", "https://kiosk.example/logo.png")
+        let kept = RadioStation(name: "Kiosk", url: "sample:handed-logo", about: "", added: true)
+        stations = saved + [kept]
+        tune(kept, handedLogo: sent)
+        let tuned = tunes
+        guard currentStation?.logo == sent else { return false }
+        retry()
+        guard currentStation?.logo == sent, tunes == tuned + 1 else { return false }
+        var withLogo = kept
+        withLogo.logo = found
+        stationsChanged(saved + [withLogo])
+        guard currentStation?.logo == found, tunes == tuned + 1 else { return false }
+        tune(withLogo, handedLogo: sent)
+        return currentStation?.logo == found
     }
 
     /// Asking again about a song caught before another: A, then B, then rewound to A. It's

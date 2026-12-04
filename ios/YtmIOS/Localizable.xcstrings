@@ -95,6 +95,7 @@
     "FAIL %@: %@": {},
     "FAIL %@: Apple did not select HE-AAC (format %u)": {},
     "FAIL: A failed station didn't take the player, or offered Retry with audio left to play.": {},
+    "FAIL: A handed-over station's own logo didn't replace the one sent, or counted as a new tune.": {},
     "FAIL: A song asked about again after another was caught was saved twice, or matched the wrong capture.": {},
     "FAIL: A song didn't take over from the played-out station.": {},
     "FAIL: A stream refused before any audio left playback shown as playing, or offered no Retry.": {},
@@ -162,6 +163,7 @@
       }
     },
     "Layout (preview)": {},
+    "PASS: A handed-over station drew the logo sent until its own was found, on the same tune.": {},
     "PASS: A song asked about again after another was caught returned its first capture.": {},
     "PASS: A stream refused before any audio offered Retry and showed playback stopped.": {},
     "PASS: Back 30 s on a played-out station a song had taken over replayed what was held, without reconnecting.": {},

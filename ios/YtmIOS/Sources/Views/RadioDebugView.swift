@@ -60,6 +60,10 @@ struct RadioDebugView: View {
                 if RadioModel.dedupeProbe() { record("PASS: A song asked about again after another was caught returned its first capture.") }
                 else { record("FAIL: A song asked about again after another was caught was saved twice, or matched the wrong capture.") }
             }
+            if args.contains("--radio-handed-logo-check") {
+                if radio.handedLogoProbe() { record("PASS: A handed-over station drew the logo sent until its own was found, on the same tune.") }
+                else { record("FAIL: A handed-over station's own logo didn't replace the one sent, or counted as a new tune.") }
+            }
             // `--radio-denied-check <url>`: a stream that refuses before sending any audio.
             if let i = args.firstIndex(of: "--radio-denied-check"), args.indices.contains(i + 1) { await deniedProbe(args[i + 1]) }
             // `--radio-rewind-check <url>`: a stream that sends some audio, drops, and refuses
