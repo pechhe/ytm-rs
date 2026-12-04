@@ -45,6 +45,8 @@ pub struct RadioUi {
     scrub: Option<i64>,
     /// Where the rewind bars draw the playhead and what's held, steadied.
     timeline: timeline::Timeline,
+    /// The playhead or live state was moved during this pass (see `pass_ends`).
+    moved: bool,
     /// The gain last given to the radio's player.
     gain: Option<f32>,
     /// The song player was playing last frame.
@@ -423,6 +425,20 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// A pass begins: what was done before it (a media key, a remote) is drawn by it as it is.
+pub(super) fn pass_begins(radio: &mut RadioUi) {
+    radio.moved = false;
+}
+
+/// A pass ends. If the playhead or live state moved during it (Back 30 s, a seek, Go live,
+/// pause or play), whatever was drawn before that (the bar's "Live", drawn ahead of its
+/// buttons) is out of date: the pass is drawn again before it's shown.
+pub(super) fn pass_ends(radio: &mut RadioUi, ctx: &egui::Context) {
+    if std::mem::take(&mut radio.moved) {
+        ctx.request_discard("radio: the playhead moved mid-pass");
+    }
+}
+
 /// Debug screenshots can exercise the views without streaming a live station.
 fn snapshot(app: &mut App) -> Snapshot {
     if cfg!(debug_assertions) && super::dev_var("YTM_RADIO_SAMPLE") == Some("1") {
@@ -629,6 +645,7 @@ impl Sample {
 // ---- What the options do, to the radio or the sample -----------------------------------
 
 fn seek(app: &mut App, at: i64) {
+    app.radio_ui.moved = true;
     app.radio_ui.cancel_capture_resume(&app.audio);
     app.radio_ui.timeline.jump(Some(at));
     if let Some(s) = &mut app.radio_ui.sample {
@@ -640,6 +657,7 @@ fn seek(app: &mut App, at: i64) {
 }
 
 fn go_live(app: &mut App) {
+    app.radio_ui.moved = true;
     app.radio_ui.cancel_capture_resume(&app.audio);
     app.radio_ui.timeline.jump(None);
     if let Some(s) = &mut app.radio_ui.sample {
@@ -652,6 +670,7 @@ fn go_live(app: &mut App) {
 }
 
 fn toggle_pause(app: &mut App, snap: &Snapshot) {
+    app.radio_ui.moved = true;
     app.radio_ui.cancel_capture_resume(&app.audio);
     if failed(snap) {
         // Tuned in afresh: what was held ended with the stream.
@@ -1316,6 +1335,40 @@ fn length(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bar draws "Live" ahead of its buttons: a pass whose Back 30 s takes it out of
+    /// live is drawn again (without acting twice) before it's shown; one that moves nothing
+    /// is drawn once.
+    #[test]
+    fn a_pass_that_moves_the_playhead_is_drawn_again_before_it_is_shown() {
+        let ctx = egui::Context::default();
+        let mut radio = RadioUi::default();
+        let mut live = true;
+        let mut passes = Vec::new();
+        let frame = |input: egui::RawInput, radio: &mut RadioUi, live: &mut bool, passes: &mut Vec<(bool, bool)>| {
+            let mut out = ctx.run_ui(input, |ui| {
+                pass_begins(radio);
+                let badge = *live;
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    // As `seek` does.
+                    *live = false;
+                    radio.moved = true;
+                }
+                passes.push((badge, *live));
+                pass_ends(radio, ui.ctx());
+            });
+            out.textures_delta.clear();
+            out.platform_output.num_completed_passes
+        };
+        let back_30 = egui::Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let n = frame(egui::RawInput { events: vec![back_30], ..Default::default() }, &mut radio, &mut live, &mut passes);
+        assert_eq!(n, 2);
+        // The first pass drew "Live" over a playhead gone back; the one shown agrees.
+        assert_eq!(passes, [(true, false), (false, false)]);
+        passes.clear();
+        assert_eq!(frame(egui::RawInput::default(), &mut radio, &mut live, &mut passes), 1);
+        assert_eq!(passes, [(false, false)]);
+    }
 
     #[test]
     fn a_failed_stream_never_has_a_live_badge() {

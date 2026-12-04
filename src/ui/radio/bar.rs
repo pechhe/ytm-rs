@@ -34,7 +34,9 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     let line_y = full.bottom() - (full.height() * 0.17).clamp(11.0, 15.0);
     let ty = (row.top() + line_y - 9.0) / 2.0;
     let inner = transport_inner(&chrome);
-    let pos = app.radio_ui.scrub.or(snap.position_ms);
+    // Where the playhead's drawn, as On air and the Tape say it: held at a seek until the
+    // sound gets there, not the nothing read till then.
+    let pos = app.radio_ui.scrub.or_else(|| drawn(app, ui, snap).map(|s| s.pos));
     let behind = pos.map_or(0, |p| behind_ms(snap, p));
     let badge = playback_badge(snap, is_live(app, snap));
     let (held, state) = labels(ui, snap, behind, badge, accent);
