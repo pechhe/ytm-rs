@@ -1,11 +1,13 @@
 import AVFoundation
+import Combine
 import MediaPlayer
 
 /// Music and radio share the process-wide system session and remote commands.
 /// Switching owners does not deactivate the session or let an old player publish
-/// lock-screen metadata for the new one.
+/// lock-screen metadata for the new one. Its owner is what the mini player and Now
+/// Playing show.
 @MainActor
-final class PlaybackSession {
+final class PlaybackSession: ObservableObject {
     static let shared = PlaybackSession()
     enum Owner { case music, radio }
 
@@ -18,7 +20,7 @@ final class PlaybackSession {
         var interruption: (Bool, Bool) -> Void = { _, _ in }
     }
 
-    private(set) var owner: Owner?
+    @Published private(set) var owner: Owner?
     private var music: Controls?
     private var radio: Controls?
     private var observer: NSObjectProtocol?

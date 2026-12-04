@@ -1,9 +1,11 @@
 import SwiftUI
 
 /// The playing song, full screen: its cover over a gradient of the cover's own colour,
-/// the transport, and the DJ and queue buttons. Sized to fit without scrolling.
+/// the transport, and the DJ and queue buttons. Sized to fit without scrolling. While the
+/// radio is the player, it's the station's instead.
 struct NowPlayingView: View {
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @Environment(\.dismiss) private var dismiss
@@ -17,12 +19,14 @@ struct NowPlayingView: View {
 
     var body: some View {
         ZStack {
-            Self.gradient(backdrop)
-                .id(backdrop.description)
+            Self.gradient(radio.isThePlayer(over: player) ? Self.radioBackdrop : backdrop)
+                .id(radio.isThePlayer(over: player) ? "radio" : backdrop.description)
                 .transition(.opacity)
                 .ignoresSafeArea()
 
-            if let track = player.currentTrack {
+            if radio.isThePlayer(over: player), let station = radio.currentStation {
+                radioContent(station)
+            } else if let track = player.currentTrack {
                 content(track)
             } else {
                 VStack {
@@ -126,11 +130,63 @@ struct NowPlayingView: View {
         .padding(.horizontal, 24)
     }
 
+    static let radioBackdrop = UIColor(red: 0.45, green: 0.08, blue: 0.2, alpha: 1)
+
+    /// The radio's: the station's tile for a cover, what's on, the rewind bar over what's
+    /// held, the transport and "What's this song?" with its answer.
+    private func radioContent(_ station: RadioStation) -> some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                topBar(context: String(localized: "Radio"), menu: false)
+                gap(min: 8, max: 36)
+                GeometryReader { g in
+                    StationTile(name: station.name, on: true, size: min(g.size.width, g.size.height))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+                .frame(maxWidth: .infinity)
+                .layoutPriority(1)
+            }
+            .contentShape(Rectangle())
+            .gesture(pullToClose)
+            .layoutPriority(1)
+
+            gap(min: 16, max: .infinity)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: radio.onAirLine ?? station.name)
+                    .font(.title2.bold())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text(verbatim: radio.onAirLine == nil ? station.about : station.name)
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            gap(min: 14, max: 36)
+            RewindBar()
+            gap(min: 8, max: 32)
+            RadioTransport()
+            gap(min: 6, max: 28)
+            VStack(spacing: 10) {
+                WhatsThisButton()
+                if let found = radio.identified, !radio.isAsking {
+                    ResultCard(capture: found)
+                } else if let status = radio.captureStatus {
+                    Text(verbatim: status).font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.bottom, 8)
+        }
+        .padding(.horizontal, 24)
+    }
+
     private func gap(min: CGFloat, max: CGFloat) -> some View {
         Spacer(minLength: min).frame(maxHeight: max)
     }
 
-    private func topBar(context: String) -> some View {
+    private func topBar(context: String, menu: Bool = true) -> some View {
         HStack {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.down").font(.title3.weight(.semibold)).frame(width: 44, height: 44)
@@ -145,6 +201,8 @@ struct NowPlayingView: View {
                 Image(systemName: "ellipsis").font(.title3.weight(.semibold)).frame(width: 44, height: 44)
             }
             .accessibilityLabel("Song menu")
+            .opacity(menu ? 1 : 0)
+            .disabled(!menu)
         }
         .padding(.horizontal, -12)
         .frame(height: 44)
