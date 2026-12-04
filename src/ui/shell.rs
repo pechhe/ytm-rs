@@ -1975,8 +1975,9 @@ pub(super) fn play_button(app: &App, ui: &mut Ui, center: Pos2, playing: bool, b
 pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let full = ui.max_rect();
     // A station on: the bar is the radio's (see `radio::bar`).
+    let remote = super::handoff::remote_on_bar(app).cloned();
     let radio = super::radio::on_bar(app);
-    if radio.is_none() {
+    if radio.is_none() && remote.is_none() {
         // A click on the bar's empty space opens Now playing, or closes it, as on the website.
         // Registered first, so everything on the bar keeps its own clicks.
         if ui.interact(full, ui.scope_id().with("bar-np"), Sense::click()).clicked() {
@@ -2017,6 +2018,9 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("bar-shadow")));
             vgradient(&p, Rect::from_min_max(pos2(full.left(), full.top() - px), pos2(full.right(), full.top())), Color32::TRANSPARENT, theme::shade(a));
         }
+    }
+    if let Some(state) = remote {
+        return super::handoff::remote_bar(app, ui, &state, now);
     }
     if let Some(snap) = radio {
         return super::radio::bar(app, ui, &snap, now);
@@ -2609,35 +2613,32 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if right_btn(ui, icon::MIC_VOCAL, crate::tr!("settings-lyrics"), lyrics_on).clicked() {
         app.toggle_lyrics();
     }
-    // Where the music plays: network speakers' kind, its name saying which, lit only while
-    // the music goes (or is on its way) to them. Not found yet, or let go of while nothing
-    // plays, they're only what's picked.
-    let kind = app.destination.kind();
-    let mut lit = false;
-    let name = match kind {
-        None => crate::tr!("settings-output-device").to_owned(),
-        Some(_) => {
-            use crate::audio::RemoteState;
+    if cfg!(target_os = "macos") {
+        let online = app.device_handoff.as_ref().and_then(crate::handoff::Mac::peer_transport).is_some();
+        let button = right_btn(ui, icon::MONITOR_SPEAKER, crate::tr!("handoff-devices"), online);
+        super::handoff::devices_menu(app, &button);
+    } else {
+        // Where the music plays: the speaker is lit only while playback goes to it.
+        use crate::audio::RemoteState;
+        let kind = app.destination.kind();
+        let state = app.audio.remote_state();
+        let lit = kind.is_some() && matches!(state, RemoteState::Connecting | RemoteState::Playing);
+        let name = if kind.is_none() {
+            crate::tr!("settings-output-device").to_owned()
+        } else {
             let to = super::pages::destination_label(app);
             let to = to.as_str();
-            match app.audio.remote_state() {
-                RemoteState::Connecting => {
-                    lit = true;
-                    crate::tr!("settings-connecting-to", name = to).to_owned()
-                }
-                RemoteState::Playing => {
-                    lit = true;
-                    crate::tr!("settings-playing-on", name = to).to_owned()
-                }
+            match state {
+                RemoteState::Connecting => crate::tr!("settings-connecting-to", name = to).to_owned(),
+                RemoteState::Playing => crate::tr!("settings-playing-on", name = to).to_owned(),
                 RemoteState::Failed(_) => crate::tr!("settings-couldnt-play-on", name = to).to_owned(),
                 RemoteState::Idle => crate::tr!("settings-play-on-picked", name = to).to_owned(),
             }
-        }
-    };
-    let out = right_btn(ui, kind.map_or(icon::MONITOR_SPEAKER, crate::destination::Kind::icon), &name, lit);
-    let opened = out.clicked();
-    let popup = widgets::menu_popup(&out).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
-    super::pages::play_on_menu(app, opened, popup, 320.0);
+        };
+        let out = right_btn(ui, kind.map_or(icon::MONITOR_SPEAKER, crate::destination::Kind::icon), &name, lit);
+        let popup = widgets::menu_popup(&out).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
+        super::pages::play_on_menu(app, out.clicked(), popup, 320.0);
+    }
     if app.tempo_on {
         tempo_button(app, ui, button_rect(rx), size, bar_rest, accent, dot_floor);
         rx -= right_button_step;

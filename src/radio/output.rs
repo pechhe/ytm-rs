@@ -2,7 +2,7 @@
 //! card by a second or two, and the sound card plays silence when it catches up.
 
 use std::num::NonZero;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use ytm_core::radio::Timeshift;
 use super::decode::{Pcm, StreamDecoder};
 
 enum Cmd {
-    Play { buffer: Arc<Timeshift>, from: u64 },
+    Play { buffer: Arc<Timeshift>, from: u64, started: Arc<Started>, paused: bool },
     Pause,
     Resume,
     Stop,
@@ -23,29 +23,44 @@ enum Cmd {
 /// The radio's own player, beside the app's song player (which pauses while it plays).
 pub struct Output {
     tx: Sender<Cmd>,
+    started: Mutex<Arc<Started>>,
+    pub paused: AtomicBool,
+}
+
+#[derive(Default)]
+struct Started {
     /// The moment being heard, in ms since the epoch (0: nothing yet).
-    pub position_ms: Arc<AtomicI64>,
-    pub paused: Arc<AtomicBool>,
+    position_ms: Arc<AtomicI64>,
+    ready: AtomicBool,
 }
 
 impl Output {
     pub fn new() -> Self {
         let (tx, rx) = unbounded();
-        let position_ms = Arc::new(AtomicI64::new(0));
-        let paused = Arc::new(AtomicBool::new(false));
-        let pos = position_ms.clone();
-        let spawned = std::thread::Builder::new().name("radio-out".into()).spawn(move || run(&rx, &pos));
+        let spawned = std::thread::Builder::new().name("radio-out".into()).spawn(move || run(&rx));
         if let Err(e) = spawned {
             log::warn!("radio: {e}");
         }
-        Self { tx, position_ms, paused }
+        Self { tx, started: Default::default(), paused: AtomicBool::new(false) }
     }
 
     /// Plays `buffer` from chunk `from` on (`LIVE`: from a moment behind the live edge, once
     /// the station's first burst is in), in place of what played.
     pub fn play(&self, buffer: Arc<Timeshift>, from: u64) {
-        self.paused.store(false, Ordering::Relaxed);
-        let _ = self.tx.send(Cmd::Play { buffer, from });
+        self.play_mode(buffer, from, false);
+    }
+
+    pub fn play_mode(&self, buffer: Arc<Timeshift>, from: u64, paused: bool) {
+        let started = Arc::<Started>::default();
+        // A draining old feed must never mark a new station as playing.
+        *self.started.lock().unwrap() = started.clone();
+        self.paused.store(paused, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::Play { buffer, from, started, paused });
+    }
+
+    pub fn playback(&self) -> (i64, bool) {
+        let started = self.started.lock().unwrap();
+        (started.position_ms.load(Ordering::Relaxed), started.ready.load(Ordering::Acquire))
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -54,7 +69,7 @@ impl Output {
     }
 
     pub fn stop(&self) {
-        self.position_ms.store(0, Ordering::Relaxed);
+        *self.started.lock().unwrap() = Arc::default();
         let _ = self.tx.send(Cmd::Stop);
     }
 
@@ -69,14 +84,14 @@ pub const LIVE: u64 = u64::MAX;
 /// How far behind the live edge live is: room for the stream's jitter.
 const LIVE_LAG_MS: i64 = 2_000;
 
-fn run(rx: &Receiver<Cmd>, position: &Arc<AtomicI64>) {
+fn run(rx: &Receiver<Cmd>) {
     // Opened on the first play, kept until the app quits.
     let mut sink: Option<(rodio::MixerDeviceSink, rodio::Player)> = None;
     let mut decoding: Option<Arc<AtomicBool>> = None;
     let mut volume = 1.0;
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Cmd::Play { buffer, from } => {
+            Cmd::Play { buffer, from, started, paused } => {
                 if let Some(old) = decoding.take() {
                     old.store(true, Ordering::Relaxed);
                 }
@@ -102,8 +117,10 @@ fn run(rx: &Receiver<Cmd>, position: &Arc<AtomicI64>) {
                 let _ = std::thread::Builder::new().name("radio-decode".into()).spawn(move || decode(&buffer, from, &ending, &tx));
                 decoding = Some(stop);
                 player.clear();
-                player.append(Feed::new(pcm, position.clone()));
-                player.play();
+                if paused { player.pause(); }
+                player.append(Feed::new(pcm, started.position_ms.clone()));
+                if !paused { player.play(); }
+                started.ready.store(true, Ordering::Release);
             }
             Cmd::Pause => {
                 if let Some((_, p)) = &sink {
@@ -122,7 +139,6 @@ fn run(rx: &Receiver<Cmd>, position: &Arc<AtomicI64>) {
                 if let Some((_, p)) = &sink {
                     p.clear();
                 }
-                position.store(0, Ordering::Relaxed);
             }
             Cmd::Volume(v) => {
                 volume = v;

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::audio::AudioCmd;
-use crate::backend::{self, Req};
+use crate::backend::{self, PlayMode, Req};
 use crate::link::Link;
 use crate::lyrics::Lyrics;
 use crate::library_db::LibraryDbDesktopExt;
@@ -19,6 +19,7 @@ enum Start {
     Usual,
     Swap,
     Kept,
+    Transfer { paused: bool },
 }
 
 impl App {
@@ -454,6 +455,19 @@ impl App {
         self.start_current(at, report, Start::Usual);
     }
 
+    pub(super) fn start_handoff_tracks(&mut self, tracks: Vec<Track>, at: Duration, playing: bool, repeat: Repeat) -> bool {
+        if !self.queue.replace(tracks, 0, None) {
+            return false;
+        }
+        super::radio::pause_station(self);
+        self.drop_pending_play();
+        self.queue_source = None;
+        self.queue.repeat = repeat;
+        self.recoveries = 0;
+        self.start_current(at, false, Start::Transfer { paused: !playing });
+        true
+    }
+
     /// The video on show, when one is: the music video playing, or the one picked on a
     /// song's switch. Lyrics are timed to the song, so they don't go with it.
     pub(super) fn shown_video(&self) -> Option<&Track> {
@@ -536,14 +550,16 @@ impl App {
     /// `Swap`: the same play going on as its song version or its music video, from `at`.
     fn start_current(&mut self, at: Duration, report: bool, start: Start) {
         let kept = matches!(start, Start::Kept);
-        let swap = (std::mem::take(&mut self.resume_as_song) && !kept) || matches!(start, Start::Swap);
+        let transferring = matches!(start, Start::Transfer { .. });
+        let mode = if matches!(start, Start::Transfer { paused: true }) { PlayMode::Paused } else if report { PlayMode::Report } else { PlayMode::Silent };
+        let swap = (std::mem::take(&mut self.resume_as_song) && !kept && !transferring) || matches!(start, Start::Swap);
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
         self.note_where_left();
         // Noted again once it's playing: one that fails to start has got nowhere.
         self.left_from = None;
         let Some(track) = self.current().cloned() else { return };
         // A link's time goes before where it was left (#597).
-        let linked = if at.is_zero() && !swap && !kept { self.link_start(&track.id, track.duration) } else { None };
+        let linked = if at.is_zero() && !swap && !kept && !transferring { self.link_start(&track.id, track.duration) } else { None };
         // A long track picked again picks up where it was left (not in a jam, which plays
         // at the host's position). Come to by Next, the queue or radio, it starts over.
         let resumed = (linked.is_none() && picked && at.is_zero() && report && !swap && !self.jam.active()).then(|| self.resume.at(&track.id)).flatten();
@@ -551,7 +567,7 @@ impl App {
         // Picking up mid-song (a resume, a download that broke off): the position is the
         // song version's when one was playing, so that goes on; a music video stays one.
         // Likewise a song's music video.
-        let carried = if kept || (at.is_zero() && !swap) || self.jam.active() { None } else { self.playing_as().cloned() };
+        let carried = if kept || transferring || (at.is_zero() && !swap) || self.jam.active() { None } else { self.playing_as().cloned() };
         // A link's time is a new play starting partway in: no picking up, as from 0:00.
         let from = linked.unwrap_or(at);
         self.queue.started();
@@ -584,15 +600,15 @@ impl App {
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
         // on); going back or picking a song cuts over.
-        self.audio.send(if self.handoff && from.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
+        self.audio.send(if self.handoff && from.is_zero() && !transferring { AudioCmd::Handoff } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
         // A carried song version goes with its music video, which plays if the song won't.
         // A kept row uses the current preference even when its play starts partway in.
-        let song_of = if carried.is_none() && (at.is_zero() || swap || kept) { self.song_of(&track) } else { None };
+        let song_of = if !transferring && carried.is_none() && (at.is_zero() || swap || kept) { self.song_of(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
-        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried.map(Box::new) });
+        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, mode, song_of, song: carried.map(Box::new) });
         self.show_in_media(&shown);
         if let Some(m) = &mut self.media {
             m.start(from);
@@ -758,7 +774,7 @@ impl App {
         self.audio.set_gapless(self.gapless);
     }
 
-    fn alloc_generation(&mut self) -> u64 {
+    pub(super) fn alloc_generation(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
     }
@@ -1095,6 +1111,9 @@ impl App {
     }
 
     pub(super) fn seek_to(&mut self, at: Duration) {
+        if let Some(handoff) = &mut self.device_handoff {
+            handoff.position_changed();
+        }
         self.seek_wheel_seeked(at.as_secs_f32());
         if self.resume_at.is_some() {
             // Restored but not loaded yet (nothing for the player to seek): move the start point instead.

@@ -28,7 +28,7 @@ pub mod tempo;
 pub enum AudioCmd {
     /// A decoder is ready for playback generation `generation`; stale generations are dropped.
     /// A decoder started mid-song (`at` > 0) is the seekable kind.
-    Start { generation: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration },
+    Start { generation: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration, paused: bool },
     /// Queue the next song's pre-warmed `Tempo` source directly behind `after` for gapless playback.
     QueueNext { after: u64, generation: u64, tempo: Box<tempo::Tempo<TrackDecoder>>, song_ms: Arc<AtomicU64>, shared: Arc<Shared>, fallback_duration_ms: u64 },
     /// Drop any queued gapless next track that hasn't started yet (queue/settings changed).
@@ -38,6 +38,8 @@ pub enum AudioCmd {
     /// A decoder positioned at `at`, replacing the current one; only the latest seek's lands.
     Replace { generation: u64, seek: u64, decoder: TrackDecoder, at: Duration, seekable: bool },
     Pause,
+    /// Acknowledged handoff can pause only the playback instance that was transferred.
+    PauseFor(u64),
     Resume,
     Stop,
     /// Another song is on its way: with crossfade on, fade this one out instead of
@@ -107,6 +109,8 @@ fn now_ms() -> u64 {
 #[derive(Default)]
 pub struct AudioStatus {
     pub position_ms: AtomicU64,
+    /// Advances after the decoder lands a seek, including seeks smaller than a heartbeat's drift tolerance.
+    pub seek_revision: AtomicU64,
     /// When `position_ms` was sampled (ms since EPOCH), for smooth extrapolation.
     sampled_at: AtomicU64,
     pub duration_ms: AtomicU64,
@@ -984,6 +988,22 @@ const INSTANT_PAUSE_AFTER: Duration = Duration::from_millis(INSTANT_FADE_MS as u
 
 /// When a pause due at `pause_at` really pauses the players: with the fade turned off
 /// on the way (`instant`), once the rest of it has gone the quick way.
+fn pause_for(expected: u64, loaded: u64, wanted: u64) -> Option<AudioCmd> {
+    (expected != 0 && expected == loaded && expected == wanted).then_some(AudioCmd::Pause)
+}
+
+#[cfg(test)]
+#[test]
+fn a_handoff_pause_cannot_pause_the_next_playback_instance() {
+    // The acknowledgment was valid when the UI queued the effect. The audio owner may
+    // see a new request or a new decoder before it processes the queued pause.
+    let effect = ytm_core::handoff::Effect::PauseLocal { playback_generation: 12 };
+    let ytm_core::handoff::Effect::PauseLocal { playback_generation } = effect else { unreachable!() };
+    assert!(matches!(pause_for(playback_generation, 12, 12), Some(AudioCmd::Pause)));
+    assert!(pause_for(playback_generation, 12, 13).is_none());
+    assert!(pause_for(playback_generation, 13, 13).is_none());
+}
+
 fn pause_due(pause_at: Option<Instant>, instant: bool, now: Instant) -> Option<Instant> {
     match instant {
         true => pause_at.map(|at| at.min(now + INSTANT_PAUSE_AFTER)),
@@ -1955,8 +1975,16 @@ fn run(
             Some(_) => Duration::from_secs(3600),
         };
         let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
-        match rx.recv_timeout(timeout) {
-            Ok(AudioCmd::Start { generation, mut decoder, shared: s, at }) => {
+        let command = match rx.recv_timeout(timeout) {
+            Ok(AudioCmd::PauseFor(generation)) => match pause_for(generation, current, status.wanted_gen.load(Ordering::Acquire)) {
+                Some(command) => Ok(command),
+                None => continue,
+            },
+            other => other,
+        };
+        match command {
+            Ok(AudioCmd::PauseFor(_)) => unreachable!("generation-gated pause was resolved"),
+            Ok(AudioCmd::Start { generation, mut decoder, shared: s, at, paused }) => {
                 if generation != status.wanted_gen.load(Ordering::Relaxed) {
                     log::debug!("audio: dropping stale generation {generation}");
                     continue;
@@ -2018,10 +2046,16 @@ fn run(
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 song_ms = Arc::new(AtomicU64::new(0));
                 position_start = at + lead;
+                if paused {
+                    player.pause();
+                    fading.clear();
+                }
                 player.append(Meter::new(tempo(decoder, position_start, &song_ms), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone()));
-                player.play();
-                if let Some(destination::Stream::Chromecast(cast)) = &output.remote {
-                    cast.track_ready();
+                if !paused {
+                    player.play();
+                    if let Some(destination::Stream::Chromecast(cast)) = &output.remote {
+                        cast.track_ready();
+                    }
                 }
                 // 0 means the stream didn't say; keep the length the UI already knows.
                 if s.duration_ms > 0 {
@@ -2041,8 +2075,10 @@ fn run(
                 prepared_seek = start_prepared_seek(&s, seekable);
                 ending_sent = false;
                 status.stream_ms.store(s.duration_ms, Ordering::Relaxed);
+                status.set_position(position_start.as_millis() as u64);
+                status.hushed.store(paused, Ordering::Relaxed);
+                status.playing.store(!paused && output.is_open(), Ordering::Relaxed);
                 status.loaded_gen.store(generation, Ordering::Release);
-                status.playing.store(true, Ordering::Relaxed);
             }
             Ok(AudioCmd::QueueNext { after, generation, tempo: next_tempo, song_ms: next_song_ms, shared: s, fallback_duration_ms }) => {
                 let prev_failed = (after == current
@@ -2145,6 +2181,7 @@ fn run(
                 put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
+                status.seek_revision.fetch_add(1, Ordering::Release);
                 wake();
             }
             Ok(AudioCmd::SleepAt(at)) => sleep = at.map(|at| SleepTimer::new(at, Instant::now())),
@@ -2330,6 +2367,7 @@ fn run(
                     log::debug!("audio: seek to {pos:?} in place");
                     position_start = pos;
                     status.set_position(pos.as_millis() as u64);
+                    status.seek_revision.fetch_add(1, Ordering::Release);
                     wake();
                     continue;
                 }

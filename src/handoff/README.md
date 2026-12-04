@@ -1,0 +1,32 @@
+# Mac playback handoff
+
+**Settings → Devices → Pair iPhone** opens a five-minute pairing window. The
+Mac advertises `_peach-handoff._tcp` over Bonjour (`v=1`, stable device `id`).
+The WebSocket has `/pair` for text PAKE messages (4 KiB cap) and `/link` for
+sealed binary frames (64 KiB cap). The paired iPhone connects to the Mac; the
+Mac does not initiate a LAN connection to the iPhone. See the [protocol
+contract](../../crates/ytm-core/src/handoff/README.md) for framing and transfer
+semantics. The [development peer](../../examples/handoff-peer.md) supports both
+roles.
+
+Build with `PEACH_HANDOFF_RELAY_URL` and `PEACH_HANDOFF_RELAY_TOKEN` in the
+build environment (normally from `bws run`). To override them at runtime, use a
+macOS generic-password item with service **Peach Music Handoff**, account
+**relay-override**, and the `RelayConfig` JSON (`url`, `access_token`) as the
+password. Manage that item in Keychain Access rather than passing secrets on a
+command line. Restart after changing the item and pair again to provision the
+new configuration. Without either configuration, only LAN is used. The
+internet switch controls this Mac's relay connection; the iPhone still owns
+its own transport preference.
+
+The profile's `handoff/pair.json` contains the peer metadata and the complete
+codec checkpoint, never the key or relay credentials. It is replaced atomically
+by the single profile owner. A per-pair Keychain item contains the key, relay
+configuration and a checkpoint witness. Keychain is committed first, then the
+profile record, then the corresponding frame may be sent or acted on. A crash
+between the two durable writes or a profile-only restore requires pairing again;
+neither can roll back accepted counters. “Forget” removes both records.
+
+For a development-only relay check, first pair normally, then restart the Mac
+app with `YTM_HANDOFF_NO_LAN=1` and switch the existing peer to `relay`. The
+peer retains the pairing as long as its process is running.

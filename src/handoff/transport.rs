@@ -27,6 +27,7 @@ use super::wire::{self, IO_TIMEOUT, PAIRING_BYTES};
 
 const SERVICE: &str = "_peach-handoff._tcp.local.";
 const MAX_LAN_CONNECTIONS: usize = 8;
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 pub type Frame = Arc<[u8]>;
 
 pub enum NetEvent {
@@ -85,15 +86,14 @@ pub async fn lan(local: Device, pairing_epoch: Arc<AtomicU64>, inbox: Inbox, fra
     };
     inbox.send(NetEvent::LanReady);
     let mut jobs = JoinSet::new();
-    let mut connection = 0_u64;
     loop {
         tokio::select! {
             _ = &mut stop => break,
             _ = jobs.join_next(), if !jobs.is_empty() => (),
             stream = listener.accept(), if jobs.len() < MAX_LAN_CONNECTIONS => {
                 let Ok((stream, _)) = stream else { break };
-                connection += 1;
-                jobs.spawn(serve(stream, connection, pairing_epoch.clone(), inbox.clone(), frames.subscribe()));
+                let id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+                jobs.spawn(serve(stream, id, pairing_epoch.clone(), inbox.clone(), frames.subscribe()));
             }
         }
     }
@@ -211,12 +211,11 @@ async fn link<S: AsyncRead + AsyncWrite + Unpin>(
 pub async fn relay(pairing: Pairing, inbox: Inbox, frames: broadcast::Sender<Frame>, mut stop: oneshot::Receiver<()>) {
     let retry = async {
         let mut backoff = Duration::from_secs(1);
-        let mut connection = 0_u64;
         loop {
             if let Some(socket) = wire::connect_relay(&pairing).await {
-                connection += 1;
+                let id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
                 let since = tokio::time::Instant::now();
-                link(socket, Transport::Relay, connection, &inbox, frames.subscribe()).await;
+                link(socket, Transport::Relay, id, &inbox, frames.subscribe()).await;
                 if since.elapsed() >= Duration::from_secs(20) {
                     backoff = Duration::from_secs(1);
                 }
@@ -226,4 +225,45 @@ pub async fn relay(pairing: Pairing, inbox: Inbox, frames: broadcast::Sender<Fra
         }
     };
     tokio::select! { _ = &mut stop => (), _ = retry => () }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::connect_async;
+
+    #[tokio::test]
+    async fn closed_pair_path_refuses_upgrade_and_link_exchanges_binary_and_pong() {
+        timeout(IO_TIMEOUT, async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let inbox = Inbox { tx, wake: None };
+            let epoch = Arc::new(AtomicU64::new(0));
+            let (frames, _) = broadcast::channel(8);
+            let send = frames.clone();
+            let server = tokio::spawn(async move {
+                for id in 1..=2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    serve(socket, id, epoch.clone(), inbox.clone(), frames.subscribe()).await;
+                }
+            });
+            assert!(
+                matches!(connect_async(format!("ws://{addr}/pair")).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == StatusCode::NOT_FOUND)
+            );
+            let (mut link, _) = connect_async(format!("ws://{addr}/link")).await.unwrap();
+            assert!(matches!(rx.recv().await, Some(NetEvent::Connected(Transport::Lan))));
+            link.send(Message::Text("ping".into())).await.unwrap();
+            assert_eq!(link.next().await.unwrap().unwrap(), Message::Text("pong".into()));
+            link.send(Message::Binary(vec![1, 2, 3].into())).await.unwrap();
+            assert!(matches!(rx.recv().await, Some(NetEvent::Frame(Transport::Lan, 2, frame)) if *frame == [1, 2, 3]));
+            send.send(Arc::from([4_u8, 5, 6])).unwrap();
+            assert_eq!(link.next().await.unwrap().unwrap(), Message::Binary(vec![4, 5, 6].into()));
+            link.close(None).await.unwrap();
+            assert!(matches!(rx.recv().await, Some(NetEvent::Disconnected(Transport::Lan, 2))));
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }

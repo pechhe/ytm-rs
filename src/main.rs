@@ -27,6 +27,7 @@ mod discord;
 mod downloads;
 mod hotkeys;
 mod images;
+mod handoff;
 mod jam;
 mod innertube;
 mod jsc;

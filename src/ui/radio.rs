@@ -49,6 +49,8 @@ pub struct RadioUi {
     /// The station is what's in front: it was played after the last song started, so the
     /// player bar is the radio's while it's on (see `on_bar`).
     front: bool,
+    /// A new tuning, even to the same URL, supersedes any pending handoff acknowledgment.
+    generation: u64,
     /// What the OS's media controls were last told about the station: title and artist.
     media_shown: Option<(String, String)>,
     view: View,
@@ -174,6 +176,7 @@ pub(super) fn on_bar(app: &mut App) -> Option<Snapshot> {
 
 /// Play or pause, from the keyboard, the tray or the OS: whichever the player bar shows.
 pub(super) fn toggle_front(app: &mut App) {
+    if super::handoff::remote_toggle(app) { return; }
     match on_bar(app) {
         Some(snap) => toggle_pause(app, &snap),
         None => app.toggle(),
@@ -445,6 +448,7 @@ impl Sample {
             position_ms: Some(self.position(now)),
             span: Some((self.from_ms, now)),
             paused: self.paused_at.is_some(),
+            output_ready: true,
             capturing: self.capturing,
             identified: self.identified.clone(),
             asking: self.asking_since.is_some(),
@@ -540,7 +544,13 @@ fn identify(app: &mut App) {
     }
 }
 
-fn tune(app: &mut App, station: Station) {
+pub(super) fn tune(app: &mut App, station: Station) {
+    tune_mode(app, station, false);
+}
+
+fn tune_mode(app: &mut App, station: Station, paused: bool) {
+    app.radio_ui.generation = app.alloc_generation();
+    app.radio_ui.front = true;
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
         s.show = station.about.clone();
@@ -548,11 +558,62 @@ fn tune(app: &mut App, station: Station) {
         s.stopped = false;
         s.from_ms = now - 4 * 60_000;
         s.behind_ms = 0;
-        s.paused_at = None;
+        s.paused_at = paused.then_some(now);
         return;
     }
     hush_songs(app);
-    app.radio.play(station);
+    app.radio.play(station, paused);
+}
+
+pub(super) fn generation(app: &App) -> u64 { app.radio_ui.generation }
+
+pub(super) fn handoff_command(app: &mut App, command: &ytm_core::handoff::Command) -> bool {
+    use ytm_core::handoff::Command;
+    let Some(snap) = on_bar(app) else { return false };
+    match command {
+        Command::Pause if !snap.paused => toggle_pause(app, &snap),
+        Command::Resume if snap.paused => toggle_pause(app, &snap),
+        Command::Next => go_live(app),
+        Command::Prev => rewind_30(app, &snap),
+        _ => (),
+    }
+    true
+}
+
+pub(super) fn start_handoff(app: &mut App, radio: &ytm_core::handoff::Radio, playing: bool) -> Option<u64> {
+    let url = url::Url::parse(&radio.station_id).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() || !url.username().is_empty() || url.password().is_some()
+        || radio.station_id.len() > 2048 || radio.station_name.trim().is_empty() {
+        return None;
+    }
+    if app.buffering {
+        app.generation = app.alloc_generation();
+        app.audio.status.wanted_gen.store(app.generation, std::sync::atomic::Ordering::Release);
+        app.audio.send(crate::audio::AudioCmd::Stop);
+        app.buffering = false;
+    }
+    refresh(app);
+    let station = all_stations(app).into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
+        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false,
+    });
+    tune_mode(app, station, !playing);
+    Some(generation(app))
+}
+
+pub(super) fn handoff_ready(app: &mut App, expected: u64, playing: bool) -> Option<Result<(), ytm_core::handoff::TransferFailure>> {
+    use ytm_core::handoff::TransferFailure;
+    if generation(app) != expected || !app.radio_ui.front {
+        return Some(Err(TransferFailure::Canceled));
+    }
+    let snap = snapshot(app);
+    if snap.station.is_none() || matches!(snap.live.health, Health::Failed(_)) {
+        return Some(Err(TransferFailure::StartFailed));
+    }
+    (snap.output_ready && snap.span.is_some() && if playing { !snap.paused && snap.position_ms.is_some() } else { snap.paused }).then_some(Ok(()))
+}
+
+pub(super) fn cancel_handoff(app: &mut App, expected: u64) {
+    if generation(app) == expected && app.radio_ui.front { stop(app); }
 }
 
 /// A station's tile was pressed: tune in, or pause and carry on if it's the one on.
@@ -602,7 +663,7 @@ enum Act {
 
 /// A song takes over: the station pauses where it is, still recording, and the bar is the
 /// song's.
-fn pause_station(app: &mut App) {
+pub(super) fn pause_station(app: &mut App) {
     app.radio_ui.front = false;
     if let Some(s) = &mut app.radio_ui.sample {
         s.paused_at.get_or_insert(now_ms() - s.behind_ms);

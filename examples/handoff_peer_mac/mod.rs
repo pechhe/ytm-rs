@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Result, bail};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use ytm_core::handoff::{CODE_LIFETIME_MS, CodeHolder, Device, DeviceKind, Event, FrameCodec, SequenceCheckpoint, Session, State, Track};
+use ytm_core::handoff::{CODE_LIFETIME_MS, CodeHolder, Device, DeviceKind, Event, FrameCodec, Session, State, Track};
 
 use super::{
     Peer, now_ms, protocol_error,
@@ -54,7 +54,8 @@ pub async fn run() -> Result<()> {
                                 upcoming: Vec::new(), current_index: Some(0), context_name: None, repeat: Default::default(), shuffle: false, dj_mode: false, radio: None, idle: false,
                             };
                             let mut new = Peer {
-                                session: Session::new(local.clone(), &pairing).map_err(protocol_error)?, codec: FrameCodec::new(&local, &pairing, SequenceCheckpoint::default()).map_err(protocol_error)?,
+                                session: Session::new(local.clone(), &pairing).map_err(protocol_error)?,
+                                codec: FrameCodec::new(&local, &pairing, update.initial_checkpoint.ok_or_else(|| anyhow::anyhow!("missing paired checkpoint"))?).map_err(protocol_error)?,
                                 state, generation: 1, pending: None, hold: false, lan: None, relay: None, fanout: Some(frames.clone()),
                             };
                             let event = new.local_event();

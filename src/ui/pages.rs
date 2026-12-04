@@ -1973,6 +1973,7 @@ pub(super) enum SettingsTab {
     #[default]
     Account,
     Connections,
+    Devices,
     Discord,
     General,
     Downloads,
@@ -2004,7 +2005,7 @@ mod tab_icons {
 
 impl SettingsTab {
     /// In the order they're listed.
-    pub(super) const ALL: [Self; 18] = [
+    pub(super) const ALL: [Self; if cfg!(target_os = "macos") { 19 } else { 18 }] = [
         Self::Playback,
         Self::Sound,
         Self::Equalizer,
@@ -2017,6 +2018,8 @@ impl SettingsTab {
         Self::AppIcon,
         Self::Account,
         Self::Connections,
+        #[cfg(target_os = "macos")]
+        Self::Devices,
         Self::Discord,
         Self::General,
         Self::Downloads,
@@ -2031,7 +2034,7 @@ impl SettingsTab {
         [
             (tr!("settings-group-listening"), &[Playback, Sound, Equalizer, Lyrics, Videos, Content]),
             (tr!("settings-group-look"), &[Themes, Appearance, Mini, AppIcon]),
-            (tr!("settings-group-accounts"), &[Account, Connections, Discord]),
+            (tr!("settings-group-accounts"), &[Account, Connections, #[cfg(target_os = "macos")] Devices, Discord]),
             (tr!("settings-group-app"), &[General, Downloads, Shortcuts, Advanced, About]),
         ]
     }
@@ -2050,6 +2053,7 @@ impl SettingsTab {
             Self::AppIcon => tr!("settings-app-icon"),
             Self::Account => tr!("settings-account"),
             Self::Connections => tr!("settings-connections"),
+            Self::Devices => tr!("handoff-devices"),
             // A name, as its own section has it.
             Self::Discord => "Discord",
             Self::General => tr!("settings-general"),
@@ -2075,6 +2079,7 @@ impl SettingsTab {
             Self::AppIcon => Path(tab_icons::IMAGE),
             Self::Account => Glyph(icon::CIRCLE_USER),
             Self::Connections => Glyph(icon::LINK),
+            Self::Devices => Glyph(icon::MONITOR_SPEAKER),
             Self::Discord => Path(tab_icons::GAMEPAD),
             Self::General => Glyph(icon::SETTINGS),
             Self::Downloads => Glyph(icon::DOWNLOAD),
@@ -2440,6 +2445,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
             settings_connections(app, ui);
             super::transfer::settings_section(app, ui);
         }
+        SettingsTab::Devices => super::handoff::settings(app, ui),
         SettingsTab::Discord => super::presence::settings(app, ui),
         SettingsTab::General => {
             settings_language(app, ui);

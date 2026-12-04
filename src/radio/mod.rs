@@ -91,6 +91,7 @@ pub struct Snapshot {
     /// The oldest and newest moments held.
     pub span: Option<(i64, i64)>,
     pub paused: bool,
+    pub output_ready: bool,
     pub capturing: bool,
     pub asking: bool,
     pub problem: Option<CaptureProblem>,
@@ -135,13 +136,13 @@ impl Radio {
     }
 
     /// Tunes in to `station`, live, in place of any other.
-    pub fn play(self: &Arc<Self>, station: Station) {
+    pub fn play(self: &Arc<Self>, station: Station, paused: bool) {
         let buffer = Arc::new(Timeshift::default());
         let live = Arc::new(Mutex::new(Live::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (http, wake_backend) = (self.backend.http(), self.backend.clone());
         self.backend.spawn(ingest::run(http, station.url.clone(), buffer.clone(), live.clone(), stop.clone(), move || wake_backend.wake()));
-        self.output.play(buffer.clone(), output::LIVE);
+        self.output.play_mode(buffer.clone(), output::LIVE, paused);
         *self.session.lock().unwrap() = Some(Session { station, buffer, live, stop });
         if self.capture.lock().unwrap().on {
             self.start_capture();
@@ -186,13 +187,14 @@ impl Radio {
         let Some(s) = s.as_ref() else {
             return Snapshot { capturing: c.on, identified: c.identified.clone(), ..Default::default() };
         };
-        let position = self.output.position_ms.load(Ordering::Relaxed);
+        let (position, output_ready) = self.output.playback();
         Snapshot {
             station: Some(s.station.clone()),
             live: s.live.lock().unwrap().clone(),
             position_ms: (position > 0).then_some(position),
             span: s.buffer.span(),
             paused: self.output.paused.load(Ordering::Relaxed),
+            output_ready,
             capturing: c.on,
             asking: c.asking,
             problem: c.problem.clone(),
@@ -254,7 +256,7 @@ impl Radio {
     /// "What's this?": what was on at the moment being heard (the live edge if nothing
     /// plays yet).
     pub fn identify_now(self: &Arc<Self>) {
-        let position = self.output.position_ms.load(Ordering::Relaxed);
+        let (position, _) = self.output.playback();
         let Some((from, live)) = self.current_span() else { return };
         let at = if position > 0 { position } else { live };
         let this = self.clone();

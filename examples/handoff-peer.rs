@@ -30,7 +30,7 @@ async fn connect_lan(address: &str) -> Result<Socket> {
     Ok(socket)
 }
 
-async fn pair(socket: &mut Socket, local: Device, pin: &str) -> Result<Pairing> {
+async fn pair(socket: &mut Socket, local: Device, pin: &str) -> Result<(Pairing, SequenceCheckpoint)> {
     let (mut joiner, join) = CodeJoiner::join(local, pin, now_ms()).map_err(protocol_error)?;
     socket.send(Ws::Text(serde_json::to_string(&join)?.into())).await?;
     while let Some(frame) = socket.next().await {
@@ -46,7 +46,7 @@ async fn pair(socket: &mut Socket, local: Device, pin: &str) -> Result<Pairing> 
             return Err(protocol_error(error));
         }
         if let Some(pairing) = update.pairing {
-            return Ok(pairing);
+            return Ok((pairing, update.initial_checkpoint.context("missing paired checkpoint")?));
         }
     }
     bail!("pairing link closed")
@@ -197,7 +197,7 @@ async fn main() -> Result<()> {
     };
     let base = address.trim_end_matches('/');
     let mut socket = connect_lan(&format!("{base}/pair")).await?;
-    let pairing = tokio::time::timeout(Duration::from_secs(30), pair(&mut socket, local.clone(), pin.trim()))
+    let (pairing, checkpoint) = tokio::time::timeout(Duration::from_secs(30), pair(&mut socket, local.clone(), pin.trim()))
         .await
         .context("pairing timed out")??;
     drop(socket);
@@ -207,7 +207,7 @@ async fn main() -> Result<()> {
     println!("paired (relay configured: {has_relay})");
     let mut peer = Peer {
         session: Session::new(local.clone(), &pairing).map_err(protocol_error)?,
-        codec: FrameCodec::new(&local, &pairing, SequenceCheckpoint::default()).map_err(protocol_error)?,
+        codec: FrameCodec::new(&local, &pairing, checkpoint).map_err(protocol_error)?,
         state: State {
             device: local,
             playing: false,

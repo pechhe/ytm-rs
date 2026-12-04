@@ -16,6 +16,7 @@ mod related;
 mod dev;
 mod dialogs;
 mod find;
+mod handoff;
 mod hotkeys;
 mod integrations;
 mod jam;
@@ -957,6 +958,8 @@ pub struct App {
     recognizing: recognize::Recognizing,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
+    device_handoff: Option<crate::handoff::Mac>,
+    handoff_playback: handoff::Playback,
     signing_in: Arc<AtomicBool>,
     toast: Option<(String, f64)>,
     toast_after_unlike: Option<String>,
@@ -1476,6 +1479,8 @@ impl App {
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
             jam: Default::default(),
+            device_handoff: None,
+            handoff_playback: Default::default(),
             toast: None,
             toast_after_unlike: None,
             undo: None,
@@ -1544,7 +1549,7 @@ impl App {
         if let Some(name) = dev_var("YTM_RADIO")
             && let Some(station) = crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))
         {
-            app.radio.play(station);
+            radio::tune(&mut app, station);
         }
         if dev_var("YTM_RADIO_CAPTURE") == Some("1") {
             app.radio.set_capture(true);
@@ -2102,6 +2107,7 @@ impl eframe::App for App {
         self.seek_wheel_rest(ctx, now);
         jam::dev_script(self, ctx, now);
         self.dev_skip(ctx, now);
+        handoff::tick(self, ctx);
         if self.page_changed < 0.0 {
             self.page_changed = now;
         }
@@ -2774,6 +2780,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(mac) = &mut self.device_handoff {
+            mac.event(ytm_core::handoff::Event::Bye);
+        }
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
