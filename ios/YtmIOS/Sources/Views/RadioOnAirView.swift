@@ -51,7 +51,7 @@ struct RadioOnAirView: View {
         let show = radio.streamProblem == nil ? radio.heardShow : nil
         let line = show.map(RadioFormat.title) ?? RadioFormat.worthShowing(radio.nowPlaying)
         return HStack(alignment: .center, spacing: 16) {
-            StationArt(name: station.name, image: show?.image, size: 112) { pictured = $0 }
+            StationArt(name: station.name, logo: station.logo, image: show?.image, size: 112) { pictured = $0 }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     if radio.isLive {
@@ -64,7 +64,7 @@ struct RadioOnAirView: View {
                         // The show's picture in the station's place: the station's own
                         // beside its name, once the picture is there to see.
                         if let image = show?.image, pictured == image {
-                            StationTile(name: station.name, on: true, size: 22).padding(.leading, 2)
+                            StationTile(name: station.name, logo: station.logo, on: true, size: 22).padding(.leading, 2)
                         }
                         Text(verbatim: station.name).foregroundStyle(.secondary).lineLimit(1)
                     }
@@ -110,7 +110,7 @@ struct RadioOnAirView: View {
                     ForEach(radio.stations) { s in
                         let on = s.url == radio.currentStation?.url
                         VStack(alignment: .leading, spacing: 6) {
-                            StationTile(name: s.name, on: on, size: 84)
+                            StationTile(name: s.name, logo: s.logo, on: on, size: 84)
                             Text(verbatim: s.name).font(.caption.weight(.semibold)).lineLimit(1).frame(width: 84, alignment: .leading)
                         }
                         .contentShape(Rectangle())
@@ -155,7 +155,7 @@ private struct ShowSchedule: View {
                 .font(.subheadline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(on ? Color.pink : .secondary)
                 .frame(width: 46, alignment: .leading)
-            StationArt(name: station.name, image: show.image, size: 40, on: false)
+            StationArt(name: station.name, logo: station.logo, image: show.image, size: 40, on: false)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: RadioFormat.title(show)).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text(verbatim: show.about ?? RadioFormat.hours(show)).font(.caption).foregroundStyle(.secondary).lineLimit(1)

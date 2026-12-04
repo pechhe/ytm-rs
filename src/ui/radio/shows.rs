@@ -156,7 +156,7 @@ pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
     }
     ui.add_space(8.0);
     for s in today.iter().copied() {
-        schedule_row(ui, s, name, now, accent);
+        schedule_row(ui, s, station, now, accent);
     }
     if !today.is_empty() && !tomorrow.is_empty() {
         ui.add_space(6.0);
@@ -164,14 +164,14 @@ pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
         widgets::text_at(ui, pos2(rect.left() + 10.0, rect.top() + 2.0), crate::tr!("radio-tomorrow"), theme::semibold(12.5), theme::text_dim(), rect.width());
     }
     for s in tomorrow {
-        schedule_row(ui, s, name, now, accent);
+        schedule_row(ui, s, station, now, accent);
     }
     ui.add_space(18.0);
 }
 
 /// One show in the schedule: its start, its picture (the station's own where it has none),
 /// its name and a line about it.
-fn schedule_row(ui: &mut Ui, s: &Show, station: &str, now: i64, accent: Color32) {
+fn schedule_row(ui: &mut Ui, s: &Show, station: &Station, now: i64, accent: Color32) {
     let on = s.on_at(now);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
     if on {
@@ -187,7 +187,7 @@ fn schedule_row(ui: &mut Ui, s: &Show, station: &str, now: i64, accent: Color32)
     }
     let thumb = Rect::from_min_size(pos2(x + 62.0, rect.center().y - 19.0), vec2(38.0, 38.0));
     // The station's own under it, while it loads and where there's none.
-    station_art(ui, thumb, station, None);
+    station_art(ui, thumb, &station.name, Art::of(station, false));
     if let Some(url) = &s.image {
         show_picture(ui, thumb, url);
     }

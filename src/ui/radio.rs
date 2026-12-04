@@ -17,7 +17,7 @@ use egui::{Color32, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use super::widgets::{self, pill};
 use super::{Action, App, Page};
-use crate::library_db::{RadioCapture, RadioStation};
+use crate::library_db::{RadioCapture, RadioLogoWanted, RadioStation};
 use crate::model::{Link, Thumb, Track};
 use crate::radio::{CaptureProblem, Health, Live, Snapshot, Station, go_back_point};
 use crate::theme::{self, icon};
@@ -28,6 +28,9 @@ const HOLDS_MS: i64 = crate::radio::BUFFER_MAX_AGE.as_millis() as i64;
 const LIVE_MS: i64 = 8_000;
 
 type Found = Arc<Mutex<Option<Result<Vec<Station>, String>>>>;
+/// Logos looked for, for the user's stations, to keep: the station looked for, and its
+/// logo's address (empty for none).
+type Logos = Arc<Mutex<Vec<(RadioLogoWanted, String)>>>;
 
 #[derive(Default)]
 pub struct RadioUi {
@@ -38,6 +41,9 @@ pub struct RadioUi {
     url: String,
     name: String,
     added: Vec<RadioStation>,
+    logos: Logos,
+    /// Stations (address and generation) whose logo is being looked for, or was this run.
+    logos_asked: std::collections::HashSet<(String, i64)>,
     history: CaptureHistory,
     /// `Radio::captures_changed` when the lists were read.
     seen: Option<u64>,
@@ -57,9 +63,8 @@ pub struct RadioUi {
     finding: bool,
     sample: Option<Sample>,
     pending_capture: Option<PendingCapture>,
-    /// The show picture fetched for the OS's media controls, where the OS can't fetch it
-    /// itself: its address, and the file once there.
-    media_cover: Option<(String, Option<String>)>,
+    /// The picture fetched for the OS's media controls, where the OS can't fetch it itself.
+    media_cover: Option<MediaCover>,
 }
 
 struct PendingCapture {
@@ -341,12 +346,8 @@ pub(super) fn media_owner(app: &mut App) -> crate::media::Owner {
 pub(super) fn sync_media(app: &mut App) {
     let Some(snap) = on_bar(app) else { return };
     let (name, line) = (station_name(&snap), media_line(app, &snap));
-    // The song heard's cover, else the show's picture, else the station's own.
-    let art = heard_capture(app, &snap)
-        .and_then(|c| c.track.as_ref())
-        .and_then(crate::backend::art_url)
-        .or_else(|| shows::heard(&snap).and_then(|s| s.image.clone()))
-        .or_else(|| snap.station.as_ref().and_then(station_cover));
+    let song = heard_capture(app, &snap).and_then(|c| c.track.as_ref()).and_then(crate::backend::art_url);
+    let art = media_art(song, shows::heard(&snap).and_then(|s| s.image.clone()), snap.station.as_ref());
     let cover = media_cover(app, art.as_deref());
     let Some(m) = &mut app.media else { return };
     m.set_station(&name, &line, cover.as_deref());
@@ -369,24 +370,116 @@ fn media_cover(app: &mut App, image: Option<&str>) -> Option<String> {
     if matches!(crate::proxy::active(), crate::proxy::Setting::System) {
         return Some(url.to_owned());
     }
-    match &app.radio_ui.media_cover {
-        Some((asked, file)) if asked == url => file.clone(),
-        _ => {
-            app.radio_ui.media_cover = Some((url.to_owned(), None));
-            app.fetch_media_cover(url.to_owned(), url.to_owned());
+    let now = std::time::Instant::now();
+    match MediaCover::next(&mut app.radio_ui.media_cover, url, now, cover_file_there) {
+        CoverStep::Use(file) => Some(file),
+        CoverStep::Fetch(key) => {
+            app.fetch_media_cover(key, url.to_owned());
             None
         }
+        CoverStep::Wait => None,
     }
 }
 
-/// A picture `media_cover` asked for has been downloaded to `file`: whether it was its.
-pub(super) fn media_cover_fetched(app: &mut App, url: &str, file: &str) -> bool {
-    match &mut app.radio_ui.media_cover {
-        Some((asked, got)) if asked == url => {
-            *got = Some(file.to_owned());
-            true
+/// A picture `media_cover` asked for has been downloaded to `file`, or failed (None):
+/// whether it was its.
+pub(super) fn media_cover_fetched(app: &mut App, key: &str, file: Option<&str>) -> bool {
+    MediaCover::fetched(&mut app.radio_ui.media_cover, key, file, std::time::Instant::now())
+}
+
+/// Whether a cover's `file://` file is still there.
+fn cover_file_there(file: &str) -> bool {
+    file.strip_prefix("file://").is_some_and(|p| std::path::Path::new(p).is_file())
+}
+
+/// A picture for the OS's media controls, downloaded through the app's own client: its
+/// address, the short key its file is named by (a long signed address is too long for a
+/// file name), and the file once there. One song's cover replaces another's in their
+/// folder, so a file kept is checked before it's handed over again, and fetched again if
+/// it's gone. A download that failed, or never answered, is tried again a little later, a
+/// few times in all.
+struct MediaCover {
+    url: String,
+    key: String,
+    file: Option<String>,
+    /// When its download began, while it's under way. One overtaken by another cover's is
+    /// dropped and says nothing, so past its deadline it's taken to have failed.
+    fetching: Option<std::time::Instant>,
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CoverStep {
+    /// Hand this file to the OS.
+    Use(String),
+    /// Download the picture, into a file named by this key.
+    Fetch(String),
+    /// None to hand over yet: downloading, waiting to try again, or given up.
+    Wait,
+}
+
+impl MediaCover {
+    /// Downloads of one picture tried before giving up on it (until it's asked for again
+    /// after another).
+    const TRIES: u32 = 4;
+    /// How long a download is waited for before it's taken to have failed: past its own
+    /// deadline (a station logo's, see `integrations::COVER_DEADLINE`), so it has ended.
+    const FETCH_WAIT: Duration = Duration::from_secs(ytm_core::radio::logo::DEADLINE_SECS + 5);
+
+    /// The short key for a picture's address: `radio-` and its SHA-256.
+    fn key(url: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("radio-{:x}", Sha256::digest(url.as_bytes()))
+    }
+
+    /// What to do for `url` now, given which files are still there (`exists`).
+    fn next(slot: &mut Option<Self>, url: &str, now: std::time::Instant, exists: impl Fn(&str) -> bool) -> CoverStep {
+        let cover = match slot {
+            Some(c) if c.url == url => c,
+            _ => slot.insert(Self { url: url.to_owned(), key: Self::key(url), file: None, fetching: None, failures: 0, retry_at: None }),
+        };
+        if let Some(file) = &cover.file {
+            if exists(file) {
+                return CoverStep::Use(file.clone());
+            }
+            // Gone (another cover took its folder): fetched again.
+            cover.file = None;
         }
-        _ => false,
+        if let Some(since) = cover.fetching {
+            if now < since + Self::FETCH_WAIT {
+                return CoverStep::Wait;
+            }
+            // No answer: a try that failed.
+            cover.failed(now);
+        }
+        if cover.failures >= Self::TRIES || cover.retry_at.is_some_and(|at| now < at) {
+            return CoverStep::Wait;
+        }
+        cover.fetching = Some(now);
+        CoverStep::Fetch(cover.key.clone())
+    }
+
+    /// The download for `key` ended: in `file`, or failed (None). Whether it was this one's.
+    fn fetched(slot: &mut Option<Self>, key: &str, file: Option<&str>, now: std::time::Instant) -> bool {
+        let Some(cover) = slot.as_mut().filter(|c| c.key == key) else { return false };
+        match file {
+            Some(file) => {
+                cover.fetching = None;
+                cover.file = Some(file.to_owned());
+                cover.failures = 0;
+                cover.retry_at = None;
+            }
+            None => cover.failed(now),
+        }
+        true
+    }
+
+    /// Its download failed: tried again after 4, 8, then 16 s.
+    fn failed(&mut self, now: std::time::Instant) {
+        self.fetching = None;
+        self.failures += 1;
+        self.retry_at = Some(now + Duration::from_secs(2 << self.failures.min(4)));
     }
 }
 
@@ -494,12 +587,49 @@ fn refresh(app: &mut App) {
         app.radio_ui.seen = Some(changed);
         app.radio_ui.history = CaptureHistory::new(app.library_db.radio_captures(300).unwrap_or_default());
         app.radio_ui.added = app.library_db.radio_stations().unwrap_or_default();
+        find_logos(app);
+    }
+    for (wanted, logo) in std::mem::take(&mut *app.radio_ui.logos.lock().unwrap()) {
+        // Not if the station was removed (or removed and added again) while it was looked for.
+        if !app.library_db.set_radio_station_logo(&wanted, &logo).unwrap_or(false) {
+            continue;
+        }
+        if !logo.is_empty() {
+            app.radio.set_logo(&wanted.url, &logo);
+        }
+        if let Some(s) = app.radio_ui.added.iter_mut().find(|s| s.url == wanted.url) {
+            s.logo = Some(logo);
+        }
     }
     if app.radio_ui.searching
         && let Some(r) = app.radio_ui.found.lock().unwrap().take()
     {
         app.radio_ui.results = Some(r);
         app.radio_ui.searching = false;
+    }
+}
+
+/// Looks for the logos of the user's stations that have none yet, off the UI thread. A look
+/// that couldn't tell (offline, say) is tried again a little later, then next launch.
+fn find_logos(app: &mut App) {
+    for wanted in app.library_db.radio_logos_wanted().unwrap_or_default() {
+        if !app.radio_ui.logos_asked.insert((wanted.url.clone(), wanted.generation)) {
+            continue;
+        }
+        let (slot, backend, dir) = (app.radio_ui.logos.clone(), app.backend.clone(), crate::radio::logos::dir(&app.backend));
+        app.backend.spawn(async move {
+            for attempt in 1.. {
+                if let Ok(found) = crate::radio::logos::find(&dir, &wanted.url, &wanted.name).await {
+                    slot.lock().unwrap().push((wanted, found.unwrap_or_default()));
+                    backend.wake();
+                    return;
+                }
+                let Some(wait) = ytm_core::radio::logo::retry_after(attempt) else { break };
+                log::info!("radio: no answer about {}'s logo yet; asking again in {wait} s", wanted.name);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+            log::info!("radio: no answer about {}'s logo; asking again next launch", wanted.name);
+        });
     }
 }
 
@@ -625,8 +755,8 @@ impl Sample {
             identified,
             capturing: true,
             added: vec![
-                RadioStation { url: "https://kioskradio.example/stream".into(), name: "Kiosk Radio".into(), added_at: 0 },
-                RadioStation { url: "https://dublab.example/stream".into(), name: "Dublab".into(), added_at: 0 },
+                RadioStation { url: "https://kioskradio.example/stream".into(), name: "Kiosk Radio".into(), added_at: 0, logo: Some(String::new()) },
+                RadioStation { url: "https://dublab.example/stream".into(), name: "Dublab".into(), added_at: 0, logo: Some(String::new()) },
             ],
             next: vec![SONGS[6], SONGS[7]],
         }
@@ -806,11 +936,21 @@ pub(super) fn start_handoff(app: &mut App, radio: &ytm_core::handoff::Radio, pla
         app.buffering = false;
     }
     refresh(app);
-    let station = all_stations(app).into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
-        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false,
-    });
+    let station = handed_station(all_stations(app), radio);
     tune_mode(app, station, !playing);
     Some(generation(app))
+}
+
+/// The station a handoff tunes to: the one here as it's kept here, else as it was sent. Its
+/// logo is the one here, else the one sent, so one kept here without a logo still shows it.
+fn handed_station(here: Vec<Station>, radio: &ytm_core::handoff::Radio) -> Station {
+    let mut station = here.into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
+        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false, logo: None,
+    });
+    if station.logo.as_deref().is_none_or(str::is_empty) {
+        station.logo = radio.logo_url().map(str::to_owned);
+    }
+    station
 }
 
 pub(super) fn handoff_ready(app: &mut App, expected: u64, playing: bool) -> Option<Result<(), ytm_core::handoff::TransferFailure>> {
@@ -858,7 +998,7 @@ fn remove_station(app: &mut App, url: &str) {
 
 fn add_station(app: &mut App, url: String, name: String) {
     if let Some(s) = &mut app.radio_ui.sample {
-        s.added.push(RadioStation { url, name, added_at: now_ms() });
+        s.added.push(RadioStation { url, name, added_at: now_ms(), logo: Some(String::new()) });
         return;
     }
     let _ = app.library_db.add_radio_station(&url, &name);
@@ -999,7 +1139,13 @@ impl CaptureHistory {
 /// Every station to pick from: the presets, then the user's own.
 fn all_stations(app: &App) -> Vec<Station> {
     let mut all = crate::radio::stations::presets();
-    all.extend(app.radio_ui.added.iter().map(|a| Station { name: a.name.clone(), url: a.url.clone(), about: host_of(&a.url), added: true }));
+    all.extend(app.radio_ui.added.iter().map(|a| Station {
+        name: a.name.clone(),
+        url: a.url.clone(),
+        about: host_of(&a.url),
+        added: true,
+        logo: a.logo.clone().filter(|l| !l.is_empty()),
+    }));
     all
 }
 
@@ -1057,10 +1203,20 @@ fn result_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
 
 // ---- Shared drawing ---------------------------------------------------------------------
 
-/// The station's mark, for stations with no art of their own: its short name on a tile,
-/// `lit` in the station's colour (see `station_color`) while it's the one on.
-fn station_art(ui: &Ui, rect: Rect, name: &str, lit: Option<Color32>) {
+/// The station's art, at any size, a badge's to the hero's: its logo, once that has loaded
+/// and proved big enough (see [`logo_shown`]), else its short name on a tile, lit in the
+/// station's colour while it's the one on. True when it's the logo.
+fn station_art(ui: &Ui, rect: Rect, name: &str, Art { logo, lit }: Art) -> bool {
     let radius = art_radius(rect);
+    match logo.map(|url| logo_shown(ui, rect, radius, url)) {
+        Some(Some(true)) => return true,
+        // Still loading: the tile, without a name that would flash before the logo.
+        Some(None) => {
+            widgets::fill_rounded(ui, rect, radius, theme::glass(0.09));
+            return false;
+        }
+        Some(Some(false)) | None => {}
+    }
     widgets::fill_rounded(ui, rect, radius, lit.unwrap_or(theme::glass(0.09)));
     let mark = name.trim_start_matches("BBC Radio ").trim_end_matches(" FM").trim_end_matches(" Radio");
     let ink = lit.map_or(theme::text(), theme::on_fill);
@@ -1071,12 +1227,18 @@ fn station_art(ui: &Ui, rect: Rect, name: &str, lit: Option<Color32>) {
         g = widgets::galley(ui, mark, theme::bold(size), ink, f32::INFINITY);
     }
     ui.painter().galley(rect.center() - g.size() / 2.0, g, ink);
+    false
 }
 
-/// The station's own picture for the OS's media controls, where it has one: none yet.
-fn station_cover(_station: &Station) -> Option<String> {
-    // The station logos make this the station's logo.
-    None
+/// The picture for the OS's media controls: the song heard's cover, else the show's
+/// picture, else the station's own (its logo), else none.
+fn media_art(song: Option<String>, show: Option<String>, station: Option<&Station>) -> Option<String> {
+    song.or(show).or_else(|| station.and_then(station_cover))
+}
+
+/// The station's own picture for the OS's media controls, where it has one: its logo.
+fn station_cover(station: &Station) -> Option<String> {
+    station.logo.clone().filter(|l| !l.is_empty())
 }
 
 fn art_radius(rect: Rect) -> f32 {
@@ -1123,9 +1285,56 @@ fn station_color(station: &Station) -> Color32 {
     COLORS[(hash % COLORS.len() as u64) as usize]
 }
 
-/// The mark's colour for the station on.
-fn mark_of(snap: &Snapshot) -> Option<Color32> {
-    snap.station.as_ref().map(station_color)
+/// The art of the station on: its logo, and its colour.
+fn mark_of(snap: &Snapshot) -> Art<'_> {
+    snap.station.as_ref().map_or_else(Art::default, |s| Art::of(s, true))
+}
+
+/// What a station's tile shows besides its name: its logo, if it has one, and its colour
+/// while it's the one on (see `station_color`).
+#[derive(Clone, Copy, Default)]
+struct Art<'a> {
+    logo: Option<&'a str>,
+    lit: Option<Color32>,
+}
+
+impl<'a> Art<'a> {
+    /// A station's, lit while it's `on`.
+    fn of(station: &'a Station, on: bool) -> Self {
+        Self { logo: station.logo.as_deref(), lit: on.then(|| station_color(station)) }
+    }
+}
+
+/// The station's logo on its tile, on white (what logos are made to sit on, so a dark one
+/// with see-through parts still shows in Dark): a square one to the tile's edges, any
+/// other whole and centred. None while it loads; false if it can't be had, or is too
+/// small or too far from square to be a logo. Drawn from the kept copy (`radio::logos`),
+/// which was checked before it was kept.
+fn logo_shown(ui: &Ui, rect: Rect, radius: f32, url: &str) -> Option<bool> {
+    let texture = match egui::Image::new(format!("{}{url}", crate::radio::logos::URI)).load_for_size(ui.ctx(), rect.size()) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => texture,
+        Ok(egui::load::TexturePoll::Pending { .. }) => return None,
+        Err(_) => return Some(false),
+    };
+    let size = texture.size;
+    if !ytm_core::radio::logo::usable(size.x as u32, size.y as u32) {
+        return Some(false);
+    }
+    // A plain rounded rectangle, even with squircle corners on: an image's corners can
+    // only be round, and white mustn't show past them.
+    ui.painter().rect_filled(rect, radius, Color32::WHITE);
+    let square = (size.x / size.y - 1.0).abs() < 0.04;
+    let (at, corners) = if square {
+        (rect, radius)
+    } else {
+        let room = rect.shrink(rect.width() * 0.12);
+        let scale = (room.width() / size.x).min(room.height() / size.y);
+        (Rect::from_center_size(rect.center(), size * scale), 0.0)
+    };
+    egui::Image::from_texture(texture).corner_radius(corners).paint_at(ui, at);
+    // Its edge, so a white logo doesn't melt into a light page.
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, Color32::from_black_alpha(20)), egui::StrokeKind::Inside);
+    Some(true)
 }
 
 /// The time a song aired, for a list's time column: today's as a time, older ones with
@@ -1264,7 +1473,7 @@ fn search_results(app: &mut App, ui: &mut Ui) {
                 if h > 0.0 {
                     ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
                 }
-                station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(36.0, 36.0)), &s.name, None);
+                station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(36.0, 36.0)), &s.name, Art::of(s, false));
                 let tw = rect.width() - 150.0;
                 widgets::text_at(ui, pos2(rect.left() + 54.0, rect.top() + 7.0), &s.name, theme::semibold(13.5), theme::text(), tw);
                 widgets::text_at(ui, pos2(rect.left() + 54.0, rect.top() + 26.0), &s.about, theme::regular(12.0), theme::text_dim(), tw);
@@ -1370,6 +1579,122 @@ fn length(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_whose_file_went_is_fetched_again() {
+        let now = std::time::Instant::now();
+        let (logo, song) = ("https://kiosk.example/logo.png", "https://covers.example/song.jpg");
+        let files = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
+        let exists = |f: &str| files.borrow().contains(f);
+        let mut slot = None;
+        // The logo, downloaded and handed over.
+        let CoverStep::Fetch(key) = MediaCover::next(&mut slot, logo, now, exists) else { panic!("the logo is fetched") };
+        assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Wait, "one download at a time");
+        files.borrow_mut().insert("file:///covers/logo.jpg".into());
+        assert!(MediaCover::fetched(&mut slot, &key, Some("file:///covers/logo.jpg"), now));
+        assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Use("file:///covers/logo.jpg".into()));
+        // A song's cover takes the folder: the logo's file goes.
+        let CoverStep::Fetch(song_key) = MediaCover::next(&mut slot, song, now, exists) else { panic!("the cover is fetched") };
+        files.borrow_mut().clear();
+        files.borrow_mut().insert("file:///covers/song.jpg".into());
+        assert!(MediaCover::fetched(&mut slot, &song_key, Some("file:///covers/song.jpg"), now));
+        // The same logo again: fetched again, not the file that's gone.
+        assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Fetch(key.clone()));
+        // A late answer for another picture changes nothing.
+        assert!(!MediaCover::fetched(&mut slot, &song_key, Some("file:///covers/song.jpg"), now));
+    }
+
+    #[test]
+    fn a_kept_picture_whose_file_is_deleted_is_fetched_again() {
+        let dir = std::env::temp_dir().join(format!("ytm-radio-kept-cover-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logo.jpg");
+        std::fs::write(&path, b"jpg").unwrap();
+        let file = format!("file://{}", path.display());
+        let (now, logo) = (std::time::Instant::now(), "https://kiosk.example/logo.png");
+        let mut slot = None;
+        let CoverStep::Fetch(key) = MediaCover::next(&mut slot, logo, now, cover_file_there) else { panic!("the logo is fetched") };
+        assert!(MediaCover::fetched(&mut slot, &key, Some(&file), now));
+        assert_eq!(MediaCover::next(&mut slot, logo, now, cover_file_there), CoverStep::Use(file.clone()));
+        // Deleted from outside, the same picture still asked for: fetched again.
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(MediaCover::next(&mut slot, logo, now, cover_file_there), CoverStep::Fetch(key));
+    }
+
+    #[test]
+    fn a_download_that_never_answers_counts_as_a_failed_try() {
+        let (start, url) = (std::time::Instant::now(), "https://kiosk.example/logo.png");
+        let mut slot = None;
+        // An hour of asking, a second at a time, with no download ever answering.
+        let fetches = (0..3600).filter(|s| matches!(MediaCover::next(&mut slot, url, start + Duration::from_secs(*s), |_| false), CoverStep::Fetch(_))).count();
+        assert_eq!(fetches, MediaCover::TRIES as usize);
+        assert_eq!(slot.as_ref().map(|c| c.failures), Some(MediaCover::TRIES));
+    }
+
+    #[test]
+    fn a_long_signed_address_gets_a_short_file_name_and_a_failed_download_is_tried_again() {
+        let signed = format!("https://cdn.example/logo.png?X-Amz-Credential={}&X-Amz-Signature={}", "A".repeat(200), "f".repeat(128));
+        let key = MediaCover::key(&signed);
+        assert_eq!(key.len(), "radio-".len() + 64);
+        assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "safe as a file name as it is");
+        assert_ne!(key, MediaCover::key("https://cdn.example/logo.png"));
+        // Kept in a real folder, where the address itself was too long a name.
+        let dir = std::env::temp_dir().join(format!("ytm-radio-cover-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{key}.jpg")), b"jpg").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let now = std::time::Instant::now();
+        let mut slot = None;
+        let never = |_: &str| false;
+        let mut at = now;
+        for tried in 1..=MediaCover::TRIES {
+            assert_eq!(MediaCover::next(&mut slot, &signed, at, never), CoverStep::Fetch(key.clone()), "try {tried}");
+            assert!(MediaCover::fetched(&mut slot, &key, None, at));
+            assert_eq!(MediaCover::next(&mut slot, &signed, at, never), CoverStep::Wait, "not again at once");
+            at += Duration::from_secs(60);
+        }
+        assert_eq!(MediaCover::next(&mut slot, &signed, at, never), CoverStep::Wait, "given up after a few");
+        // Asked for again after another picture: tried afresh.
+        let _ = MediaCover::next(&mut slot, "https://kiosk.example/show.jpg", at, never);
+        assert_eq!(MediaCover::next(&mut slot, &signed, at, never), CoverStep::Fetch(key));
+    }
+
+    #[test]
+    fn the_media_controls_show_the_song_then_the_show_then_the_stations_logo() {
+        let station = |logo: Option<&str>| Station {
+            url: "https://stream.example/live".into(), name: "Kiosk".into(), about: String::new(), added: true, logo: logo.map(Into::into),
+        };
+        let (song, show, logo) = ("https://covers.example/song.jpg", "https://kiosk.example/show.jpg", "https://kiosk.example/logo.png");
+        let kiosk = station(Some(logo));
+        assert_eq!(media_art(Some(song.into()), Some(show.into()), Some(&kiosk)).as_deref(), Some(song));
+        assert_eq!(media_art(None, Some(show.into()), Some(&kiosk)).as_deref(), Some(show));
+        assert_eq!(media_art(None, None, Some(&kiosk)).as_deref(), Some(logo));
+        assert_eq!(media_art(None, None, Some(&station(None))), None, "its name on a tile is no picture");
+        assert_eq!(media_art(None, None, Some(&station(Some("")))), None, "a look that found none");
+    }
+
+    #[test]
+    fn a_handed_station_kept_here_without_a_logo_takes_the_one_sent() {
+        let kept = |logo: Option<&str>| Station {
+            url: "https://stream.example/live".into(), name: "Kiosk (mine)".into(), about: "stream.example".into(), added: true,
+            logo: logo.map(Into::into),
+        };
+        let sent = ytm_core::handoff::Radio {
+            station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true,
+            logo: Some("https://kiosk.example/logo.png".into()),
+        };
+        let got = handed_station(vec![kept(None)], &sent);
+        assert_eq!((got.name.as_str(), got.added, got.logo.as_deref()), ("Kiosk (mine)", true, Some("https://kiosk.example/logo.png")));
+        assert_eq!(handed_station(vec![kept(Some(""))], &sent).logo.as_deref(), Some("https://kiosk.example/logo.png"));
+        // One kept here with its own logo keeps it.
+        assert_eq!(handed_station(vec![kept(Some("https://mine.example/a.png"))], &sent).logo.as_deref(), Some("https://mine.example/a.png"));
+        // One not kept here comes as sent; a logo that isn't a web address isn't taken.
+        let other = handed_station(vec![], &ytm_core::handoff::Radio { logo: Some("file:///etc/hosts".into()), ..sent.clone() });
+        assert_eq!((other.name.as_str(), other.added, other.logo), ("Kiosk", false, None));
+    }
 
     #[test]
     fn a_failed_stream_never_has_a_live_badge() {

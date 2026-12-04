@@ -106,20 +106,24 @@ struct RemoteNowPlaying: View {
     }
 }
 
-/// The Mac's cover, or its station's tile.
+/// The Mac's cover, or its station's art: its logo, the one here for the station or else
+/// the one the Mac sent.
 struct RemoteArtwork: View {
+    @EnvironmentObject private var radio: RadioModel
     let state: HandoffState
     /// Nil: as big a square as there's room for.
     let size: CGFloat?
     let corner: CGFloat
 
     var body: some View {
-        if let radio = state.radio, state.track == nil {
+        if let remote = state.radio, state.track == nil {
+            // The one here for the station, else the one the Mac sent.
+            let logo = radio.stations.first { $0.url == remote.station_id }?.logo ?? remote.logoURL
             if let size {
-                StationTile(name: radio.station_name, on: true, size: size)
+                StationTile(name: remote.station_name, logo: logo, on: true, size: size)
             } else {
                 GeometryReader { g in
-                    StationTile(name: radio.station_name, on: true, size: min(g.size.width, g.size.height))
+                    StationTile(name: remote.station_name, logo: logo, on: true, size: min(g.size.width, g.size.height))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .aspectRatio(1, contentMode: .fit)

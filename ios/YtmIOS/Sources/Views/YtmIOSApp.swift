@@ -95,7 +95,7 @@ enum Demo {
 
     /// The station, at an address that can't resolve.
     static func brokenStation(_ station: RadioStation) -> RadioStation {
-        RadioStation(name: station.name, url: "https://stream.invalid/live", about: station.about, added: false)
+        RadioStation(name: station.name, url: "https://stream.invalid/live", about: station.about, added: false, logo: station.logo)
     }
     static let searchQuery = "e"
 

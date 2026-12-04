@@ -90,6 +90,29 @@ pub struct Radio {
     pub station_id: String,
     pub station_name: String,
     pub live: bool,
+    /// The station's logo's address, if the sender has one. Added after the first
+    /// release: one sent without it reads as none. It goes across only when it's one to
+    /// fetch ([`logo_url`]): another, or a huge one, is left out rather than the State lost
+    /// as too big, whichever device fills it in.
+    #[serde(default, skip_serializing_if = "unsendable")]
+    pub logo: Option<String>,
+}
+
+impl Radio {
+    /// [`Self::logo`], if it's one to fetch.
+    pub fn logo_url(&self) -> Option<&str> {
+        logo_url(self.logo.as_deref())
+    }
+}
+
+/// A station logo's address, if it's one to fetch and send: a web address of at most
+/// 2048 bytes. Both ends apply it on the way out (the core writes every frame) and in.
+pub fn logo_url(logo: Option<&str>) -> Option<&str> {
+    logo.filter(|l| l.len() <= 2048 && (l.starts_with("https://") || l.starts_with("http://")))
+}
+
+fn unsendable(logo: &Option<String>) -> bool {
+    logo_url(logo.as_deref()).is_none()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,4 +207,65 @@ pub enum Message {
         transfer_id: String,
         reason: TransferFailure,
     },
+}
+
+#[cfg(test)]
+mod wire {
+    use super::*;
+
+    fn radio_state(radio: serde_json::Value) -> serde_json::Value {
+        let mut state = serde_json::to_value(tests::state()).unwrap();
+        state["track"] = serde_json::Value::Null;
+        state["radio"] = radio;
+        state
+    }
+
+    #[test]
+    fn a_station_from_before_logos_still_reads() {
+        let old = radio_state(serde_json::json!({"station_id": "https://stream.example/live", "station_name": "Kiosk", "live": true}));
+        let state: State = serde_json::from_value(old).unwrap();
+        assert_eq!(state.radio.unwrap().logo, None);
+    }
+
+    #[test]
+    fn a_stations_logo_goes_across_only_when_theres_one() {
+        let mut radio = Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true, logo: None };
+        assert!(serde_json::to_value(&radio).unwrap().get("logo").is_none(), "as an older peer sends it");
+        radio.logo = Some("https://kiosk.example/logo.png".into());
+        let sent = serde_json::to_string(&radio).unwrap();
+        let got: Radio = serde_json::from_str(&sent).unwrap();
+        assert_eq!(got.logo_url(), Some("https://kiosk.example/logo.png"));
+        // An older peer's Radio, without the field, ignores it.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Old {
+            station_id: String,
+            station_name: String,
+            live: bool,
+        }
+        assert!(serde_json::from_str::<Old>(&sent).is_ok());
+        for odd in ["file:///etc/hosts", "javascript:alert(1)", ""] {
+            assert_eq!(Radio { logo: Some(odd.into()), ..got.clone() }.logo_url(), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_logo_too_big_to_send_is_left_out_not_the_state() {
+        let huge = format!("https://kiosk.example/{}.png", "a".repeat(70_000));
+        let mut state = tests::state();
+        state.track = None;
+        state.upcoming.clear();
+        state.radio = Some(Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true, logo: Some(huge) });
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json["radio"].get("logo").is_none(), "left out");
+        assert_eq!(json["radio"]["station_name"], "Kiosk");
+        for odd in ["file:///etc/hosts", ""] {
+            state.radio.as_mut().unwrap().logo = Some(odd.into());
+            assert!(serde_json::to_value(&state).unwrap()["radio"].get("logo").is_none(), "{odd}");
+        }
+        let at_most = format!("https://kiosk.example/{}", "a".repeat(2048 - 22));
+        assert_eq!(at_most.len(), 2048);
+        state.radio.as_mut().unwrap().logo = Some(at_most.clone());
+        assert_eq!(serde_json::to_value(&state).unwrap()["radio"]["logo"], at_most.as_str());
+    }
 }

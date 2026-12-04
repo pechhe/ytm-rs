@@ -268,7 +268,7 @@ fn stations(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) 
         if h > 0.0 || on {
             ui.painter().rect_filled(rect, 10.0, theme::glass(if on { 0.06 } else { 0.0 } + 0.05 * h));
         }
-        station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(40.0, 40.0)), &s.name, on.then(|| station_color(&s)));
+        station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(40.0, 40.0)), &s.name, Art::of(&s, on));
         let tw = rect.width() - 100.0;
         widgets::text_at(ui, pos2(rect.left() + 58.0, rect.top() + 8.0), &s.name, theme::semibold(14.0), theme::text(), tw);
         let line = shows::on_now(app, &s.url).unwrap_or_else(|| s.about.clone());

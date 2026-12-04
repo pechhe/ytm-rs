@@ -374,11 +374,18 @@ struct CaptureMenu: View {
 
 // MARK: - Shared pieces
 
-/// A station's tile: its short name, in pink while it's the one on.
+/// A station's art, at any size, a badge's to Now Playing's: its logo, once that has loaded
+/// and proved big enough (see `RadioLogos`), else its short name on a tile, in pink while
+/// it's the one on. Every station's art is drawn by this, so `logo` is always given.
 struct StationTile: View {
     let name: String
+    let logo: String?
     var on = false
     var size: CGFloat = 64
+
+    /// The logo shown, with the address it came from; `failed` once it can't be.
+    @State private var loaded: (url: String, image: UIImage)?
+    @State private var failed: String?
 
     /// The short mark drawn on its tile: "Rinse", "NTS 1", "6 Music".
     static func mark(_ name: String) -> String {
@@ -390,7 +397,22 @@ struct StationTile: View {
     }
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
+        Group {
+            if let logo, let image = loaded?.url == logo ? loaded?.image : RadioLogos.cached(logo) {
+                logoTile(image, shape: shape)
+            } else if let logo, failed != logo {
+                // Still loading: the tile, without a name that would flash before the logo.
+                shape.fill(Color.primary.opacity(0.09)).frame(width: size, height: size)
+            } else {
+                nameTile(shape)
+            }
+        }
+        .task(id: logo) { await load() }
+    }
+
+    private func nameTile(_ shape: RoundedRectangle) -> some View {
+        shape
             .fill(on ? Color.pink : Color.primary.opacity(0.09))
             .frame(width: size, height: size)
             .overlay {
@@ -402,12 +424,39 @@ struct StationTile: View {
                     .foregroundStyle(on ? Color.black : .primary)
             }
     }
+
+    /// On white, what logos are made to sit on, so a dark one with see-through parts still
+    /// shows in Dark: a square one to the tile's edges, any other whole and centred.
+    private func logoTile(_ image: UIImage, shape: RoundedRectangle) -> some View {
+        let square = abs(image.size.width / max(image.size.height, 1) - 1) < 0.04
+        return shape.fill(.white)
+            .frame(width: size, height: size)
+            .overlay {
+                if square {
+                    Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
+                } else {
+                    Image(uiImage: image).resizable().interpolation(.high).scaledToFit().padding(size * 0.12)
+                }
+            }
+            .clipShape(shape)
+            // Its edge, so a white logo doesn't melt into a light page.
+            .overlay { shape.strokeBorder(Color.black.opacity(0.08), lineWidth: 1) }
+    }
+
+    private func load() async {
+        guard let logo else { return }
+        let image = await RadioLogos.image(logo)
+        guard !Task.isCancelled else { return }
+        if let image { loaded = (logo, image) } else { failed = logo }
+    }
 }
 
 /// The art for the station on: the picture of the show being heard over the station's own
 /// art (its tile), which shows while the picture loads and if it can't be had.
 struct StationArt: View {
     let name: String
+    /// The station's logo, for its tile (see `StationTile`).
+    let logo: String?
     var image: String?
     var size: CGFloat
     var on = true
@@ -416,7 +465,7 @@ struct StationArt: View {
     var shown: ((String?) -> Void)? = nil
 
     var body: some View {
-        StationTile(name: name, on: on, size: size)
+        StationTile(name: name, logo: logo, on: on, size: size)
             .overlay {
                 if let image, let url = URL(string: image) {
                     ShowPicture(url: url) { shown?($0 ? image : nil) }
