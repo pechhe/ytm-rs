@@ -402,7 +402,7 @@ struct PlayerProgress: View {
                               duration: Double(state.duration_ms) / 1_000)
                 }
             } else {
-                Text(verbatim: state.subtitle)
+                Text(verbatim: state.radioMark ?? state.subtitle)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)

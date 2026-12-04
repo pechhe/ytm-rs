@@ -250,6 +250,14 @@ extension HandoffState {
 
     var subtitle: String {
         if let track { return track.artists.joined(separator: ", ") }
-        return radio?.live == true ? String(localized: "Live radio") : String(localized: "Radio")
+        return radio?.live == true && playing ? String(localized: "Live radio") : String(localized: "Radio")
+    }
+
+    /// On the radio, as the station's own bar says it: Paused while it's paused (the State
+    /// doesn't say how far behind live that leaves it), Live at the live edge.
+    var radioMark: String? {
+        guard let radio else { return nil }
+        if !playing { return String(localized: "Paused") }
+        return radio.live ? String(localized: "Live") : String(localized: "Radio")
     }
 }

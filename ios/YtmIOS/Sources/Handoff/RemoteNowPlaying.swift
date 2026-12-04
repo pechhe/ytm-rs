@@ -61,8 +61,9 @@ struct RemoteNowPlaying: View {
             if state.track != nil {
                 RemoteScrubber(state: state)
             } else {
-                Text(state.radio?.live == true ? "Live" : "Radio")
+                Text(verbatim: state.radioMark ?? "")
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(state.playing ? 1 : 0.7))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             Spacer(minLength: 8).frame(maxHeight: 32)
