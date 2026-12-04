@@ -16,6 +16,8 @@ struct NowPlayingView: View {
     @State private var backdrop = NowPlayingView.defaultBackdrop
     @State private var showMenu = false
     @State private var showDj = false
+    /// The show's picture on the radio, once it's there to see.
+    @State private var pictured: String?
     @State private var showQueue = false
 
     var body: some View {
@@ -140,7 +142,7 @@ struct NowPlayingView: View {
                 topBar(context: String(localized: "Radio"), menu: false)
                 gap(min: 8, max: 36)
                 GeometryReader { g in
-                    StationTile(name: station.name, on: true, size: min(g.size.width, g.size.height))
+                    StationArt(name: station.name, logo: station.logo, image: radio.streamProblem == nil ? radio.heardShow?.image : nil, size: min(g.size.width, g.size.height)) { pictured = $0 }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .aspectRatio(1, contentMode: .fit)
@@ -160,10 +162,17 @@ struct NowPlayingView: View {
                 if let problem = radio.streamProblem {
                     ProblemText(text: problem).font(.subheadline).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text(verbatim: line == nil ? station.about : station.name)
-                        .font(.body)
-                        .foregroundStyle(.white.opacity(0.7))
-                        .lineLimit(1)
+                    HStack(spacing: 7) {
+                        // The show's picture in the station's place: the station's own beside its
+                        // name, once the picture is there to see.
+                        if line != nil, let image = radio.heardShow?.image, pictured == image {
+                            StationTile(name: station.name, logo: station.logo, on: true, size: 20)
+                        }
+                        Text(verbatim: line == nil ? station.about : station.name)
+                            .font(.body)
+                            .foregroundStyle(.white.opacity(0.7))
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

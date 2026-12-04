@@ -25,6 +25,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     }
     let w = ui.available_width();
     if w < 820.0 {
+        shows::schedule(ui, snap, accent);
         history(app, ui, snap);
         ui.add_space(20.0);
         stations(app, ui, snap, accent);
@@ -41,6 +42,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         ui.add_space(gap);
         ui.vertical(|ui| {
             ui.set_width(w - left - gap);
+            shows::schedule(ui, snap, accent);
             stations(app, ui, snap, accent);
         });
     });
@@ -53,11 +55,15 @@ fn history(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
 }
 
 fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
-    let side = if ui.available_width() < 620.0 { 154.0 } else { 184.0 };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
+    let side: f32 = if ui.available_width() < 620.0 { 154.0 } else { 184.0 };
+    // Failed, the station stays the title, with what went wrong under it.
+    let down = stream_failed(snap);
+    let show = shows::heard(snap).filter(|_| !down);
+    let height = if show.is_some() { side.max(shows::HERO_MIN) } else { side };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let art = Rect::from_min_size(rect.min, vec2(side, side));
     let name = station_name(snap);
-    station_art(ui, art, &name, mark_of(snap));
+    let pictured = on_air_art(ui, art, snap, show);
     let x = art.right() + 30.0;
     let tw = rect.right() - x - 50.0;
     let live = snap.live.health == Health::Live && is_live(app, snap);
@@ -70,14 +76,26 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     }
     let about = snap.station.as_ref().map(|s| s.about.as_str()).unwrap_or_default();
     let on = on_air(snap);
-    // Failed, the station stays the title, with what went wrong under it.
-    let down = stream_failed(snap);
-    let title = if on == about || down { &name } else { &on };
+    let title = match show {
+        Some(s) => &s.title,
+        None if on == about || down => &name,
+        None => &on,
+    };
     if title != &name {
+        // The show's picture in the station's place: the station's own beside its name.
+        if pictured {
+            station_badge(ui, Rect::from_min_size(pos2(lx, rect.top() + 3.0), vec2(24.0, 24.0)), snap);
+            lx += 24.0 + 8.0;
+        }
         widgets::text_at(ui, pos2(lx, rect.top() + 6.0), &name, theme::semibold(14.5), theme::text_dim(), tw);
     }
     widgets::text_at(ui, pos2(x, rect.top() + 30.0), title, theme::bold(38.0), theme::text(), tw);
-    widgets::text_at(ui, pos2(x, rect.top() + 77.0), if down { &on } else { about }, theme::regular(14.5), theme::text_dim(), tw);
+    match show {
+        Some(s) => shows::hero_lines(ui, x, rect.top() + 77.0, tw, snap, s),
+        None => {
+            widgets::text_at(ui, pos2(x, rect.top() + 77.0), if down { &on } else { about }, theme::regular(14.5), theme::text_dim(), tw);
+        }
+    }
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(x, rect.bottom() - 44.0), rect.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 10.0;
     ask(app, &mut row, snap);
@@ -160,6 +178,7 @@ fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         if pill(ui, crate::tr!("radio-back-30"), Some(icon::HISTORY), false).clicked() {
             rewind_30(app, snap);
         }
+        shows::start_pill(app, ui, snap, pos);
         let behind = behind_ms(snap, pos);
         let badge = playback_badge(snap, is_live(app, snap));
         if badge == Some(PlaybackBadge::Behind) && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
@@ -249,10 +268,11 @@ fn stations(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) 
         if h > 0.0 || on {
             ui.painter().rect_filled(rect, 10.0, theme::glass(if on { 0.06 } else { 0.0 } + 0.05 * h));
         }
-        station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(40.0, 40.0)), &s.name, on.then(|| station_color(&s)));
+        station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(40.0, 40.0)), &s.name, Art::of(&s, on));
         let tw = rect.width() - 100.0;
         widgets::text_at(ui, pos2(rect.left() + 58.0, rect.top() + 8.0), &s.name, theme::semibold(14.0), theme::text(), tw);
-        widgets::text_at(ui, pos2(rect.left() + 58.0, rect.top() + 28.0), &s.about, theme::regular(12.0), theme::text_dim(), tw);
+        let line = shows::on_now(app, &s.url).unwrap_or_else(|| s.about.clone());
+        widgets::text_at(ui, pos2(rect.left() + 58.0, rect.top() + 28.0), &line, theme::regular(12.0), theme::text_dim(), tw);
         if on {
             widgets::equalizer(ui, Rect::from_center_size(pos2(rect.right() - 44.0, rect.center().y), vec2(14.0, 14.0)), ui.input(|i| i.time), playing(snap), accent);
         }

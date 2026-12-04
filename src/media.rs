@@ -186,9 +186,10 @@ impl Media {
         }
     }
 
-    /// The station's name and the line under it: shown only while the station has the bar.
-    pub fn set_station(&mut self, name: &str, line: &str) {
-        let track = Track { title: name.into(), artist: line.into(), album: None, cover: None, listed: false, len: None };
+    /// The station's name, the line under it and the picture of the show on: shown only
+    /// while the station has the bar.
+    pub fn set_station(&mut self, name: &str, line: &str, cover: Option<&str>) {
+        let track = Track { title: name.into(), artist: line.into(), album: None, cover: cover.map(Into::into), listed: false, len: None };
         if self.publisher.publish(Owner::Station, track) {
             self.show();
         }

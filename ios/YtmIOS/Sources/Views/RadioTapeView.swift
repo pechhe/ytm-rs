@@ -70,7 +70,7 @@ struct RadioTapeView: View {
 
     private func header(_ station: RadioStation) -> some View {
         HStack(spacing: 12) {
-            StationTile(name: station.name, on: true, size: 48)
+            StationArt(name: station.name, logo: station.logo, image: radio.streamProblem == nil ? radio.heardShow?.image : nil, size: 48)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: station.name).font(.headline).lineLimit(1)
                 if let problem = radio.streamProblem {
@@ -123,9 +123,11 @@ private struct TapeStrip: View {
     @State private var scrub: Int64?
 
     private let hourHeight: CGFloat = 300
-    private let bandX: CGFloat = 50
     private let bandWidth: CGFloat = 28
     private let pinHeight: CGFloat = 60
+    /// The station's shows get a lane of their own between the clock and the band.
+    private var showLane: Bool { !TapeShows.shown(radio.lineup, live: radio.bufferRange?.upperBound ?? 0).isEmpty }
+    private var bandX: CGFloat { showLane ? TapeShows.x + TapeShows.width + 6 : 50 }
 
     var body: some View {
         if let range = radio.bufferRange {
@@ -133,6 +135,7 @@ private struct TapeStrip: View {
             let live = radio.shown?.live ?? range.upperBound
             let oldest = range.lowerBound
             let height = hourHeight * 3
+            let lineFrom = showLane ? TapeShows.x : bandX
             // `Shown.ago`: how far before the steadied live end, so the playhead only goes up
             // the tape as it plays.
             let y = { (ms: Int64) in CGFloat(Double(radio.shown?.ago(ms) ?? live - ms) / 3_600_000) * hourHeight }
@@ -169,7 +172,7 @@ private struct TapeStrip: View {
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(.primary, in: Capsule())
                         .fixedSize()
-                    Rectangle().fill(.primary).frame(width: bandWidth + 6, height: 2)
+                    Rectangle().fill(.primary).frame(width: bandX - lineFrom + bandWidth + 6, height: 2)
                 }
                 .frame(width: bandX + bandWidth + 6, alignment: .trailing)
                 .offset(y: py - 11)
@@ -185,6 +188,9 @@ private struct TapeStrip: View {
                             scrub = nil
                         })
                     .rewindAccessibility(radio, at: position)
+                if showLane {
+                    TapeShows(live: live, oldest: oldest, heard: position, bandX: bandX, bandWidth: bandWidth, y: y)
+                }
             }
             .frame(height: height, alignment: .topLeading)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -245,6 +251,72 @@ private struct TapeStrip: View {
                 .frame(height: pinHeight)
                 .offset(x: cardX, y: top)
                 .padding(.trailing, cardX)
+        }
+    }
+}
+
+/// The station's shows along the tape, on the same timeline: each a block, in a lane
+/// between the clock and the band, from where it began to where it ended, its start
+/// marked across the band too, the one heard lit. A tap goes back to its start, or as far
+/// back as the tape holds. The Mac's lane under its tape.
+private struct TapeShows: View {
+    @EnvironmentObject private var radio: RadioModel
+    let live: Int64
+    let oldest: Int64
+    let heard: Int64
+    let bandX: CGFloat
+    let bandWidth: CGFloat
+    let y: (Int64) -> CGFloat
+
+    static let x: CGFloat = 48
+    static let width: CGFloat = 24
+
+    /// The shows on in the three hours the tape covers.
+    static func shown(_ lineup: [RadioShow], live: Int64) -> [RadioShow] {
+        let start = live - RadioFormat.holdsMs
+        return lineup.filter { $0.end_ms > start && $0.start_ms < live }
+    }
+
+    var body: some View {
+        let start = live - RadioFormat.holdsMs
+        ForEach(Self.shown(radio.lineup, live: live), id: \.start_ms) { show in
+            let top = y(min(show.end_ms, live))
+            let bottom = y(max(show.start_ms, start))
+            let on = show.isOn(at: heard)
+            // Nothing held of it: there's nowhere to go back to.
+            let held = show.end_ms > oldest
+            if show.start_ms > start {
+                Rectangle().fill(Color.primary.opacity(0.28))
+                    .frame(width: bandWidth - 8, height: 1)
+                    .offset(x: bandX + 4, y: bottom)
+                    .allowsHitTesting(false)
+            }
+            if bottom - top >= 8 {
+                Button { radio.seek(to: max(oldest, show.start_ms)) } label: {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(on ? 0.12 : 0.06))
+                        .overlay {
+                            if bottom - top > 44 {
+                                // Along the block, read upwards from its start.
+                                Text(verbatim: "\(RadioFormat.clock(show.start_ms))  \(RadioFormat.title(show))")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(on ? .primary : .secondary)
+                                    .lineLimit(1)
+                                    .frame(width: bottom - top - 14)
+                                    .fixedSize()
+                                    .rotationEffect(.degrees(-90))
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .disabled(!held)
+                .frame(width: Self.width, height: bottom - top - 3)
+                .offset(x: Self.x, y: top + 1.5)
+                .accessibilityLabel(show.start_ms >= oldest
+                    ? Text("Go back to the start of \(RadioFormat.title(show))")
+                    : Text("Go back as far as the tape holds of \(RadioFormat.title(show))"))
+                .accessibilityValue(Text(verbatim: RadioFormat.hours(show)))
+            }
         }
     }
 }

@@ -20,9 +20,6 @@ final class HandoffAppPlayback: HandoffPlayback {
     private let radio: RadioModel
     private let store: YtmCoreStore
     private let session = PlaybackSession.shared
-    /// Counts station starts, including the same station tuned again.
-    private var tunes = 0
-    private var watch: AnyCancellable?
     private var generation: UInt64 = 0
     private var lastKey: [Int] = []
 
@@ -30,9 +27,6 @@ final class HandoffAppPlayback: HandoffPlayback {
         self.player = player
         self.radio = radio
         self.store = store
-        watch = radio.$currentStation.sink { [weak self] station in
-            if station != nil { self?.tunes += 1 }
-        }
     }
 
     var changes: AnyPublisher<Void, Never> {
@@ -46,13 +40,14 @@ final class HandoffAppPlayback: HandoffPlayback {
         var state = HandoffState.idle(HandoffDevice(id: "", name: "", kind: "iphone"))
         let key: [Int]
         if session.owner == .radio, let station = radio.currentStation {
-            key = [1, tunes]
+            key = [1, radio.tunes]
             state.idle = false
             // Playing only while the station's sound comes out: not while it connects, nor once
             // it has given up with nothing left to play (Retry), so a Mac that plays on keeps
             // the controls.
             state.playing = radio.isRendering && !radio.needsRetry
-            state.radio = HandoffRadio(station_id: station.url, station_name: station.name, live: radio.isLive)
+            state.radio = HandoffRadio(station_id: station.url, station_name: station.name, live: radio.isLive,
+                                       logo: HandoffRadio.fetchable(station.logo))
         } else if let index = player.currentIndex, let track = player.currentTrack {
             key = [2, player.playbackInstance]
             state.idle = false
@@ -111,8 +106,9 @@ final class HandoffAppPlayback: HandoffPlayback {
         if let radio = snapshot.radio {
             let station = self.radio.stations.first { $0.url == radio.station_id }
                 ?? RadioStation(name: radio.station_name, url: radio.station_id, about: "", added: false)
-            // A station moves at Live: what was held behind it on the other device isn't here.
-            self.radio.tune(station)
+            // Its logo is the one here, else the one sent, until one is found here. A station
+            // moves at Live: what was held behind it on the other device isn't here.
+            self.radio.tune(station, handedLogo: radio.logoURL)
             if !snapshot.playing { self.radio.pause() }
         } else if let first = snapshot.track {
             let known = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })

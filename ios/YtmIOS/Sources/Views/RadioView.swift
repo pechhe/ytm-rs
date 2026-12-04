@@ -54,6 +54,12 @@ struct RadioView: View {
         }
         #if DEBUG
         .task {
+            // Screenshot runs: `-YtmDemoRadioPage stations|tape` opens on that page.
+            switch Demo.isOn ? Demo.radioPage : nil {
+            case "stations": page = .stations
+            case "tape": page = .tape
+            default: break
+            }
             guard ProcessInfo.processInfo.arguments.contains("--radio-adjustable-check") else { return }
             for shown in [Page.onAir, .tape] {
                 page = shown
@@ -100,6 +106,77 @@ enum RadioFormat {
         return Calendar.current.isDateInToday(d) ? clock(ms) : d.formatted(.dateTime.weekday(.abbreviated)) + " " + clock(ms)
     }
 
+    /// "Show with Hosts", or the show.
+    static func title(_ show: RadioShow) -> String {
+        guard let hosts = show.hosts else { return show.title }
+        return String(localized: "\(show.title) with \(hosts)")
+    }
+
+    /// A show's hours, "10:00–13:00".
+    static func hours(_ show: RadioShow) -> String {
+        "\(clock(show.start_ms))–\(clock(show.end_ms))"
+    }
+
+    /// A show's hours and, while it's still on, until when: "10:00–13:00 · until 13:00".
+    static func when(_ show: RadioShow, now: Int64 = RadioRing.now) -> String {
+        guard show.end_ms > now else { return hours(show) }
+        return "\(hours(show)) · " + String(localized: "until \(clock(show.end_ms))")
+    }
+
+    /// When the day after the one `date` falls on begins: its local midnight, on the
+    /// calendar, so a day the clocks change on is as long as it is (23 or 25 hours in
+    /// London), not a fixed 24. The Rust `day_end_ms`.
+    static func dayEnd(after date: Date, calendar: Calendar = .current) -> Date {
+        let start = calendar.startOfDay(for: date)
+        return calendar.date(byAdding: .day, value: 1, to: start).map { calendar.startOfDay(for: $0) } ?? start.addingTimeInterval(86_400)
+    }
+
+    /// What's left of today, its days `calendar`'s, ending at its local midnight: the show
+    /// on and those after it, at most `most`; and while fewer than `least` of today's are
+    /// left, the first of tomorrow's (starting by the midnight after) to make them up,
+    /// apart, as they're not today's. The Rust `Lineup::rest_of_day`.
+    static func restOfDay(_ lineup: [RadioShow], now: Int64, calendar: Calendar = .current, most: Int = 6, least: Int = 3) -> (today: [RadioShow], tomorrow: [RadioShow]) {
+        let ms = { (d: Date) in Int64(d.timeIntervalSince1970 * 1_000) }
+        let todayEnd = dayEnd(after: date(now), calendar: calendar)
+        let (end, after) = (ms(todayEnd), ms(dayEnd(after: todayEnd, calendar: calendar)))
+        let today = Array(lineup.filter { $0.end_ms > now && $0.start_ms < end }.prefix(most))
+        let tomorrow = Array(lineup.filter { $0.start_ms >= end && $0.start_ms < after }.prefix(max(0, least - today.count)))
+        return (today, tomorrow)
+    }
+
+    #if DEBUG
+    /// Today ends at London's midnight on the days the clocks change, as on any other (a
+    /// 23-hour day in March, a 25-hour one in October), and tomorrow's shows are apart, and
+    /// only tomorrow's: the day after's aren't.
+    static func scheduleDayProbe() -> Bool {
+        var london = Calendar(identifier: .gregorian)
+        guard let zone = TimeZone(identifier: "Europe/London") else { return false }
+        london.timeZone = zone
+        let iso = ISO8601DateFormatter()
+        func at(_ s: String) -> Date { iso.date(from: s) ?? .distantPast }
+        func end(_ s: String) -> Date { dayEnd(after: at(s), calendar: london) }
+        let ends = [
+            ("2026-12-04T10:45:00Z", "2026-12-05T00:00:00Z"), ("2026-07-04T23:30:00Z", "2026-07-05T23:00:00Z"),
+            ("2026-03-29T00:30:00Z", "2026-03-29T23:00:00Z"), ("2026-03-29T20:00:00Z", "2026-03-29T23:00:00Z"),
+            ("2026-10-24T23:30:00Z", "2026-10-26T00:00:00Z"), ("2026-10-25T22:30:00Z", "2026-10-26T00:00:00Z"),
+        ].allSatisfy { end($0.0) == at($0.1) }
+        let h: Int64 = 3_600_000
+        let ms = { (d: Date) in Int64(d.timeIntervalSince1970 * 1_000) }
+        let base = ms(at("2026-10-25T18:00:00Z"))
+        let lineup = (0..<6).map { i in
+            RadioShow(title: "S\(i)", hosts: nil, start_ms: base + Int64(i) * 2 * h, end_ms: base + Int64(i + 1) * 2 * h, about: nil, image: nil)
+        }
+        let late = restOfDay(lineup, now: base + 3 * h, calendar: london)
+        let early = restOfDay(lineup, now: base + h, calendar: london)
+        // Nothing on the 26th, and shows again on the 27th: no Tomorrow at all.
+        let after = ms(at("2026-10-27T09:00:00Z"))
+        let gap = restOfDay([lineup[2], RadioShow(title: "Later", hosts: nil, start_ms: after, end_ms: after + h, about: nil, image: nil)], now: base + 5 * h, calendar: london)
+        return ends && late.today.map(\.title) == ["S1", "S2"] && late.tomorrow.map(\.title) == ["S3"]
+            && early.today.map(\.title) == ["S0", "S1", "S2"] && early.tomorrow.isEmpty
+            && gap.today.map(\.title) == ["S2"] && gap.tomorrow.isEmpty
+    }
+    #endif
+
     /// Stations put placeholders in their stream titles ("-", "Now Playing info goes here").
     static func worthShowing(_ title: String?) -> String? {
         guard let title, title.contains(where: { $0.isLetter || $0.isNumber }),
@@ -112,7 +189,10 @@ extension RadioModel {
     /// What's on, as the station says, or how the stream is doing.
     var onAirLine: String? {
         if let streamProblem { return streamProblem }
-        return health == .connecting ? String(localized: "Connecting…") : RadioFormat.worthShowing(nowPlaying)
+        if health == .connecting { return String(localized: "Connecting…") }
+        // The Mac's bar: the song heard, else the show, else what the station says.
+        if let song = heardSong { return "\(song.title) · \(song.artist)" }
+        return heardShow.map(RadioFormat.title) ?? RadioFormat.worthShowing(nowPlaying)
     }
 
     /// Why the station isn't playing: its stream failed, dropped or ended.
@@ -294,11 +374,18 @@ struct CaptureMenu: View {
 
 // MARK: - Shared pieces
 
-/// A station's tile: its short name, in pink while it's the one on.
+/// A station's art, at any size, a badge's to Now Playing's: its logo, once that has loaded
+/// and proved big enough (see `RadioLogos`), else its short name on a tile, in pink while
+/// it's the one on. Every station's art is drawn by this, so `logo` is always given.
 struct StationTile: View {
     let name: String
+    let logo: String?
     var on = false
     var size: CGFloat = 64
+
+    /// The logo shown, with the address it came from; `failed` once it can't be.
+    @State private var loaded: (url: String, image: UIImage)?
+    @State private var failed: String?
 
     /// The short mark drawn on its tile: "Rinse", "NTS 1", "6 Music".
     static func mark(_ name: String) -> String {
@@ -310,7 +397,22 @@ struct StationTile: View {
     }
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
+        Group {
+            if let logo, let image = loaded?.url == logo ? loaded?.image : RadioLogos.cached(logo) {
+                logoTile(image, shape: shape)
+            } else if let logo, failed != logo {
+                // Still loading: the tile, without a name that would flash before the logo.
+                shape.fill(Color.primary.opacity(0.09)).frame(width: size, height: size)
+            } else {
+                nameTile(shape)
+            }
+        }
+        .task(id: logo) { await load() }
+    }
+
+    private func nameTile(_ shape: RoundedRectangle) -> some View {
+        shape
             .fill(on ? Color.pink : Color.primary.opacity(0.09))
             .frame(width: size, height: size)
             .overlay {
@@ -321,6 +423,88 @@ struct StationTile: View {
                     .padding(.horizontal, size * 0.1)
                     .foregroundStyle(on ? Color.black : .primary)
             }
+    }
+
+    /// On white, what logos are made to sit on, so a dark one with see-through parts still
+    /// shows in Dark: a square one to the tile's edges, any other whole and centred.
+    private func logoTile(_ image: UIImage, shape: RoundedRectangle) -> some View {
+        let square = abs(image.size.width / max(image.size.height, 1) - 1) < 0.04
+        return shape.fill(.white)
+            .frame(width: size, height: size)
+            .overlay {
+                if square {
+                    Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
+                } else {
+                    Image(uiImage: image).resizable().interpolation(.high).scaledToFit().padding(size * 0.12)
+                }
+            }
+            .clipShape(shape)
+            // Its edge, so a white logo doesn't melt into a light page.
+            .overlay { shape.strokeBorder(Color.black.opacity(0.08), lineWidth: 1) }
+    }
+
+    private func load() async {
+        guard let logo else { return }
+        let image = await RadioLogos.image(logo)
+        guard !Task.isCancelled else { return }
+        if let image { loaded = (logo, image) } else { failed = logo }
+    }
+}
+
+/// The art for the station on: the picture of the show being heard over the station's own
+/// art (its tile), which shows while the picture loads and if it can't be had.
+struct StationArt: View {
+    let name: String
+    /// The station's logo, for its tile (see `StationTile`).
+    let logo: String?
+    var image: String?
+    var size: CGFloat
+    var on = true
+    /// Told the picture's address once it's there to see, and nil if it can't be had: the
+    /// station's own goes beside it only then.
+    var shown: ((String?) -> Void)? = nil
+
+    var body: some View {
+        StationTile(name: name, logo: logo, on: on, size: size)
+            .overlay {
+                if let image, let url = URL(string: image) {
+                    ShowPicture(url: url) { shown?($0 ? image : nil) }
+                        .clipShape(RoundedRectangle(cornerRadius: size * 0.16, style: .continuous))
+                }
+            }
+    }
+}
+
+/// A show's picture once it has loaded (through the covers' loader): nothing until then,
+/// or if it can't be had.
+struct ShowPicture: View {
+    let url: URL
+    /// Told whether it loaded.
+    var loadedOrFailed: ((Bool) -> Void)? = nil
+    @State private var loaded: (url: URL, image: UIImage)?
+
+    var body: some View {
+        ZStack {
+            if let loaded, loaded.url == url {
+                Image(uiImage: loaded.image).resizable().scaledToFill().transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: url) {
+            if let hit = ArtworkLoader.shared.cached(url) {
+                loaded = (url, hit)
+                loadedOrFailed?(true)
+                return
+            }
+            let image = await ArtworkLoader.shared.image(url)
+            guard !Task.isCancelled else { return }
+            guard let image else {
+                loadedOrFailed?(false)
+                return
+            }
+            withAnimation(.easeOut(duration: 0.2)) { loaded = (url, image) }
+            loadedOrFailed?(true)
+        }
     }
 }
 

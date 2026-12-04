@@ -136,6 +136,8 @@ fn local_state(app: &mut App, device: ytm_core::handoff::Device) -> (State, u64)
             station_id: station.url.clone(),
             station_name: bounded(&station.name, 256),
             live: true,
+            // Its logo, for the other device to draw: one it can fetch, or none.
+            logo: ytm_core::handoff::logo_url(station.logo.as_deref()).map(str::to_owned),
         });
         return (state, radio::generation(app));
     }

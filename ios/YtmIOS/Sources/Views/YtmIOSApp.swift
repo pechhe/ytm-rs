@@ -30,7 +30,7 @@ struct YtmIOSApp: App {
                     if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
                     if Demo.isOn {
                         Demo.seed(store: store, client: client, player: player)
-                        if Demo.radio, let station = radio.stations.first {
+                        if Demo.radio, let station = radio.stations.first(where: { Demo.station == nil || $0.name == Demo.station }) {
                             radio.tune(Demo.broken ? Demo.brokenStation(station) : station)
                             radio.setCapturing(Demo.capture)
                             if Demo.rewind {
@@ -108,10 +108,14 @@ enum Demo {
     static var rewind: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRewind") }
     static var scrub: Bool { UserDefaults.standard.bool(forKey: "YtmDemoScrub") }
     static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
+    /// `-YtmDemoStation <name>`: the station `-YtmDemoRadio` tunes in, rather than the first.
+    static var station: String? { UserDefaults.standard.string(forKey: "YtmDemoStation") }
+    /// `-YtmDemoRadioPage stations|tape`: the Radio page shown, rather than On air.
+    static var radioPage: String? { UserDefaults.standard.string(forKey: "YtmDemoRadioPage") }
 
     /// The station, at an address that can't resolve.
     static func brokenStation(_ station: RadioStation) -> RadioStation {
-        RadioStation(name: station.name, url: "https://stream.invalid/live", about: station.about, added: false)
+        RadioStation(name: station.name, url: "https://stream.invalid/live", about: station.about, added: false, logo: station.logo)
     }
     static let searchQuery = "e"
 

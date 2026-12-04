@@ -49,7 +49,7 @@ impl HttpImages {
     pub fn new(backend: Backend) -> Self {
         let dir = backend.data_dir().join("thumbs");
         let _ = std::fs::create_dir_all(&dir);
-        trim(&dir);
+        trim(&dir, DISK_BUDGET);
         Self { backend, cache: Default::default(), dir, turns: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)) }
     }
 }
@@ -76,15 +76,15 @@ fn store(cache: &Mutex<HashMap<String, Entry>>, uri: &str, entry: Entry) {
 }
 
 /// Where `uri` is kept on disk. Thumbnail URLs change when the picture does.
-fn disk_path(dir: &std::path::Path, uri: &str) -> std::path::PathBuf {
+pub(crate) fn disk_path(dir: &std::path::Path, uri: &str) -> std::path::PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     uri.hash(&mut h);
     dir.join(format!("{:016x}", h.finish()))
 }
 
-/// Keep the disk cache under its budget, dropping the least recently used files.
-fn trim(dir: &std::path::Path) {
+/// Keep a disk cache under its `budget`, dropping the least recently used files.
+pub(crate) fn trim(dir: &std::path::Path, budget: u64) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<_> = rd
         .flatten()
@@ -96,7 +96,7 @@ fn trim(dir: &std::path::Path) {
     let mut total: u64 = files.iter().map(|f| f.1).sum();
     files.sort();
     for (_, len, path) in files {
-        if total <= DISK_BUDGET {
+        if total <= budget {
             break;
         }
         if std::fs::remove_file(path).is_ok() {
@@ -242,9 +242,14 @@ impl TextureLoader for Textures {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, options: TextureOptions, size_hint: SizeHint) -> TextureLoadResult {
-        // Also the bundled theme covers and icon previews: egui's own loader would keep
+        // Also station logos, the bundled theme covers and icon previews: egui's own loader would keep
         // each one decoded, as well as its texture, until the app closes.
-        if !is_http(uri) && !uri.starts_with(FILE_COVER) && !uri.starts_with("bytes://theme-cover/") && !uri.starts_with("bytes://app-icon/") {
+        if !is_http(uri)
+            && !uri.starts_with(FILE_COVER)
+            && !uri.starts_with(crate::radio::logos::URI)
+            && !uri.starts_with("bytes://theme-cover/")
+            && !uri.starts_with("bytes://app-icon/")
+        {
             return Err(LoadError::NotSupported);
         }
         {

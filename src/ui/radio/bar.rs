@@ -52,7 +52,7 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     // captured at what's being heard, or else its genre and region (or what's wrong).
     let name = station_name(snap);
     let byline = match snap.live.health {
-        Health::Live => heard_now(app, snap).or_else(|| snap.station.as_ref().map(|s| s.about.clone())).unwrap_or_default(),
+        Health::Live => heard_now(app, snap).or_else(|| shows::heard(snap).map(shows::title)).or_else(|| snap.station.as_ref().map(|s| s.about.clone())).unwrap_or_default(),
         _ => on_air(snap),
     };
     let title_font = theme::weighted(chrome.bar_title_weight, chrome.bar_title_px);
@@ -70,7 +70,14 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     let text_w = if bare && !grid.song_middle { plan.text_w.max(cx - try_w / 2.0 - CLEAR - plan.text_x) } else { plan.text_w };
 
     let art = Rect::from_center_size(pos2(plan.art_x, cy), Vec2::splat(grid.art_side));
-    station_art(ui, art, &name, mark_of(snap));
+    // The show's picture in the station's place: the station's own on its corner, ringed
+    // in the bar's colour.
+    if on_air_art(ui, art, snap, shows::heard(snap)) {
+        let side = (art.width() * 0.36).round();
+        let badge = Rect::from_min_size(art.max - vec2(side - 4.0, side - 4.0), vec2(side, side));
+        widgets::fill_rounded(ui, badge.expand(2.0), art_radius(badge) + 2.0, shell::bar_fill(app.look(), 1.0));
+        station_badge(ui, badge, snap);
+    }
     let open = ui.interact(Rect::from_min_max(art.min, pos2(plan.text_x + text_need.min(text_w), art.bottom())), ui.scope_id().with("radio-open"), Sense::click());
     let open = widgets::named(open, crate::tr!("radio-title")).on_hover_cursor(egui::CursorIcon::PointingHand);
     if open.clicked() && app.page != Page::Radio {

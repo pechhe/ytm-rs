@@ -49,8 +49,9 @@ enum Playing: Equatable {
     }
 }
 
-/// The song's cover, or the station's tile.
+/// The song's cover, or the station's art: the picture of the show on, else its tile.
 struct PlayingArt: View {
+    @EnvironmentObject private var radio: RadioModel
     let playing: Playing
     let size: CGFloat
     let corner: CGFloat
@@ -59,8 +60,8 @@ struct PlayingArt: View {
         switch playing {
         case let .song(track, _):
             ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: size, corner: corner)
-        case let .radio(station, _, _):
-            StationTile(name: station.name, on: true, size: size)
+        case let .radio(station, _, problem):
+            StationArt(name: station.name, logo: station.logo, image: problem == nil ? radio.heardShow?.image : nil, size: size)
         case let .remote(state):
             RemoteArtwork(state: state, size: size, corner: corner)
         }

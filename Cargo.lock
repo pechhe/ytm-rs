@@ -8242,6 +8242,7 @@ dependencies = [
  "crc32fast",
  "hkdf",
  "hmac",
+ "html5ever",
  "mpeg2ts-reader",
  "rand_chacha",
  "rand_core 0.6.4",

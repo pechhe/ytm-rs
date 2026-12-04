@@ -342,15 +342,25 @@ impl App {
         self.app_icon = id;
         let v = crate::appicon::get(id);
         crate::appicon::save(self.backend.data_dir(), id);
-        if cfg!(windows) {
-            crate::appicon::set_window_icon(v);
-        } else if let Some(icon) = v.icon_data() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
-        }
+        show_window_icon(ctx, v);
+        // `sync_window_icon` puts its art for while music plays back if it has any.
+        self.icon_playing = false;
         crate::appicon::sync_shortcuts(id, self.backend.data_dir());
         // `tray_window` makes it again with the new icon.
         self.tray = None;
         log::info!("app icon: {id}");
+    }
+
+    /// An icon with art for while music plays (sound bars) shows it on the window and taskbar,
+    /// or the Dock, then: a song or a station. "Playing" while a song is starting too, so it
+    /// holds between songs.
+    pub(super) fn sync_window_icon(&mut self, ctx: &egui::Context) {
+        let v = crate::appicon::get(self.app_icon);
+        let playing = v.has_playing_art() && (self.playing() || self.buffering || super::radio::heard(self));
+        if playing != self.icon_playing {
+            self.icon_playing = playing;
+            show_window_icon(ctx, &v.shown(playing));
+        }
     }
 
     /// Automatic update checks: shortly after launch, then every six hours.
@@ -564,29 +574,104 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
-    /// Download the media controls' cover through our own client, into a file.
+    /// Download the media controls' cover through our own client, into a file named for
+    /// `video_id` (a song's ID, or the radio's short key for a picture: see
+    /// `radio::media_cover`). Said in `media_cover` once there, or, with no file, once it
+    /// has failed, unless a newer cover was asked for meanwhile.
     pub(super) fn fetch_media_cover(&self, video_id: String, url: String) {
         let (slot, b) = (self.media_cover.clone(), self.backend.clone());
         let dir = self.backend.data_dir().join("media-cover");
+        let asked = MEDIA_COVERS.ask();
         self.backend.spawn(async move {
             let res = async {
-                let bytes = b.http().get(&url).send().await?.error_for_status()?.bytes().await?;
-                // A new name per song, so Windows doesn't show a cached older cover.
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir)?;
-                let path = dir.join(format!("{}.jpg", file_safe(&video_id)));
-                std::fs::write(&path, &bytes)?;
-                anyhow::Ok(path)
+                // Overtaken by a newer cover while downloading: dropped, and the folder is
+                // the newer one's.
+                let overtaken = || MEDIA_COVERS.latest.load(Ordering::SeqCst) != asked;
+                let Some(bytes) = download_cover(&b.http(), &url, COVER_DEADLINE, overtaken).await? else { return Ok(false) };
+                MEDIA_COVERS.store(asked, &dir, &video_id, &bytes, |path| *slot.lock().unwrap() = Some((video_id.clone(), Some(format!("file://{}", path.display())))))
             }
             .await;
             match res {
-                Ok(path) => {
-                    *slot.lock().unwrap() = Some((video_id, format!("file://{}", path.display())));
-                    b.wake();
+                Ok(true) => b.wake(),
+                Ok(false) => {}
+                Err(e) => {
+                    log::debug!("media cover: {e:#}");
+                    if MEDIA_COVERS.latest.load(Ordering::SeqCst) == asked {
+                        *slot.lock().unwrap() = Some((video_id, None));
+                        b.wake();
+                    }
                 }
-                Err(e) => log::debug!("media cover: {e:#}"),
             }
         });
+    }
+}
+
+/// How long a cover's download may take, all told: as long as a station logo's.
+const COVER_DEADLINE: Duration = Duration::from_secs(ytm_core::radio::logo::DEADLINE_SECS);
+/// Bigger than this, it's no cover.
+const COVER_MAX_BYTES: usize = 10 << 20;
+
+/// A cover's picture, downloaded within `deadline` all told (a server that trickles it is
+/// given up on), or None once `overtaken` says a newer cover was asked for: its download is
+/// dropped then, not left running. Its errors never carry the address, which can be signed.
+async fn download_cover(http: &reqwest::Client, url: &str, deadline: Duration, overtaken: impl Fn() -> bool) -> anyhow::Result<Option<Vec<u8>>> {
+    let get = async {
+        let mut res = http.get(url).send().await.and_then(reqwest::Response::error_for_status).map_err(reqwest::Error::without_url)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(reqwest::Error::without_url)? {
+            anyhow::ensure!(body.len() + chunk.len() <= COVER_MAX_BYTES, "more than {COVER_MAX_BYTES} bytes");
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    };
+    let watch = async {
+        while !overtaken() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        got = tokio::time::timeout(deadline, get) => match got {
+            Ok(body) => body.map(Some),
+            Err(_) => anyhow::bail!("not downloaded within {} s", deadline.as_secs_f32()),
+        },
+        () = watch => Ok(None),
+    }
+}
+
+/// The covers downloaded for the OS's media controls, one at a time in their folder: a
+/// download finishing after a newer one was asked for is dropped before it touches the
+/// folder, so it can't delete the newer cover.
+struct MediaCovers {
+    latest: std::sync::atomic::AtomicU64,
+    files: std::sync::Mutex<()>,
+}
+
+static MEDIA_COVERS: MediaCovers = MediaCovers::new();
+
+impl MediaCovers {
+    const fn new() -> Self {
+        Self { latest: std::sync::atomic::AtomicU64::new(0), files: std::sync::Mutex::new(()) }
+    }
+
+    /// A new cover is asked for: what its download is known by.
+    fn ask(&self) -> u64 {
+        self.latest.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The cover `asked` for, downloaded, into the folder in place of the last, and handed
+    /// to `done`: unless a newer one has been asked for since (false).
+    fn store(&self, asked: u64, dir: &std::path::Path, id: &str, bytes: &[u8], done: impl FnOnce(&std::path::Path)) -> anyhow::Result<bool> {
+        let _files = self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.latest.load(Ordering::SeqCst) != asked {
+            return Ok(false);
+        }
+        // A new name per song, so Windows doesn't show a cached older cover.
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{}.jpg", file_safe(id)));
+        std::fs::write(&path, bytes)?;
+        done(&path);
+        Ok(true)
     }
 }
 
@@ -626,6 +711,15 @@ fn file_safe(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
 }
 
+/// `v` on the window and taskbar, or a Mac's Dock.
+fn show_window_icon(ctx: &egui::Context, v: &crate::appicon::Variant) {
+    if cfg!(any(windows, target_os = "macos")) {
+        crate::appicon::set_window_icon(v);
+    } else if let Some(icon) = v.icon_data() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,6 +730,72 @@ mod tests {
         assert_eq!(window_title(Some(("Get Lucky", String::new()))), "Get Lucky");
         assert_eq!(window_title(Some(("", String::new()))), "Peach Music");
         assert_eq!(window_title(None), "Peach Music");
+    }
+
+    /// A server that answers every request with a picture's headers, then trickles its
+    /// body a byte at a time, never finishing within a test: its address.
+    async fn trickling() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 100000\r\n\r\n").await;
+                    while socket.write_all(b"x").await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        });
+        at
+    }
+
+    #[tokio::test]
+    async fn a_cover_trickled_in_is_given_up_on_at_its_deadline() {
+        let web = trickling().await;
+        let signed = format!("{web}/cover.jpg?X-Amz-Signature=SECRETSIGNATURE&token=hunter2");
+        let began = std::time::Instant::now();
+        let got = download_cover(&reqwest::Client::new(), &signed, Duration::from_millis(600), || false).await;
+        let e = got.expect_err("never whole");
+        assert!(began.elapsed() < Duration::from_secs(3), "given up at its deadline, not left running: {:?}", began.elapsed());
+        let said = format!("{e:#}");
+        assert!(!said.contains("SECRET") && !said.contains("hunter2") && !said.contains("127.0.0.1"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_cover_overtaken_by_a_newer_one_is_dropped() {
+        let web = trickling().await;
+        let began = std::time::Instant::now();
+        let got = download_cover(&reqwest::Client::new(), &format!("{web}/cover.jpg"), Duration::from_secs(30), || began.elapsed() > Duration::from_millis(300)).await;
+        assert!(matches!(got, Ok(None)), "dropped, nothing kept");
+        assert!(began.elapsed() < Duration::from_secs(3), "dropped at once, not at its deadline");
+    }
+
+    #[tokio::test]
+    async fn a_failed_cover_says_why_without_its_address() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let signed = format!("http://user:pass@{closed}/cover.jpg?X-Amz-Signature=SECRETSIGNATURE");
+        let e = download_cover(&reqwest::Client::new(), &signed, COVER_DEADLINE, || false).await.expect_err("nothing there");
+        let said = format!("{e:#}");
+        assert!(!said.contains("SECRET") && !said.contains("pass@") && !said.contains("cover.jpg"), "{said}");
+    }
+
+    #[test]
+    fn a_late_cover_leaves_the_newer_one_alone() {
+        let dir = std::env::temp_dir().join(format!("ytm-media-cover-test-{}", std::process::id()));
+        let covers = MediaCovers::new();
+        let (show, song) = (covers.ask(), covers.ask());
+        let mut handed = Vec::new();
+        assert!(covers.store(song, &dir, "song", b"new", |p| handed.push(p.to_owned())).unwrap());
+        // The show's picture, asked for first, arrives last: dropped, the song's kept.
+        assert!(!covers.store(show, &dir, "show", b"old", |p| handed.push(p.to_owned())).unwrap());
+        assert_eq!(handed, [dir.join("song.jpg")]);
+        assert_eq!(std::fs::read(dir.join("song.jpg")).unwrap(), b"new");
+        assert!(!dir.join("show.jpg").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

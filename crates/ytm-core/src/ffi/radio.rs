@@ -192,15 +192,157 @@ pub unsafe extern "C" fn ytm_radio_directory_json(body: *const c_char) -> *mut c
     })
 }
 
+/// What to fetch for the shows on the station streaming from `station_url`, as a JSON
+/// array of addresses; null for a station with no schedule to read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_show_requests_json(station_url: *const c_char, now_ms: i64) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let Some(source) = cstr_to_str(station_url).and_then(radio::shows::source) else { return null_mut() };
+        json_c_string(&source.requests(now_ms))
+    })
+}
+
+/// The station's line-up from the fetched requests (`[{"url": …, "body": …}]`), as
+/// `{"shows": [Show], "refresh_at_ms": …, "more_requests": [url]}`; null if none of them
+/// could be read. `more_requests` (pictures the listings left out) are fetched next, and
+/// read with the rest by calling this again with all the responses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_lineup_json(station_url: *const c_char, responses: *const c_char, now_ms: i64) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            url: String,
+            body: String,
+        }
+        let (Some(source), Some(responses)) = (cstr_to_str(station_url).and_then(radio::shows::source), cstr_to_str(responses)) else { return null_mut() };
+        let Ok(responses) = serde_json::from_str::<Vec<Response>>(responses) else { return null_mut() };
+        let Ok(lineup) = radio::shows::Lineup::from_responses(&source, responses.iter().map(|r| (r.url.as_str(), r.body.as_str()))) else { return null_mut() };
+        json_c_string(&serde_json::json!({"more_requests": lineup.more_requests(now_ms), "refresh_at_ms": lineup.refresh_at(now_ms), "shows": lineup.shows}))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_radio_stations_json(handle: *const YtmCoreHandle) -> *mut c_char {
     ffi_or(null_mut(), || {
         let mut stations = radio::presets();
         if let Some(h) = unsafe { handle.as_ref() } {
             let Ok(added) = h.db.radio_stations() else { return null_mut() };
-            stations.extend(added.into_iter().map(|s| radio::Station { name: s.name, url: s.url, about: String::new(), added: true }));
+            stations.extend(added.into_iter().map(|s| radio::Station {
+                name: s.name,
+                url: s.url,
+                about: String::new(),
+                added: true,
+                logo: s.logo.filter(|l| !l.is_empty()),
+            }));
         }
         json_c_string(&stations)
+    })
+}
+
+/// The user's stations whose logo is yet to be looked for.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_radio_logos_wanted_json(handle: *const YtmCoreHandle) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let Some(h) = (unsafe { handle.as_ref() }) else { return null_mut() };
+        h.db.radio_logos_wanted().map_or(null_mut(), |wanted| json_c_string(&wanted))
+    })
+}
+
+/// What looking for a station's logo found: its address, or empty for none. `generation`
+/// is the one `ytm_core_radio_logos_wanted_json` gave: true only if the station is still
+/// that one, and the logo was kept.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_radio_set_logo(handle: *const YtmCoreHandle, url: *const c_char, generation: i64, logo: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(h), Some(url), Some(logo)) = (unsafe { handle.as_ref() }, cstr_to_str(url), cstr_to_str(logo)) else { return false };
+        let wanted = crate::library_db::RadioLogoWanted { url: url.to_owned(), name: String::new(), generation };
+        h.db.set_radio_station_logo(&wanted, logo).unwrap_or(false)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_lookups_json(stream_url: *const c_char, name: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let (Some(url), Some(name)) = (cstr_to_str(stream_url), cstr_to_str(name)) else { return null_mut() };
+        json_c_string(&radio::logo::lookups(url, name))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_lead_json(body: *const c_char, stream_url: *const c_char, name: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let (Some(body), Some(url), Some(name)) = (cstr_to_str(body), cstr_to_str(stream_url), cstr_to_str(name)) else { return null_mut() };
+        let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(body) else { return null_mut() };
+        radio::logo::lead(&rows, url, name).map_or(null_mut(), |lead| json_c_string(&lead))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_candidates_json(homepage: *const c_char, html: *const c_char, favicon: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let html = cstr_to_str(html).filter(|h| h.len() <= MAX_INPUT);
+        json_c_string(&radio::logo::candidates(cstr_to_str(homepage), html, cstr_to_str(favicon)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_logo_usable(width: u32, height: u32) -> bool {
+    radio::logo::usable(width, height)
+}
+
+/// `answered`: where the download's redirects ended (`asked` if there were none).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_gone(status: u16, asked: *const c_char, answered: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(asked), Some(answered)) = (cstr_to_str(asked), cstr_to_str(answered)) else { return false };
+        radio::logo::gone(status, asked, answered)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_no_picture_gone(asked: *const c_char, answered: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(asked), Some(answered)) = (cstr_to_str(asked), cstr_to_str(answered)) else { return false };
+        radio::logo::no_picture_gone(asked, answered)
+    })
+}
+
+/// `content_type`: the answer's `Content-Type`, or NULL if it gave none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_too_big_gone(asked: *const c_char, answered: *const c_char, content_type: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(asked), Some(answered)) = (cstr_to_str(asked), cstr_to_str(answered)) else { return false };
+        radio::logo::too_big_gone(asked, answered, cstr_to_str(content_type))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_page_answered(homepage: *const c_char, answered: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(homepage), Some(answered)) = (cstr_to_str(homepage), cstr_to_str(answered)) else { return false };
+        radio::logo::page_answered(homepage, answered)
+    })
+}
+
+/// Seconds to wait before looking again, or 0 for not this run.
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_logo_retry_secs(attempt: u32) -> u64 {
+    radio::logo::retry_after(attempt).unwrap_or(0)
+}
+
+/// What a download for a logo may take (see `radio::logo`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_logo_limits_json() -> *mut c_char {
+    ffi_or(null_mut(), || {
+        use radio::logo::*;
+        json_c_string(&serde_json::json!({
+            "max_bytes": MAX_BYTES,
+            "max_page_bytes": MAX_PAGE_BYTES,
+            "max_answer_bytes": MAX_ANSWER_BYTES,
+            "max_redirects": MAX_REDIRECTS,
+            "deadline_secs": DEADLINE_SECS,
+            "kept_side": KEPT_SIDE,
+        }))
     })
 }
 
@@ -337,6 +479,30 @@ mod tests {
             assert_eq!((block.sequence, block.codec), (0, 1));
             assert_eq!(ytm_radio_read(handle, 0, null_mut(), 0, null_mut()), bytes.len());
             ytm_radio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn radio_ffi_reads_a_line_up() {
+        let take = |p: *mut c_char| {
+            assert!(!p.is_null());
+            let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+            unsafe { crate::ffi::ytm_core_free_string(p) };
+            serde_json::from_str::<serde_json::Value>(&s).unwrap()
+        };
+        let url = c"https://worldwide-fm.radiocult.fm/stream";
+        unsafe {
+            let reqs = take(ytm_radio_show_requests_json(url.as_ptr(), 1_796_381_100_000));
+            // Radiocult's schedule, and Worldwide FM's page for its pictures.
+            assert_eq!(reqs.as_array().unwrap().len(), 2);
+            assert!(ytm_radio_show_requests_json(c"https://example.com/stream".as_ptr(), 0).is_null());
+            let body = include_str!("../radio/testdata/shows-radiocult-worldwide-fm.json");
+            let responses = std::ffi::CString::new(serde_json::json!([{"url": reqs[0], "body": body}]).to_string()).unwrap();
+            let lineup = take(ytm_radio_lineup_json(url.as_ptr(), responses.as_ptr(), 1_796_381_100_000));
+            assert!(lineup["shows"].as_array().unwrap().iter().any(|s| s["title"] == "Miche"));
+            assert!(lineup["refresh_at_ms"].as_i64().unwrap() > 1_796_381_100_000);
+            assert_eq!(lineup["more_requests"], serde_json::json!([]));
+            assert!(ytm_radio_lineup_json(url.as_ptr(), c"[{\"url\":\"x\",\"body\":\"nope\"}]".as_ptr(), 0).is_null());
         }
     }
 

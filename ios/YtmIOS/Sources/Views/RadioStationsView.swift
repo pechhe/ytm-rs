@@ -53,6 +53,13 @@ struct RadioStationsView: View {
             }
         }
         .addStreamAlert($addingStream)
+        // What's on each station, for its row, while they're shown.
+        .task {
+            while !Task.isCancelled {
+                radio.wantShows(radio.stations.map(\.url))
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
     }
 
     private func search() {
@@ -92,7 +99,7 @@ struct RadioStationsView: View {
                     let on = s.url == radio.currentStation?.url
                     let saved = radio.stations.contains { $0.url == s.url }
                     HStack(spacing: 12) {
-                        StationTile(name: s.name, on: on, size: 44)
+                        StationTile(name: s.name, logo: s.logo, on: on, size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: s.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                             Text(verbatim: s.about).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -126,20 +133,25 @@ private struct StationCell: View {
         let on = station.url == radio.currentStation?.url
         VStack(alignment: .leading, spacing: 6) {
             GeometryReader { g in
-                StationTile(name: station.name, on: on, size: g.size.width)
+                StationTile(name: station.name, logo: station.logo, on: on, size: g.size.width)
                     .overlay(alignment: .bottomLeading) {
                         if on {
+                            // Over a logo, on a dark disc of its own.
+                            let disc = station.logo != nil
                             Image(systemName: radio.needsRetry ? "exclamationmark.triangle.fill" : radio.isPaused ? "pause.fill" : "waveform")
                                 .font(.caption.bold())
-                                .foregroundStyle(.black)
+                                .foregroundStyle(disc ? .white : .black)
                                 .symbolEffect(.variableColor.iterative, isActive: !radio.isPaused && !radio.needsRetry)
-                                .padding(9)
+                                .padding(disc ? 6 : 0)
+                                .background { if disc { Circle().fill(.black.opacity(0.6)) } }
+                                .padding(disc ? 6 : 9)
                         }
                     }
             }
             .aspectRatio(1, contentMode: .fit)
             Text(verbatim: station.name).font(.caption.weight(.semibold)).lineLimit(1)
-            Text(verbatim: station.about).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            // What's on now, where the station has a schedule, else what it is.
+            Text(verbatim: radio.showOnNow(station.url).map(RadioFormat.title) ?? station.about).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .contentShape(Rectangle())
         .onTapGesture { radio.pick(station) }

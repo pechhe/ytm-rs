@@ -488,6 +488,10 @@ pub struct Channels {
 type ProxyTest = Option<Option<(bool, String)>>;
 type PickedCover = (String, anyhow::Result<Vec<u8>>);
 
+/// Where a media-controls cover download says it's done: (video id, `file://` path, or
+/// None when it failed).
+type MediaCoverSlot = Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
 pub struct App {
     backend: Backend,
     audio: AudioHandle,
@@ -999,9 +1003,10 @@ pub struct App {
     proxy_test: Arc<std::sync::Mutex<ProxyTest>>,
     /// Close and start again (the proxy changed).
     restart_app: bool,
-    /// The media controls' cover as a local file (video id, `file://` path), fetched
-    /// through the proxy: Windows would otherwise download the URL itself, directly.
-    media_cover: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// The media controls' cover as a local file (video id, `file://` path, or None when
+    /// its download failed), fetched through the proxy: Windows would otherwise download
+    /// the URL itself, directly.
+    media_cover: MediaCoverSlot,
 
     // window
     /// Clicking × hides the window to the tray instead of quitting.
@@ -1026,6 +1031,8 @@ pub struct App {
     pub(super) disable_rtss: bool,
     /// Settings › App icon (`appicon::ALL` id).
     app_icon: &'static str,
+    /// The window shows the icon's art for while music plays (`sync_window_icon`).
+    icon_playing: bool,
     /// The tray icon, while "Close to tray" is on.
     tray: Option<crate::tray::Tray>,
     /// The window's title as last set (`sync_title`).
@@ -1320,6 +1327,7 @@ impl App {
             wgpu_renderer,
             disable_rtss,
             app_icon,
+            icon_playing: false,
             tray: None,
             window_title: crate::APP_NAME.to_owned(),
             song_notifications: get("song_notifications").is_some_and(|v| v == "1"),
@@ -1551,7 +1559,7 @@ impl App {
         // address> to that stream (a broken one, say); YTM_RADIO_CAPTURE=1 switches song
         // capture on.
         if let Some(name) = dev_var("YTM_RADIO") {
-            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true });
+            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true, logo: None });
             if let Some(station) = stream.or_else(|| crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))) {
                 radio::tune(&mut app, station);
             }
@@ -2173,6 +2181,7 @@ impl eframe::App for App {
             self.sync_dj_preroll();
         }
         self.sync_title(ctx);
+        self.sync_window_icon(ctx);
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.
         if self.window_hidden || self.mini.busy() {

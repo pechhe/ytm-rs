@@ -294,3 +294,17 @@ radio-hours = { $h } h { $m } min
 radio-minutes = { $m } min
 radio-seconds = { $s } s
 radio-pick = Pick a station to start listening. You can rewind up to three hours once it's on.
+
+## Radio shows
+
+radio-show-with = { $show } with { $hosts }
+radio-show-hosts = with { $hosts }
+radio-show-hours = { $from }–{ $to }
+radio-show-until = until { $time }
+radio-show-next = Next: { $show } at { $time }
+radio-show-start = Start of this show
+radio-show-start-tip = Go back to the start of { $show }
+radio-show-held-tip = Go back as far as the tape holds of { $show }
+radio-schedule = Today on { $station }
+radio-schedule-tomorrow = Tomorrow on { $station }
+radio-tomorrow = Tomorrow

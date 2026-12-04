@@ -7,7 +7,9 @@
 
 mod decode;
 mod ingest;
+pub mod logos;
 mod output;
+pub mod shows;
 pub mod stations;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +20,7 @@ use futures_util::future::BoxFuture;
 
 pub use stations::Station;
 pub use ytm_core::radio::MAX_AGE as BUFFER_MAX_AGE;
+pub use ytm_core::radio::shows::{Lineup, Show};
 use ytm_core::radio::Timeshift;
 
 use crate::library_db::{LibraryDb, RadioCapture};
@@ -303,6 +306,8 @@ pub struct Snapshot {
     pub asking: bool,
     pub problem: Option<CaptureProblem>,
     pub identified: Option<String>,
+    /// The station's line-up, where it has one.
+    pub shows: Option<Arc<Lineup>>,
 }
 
 /// What's held up to live at `now_ms` (`Timeshift::live_at`), and whether playback at
@@ -341,6 +346,8 @@ pub struct Radio {
     capture: Mutex<Capture>,
     /// Bumped when a capture is saved, so the page reloads its list.
     pub captures_changed: std::sync::atomic::AtomicU64,
+    /// The stations' line-ups.
+    pub shows: shows::Shows,
 }
 
 impl Radio {
@@ -356,6 +363,7 @@ impl Radio {
             session: Mutex::new(None),
             capture: Mutex::new(Capture::default()),
             captures_changed: 0.into(),
+            shows: shows::Shows::default(),
         })
     }
 
@@ -378,6 +386,13 @@ impl Radio {
         };
         if on {
             self.start_capture();
+        }
+    }
+
+    /// A logo found for the station at `url` since it was tuned in: the one on shows it now.
+    pub fn set_logo(&self, url: &str, logo: &str) {
+        if let Some(s) = self.session.lock().unwrap().as_mut().filter(|s| s.station.url == url) {
+            s.station.logo = Some(logo.to_owned());
         }
     }
 
@@ -458,6 +473,7 @@ impl Radio {
             asking: c.asking,
             problem: c.problem.clone(),
             identified: c.identified.clone(),
+            shows: self.shows.lineup(&s.station.url),
         }
     }
 
@@ -731,7 +747,7 @@ mod tests {
         for (i, part) in mp3.chunks(mp3.len().div_ceil(4)).cycle().take(16).enumerate() {
             buffer.push(t0 + (i as i64 + 1) * 1_000, 1_000, bytes::Bytes::copy_from_slice(part));
         }
-        let station = Station { name: "NTS 1".into(), url: "https://example.invalid/stream".into(), about: String::new(), added: false };
+        let station = Station { name: "NTS 1".into(), url: "https://example.invalid/stream".into(), about: String::new(), added: false, logo: None };
         *radio.session.lock().unwrap() = Some(Session { station, buffer, live: Default::default(), stop: Default::default(), at_live: AtomicBool::new(true) });
         let run = radio.capture.lock().unwrap().switch(true);
         (fake, radio, run)
@@ -764,7 +780,7 @@ mod tests {
         type Lands = fn(&Arc<Radio>);
         let events: [(&str, Lands); 6] = [
             ("a seek", |r| r.seek_to(1_700_000_004_000)),
-            ("another station", |r| r.play(Station { name: "NTS 2".into(), url: "https://example.invalid/2".into(), about: String::new(), added: false }, false)),
+            ("another station", |r| r.play(Station { name: "NTS 2".into(), url: "https://example.invalid/2".into(), about: String::new(), added: false, logo: None }, false)),
             ("going live", |r| r.go_live()),
             ("a pause", |r| r.set_paused(true)),
             ("a stop", |r| r.stop()),
