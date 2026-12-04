@@ -138,7 +138,8 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let (panel, _) = ui.allocate_exact_size(vec2(ui.available_width(), 300.0), Sense::hover());
     widgets::fill_rounded(ui, panel, theme::card_radius().max(14.0), theme::glass_panel(0.04));
     let inner = panel.shrink2(vec2(24.0, 18.0));
-    let start = live - HOLDS_MS;
+    let Some(drawn) = drawn(app, ui, snap) else { return };
+    let start = drawn.live - HOLDS_MS;
     // Lanes, top to bottom: pins, the band, the clock.
     let pins = Rect::from_min_max(inner.min, pos2(inner.right(), inner.top() + 150.0));
     let band = Rect::from_min_max(pos2(inner.left(), pins.bottom() + 8.0), pos2(inner.right(), pins.bottom() + 72.0));
@@ -146,9 +147,9 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let x_of = |ms: i64| band.left() + band.width() * ((ms - start) as f32 / HOLDS_MS as f32).clamp(0.0, 1.0);
     let ms_at = |x: f32| (start + (((x - band.left()) / band.width()).clamp(0.0, 1.0) * HOLDS_MS as f32) as i64).max(from);
     let resp = ui.interact(band.union(axis), ui.scope_id().with("radio-tape"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-    let pos = drag(app, &resp, ms_at).or(snap.position_ms).unwrap_or(live);
+    let pos = drag(app, &resp, ms_at).unwrap_or(drawn.pos);
     let p = ui.painter();
-    let held_x = x_of(from);
+    let held_x = x_of(drawn.from);
     // Not held yet: hatched, with a word on it where there's room.
     if held_x > band.left() + 4.0 {
         let gone = Rect::from_min_max(band.min, pos2(held_x - 4.0, band.bottom()));

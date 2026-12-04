@@ -103,15 +103,16 @@ fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click_and_drag());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let start = live - HOLDS_MS;
+    let Some(drawn) = drawn(app, ui, snap) else { return };
+    let start = drawn.live - HOLDS_MS;
     let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 18.0), pos2(rect.right(), rect.bottom() - 8.0));
     let x_of = |ms: i64| bar.left() + bar.width() * ((ms - start) as f32 / HOLDS_MS as f32).clamp(0.0, 1.0);
     let ms_at = |x: f32| (start + (((x - bar.left()) / bar.width()).clamp(0.0, 1.0) * HOLDS_MS as f32) as i64).max(from);
     let dragging = drag(app, &resp, ms_at);
-    let pos = dragging.or(snap.position_ms).unwrap_or(live);
+    let pos = dragging.unwrap_or(drawn.pos);
     let p = ui.painter();
     // Not held yet: dotted, so the bar reads as room still to fill.
-    let held_x = x_of(from);
+    let held_x = x_of(drawn.from);
     let mut x = bar.left() + 2.0;
     while x < held_x - 6.0 {
         p.circle_filled(pos2(x, bar.center().y), 1.5, theme::glass(0.22));

@@ -29,6 +29,10 @@ public final class RadioModel: ObservableObject {
     /// Times are milliseconds since the Unix epoch.
     @Published public private(set) var bufferRange: ClosedRange<Int64>?
     @Published public private(set) var position: Int64?
+    /// What the rewind bars draw: `bufferRange` and `position` steadied, so they glide
+    /// rather than hop as the readings step, with the playhead pinned to the live end while
+    /// live. Words say what's read.
+    @Published private(set) var shown: RadioTimeline.Shown?
     @Published public private(set) var captures: [RadioCapture] = []
     @Published public private(set) var captureState: CaptureState = .idle
     /// The radio has the playback session: the mini player, Now Playing and the lock
@@ -56,6 +60,7 @@ public final class RadioModel: ObservableObject {
     /// there, what's left to hear is what's held after it, not after the old playhead.
     private var seeking: (to: Int64, at: ContinuousClock.Instant)?
     private let recognition = RadioRecognition()
+    private var timeline = RadioTimeline()
 
     public init() {
         stations = radioJSON([RadioStation].self, ytm_core_radio_stations_json(nil)) ?? []
@@ -206,6 +211,8 @@ public final class RadioModel: ObservableObject {
         behindLive = 0
         position = nil
         bufferRange = nil
+        shown = nil
+        timeline = RadioTimeline()
         captureState = .idle
         interrupted = false
         lastFailedChunk = nil
@@ -266,6 +273,7 @@ public final class RadioModel: ObservableObject {
         }
         if isPaused { play() }
         followingLive = false
+        timeline.jump(to: to)
         output.seek(to)
     }
 
@@ -281,6 +289,7 @@ public final class RadioModel: ObservableObject {
         if isPaused { resume() }
         followingLive = true
         lastLiveRefresh = .now
+        timeline.jump(to: nil)
         output?.seek(nil)
     }
 
@@ -419,6 +428,11 @@ public final class RadioModel: ObservableObject {
         hasAudioLeft = seeking.map { latest.live_ms - $0.to >= Self.endSlackMs }
             ?? Self.audioLeft(behindMs: current == nil ? nil : span.behind_ms,
                               queued: output.buffered, decodable: output.failure == nil)
+        // Until the output reaches a seek, its playhead is the old one: the bars stay where
+        // the seek went.
+        shown = timeline.show(range: span.oldest_ms...span.live_ms, position: seeking == nil ? position : nil,
+                              pinned: isLive, coming: !streamGaveUp, moving: !isPaused && current != nil,
+                              holdsMs: RadioFormat.holdsMs, now: ProcessInfo.processInfo.systemUptime)
         if changedTitle || isLive != oldLive { updateNowPlaying() }
     }
 

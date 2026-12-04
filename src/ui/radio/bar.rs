@@ -295,14 +295,20 @@ fn labels(ui: &Ui, snap: &Snapshot, behind: i64, badge: Option<PlaybackBadge>, a
 fn rewind(app: &mut App, ui: &mut Ui, line: Rect, snap: &Snapshot, accent: egui::Color32, track: f32) {
     let p = ui.painter().clone();
     p.rect_filled(line, 2.0, theme::glass(track));
-    let Some((from, live)) = snap.span else { return };
+    let Some(shown) = drawn(app, ui, snap) else { return };
+    let speed = shown.speed(line.width(), playing(snap));
+    if speed > 0.0 {
+        // Smooth however slowly it moves: half a point a frame at most.
+        ui.ctx().request_repaint_after(Duration::from_secs_f32((0.5 / speed).clamp(1.0 / 60.0, 0.25)));
+    }
+    let (from, live) = (shown.from, shown.live);
     let hit = line.expand2(vec2(6.0, 7.0));
     let resp = ui.interact(hit, ui.scope_id().with("radio-rewind"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::slider(true, snap.behind().as_secs_f64(), crate::tr!("radio-go-back")));
     let span = (live - from).max(1) as f32;
-    let x_of = |ms: i64| line.left() + line.width() * ((ms - from) as f32 / span).clamp(0.0, 1.0);
+    let x_of = |ms: i64| line.left() + line.width() * shown.ratio(ms);
     let ms_at = |x: f32| from + (((x - line.left()) / line.width()).clamp(0.0, 1.0) * span) as i64;
-    let pos = drag(app, &resp, ms_at).or(snap.position_ms).unwrap_or(live);
+    let pos = drag(app, &resp, ms_at).unwrap_or(shown.pos);
     let px = x_of(pos);
     p.rect_filled(Rect::from_min_max(line.min, pos2(px, line.bottom())), 2.0, accent);
     for entry in app.radio_ui.history.pins(snap) {

@@ -7,6 +7,7 @@ mod bar;
 mod on_air;
 mod stations;
 mod tape;
+mod timeline;
 
 pub(super) use bar::bar;
 
@@ -42,6 +43,8 @@ pub struct RadioUi {
     seen: Option<u64>,
     /// The timeline being dragged: where to, in ms since the epoch.
     scrub: Option<i64>,
+    /// Where the rewind bars draw the playhead and what's held, steadied.
+    timeline: timeline::Timeline,
     /// The gain last given to the radio's player.
     gain: Option<f32>,
     /// The song player was playing last frame.
@@ -615,6 +618,7 @@ impl Sample {
 
 fn seek(app: &mut App, at: i64) {
     app.radio_ui.cancel_capture_resume(&app.audio);
+    app.radio_ui.timeline.jump(Some(at));
     if let Some(s) = &mut app.radio_ui.sample {
         s.seek(at, now_ms());
         return;
@@ -625,6 +629,7 @@ fn seek(app: &mut App, at: i64) {
 
 fn go_live(app: &mut App) {
     app.radio_ui.cancel_capture_resume(&app.audio);
+    app.radio_ui.timeline.jump(None);
     if let Some(s) = &mut app.radio_ui.sample {
         s.behind_ms = 0;
         s.paused_at = None;
@@ -700,6 +705,7 @@ fn tune_mode(app: &mut App, station: Station, paused: bool) {
     app.radio_ui.cancel_capture_resume(&app.audio);
     app.radio_ui.generation = app.alloc_generation();
     app.radio_ui.front = true;
+    app.radio_ui.timeline = Default::default();
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
         s.show = station.about.clone();
@@ -1213,6 +1219,12 @@ fn stream_fields(app: &mut App, ui: &mut Ui) {
             app.radio_ui.name.clear();
         }
     });
+}
+
+/// Where the rewind bars draw what's held and the playhead this frame, steadied (see
+/// `timeline`); nothing while nothing's held. What's said in words is as read.
+fn drawn(app: &mut App, ui: &Ui, snap: &Snapshot) -> Option<timeline::Shown> {
+    app.radio_ui.timeline.show(snap, ui.input(|i| i.time))
 }
 
 /// Dragging along a timeline: where to, while dragged, and going there on release.
