@@ -36,6 +36,16 @@ struct YtmIOSApp: App {
                             if Demo.rewind {
                                 Task { try? await Task.sleep(for: .seconds(40)); radio.rewind() }
                             }
+                            if Demo.scrub {
+                                Task {
+                                    let steps: [() -> Void] = [radio.pause, radio.resume, { radio.rewind() }, radio.pause, radio.resume, radio.goLive]
+                                    try? await Task.sleep(for: .seconds(40))
+                                    for step in steps {
+                                        step()
+                                        try? await Task.sleep(for: .seconds(5))
+                                    }
+                                }
+                            }
                         }
                         return
                     }
@@ -86,7 +96,8 @@ enum Fixtures {
 /// `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue` what's open,
 /// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song;
 /// `-YtmDemoCapture YES` switches "What's this song?" on, and `-YtmDemoRewind YES` goes back
-/// 30 s once 40 s are held.
+/// 30 s once 40 s are held; `-YtmDemoScrub YES` instead, from 40 s in, pauses, plays, goes
+/// back 30 s, pauses, plays and goes live, 5 s apart, for the rewind bars' measurements.
 /// `-YtmDemoBroken YES` makes it fail for real: a song that won't load is played, or the
 /// station's stream can't be reached.
 enum Demo {
@@ -95,6 +106,7 @@ enum Demo {
     static var radio: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRadio") }
     static var capture: Bool { UserDefaults.standard.bool(forKey: "YtmDemoCapture") }
     static var rewind: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRewind") }
+    static var scrub: Bool { UserDefaults.standard.bool(forKey: "YtmDemoScrub") }
     static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
 
     /// The station, at an address that can't resolve.

@@ -397,13 +397,14 @@ struct PlayerProgress: View {
             Self.line(position: player.positionSecs, duration: player.durationSecs)
         case .radio:
             let held = radio.bufferRange.map { Double($0.upperBound - $0.lowerBound) / 1000 } ?? 0
-            // Drawn steadied (full while live), gliding between readings.
+            // Drawn steadied (full while live), gliding between readings; a seek, going live
+            // or a new station goes there at once.
             let drawn = radio.shown
             HStack(spacing: 10) {
                 Text(verbatim: held > 0 ? "−" + Self.time(held) : "")
                 ProgressView(value: drawn.map { $0.ratio($0.position) } ?? 0)
                     .tint(.primary)
-                    .animation(.linear(duration: 0.25), value: drawn)
+                    .animation(drawn?.jumped == false ? .linear(duration: 0.25) : nil, value: drawn)
                 LiveMark()
             }
             .font(.caption2.monospacedDigit())

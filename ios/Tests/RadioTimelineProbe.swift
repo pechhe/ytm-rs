@@ -20,12 +20,12 @@ struct RadioTimelineProbe {
     }
 
     static func run(_ tl: inout RadioTimeline, from start: Double, secs: Double, behind: Int64, chunk: Int64,
-                    pinned: Bool, paused: Double? = nil) -> [RadioTimeline.Shown] {
+                    pinned: Bool, paused: Double? = nil, reading read: ((Double) -> Int64?)? = nil) -> [RadioTimeline.Shown] {
         (0..<Int(secs * 60)).map { i in
             let t = start + Double(i) / 60
             let (range, position) = reading(t, behind: behind, chunk: chunk, paused: paused)
-            return tl.show(range: range, position: position, pinned: pinned, coming: true, moving: paused == nil,
-                           holdsMs: holds, now: t)
+            return tl.show(range: range, position: read.map { $0(t) } ?? position, pinned: pinned && paused == nil,
+                           coming: true, moving: paused == nil, holdsMs: holds, now: t)
         }
     }
 
@@ -45,24 +45,53 @@ struct RadioTimelineProbe {
                 check(b.position >= a.position, "\(chunk) ms chunks: the playhead went back (\(a) → \(b))")
                 check(b.live >= a.live, "\(chunk) ms chunks: the live end went back (\(a) → \(b))")
                 let dx = (b.ratio(b.position) - a.ratio(a.position)) * 500
-                check(abs(dx) < 0.5, "\(chunk) ms chunks: the knob hopped \(dx) points")
+                check(dx >= 0, "\(chunk) ms chunks: the knob went back \(dx) points")
+                check(dx < 0.5, "\(chunk) ms chunks: the knob hopped \(dx) points")
+                check(!b.jumped, "\(chunk) ms chunks: playing on is no jump")
             }
             let read = reading(29.98, behind: 30_000, chunk: chunk).1
             check(abs(shown.last!.position - read) < 1_000, "\(chunk) ms chunks: keeps up with where it's heard")
         }
 
+        // Paused behind live: where it was drawn, every frame.
         var paused = RadioTimeline()
-        _ = run(&paused, from: 0, secs: 5, behind: 30_000, chunk: 900, pinned: false)
+        let played = run(&paused, from: 0, secs: 5, behind: 30_000, chunk: 900, pinned: false)
         let still = run(&paused, from: 5, secs: 5, behind: 30_000, chunk: 900, pinned: false, paused: 5)
-        let held = reading(5, behind: 30_000, chunk: 900, paused: 5).1
-        check(still.dropFirst(60).allSatisfy { abs($0.position - held) <= 10 }, "paused, the playhead settles and stays put")
-        paused.jump(to: held - 30_000)
-        let (range, _) = reading(10, behind: 30_000, chunk: 900, paused: 5)
-        let seeking = paused.show(range: range, position: nil, pinned: false, coming: true, moving: true, holdsMs: holds, now: 10)
-        check(seeking.position == held - 30_000, "a seek goes there at once")
+        check(still.allSatisfy { $0.position == played.last!.position && !$0.pinned }, "paused, the playhead stays put")
+
+        // Paused near live: not pinned, not run on.
+        var near = RadioTimeline()
+        let wasLive = run(&near, from: 0, secs: 5, behind: 2_500, chunk: 900, pinned: true)
+        let nearPaused = run(&near, from: 5, secs: 5, behind: 2_500, chunk: 900, pinned: true, paused: 5)
+        check(nearPaused.allSatisfy { !$0.pinned && $0.position == wasLive.last!.position },
+              "paused near live, it's neither pinned nor run on")
+        let again = run(&near, from: 10, secs: 5, behind: 7_500, chunk: 900, pinned: false)
+        for (a, b) in zip([nearPaused.last!] + again, again) {
+            check(b.position >= a.position, "played again after a pause, it went back (\(a) → \(b))")
+        }
+
+        // Back 30 s while live: drawn there at once, with no animation, though the output
+        // still says live (and the model still says Live) for a few polls.
+        var seek = RadioTimeline()
+        _ = run(&seek, from: 0, secs: 5, behind: 2_500, chunk: 900, pinned: true)
+        let to = reading(5, behind: 32_500, chunk: 900).1
+        seek.jump(to: to)
+        let old = run(&seek, from: 5, secs: 0.4, behind: 2_500, chunk: 900, pinned: true)
+        let after = run(&seek, from: 5.4, secs: 3, behind: 32_500, chunk: 900, pinned: false)
+        check(old.first!.position == to && old.first!.jumped, "a seek goes there at once, unanimated")
+        check(old.allSatisfy { !$0.pinned && abs($0.position - to) < 1_000 }, "the old Live doesn't take the seek back")
+        let all = old + after
+        for (a, b) in zip(all, all.dropFirst()) {
+            check(b.position >= a.position, "after the seek it went back (\(a) → \(b))")
+            check(!b.jumped, "after the seek, it plays on unanimated only once")
+        }
+        // Go live: at once, unanimated, pinned.
+        seek.jump(to: nil)
+        let golive = run(&seek, from: 8.4, secs: 0.2, behind: 32_500, chunk: 900, pinned: false)
+        check(golive.first!.jumped && golive.allSatisfy { $0.pinned && $0.position == $0.live }, "going live pins at once")
 
         if failures.isEmpty {
-            print("PASS: the rewind bars' playhead is pinned while live, and behind it never goes back or hops")
+            print("PASS: the rewind bars' playhead is pinned while live, stays put paused, goes to a seek at once, and otherwise never goes back or hops")
         } else {
             print(failures.prefix(10).joined(separator: "\n"))
             exit(1)

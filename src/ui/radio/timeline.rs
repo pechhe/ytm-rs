@@ -19,6 +19,11 @@ const EASE_S: f64 = 2.0;
 /// How quickly a still one settles on its reading (paused, it has no steps to smooth).
 const SETTLE_S: f64 = 0.25;
 
+/// A seek the output hasn't shown it reached yet: it's drawn there until a reading is within
+/// this of it, or this long has passed.
+const CONFIRM_MS: i64 = 1_500;
+const CONFIRM_S: f64 = 2.0;
+
 /// One steadied value, in ms since the epoch.
 #[derive(Clone, Copy, Debug, Default)]
 struct Steady {
@@ -62,6 +67,11 @@ impl Steady {
     }
 }
 
+/// Where `ms` is along a bar of what's held, from `from` at 0 to `live` at 1.
+fn along(from: i64, live: i64, ms: i64) -> f64 {
+    ((ms - from) as f64 / (live - from).max(1) as f64).clamp(0.0, 1.0)
+}
+
 /// What a rewind bar draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Shown {
@@ -78,7 +88,7 @@ pub(super) struct Shown {
 impl Shown {
     /// Where `ms` is along a bar of what's held, from 0 at its oldest to 1 live.
     pub fn ratio(&self, ms: i64) -> f32 {
-        ((ms - self.from) as f64 / (self.live - self.from).max(1) as f64).clamp(0.0, 1.0) as f32
+        along(self.from, self.live, ms) as f32
     }
 
     /// How fast the playhead moves along a bar `width` wide, in points a second, so it can
@@ -94,20 +104,33 @@ impl Shown {
     }
 }
 
-/// The steady clocks behind a station's rewind bars, shared by the bar and the On air page.
+/// A seek: to there, or (`None`) live.
+#[derive(Clone, Copy, Debug)]
+struct Seek {
+    to: Option<i64>,
+    /// When it was first drawn; `None` until then.
+    since: Option<f64>,
+}
+
+/// The steady clocks behind a station's rewind bars, shared by the bar, the On air page and
+/// the Tape: anything drawn along them (pins, the playhead, the shows' blocks) goes by the
+/// one `Shown`, and the raw span only says where a seek may go.
 #[derive(Debug, Default)]
 pub(super) struct Timeline {
     from: Steady,
     live: Steady,
     pos: Steady,
-    /// A seek since the last frame: to there, or (`None`) live.
-    jumped: Option<Option<i64>>,
+    seek: Option<Seek>,
+    /// Where the knob was along the bar last frame, while it played behind live: it doesn't
+    /// go back from there.
+    knob: Option<f64>,
 }
 
 impl Timeline {
-    /// A seek: the playhead goes to `at` at once (or, for live, to the next reading).
+    /// A seek: the playhead goes to `at` (or live) at once, and is drawn there until the
+    /// output shows it got there.
     pub fn jump(&mut self, at: Option<i64>) {
-        self.jumped = Some(at);
+        self.seek = Some(Seek { to: at, since: None });
     }
 
     /// What to draw at `now` (seconds on the UI's clock) for `snap`; nothing while nothing's held.
@@ -122,25 +145,84 @@ impl Timeline {
         let full = live - from >= HOLDS_MS - 2_000;
         let live_at = self.live.follow(live, now, coming);
         let from_at = self.from.follow(from, now, coming && full).min(live_at);
-        match self.jumped.take() {
-            Some(Some(at)) => self.pos.set(at, now),
-            Some(None) => self.pos = Steady::default(),
-            None => {}
-        }
-        let behind = snap.position_ms.map_or(0, |p| behind_ms(snap, p));
-        let pinned = snap.position_ms.is_some() && playback_badge(snap, behind) == Some(PlaybackBadge::Live);
         let moving = !snap.paused && !failed(snap) && !snap.played_out;
-        let pos = if pinned {
+        let behind = snap.position_ms.map_or(0, |p| behind_ms(snap, p));
+        // Paused, it isn't live, however near it stopped.
+        let live_now = moving && snap.position_ms.is_some() && playback_badge(snap, behind) == Some(PlaybackBadge::Live);
+        let mut fresh = false;
+        if let Some(seek) = &mut self.seek
+            && seek.since.is_none()
+        {
+            seek.since = Some(now);
+            fresh = true;
+            self.pos.set(seek.to.unwrap_or(live_at), now);
+        }
+        let (pos, pinned) = if let Some(seek) = self.seek {
+            // Not there yet: where it was asked to go, run on as it plays, until the output
+            // shows it's there (the readings till then are the old playhead's).
+            let pos = match seek.to {
+                Some(_) => self.pos.coast(now, moving).unwrap_or(live_at),
+                None => {
+                    self.pos.set(live_at, now);
+                    live_at
+                }
+            };
+            let there = match seek.to {
+                Some(_) => snap.position_ms.is_some_and(|p| (p - pos).abs() <= CONFIRM_MS),
+                None => live_now,
+            };
+            if there || now - seek.since.unwrap_or(now) >= CONFIRM_S {
+                self.seek = None;
+            }
+            (pos, seek.to.is_none())
+        } else if live_now {
             // Followed to the live end, so it eases off it rather than hopping when it unpins.
             self.pos.set(live_at, now);
-            live_at
+            (live_at, true)
+        } else if !moving {
+            // Paused (or played out): it stays where it was drawn, neither run on nor eased
+            // back to the reading; only a reading far from it (a seek from elsewhere) moves it.
+            let pos = match (self.pos.coast(now, false), snap.position_ms) {
+                (Some(v), Some(p)) if (p - v).abs() as f64 > JUMP_MS => {
+                    self.pos.set(p, now);
+                    p
+                }
+                (Some(v), _) => v,
+                (None, Some(p)) => {
+                    self.pos.set(p, now);
+                    p
+                }
+                (None, None) => live_at,
+            };
+            (pos, false)
         } else {
-            match snap.position_ms {
+            let pos = match snap.position_ms {
                 Some(p) => self.pos.follow(p, now, moving),
                 None => self.pos.coast(now, false).unwrap_or(live_at),
-            }
-            .clamp(from_at, live_at)
+            };
+            (pos, false)
         };
+        let mut pos = pos.clamp(from_at, live_at);
+        // While it plays behind live, the knob only goes forward along the bar: the live end
+        // easing onto a step can outrun the playhead for a frame, and after a pause it's
+        // drawn where it stopped while playback starts from a little before. Within a step
+        // of the reading; further off is a real change (a stall), drawn as it is.
+        if moving && !pinned && !fresh && self.seek.is_none() {
+            if let Some(last) = self.knob.filter(|&last| along(from_at, live_at, pos) < last) {
+                let mut want = from_at + (last * (live_at - from_at) as f64).ceil() as i64;
+                while want < live_at && along(from_at, live_at, want) < last {
+                    want += 1;
+                }
+                let want = want.min(live_at);
+                if (want - snap.position_ms.unwrap_or(pos)) as f64 <= JUMP_MS {
+                    pos = want;
+                    self.pos.set(want, now);
+                }
+            }
+            self.knob = Some(along(from_at, live_at, pos));
+        } else {
+            self.knob = None;
+        }
         Some(Shown { from: from_at, live: live_at, pos, pinned })
     }
 }
@@ -198,8 +280,10 @@ mod tests {
                 assert!(!b.pinned);
                 assert!(b.pos >= a.pos, "{chunk} ms chunks: the playhead went back ({a:?} → {b:?})");
                 assert!(b.live >= a.live, "{chunk} ms chunks: the live end went back ({a:?} → {b:?})");
+                // Along the bar: never back while it plays, and never a hop forward.
                 let dx = (b.ratio(b.pos) - a.ratio(a.pos)) * 500.0;
-                assert!(dx.abs() < 0.5, "{chunk} ms chunks: the knob hopped {dx} points ({a:?} → {b:?})");
+                assert!(dx >= 0.0, "{chunk} ms chunks: the knob went back {dx} points ({a:?} → {b:?})");
+                assert!(dx < 0.5, "{chunk} ms chunks: the knob hopped {dx} points ({a:?} → {b:?})");
             }
             // And it keeps up: about where it's heard.
             let last = shown.last().unwrap();
@@ -223,19 +307,58 @@ mod tests {
     #[test]
     fn paused_holds_still_and_a_seek_goes_at_once() {
         let mut tl = Timeline::default();
-        run(&mut tl, 0.0, 5.0, |t| reading(t, 30_000, 900, None));
+        let playing = run(&mut tl, 0.0, 5.0, |t| reading(t, 30_000, 900, None));
         let paused = run(&mut tl, 5.0, 5.0, |t| reading(t, 30_000, 900, Some(5.0)));
-        // It settles on where it was paused within a second, and stays there.
+        // Where it was drawn when paused, every frame: not run on, nor eased back.
+        let at = playing.last().unwrap().pos;
+        assert!(paused.iter().all(|s| s.pos == at && !s.pinned), "paused, the playhead stays put");
         let held = reading(5.0, 30_000, 900, Some(5.0)).position_ms.unwrap();
-        assert!(paused[60..].iter().all(|s| (s.pos - held).abs() <= 10), "paused, the playhead stays put");
+        assert!((at - held).abs() < 300, "and about where it was heard ({at} vs {held})");
         // Back 30 s: there at once, and staying there until the output has played from it.
         tl.jump(Some(held - 30_000));
         let starting = Snapshot { position_ms: None, ..reading(10.0, 30_000, 900, Some(5.0)) };
         assert_eq!(tl.show(&starting, 10.0).unwrap().pos, held - 30_000);
         assert_eq!(tl.show(&starting, 10.05).unwrap().pos, held - 30_000);
-        // A reading far from it is a move too (a seek from elsewhere).
-        let far = tl.show(&reading(10.1, 10_000, 900, Some(10.1)), 10.1).unwrap();
-        assert_eq!(far.pos, reading(10.1, 10_000, 900, Some(10.1)).position_ms.unwrap());
+        // Once it's settled, a reading far from it is a move too (a seek from elsewhere).
+        // (The output never confirmed it: after `CONFIRM_S` the readings are believed again.)
+        let far = reading(13.0, 10_000, 900, Some(13.0));
+        tl.show(&far, 13.0);
+        assert_eq!(tl.show(&far, 13.05).unwrap().pos, far.position_ms.unwrap());
+    }
+
+    #[test]
+    fn paused_near_live_is_neither_pinned_nor_run_on() {
+        // Live, 2.5 s behind the newest audio, then paused: the stream keeps coming in.
+        let mut tl = Timeline::default();
+        let live = run(&mut tl, 0.0, 5.0, |t| reading(t, 2_500, 900, None));
+        assert!(live.last().unwrap().pinned);
+        let at = live.last().unwrap().pos;
+        let paused = run(&mut tl, 5.0, 5.0, |t| Snapshot { paused: true, ..reading(t, 2_500, 900, Some(5.0)) });
+        for s in &paused {
+            assert!(!s.pinned, "paused isn't live: {s:?}");
+            assert_eq!(s.pos, at, "paused, the playhead stays where it was: {s:?}");
+        }
+        // Played again, it goes on from there, never back.
+        let again = run(&mut tl, 10.0, 5.0, |t| reading(t, 7_500, 900, None));
+        for w in std::iter::once(paused.last().unwrap()).chain(&again).collect::<Vec<_>>().windows(2) {
+            assert!(w[1].pos >= w[0].pos, "played again, it went back ({:?} → {:?})", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn a_seek_is_drawn_there_until_the_output_gets_there() {
+        let mut tl = Timeline::default();
+        run(&mut tl, 0.0, 5.0, |t| reading(t, 2_500, 900, None));
+        let to = reading(5.0, 32_500, 900, None).position_ms.unwrap();
+        tl.jump(Some(to));
+        // The output still says the old playhead for a few frames, then plays from there.
+        let shown = run(&mut tl, 5.0, 3.0, |t| if t < 5.3 { reading(t, 2_500, 900, None) } else { reading(t, 32_500, 900, None) });
+        assert_eq!(shown[0].pos, to);
+        assert!(shown.iter().all(|s| !s.pinned && (s.pos - to) < 4_000), "never back to the old playhead");
+        for w in shown.windows(2) {
+            assert!(w[1].pos >= w[0].pos, "after the seek it went back ({:?} → {:?})", w[0], w[1]);
+            assert!(w[1].ratio(w[1].pos) >= w[0].ratio(w[0].pos), "the knob went back ({:?} → {:?})", w[0], w[1]);
+        }
     }
 
     #[test]
