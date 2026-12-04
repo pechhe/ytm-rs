@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use souvlaki::MediaControlEvent;
 
-use crate::audio::{AudioCmd, AudioEvent};
+use crate::audio::{AudioCmd, AudioEvent, DjMode};
 use crate::backend::{LinkTo, LinkUse, PlaylistChange, Req, Resp, SearchSection};
 use crate::link::Link;
 use crate::library_db::LibraryDbDesktopExt;
@@ -15,7 +15,7 @@ use crate::ytm::{HomePage, Scope};
 use crate::remote::{Cmd, RepeatMode};
 
 use super::dialogs::DownloadConfirmation;
-use super::{Action, App, Dialog, HomeState, LibTab, Page, PlayingAs, Repeat, Sleep, SongCredits, dev_var};
+use super::{Action, App, Dialog, HomeState, LibTab, MixCancel, MixingIn, Page, PlayingAs, Repeat, Sleep, SongCredits, dev_var};
 
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
@@ -30,6 +30,7 @@ impl App {
         while let Ok(r) = self.ch.resp_rx.try_recv() {
             self.on_resp(r, now);
         }
+        self.sync_dj_preroll();
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
                 AudioEvent::Finished { generation } if generation == self.generation && self.jam.guest() => {}
@@ -50,7 +51,9 @@ impl App {
                     if self.repeats_one() {
                         self.play_current();
                     } else {
+                        self.handoff = self.dj_mode() == DjMode::Mix;
                         self.next();
+                        self.handoff = false;
                         // The last song ran out: radio's next songs carry on when they come.
                         self.ended = self.queue.at_end() && !self.buffering;
                         if self.ended {
@@ -65,8 +68,9 @@ impl App {
                 // Looping a stretch, `keep_looping` goes back at its end: a song whose music
                 // ends before its length asks for the next one before that end (and asks
                 // again after the seek back). Missed, `Finished` goes back.
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) && self.ab_stretch().is_some() => {}
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) => {
+                // Drop a queued Ending if Repeat One was switched on after it went out.
+                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd)
+                    && self.ab_stretch().is_none() && self.dj_mode() != DjMode::RepeatOne => {
                     self.handoff = true;
                     if self.repeats_one() {
                         self.play_current();
@@ -78,21 +82,14 @@ impl App {
                 AudioEvent::Ending { .. } => {}
                 AudioEvent::PrepareNext { generation } => self.stage_next(generation),
                 AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
-                AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
-                AudioEvent::Interrupted { .. } => {}
-                AudioEvent::DjAnalyzed { generation, analysis } => {
-                    if generation == self.generation
-                        && let Some(t) = self.current()
-                    {
-                        let _ = self.library_db.save_dj_analysis(&t.id, &analysis);
-                        if self.dj_mix {
-                            let next_dj = self.queue.index.and_then(|i| self.queue.entries.get(i + 1)).and_then(|e| self.library_db.get_dj_analysis(&e.track.id).ok().flatten());
-                            let plan = crate::audio::dj::plan_transition(Some(&analysis), next_dj.as_ref(), self.dj_preset, self.crossfade_secs * 1000);
-                            self.audio.set_dj_transition_ms(plan.transition_ms);
-                        }
-                        self.smart_ui.mark_dirty();
+                AudioEvent::MixedIn { generation } => self.mixed_in(generation),
+                AudioEvent::MixCanceled { generation, exhausted } => {
+                    if let Some((title, reason)) = MixingIn::finish_cancel(&mut self.mixing_in, generation, exhausted, &mut self.queue) {
+                        self.toast(crate::tr!("status-skipped-track", title = title.as_str(), reason = reason.as_str()));
                     }
                 }
+                AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
+                AudioEvent::Interrupted { .. } => {}
                 AudioEvent::Error(e) => self.toast(e),
             }
         }
@@ -103,8 +100,14 @@ impl App {
             match ev {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
                 MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
-                MediaControlEvent::Play => self.audio.send(AudioCmd::Resume),
-                MediaControlEvent::Pause | MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
+                MediaControlEvent::Play => {
+                    self.radio_ui.cancel_capture_resume(&self.audio);
+                    self.audio.send(AudioCmd::Resume);
+                }
+                MediaControlEvent::Pause | MediaControlEvent::Stop => {
+                    self.radio_ui.cancel_capture_resume(&self.audio);
+                    self.audio.send(AudioCmd::Pause);
+                }
                 MediaControlEvent::Toggle => self.toggle(),
                 MediaControlEvent::Next => self.next(),
                 MediaControlEvent::Previous => self.prev(),
@@ -789,6 +792,12 @@ impl App {
                     *busy = false;
                 }
             }
+            // For the next song being mixed into: kept for when it's heard.
+            Resp::PlayingAs { generation, listed, song } if self.mixing_in.as_ref().is_some_and(|m| m.generation == generation && m.entry.track.id == listed) => {
+                if let Some(m) = &mut self.mixing_in {
+                    m.playing_as = Some(song);
+                }
+            }
             Resp::PlayingAs { generation, listed, song } => {
                 // For the track it was looked up for: joining a jam swaps the queue without a new play.
                 if generation == self.generation
@@ -798,7 +807,7 @@ impl App {
                     let shown = match song {
                         // The song keeps the listed track's album and art when it has none.
                         Some(song) => {
-                            let song = Track { album: song.album.or(track.album.clone()), thumbs: if song.thumbs.is_empty() { track.thumbs.clone() } else { song.thumbs }, ..song };
+                            let song = super::playback::as_listed(song, &track);
                             self.playing_as = Some(PlayingAs { generation, listed: track.id.clone(), song: song.clone() });
                             song
                         }
@@ -815,6 +824,8 @@ impl App {
                     }
                 }
             }
+            Resp::DjAnalyzed { video_id, analysis } => self.dj_analyzed(video_id, analysis),
+            Resp::DjPreview { ask, mix } => self.dj_previewed(ask, mix),
             Resp::StagedSong { generation, listed, song } => {
                 if let Some(staged) = &mut self.staged
                     && staged.generation == generation
@@ -1119,6 +1130,15 @@ impl App {
 
     /// A song couldn't play: skip it, or stop when skipping can't help.
     fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
+        self.sync_dj_preroll();
+        if let Some(mix) = self.mixing_in.as_mut().filter(|m| m.generation == generation) {
+            // The backend has already tried any song-version alternative. Do not
+            // offer the global backup stream for A, which is still what we show.
+            if let Some(cmd) = mix.request_cancel(MixCancel::LoadFailed(msg)) {
+                self.audio.send(cmd);
+            }
+            return;
+        }
         if super::handoff::song_failed(self, generation) { return; }
         if generation == self.generation {
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {

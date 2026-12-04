@@ -58,8 +58,14 @@ impl Direct {
     }
 
     /// Handles `ev` if it's play or pause and those are the player's: whether it did.
-    fn handle(&self, ev: &MediaControlEvent) -> bool {
+    /// Either way, one that moves playback claims it as it comes in, on the OS's thread
+    /// (`AudioHandle::claim_playback`), before the window's next frame applies it: a
+    /// capture resume the window would otherwise retry first loses to it.
+    pub(crate) fn handle(&self, ev: &MediaControlEvent) -> bool {
         use crate::audio::AudioCmd;
+        if moves_playback(ev) {
+            self.audio.claim_playback();
+        }
         if !self.open.load(Ordering::Relaxed) {
             return false;
         }
@@ -76,6 +82,11 @@ impl Direct {
     }
 }
 
+fn moves_playback(ev: &MediaControlEvent) -> bool {
+    use MediaControlEvent::*;
+    matches!(ev, Play | Pause | Toggle | Next | Previous | Stop | Seek(_) | SeekBy(..) | SetPosition(_))
+}
+
 pub struct Media {
     controls: MediaControls,
     direct: Direct,
@@ -89,8 +100,8 @@ pub struct Media {
     volume: Option<(f32, Instant)>,
     /// The volume last reported.
     reported: Option<f32>,
-    /// The song the OS was last told about.
-    track: Option<Track>,
+    /// What has the player bar, and what the OS was last told about it.
+    publisher: Publisher,
     /// Shuffle and repeat as the OS was last told them (only MPRIS shows them).
     shuffle: Option<bool>,
     repeat: Option<LoopStatus>,
@@ -133,7 +144,7 @@ impl Media {
             playing: None,
             volume: None,
             reported: None,
-            track: None,
+            publisher: Publisher::default(),
             shuffle: None,
             repeat: None,
             #[cfg(windows)]
@@ -146,21 +157,46 @@ impl Media {
         self.direct.set_open(open);
     }
 
+    /// What has the player bar now, which the OS shows. A new owner's metadata goes out
+    /// even if it's what an earlier one showed; with nothing on the bar, the OS forgets the
+    /// app's. Whether it changed.
+    pub fn set_owner(&mut self, owner: Owner) -> bool {
+        let Some(change) = self.publisher.own(owner) else { return false };
+        if change == Change::Clear {
+            let _ = self.controls.set_metadata(MediaMetadata::default());
+            let _ = self.controls.set_playback(MediaPlayback::Stopped);
+            self.sent = None;
+            self.resend = false;
+        }
+        true
+    }
+
+    /// The song's metadata: shown only while a song has the bar.
     pub fn set_track(&mut self, title: &str, artist: &str, album: Option<&str>, cover: Option<&str>, secs: Option<u32>) {
-        self.track = Some(Track {
+        let track = Track {
             title: title.into(),
             artist: artist.into(),
             album: album.map(Into::into),
             cover: cover.map(Into::into),
             listed: secs.is_some(),
             len: secs.map(|s| Duration::from_secs(s as u64)),
-        });
-        self.show();
+        };
+        if self.publisher.publish(Owner::Song, track) {
+            self.show();
+        }
+    }
+
+    /// The station's name and the line under it: shown only while the station has the bar.
+    pub fn set_station(&mut self, name: &str, line: &str) {
+        let track = Track { title: name.into(), artist: line.into(), album: None, cover: None, listed: false, len: None };
+        if self.publisher.publish(Owner::Station, track) {
+            self.show();
+        }
     }
 
     /// The song's cover as a local file, once downloaded (where the OS can't fetch it).
     pub fn set_cover(&mut self, file: &str) {
-        if let Some(t) = &mut self.track {
+        if let Some(t) = self.publisher.song() {
             t.cover = Some(file.into());
             self.show();
         }
@@ -169,7 +205,7 @@ impl Media {
     /// The stream's length for the song, for one listed without a length. A length the
     /// player only falls back to (a music video's, standing in) isn't the song's.
     pub fn sync_length(&mut self, len: Option<Duration>) {
-        if let Some(t) = &mut self.track
+        if let Some(t) = self.publisher.song()
             && takes_length(t.listed, t.len, len)
         {
             t.len = len;
@@ -178,7 +214,7 @@ impl Media {
     }
 
     fn show(&mut self) {
-        if let Some(t) = &self.track {
+        if let Some(t) = &self.publisher.shown {
             let cover_url = t.cover.as_deref();
             // Another download can remove the cached file before we resend metadata.
             #[cfg(target_os = "macos")]
@@ -197,8 +233,11 @@ impl Media {
         self.resend = true;
     }
 
-    /// A song starts playing at `at`.
+    /// A song starts playing at `at`: told the OS once the song has the bar.
     pub fn start(&mut self, at: Duration) {
+        if self.publisher.owner != Owner::Song {
+            return;
+        }
         self.send(true, at, Instant::now());
     }
 
@@ -305,7 +344,63 @@ pub fn repeat_from_os(status: LoopStatus) -> Repeat {
     }
 }
 
-/// The song as the OS was told it.
+/// What has the player bar, and so the OS's media controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Owner {
+    /// Nothing: no song in the queue, and no station on.
+    #[default]
+    Nobody,
+    Song,
+    Station,
+}
+
+/// The one way metadata reaches the OS: it goes out for whatever has the player bar and
+/// for nothing else, so a song picked up from another device can't show over the station
+/// on it. A change of owner forgets what the OS was told, so the new owner's always goes
+/// out.
+#[derive(Default)]
+struct Publisher {
+    owner: Owner,
+    /// What the OS shows, for `owner`.
+    shown: Option<Track>,
+}
+
+/// What a change of owner asks of the OS.
+#[derive(Debug, PartialEq)]
+enum Change {
+    /// The new owner's metadata is due.
+    Show,
+    /// Nothing has the bar: the OS is to forget the app's.
+    Clear,
+}
+
+impl Publisher {
+    fn own(&mut self, owner: Owner) -> Option<Change> {
+        if self.owner == owner {
+            return None;
+        }
+        self.owner = owner;
+        self.shown = None;
+        Some(if owner == Owner::Nobody { Change::Clear } else { Change::Show })
+    }
+
+    /// `from`'s metadata: whether it's to go out (it's the owner's, and new).
+    fn publish(&mut self, from: Owner, track: Track) -> bool {
+        if from != self.owner || from == Owner::Nobody || self.shown.as_ref() == Some(&track) {
+            return false;
+        }
+        self.shown = Some(track);
+        true
+    }
+
+    /// The song shown, while a song has the bar.
+    fn song(&mut self) -> Option<&mut Track> {
+        if self.owner == Owner::Song { self.shown.as_mut() } else { None }
+    }
+}
+
+/// The song or station as the OS was told it.
+#[derive(Clone, Debug, PartialEq)]
 struct Track {
     title: String,
     artist: String,
@@ -400,6 +495,43 @@ mod tests {
 
     fn s(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    fn meta(title: &str, line: &str) -> Track {
+        Track { title: title.into(), artist: line.into(), album: None, cover: None, listed: false, len: None }
+    }
+
+    #[test]
+    fn a_station_stopped_with_no_song_clears_now_playing() {
+        let mut p = Publisher::default();
+        assert_eq!(p.own(Owner::Station), Some(Change::Show));
+        assert!(p.publish(Owner::Station, meta("NTS 1", "Live")));
+        assert!(!p.publish(Owner::Station, meta("NTS 1", "Live")), "unchanged, it isn't sent again");
+        // Stop, in a session with no song: nothing has the bar.
+        assert_eq!(p.own(Owner::Nobody), Some(Change::Clear));
+        assert!(p.shown.is_none());
+        assert!(!p.publish(Owner::Station, meta("NTS 1", "Live")));
+        assert_eq!(p.own(Owner::Nobody), None);
+    }
+
+    #[test]
+    fn a_song_picked_up_under_the_station_waits_for_the_bar() {
+        let mut p = Publisher::default();
+        p.own(Owner::Station);
+        assert!(p.publish(Owner::Station, meta("Rinse FM", "Live")));
+        // Another device's queue is picked up while the station has the bar.
+        assert!(!p.publish(Owner::Song, meta("Glue", "Bicep")));
+        assert!(p.song().is_none(), "its cover can't land on the station");
+        assert_eq!(p.shown, Some(meta("Rinse FM", "Live")));
+        // The station goes on showing.
+        assert!(!p.publish(Owner::Station, meta("Rinse FM", "Live")));
+        // Stopped: the song has the bar and goes out.
+        assert_eq!(p.own(Owner::Song), Some(Change::Show));
+        assert!(p.publish(Owner::Song, meta("Glue", "Bicep")));
+        assert!(!p.publish(Owner::Station, meta("Rinse FM", "Live")));
+        // Tuned in again: the station's goes out again, the same as before.
+        p.own(Owner::Station);
+        assert!(p.publish(Owner::Station, meta("Rinse FM", "Live")));
     }
 
     #[test]

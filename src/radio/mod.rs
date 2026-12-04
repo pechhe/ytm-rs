@@ -90,6 +90,9 @@ pub struct Snapshot {
     pub position_ms: Option<i64>,
     /// The oldest and newest moments held.
     pub span: Option<(i64, i64)>,
+    /// What's held has all been heard, and no more is coming: the stream gave up, and
+    /// playback reached the end of it.
+    pub played_out: bool,
     pub paused: bool,
     pub output_ready: bool,
     pub capturing: bool,
@@ -193,6 +196,7 @@ impl Radio {
             live: s.live.lock().unwrap().clone(),
             position_ms: (position > 0).then_some(position),
             span: s.buffer.span(),
+            played_out: self.output.played_out(),
             paused: self.output.paused.load(Ordering::Relaxed),
             output_ready,
             capturing: c.on,

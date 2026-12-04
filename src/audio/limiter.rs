@@ -52,7 +52,9 @@ impl Limiter {
             channels,
             delay: vec![0.0; lookahead as usize * channels],
             at: 0,
-            peaks: VecDeque::new(),
+            // All it ever holds (a peak per frame in the lookahead, and the next): it
+            // never grows on the device's thread.
+            peaks: VecDeque::with_capacity(lookahead as usize + 2),
             frame: 0,
             lookahead,
             peak: 0.0,

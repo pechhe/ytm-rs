@@ -7,7 +7,6 @@ use egui::{Rect, Sense, Ui, pos2, vec2};
 use super::*;
 
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    let accent = app.accent_color();
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         let add_w = widgets::pill_width(ui, crate::tr!("radio-add-stream"), Some(icon::LINK));
@@ -28,12 +27,12 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         ui.add_space(18.0);
         heading(ui, crate::tr!("radio-found"));
         ui.add_space(6.0);
-        search_results(app, ui, accent);
+        search_results(app, ui);
     }
     ui.add_space(22.0);
     heading(ui, crate::tr!("radio-your-stations"));
     ui.add_space(12.0);
-    station_grid(app, ui, snap, accent);
+    station_grid(app, ui, snap);
     ui.add_space(28.0);
     heading(ui, crate::tr!("radio-heard"));
     ui.add_space(12.0);
@@ -45,7 +44,7 @@ fn grid_cols(w: f32, min: f32, gap: f32) -> (usize, f32) {
     (cols, (w - gap * (cols as f32 - 1.0)) / cols as f32)
 }
 
-fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
+fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let gap = 18.0;
     let (cols, tw) = grid_cols(ui.available_width(), 128.0, gap);
     let on_url = snap.station.as_ref().map(|s| s.url.clone());
@@ -62,15 +61,15 @@ fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
                 let art = Rect::from_min_size(rect.min, vec2(tw, tw));
-                station_art(ui, art, &s.name, on, accent);
+                station_art(ui, art, &s.name, on.then(|| station_color(s)));
                 if on {
                     let eq = Rect::from_min_size(art.left_bottom() + vec2(14.0, -30.0), vec2(16.0, 16.0));
-                    widgets::equalizer(ui, eq, time, !snap.paused, theme::on_fill(accent));
+                    widgets::equalizer(ui, eq, time, playing(snap), theme::on_fill(station_color(s)));
                 }
                 if h > 0.0 {
                     let c = art.right_bottom() - vec2(30.0, 30.0);
                     ui.painter().circle_filled(c, 20.0, theme::with_alpha(theme::text(), h));
-                    widgets::play_pause_glyph(ui, c, 7.0, theme::with_alpha(theme::on_text(), h), on && !snap.paused);
+                    widgets::play_pause_glyph(ui, c, 7.0, theme::with_alpha(theme::on_text(), h), on && playing(snap));
                 }
                 widgets::text_at(ui, pos2(rect.left() + 2.0, art.bottom() + 8.0), &s.name, theme::semibold(14.5), theme::text(), tw - 4.0);
                 widgets::text_at(ui, pos2(rect.left() + 2.0, art.bottom() + 27.0), &s.about, theme::regular(12.5), theme::text_dim(), tw - 4.0);

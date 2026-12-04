@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, unbounded};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -26,6 +27,11 @@ pub enum Cmd {
 
 impl Cmd {
     pub const ALL: [Cmd; 6] = [Self::TogglePlay, Self::Next, Self::Prev, Self::VolumeUp, Self::VolumeDown, Self::Recognize];
+
+    /// Plays, pauses or changes the song, as against the volume or recognizing.
+    pub fn moves_playback(self) -> bool {
+        matches!(self, Self::TogglePlay | Self::Next | Self::Prev)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -173,28 +179,48 @@ fn key_name(key: Code) -> String {
 
 pub struct GlobalHotkeys {
     manager: GlobalHotKeyManager,
-    events: Receiver<GlobalHotKeyEvent>,
-    bound: Vec<(HotKey, Cmd)>,
+    events: Receiver<Cmd>,
+    /// Shared with the press handler, which names each press as it comes.
+    bound: Arc<Mutex<Vec<(HotKey, Cmd)>>>,
     failed: Vec<Cmd>,
+}
+
+/// The command `event` presses, if any. One that moves playback claims it at once,
+/// before the window's next frame applies it (`AudioHandle::claim_playback`).
+pub(crate) fn route(event: &GlobalHotKeyEvent, bound: &[(HotKey, Cmd)], claim: impl Fn()) -> Option<Cmd> {
+    if event.state != HotKeyState::Pressed {
+        return None;
+    }
+    let cmd = bound.iter().find(|(h, _)| h.id() == event.id).map(|(_, cmd)| *cmd)?;
+    if cmd.moves_playback() {
+        claim();
+    }
+    Some(cmd)
 }
 
 impl GlobalHotkeys {
     /// `wake` runs on every press: egui draws no frames on its own while the window is
     /// minimized or hidden, so nothing would read the press until it was shown again.
-    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Result<Self, global_hotkey::Error> {
+    /// `claim` runs as a play, pause or skip shortcut is pressed.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static, claim: impl Fn() + Send + Sync + 'static) -> Result<Self, global_hotkey::Error> {
         let manager = GlobalHotKeyManager::new()?;
         let (tx, events) = unbounded();
+        let bound = Arc::<Mutex<Vec<(HotKey, Cmd)>>>::default();
+        let keys = bound.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |event| {
-            let _ = tx.send(event);
+            if let Some(cmd) = route(&event, &keys.lock().unwrap(), &claim) {
+                let _ = tx.send(cmd);
+            }
             wake();
         }));
-        Ok(Self { manager, events, bound: Vec::new(), failed: Vec::new() })
+        Ok(Self { manager, events, bound, failed: Vec::new() })
     }
 
     /// Replaces what's registered with `bindings`. Another app holding a combination is
     /// common: the others still register, and [`Self::failed`] says which didn't.
     pub fn register(&mut self, bindings: &Bindings) {
         self.unregister_all();
+        let mut bound = Vec::new();
         for cmd in Cmd::ALL {
             let combo = bindings.get(cmd);
             // Not set: nothing to take.
@@ -205,18 +231,20 @@ impl GlobalHotkeys {
                 self.manager.register(hotkey).map(|()| hotkey).map_err(|e| e.to_string())
             });
             match result {
-                Ok(hotkey) => self.bound.push((hotkey, cmd)),
+                Ok(hotkey) => bound.push((hotkey, cmd)),
                 Err(e) => {
                     log::warn!("could not register {combo} for {}: {e}", cmd.label());
                     self.failed.push(cmd);
                 }
             }
         }
+        *self.bound.lock().unwrap() = bound;
     }
 
     /// Lets go of every combination, and forgets presses not read yet.
     pub fn unregister_all(&mut self) {
-        for (hotkey, _) in self.bound.drain(..) {
+        let bound = std::mem::take(&mut *self.bound.lock().unwrap());
+        for (hotkey, _) in bound {
             if let Err(e) = self.manager.unregister(hotkey) {
                 log::warn!("could not unregister {hotkey}: {e}");
             }
@@ -231,11 +259,7 @@ impl GlobalHotkeys {
 
     /// The commands pressed since the last call, oldest first.
     pub fn pressed(&self) -> Vec<Cmd> {
-        self.events
-            .try_iter()
-            .filter(|e| e.state == HotKeyState::Pressed)
-            .filter_map(|e| self.bound.iter().find(|(h, _)| h.id() == e.id).map(|(_, cmd)| *cmd))
-            .collect()
+        self.events.try_iter().collect()
     }
 }
 
@@ -290,6 +314,21 @@ mod tests {
         let next: HotKey = d.get(Cmd::Next).parse().unwrap();
         assert_eq!(d.used_by(next, Cmd::Prev), Some(Cmd::Next));
         assert_eq!(d.used_by(next, Cmd::Next), None);
+    }
+
+    #[test]
+    fn only_pressing_a_play_or_skip_shortcut_claims_playback() {
+        let next = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyJ);
+        let louder = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::ArrowUp);
+        let bound = [(next, Cmd::Next), (louder, Cmd::VolumeUp)];
+        let claims = std::cell::Cell::new(0);
+        let claim = || claims.set(claims.get() + 1);
+        let event = |hotkey: HotKey, state| GlobalHotKeyEvent { id: hotkey.id(), state };
+        assert_eq!(route(&event(louder, HotKeyState::Pressed), &bound, claim), Some(Cmd::VolumeUp));
+        assert_eq!(route(&event(next, HotKeyState::Released), &bound, claim), None);
+        assert_eq!(claims.get(), 0);
+        assert_eq!(route(&event(next, HotKeyState::Pressed), &bound, claim), Some(Cmd::Next));
+        assert_eq!(claims.get(), 1);
     }
 
     #[test]

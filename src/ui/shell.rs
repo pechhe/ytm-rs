@@ -2571,43 +2571,25 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if right_btn(ui, icon::LIST_MUSIC, &crate::tr!("player-with-shortcut", action = crate::tr!("ui-queue"), key = "Q"), app.queue_shown()).clicked() {
         app.toggle_queue();
     }
-    let dj_tip = match (app.dj_mix, app.audio.status.dj_bpm(), app.audio.status.dj_key()) {
-        (true, Some(bpm), Some(key)) => format!("{} ({bpm:.0} BPM · {key})", crate::tr!("dj-mix-title")),
-        (true, Some(bpm), None) => format!("{} ({bpm:.0} BPM)", crate::tr!("dj-mix-title")),
-        _ => crate::tr!("dj-mix-title").to_owned(),
-    };
-    let dj_btn = right_btn(ui, icon::DISC_3, &dj_tip, app.dj_mix);
-    let dj_popup = widgets::menu_popup(&dj_btn).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
-    dj_popup.show(|ui| {
-        ui.set_min_width(240.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::tr!("dj-mix-title")).font(theme::semibold(14.0)).color(theme::text()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.checkbox(&mut app.dj_mix, "").changed() {
-                    app.audio.set_dj_mix(app.dj_mix, app.dj_preset);
-                }
-            });
-        });
-        if let Some(bpm) = app.audio.status.dj_bpm() {
-            let key = app.audio.status.dj_key().unwrap_or_default();
-            let meta = if key.is_empty() { format!("{bpm:.1} BPM") } else { format!("{bpm:.1} BPM · {key}") };
-            ui.label(egui::RichText::new(crate::tr!("dj-now-detected", meta = meta)).font(theme::regular(12.0)).color(accent));
+    // DJ mixing: a click turns it on for the session, or off (whichever turned it on);
+    // a right-click opens Edit transition. While it's on, Edit transition has a button
+    // of its own beside it.
+    let dj_on = app.dj_on();
+    let dj_btn = right_btn(ui, icon::DISC_3, app.dj_tip(), dj_on);
+    if dj_btn.clicked() {
+        app.dj_click();
+    }
+    if dj_btn.secondary_clicked() {
+        app.dj_open_panel(None);
+    }
+    if dj_on || app.dj.panel.is_some() {
+        let open = app.dj_panel_shown();
+        let edit = right_btn(ui, ' ', crate::tr!("dj-edit-transition"), open);
+        super::dj::edit_glyph(ui, &edit, size, open);
+        if edit.clicked() {
+            app.dj_toggle_panel();
         }
-        ui.separator();
-        ui.label(egui::RichText::new(crate::tr!("dj-transition-style")).font(theme::regular(12.0)).color(theme::text_dim()));
-        for preset in crate::audio::dj::DjPreset::ALL {
-            if ui.selectable_label(app.dj_preset == preset, preset.label()).clicked() {
-                app.dj_preset = preset;
-                app.dj_mix = true;
-                app.audio.set_dj_mix(app.dj_mix, app.dj_preset);
-            }
-        }
-        ui.separator();
-        if ui.button(crate::tr!("dj-order-queue")).clicked() {
-            app.dj_reorder_queue();
-            ui.close();
-        }
-    });
+    }
     // Not lit for a song without lyrics: now playing shows its artwork instead.
     let lyrics_on = app.np_open && app.np_tab == NpTab::Lyrics && !app.no_lyrics();
     if right_btn(ui, icon::MIC_VOCAL, crate::tr!("settings-lyrics"), lyrics_on).clicked() {
@@ -2797,6 +2779,10 @@ pub fn queue_resize_handle(app: &mut App, ctx: &egui::Context, panel: Rect, room
 }
 
 pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
+    // Edit transition takes Up next's place while it's open.
+    if app.dj.panel.is_some() {
+        return super::dj::panel(app, ui);
+    }
     let q = &app.look().app;
     // The card is dark in light mode too: what's on it stays white.
     let mut white_on_card = false;
@@ -2908,6 +2894,9 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
         area = area.vertical_scroll_offset(start as f32 * widgets::row_height(ui));
     }
     ui.data_mut(|d| d.insert_temp(egui::Id::unique("in-queue"), differs));
+    // Mixing: the line between two songs to come opens their transition.
+    let dj_gaps = app.dj_on() && !app.jam.guest();
+    let mut dj_pick = None;
     area.show(ui, |ui| {
         let accent = app.accent_color();
         let (queue_state, liked, acts, has_current, drag) = (&app.queue, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag);
@@ -2933,9 +2922,13 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
                 None => queue_state.is_mixed(&t.id).then(|| crate::tr!("settings-smart-shuffle").to_owned()),
             };
             let o = widgets::RowOpts { current, added, queue_remove, ..rows.opts(liked, t, None, false) };
-            if widgets::track_row(ui, t, &o, acts).clicked() {
+            let row = widgets::track_row(ui, t, &o, acts);
+            if row.clicked() {
                 // The playing row pauses/resumes instead of doing nothing.
                 acts.push(if current { Action::TogglePlay } else { Action::QueueJump(i) });
+            }
+            if dj_gaps && i >= start && i + 1 < queue.len() && drag.is_none() && super::dj::queue_gap(ui, row.rect, i) {
+                dj_pick = Some((t.clone(), queue[i + 1].track.clone()));
             }
         });
         let rows = row_drag::Rows { top, first: 0, lowest: 0, end: queue.len(), accent, spaced: (gap > 0.0).then_some((start, gap)) };
@@ -2947,6 +2940,9 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
         }
     });
     ui.data_mut(|d| d.insert_temp(egui::Id::unique("in-queue"), false));
+    if let Some(pair) = dj_pick {
+        app.dj_open_panel(Some(pair));
+    }
 }
 
 // ------------------------------------------------------------------ toast

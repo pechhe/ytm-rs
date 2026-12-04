@@ -3,24 +3,34 @@
 //! and asks for radio.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::jam::QueueEntry as JamEntry;
 use crate::model::Track;
 
 /// A song at one place in the playback queue.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Entry {
     pub track: Track,
     pub jam: Option<Arc<JamEntry>>,
+    /// Identity of this occurrence, kept by queue moves and Undo snapshots.
+    pub(super) id: u64,
 }
 
 impl Entry {
     pub fn new(track: Track, jam: Option<JamEntry>) -> Self {
-        Self { track, jam: jam.map(Arc::new) }
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self { track, jam: jam.map(Arc::new), id: NEXT_ID.fetch_add(1, Ordering::Relaxed) }
     }
 
     pub fn jam_id(&self) -> Option<&str> {
         self.jam.as_ref().map(|e| e.id.as_str())
+    }
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Track::default().into()
     }
 }
 
@@ -274,13 +284,41 @@ impl Queue {
 
     /// What plays after the current song, to fetch ahead.
     pub fn upcoming(&self) -> Option<&Track> {
+        self.upcoming_entry().map(|e| &e.track)
+    }
+
+    pub(super) fn upcoming_entry(&self) -> Option<&Entry> {
         let i = self.index?;
-        let entry = match self.repeat {
+        match self.repeat {
             Repeat::One => None,
             Repeat::All => self.entries.get(i + 1).or(self.entries.first()),
             Repeat::Off => self.entries.get(i + 1),
+        }
+    }
+
+    /// The incoming deck was heard before a queue edit could cancel it. Keep the
+    /// queue's remaining order, consuming the exact occurrence played by the deck.
+    pub(super) fn heard_mix(&mut self, entry: Entry) {
+        if self.upcoming_entry().is_some_and(|next| next.id == entry.id) {
+            self.advance();
+        }
+        if self.current_entry().is_some_and(|current| current.id == entry.id) {
+            return;
+        }
+        let entry = if let Some(i) = self.entries.iter().position(|e| e.id == entry.id) {
+            if let Some(current) = self.index.as_mut().filter(|current| **current > i) {
+                *current -= 1;
+            }
+            self.entries.remove(i)
+        } else {
+            entry
         };
-        entry.map(|e| &e.track)
+        if let Some(current) = self.index.and_then(|i| self.entries.get_mut(i)) {
+            *current = entry;
+        } else {
+            self.entries.insert(0, entry);
+            self.index = Some(0);
+        }
     }
 
     /// A song started: it no longer waits for a playlist's next songs.
@@ -740,6 +778,110 @@ mod tests {
         q.toggle_shuffle();
         assert_eq!(q.entries.iter().filter(|e| e.track.id == "p9").count(), 1, "{:?}", ids(&q));
         assert_eq!(q.entries.len(), 10);
+    }
+
+    #[test]
+    fn clearing_the_queue_during_preroll_keeps_the_audible_song_current() {
+        use super::super::MixingIn;
+        use crate::audio::AudioCmd;
+
+        let mut q = Queue::new(Repeat::Off);
+        q.replace(vec![track("a"), track("b"), track("c")], 0, None);
+        let mut preroll = MixingIn { generation: 2, entry: q.upcoming_entry().unwrap().clone(), cancel: None, playing_as: None };
+        assert!(preroll.cancel_if_replaced(&q).is_none());
+        q.clear().unwrap();
+        assert!(matches!(preroll.cancel_if_replaced(&q), Some(AudioCmd::CancelDjPreroll { generation: Some(2) })));
+        assert!(preroll.cancel_if_replaced(&q).is_none());
+        // If the engine canceled before B was heard, there is no MixedIn to adopt.
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
+        assert!(q.upcoming().is_none());
+
+        // If B became audible just before cancellation, MixedIn must show B instead
+        // without restoring any of the cleared queue.
+        q.heard_mix(preroll.entry);
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("b"));
+        assert_eq!(ids(&q), ["b"]);
+        assert!(q.upcoming().is_none());
+    }
+
+    #[test]
+    fn a_queued_play_error_after_disc_off_does_not_adopt_or_remove_b() {
+        use super::super::{MixCancel, MixingIn};
+        use crate::{audio::AudioEvent, backend::Resp};
+
+        let mut q = Queue::new(Repeat::Off);
+        q.replace(vec![track("a"), track("b"), track("c")], 0, None);
+        let mut pending = Some(MixingIn { generation: 2, entry: q.upcoming_entry().unwrap().clone(), cancel: None, playing_as: None });
+        pending.as_mut().unwrap().mark_cancel_requested();
+        let (backend_tx, backend_rx) = crossbeam_channel::unbounded();
+        let (audio_tx, audio_rx) = crossbeam_channel::unbounded();
+        backend_tx.send(Resp::PlayError { generation: 2, msg: "late error".into(), offer_backup_at: None }).unwrap();
+        audio_tx.send(AudioEvent::MixCanceled { generation: 2, exhausted: false }).unwrap();
+
+        // The UI drains the backend before the pending audio event.
+        let Resp::PlayError { generation, msg, .. } = backend_rx.try_recv().unwrap() else { unreachable!() };
+        let mix = pending.as_mut().filter(|m| m.generation == generation).unwrap();
+        assert!(mix.request_cancel(MixCancel::LoadFailed(msg)).is_none());
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
+        let AudioEvent::MixCanceled { generation, exhausted } = audio_rx.try_recv().unwrap() else { unreachable!() };
+        assert!(MixingIn::finish_cancel(&mut pending, generation, exhausted, &mut q).is_none());
+        assert!(pending.is_none());
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
+        assert_eq!(ids(&q), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_genuine_preroll_failure_skips_only_that_entry_and_leaves_a_for_the_next_mix() {
+        use super::super::{MixCancel, MixingIn};
+        use crate::audio::AudioCmd;
+
+        let mut q = Queue::new(Repeat::Off);
+        q.replace(vec![track("a"), track("b"), track("c"), track("b")], 0, None);
+        let mut pending = Some(MixingIn { generation: 2, entry: q.upcoming_entry().unwrap().clone(), cancel: None, playing_as: None });
+        assert!(matches!(pending.as_mut().unwrap().request_cancel(MixCancel::LoadFailed("failed".into())), Some(AudioCmd::CancelDjPreroll { generation: Some(2) })));
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
+        assert_eq!(ids(&q), ["a", "b", "c", "b"]);
+        assert!(MixingIn::finish_cancel(&mut pending, 2, false, &mut q).is_some());
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
+        assert_eq!(ids(&q), ["a", "c", "b"]);
+        let next = q.upcoming_entry().unwrap().clone();
+        assert_eq!(next.track.id, "c");
+        q.heard_mix(next);
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("c"));
+    }
+
+    #[test]
+    fn an_exhausted_unheard_deck_removes_only_its_entry_unless_canceled_by_the_listener() {
+        use super::super::MixingIn;
+        for requested in [false, true] {
+            let mut q = Queue::new(Repeat::Off);
+            q.replace(vec![track("a"), track("b"), track("c"), track("b")], 0, None);
+            let duplicate = q.entries[3].id;
+            let mut mix = MixingIn { generation: 2, entry: q.upcoming_entry().unwrap().clone(), cancel: None, playing_as: None };
+            if requested {
+                mix.mark_cancel_requested();
+            }
+            let mut pending = Some(mix);
+            assert!(MixingIn::finish_cancel(&mut pending, 3, true, &mut q).is_none(), "stale generation");
+            assert_eq!(MixingIn::finish_cancel(&mut pending, 2, true, &mut q).is_some(), !requested);
+            assert!(pending.is_none());
+            assert_eq!(q.current().unwrap().id, "a");
+            assert_eq!(q.upcoming().unwrap().id, if requested { "b" } else { "c" });
+            assert_eq!(q.entries.last().unwrap().id, duplicate);
+        }
+    }
+
+    #[test]
+    fn hearing_a_moved_mix_consumes_only_the_original_occurrence() {
+        let mut q = Queue::new(Repeat::Off);
+        q.replace(vec![track("a"), track("b"), track("c"), track("b"), track("d")], 0, None);
+        let incoming = q.upcoming_entry().unwrap().clone();
+        let (played, duplicate) = (incoming.id, q.entries[3].id);
+        assert!(q.move_track(1, 5));
+        q.heard_mix(incoming);
+        assert_eq!(q.current_entry().map(|e| e.id), Some(played));
+        assert_eq!(ids(&q), ["b", "c", "b", "d"]);
+        assert_eq!(q.entries[2].id, duplicate);
     }
 
     #[test]

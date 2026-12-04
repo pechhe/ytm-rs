@@ -15,6 +15,7 @@ mod comments;
 mod related;
 mod dev;
 mod dialogs;
+mod dj;
 mod find;
 mod handoff;
 mod hotkeys;
@@ -66,7 +67,7 @@ use crossbeam_channel::Receiver;
 use egui::{Color32, Ui};
 use souvlaki::MediaControlEvent;
 
-use crate::audio::{AudioEvent, AudioHandle};
+use crate::audio::{AudioCmd, AudioEvent, AudioHandle};
 use crate::backend::{ArtistPage, Backend, Explore, Library, Req, Resp, SearchResults};
 use crate::link::Link;
 use crate::lyrics::LyricsSet;
@@ -329,6 +330,8 @@ pub enum Action {
     CancelDownload(String),
     /// Keep a playlist downloaded (its songs, and those that join it), or stop.
     KeepDownloaded(String, bool),
+    /// A playlist's DJ switch: its songs mix into each other when it plays.
+    DjPlaylist(String, bool),
     NewPlaylist(Vec<Track>),
     EditPlaylist,
     /// Save one of your playlist's sort orders to it: (playlist id, what to send).
@@ -684,6 +687,9 @@ pub struct App {
     gen_counter: u64,
     /// Next song staged into the audio engine ahead of the current track's end for gapless playback.
     staged: Option<StagedNext>,
+    /// The next song, started under the one playing to be mixed into from it. It's the
+    /// one playing (the queue moves on, Now playing shows it) once it's heard.
+    mixing_in: Option<MixingIn>,
     buffering: bool,
     /// Unplayable songs skipped in a row; a run of them stops playback instead of
     /// racing through the queue.
@@ -941,9 +947,8 @@ pub struct App {
     pub(super) radio: Arc<crate::radio::Radio>,
     pub(super) radio_ui: radio::RadioUi,
     pub(super) uploader_ui: uploader_ui::UploaderState,
-    /// Spotify-style DJ Mixing mode + transition preset.
-    pub(super) dj_mix: bool,
-    pub(super) dj_preset: crate::audio::dj::DjPreset,
+    /// DJ mixing: its switches, songs' analyses and the Edit transition panel.
+    dj: dj::Dj,
     /// Cached sidebar playlist folders from library_db.
     pub(super) folders_cache: Vec<crate::library_db::PlaylistFolder>,
     pub(super) folders_refresh_at: f64,
@@ -1134,8 +1139,6 @@ impl App {
         let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
         let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());
-        let dj_mix = get("dj_mix").is_some_and(|v| v == "1");
-        let dj_preset = crate::audio::dj::DjPreset::from_u8(get("dj_preset").and_then(|v| v.parse().ok()).unwrap_or(0));
         let mut uploader_ui = uploader_ui::UploaderState::default();
         if let Some(dir) = get("uploader_inbox_dir").filter(|s| !s.is_empty()) {
             uploader_ui.inbox_dir = Some(std::path::PathBuf::from(dir));
@@ -1257,6 +1260,7 @@ impl App {
             generation: 0,
             gen_counter: 0,
             staged: None,
+            mixing_in: None,
             buffering: false,
             skip_streak: 0,
             recoveries: 0,
@@ -1468,8 +1472,7 @@ impl App {
             radio,
             radio_ui: Default::default(),
             uploader_ui,
-            dj_mix,
-            dj_preset,
+            dj: Default::default(),
             folders_cache,
             folders_refresh_at: 0.0,
             new_folder_open: false,
@@ -1544,12 +1547,14 @@ impl App {
             Ok(p) if p.starts_with("search:") => app.go(Page::Search(p[7..].to_owned())),
             _ => {}
         }
-        // Dev hook: YTM_RADIO=<station name> tunes in to that preset; YTM_RADIO_CAPTURE=1
-        // switches song capture on.
-        if let Some(name) = dev_var("YTM_RADIO")
-            && let Some(station) = crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))
-        {
-            radio::tune(&mut app, station);
+        // Dev hook: YTM_RADIO=<station name> tunes in to that preset, or YTM_RADIO=<stream
+        // address> to that stream (a broken one, say); YTM_RADIO_CAPTURE=1 switches song
+        // capture on.
+        if let Some(name) = dev_var("YTM_RADIO") {
+            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true });
+            if let Some(station) = stream.or_else(|| crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))) {
+                radio::tune(&mut app, station);
+            }
         }
         if dev_var("YTM_RADIO_CAPTURE") == Some("1") {
             app.radio.set_capture(true);
@@ -1610,7 +1615,6 @@ impl App {
         app.set_gapless();
         app.audio.set_spectrum(app.visualizer);
         app.set_crossfade();
-        app.audio.set_dj_mix(app.dj_mix, app.dj_preset);
         if app.logged_in && app.library_db.list_pending_uploads().map(|v| !v.is_empty()).unwrap_or(false) {
             let wake = app.backend.clone();
             crate::uploader::spawn_pending_watcher(app.backend.api(), app.library_db.clone(), move |_| wake.wake());
@@ -2032,6 +2036,7 @@ impl eframe::App for App {
         self.pump(ctx, now);
         self.sync_sleep();
         self.sync_staged();
+        dj::tick(self, ctx);
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
@@ -2041,11 +2046,21 @@ impl eframe::App for App {
         hotkeys::poll(self, ctx, frame);
         // System media controls and taskbar buttons follow the player however it changed.
         let playing = self.playing() || self.buffering;
-        let radio_shown = radio::sync_media(self);
+        // They show what has the player bar: the song, the station, or with neither, nothing.
+        let owner = radio::media_owner(self);
+        if self.media.as_mut().is_some_and(|m| m.set_owner(owner))
+            && owner == crate::media::Owner::Song
+            && let Some(t) = self.playing_track().or(self.current()).cloned()
+        {
+            self.show_in_media(&t);
+        }
+        radio::sync_media(self);
         if let Some(m) = &mut self.media {
-            if !radio_shown {
+            if owner != crate::media::Owner::Station {
                 // Play and pause from the OS skip the frame while they'd do what `toggle` does.
-                m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest());
+                m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest() && !self.radio_ui.capture_resume_pending());
+            }
+            if owner == crate::media::Owner::Song {
                 // Not for a song shown without loading, while the last one may still be stopping.
                 if self.resume_at.is_none() {
                     m.sync_length(self.audio.status.stream_duration(self.generation));
@@ -2102,6 +2117,7 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);
         }
+        self.sync_dj_preroll();
         jam::tick(self);
         self.poll_offline_play();
         self.seek_wheel_rest(ctx, now);
@@ -2150,6 +2166,12 @@ impl eframe::App for App {
         }
         self.mini.tick(ctx, now);
         self.tray_window(ctx, frame);
+        // Only once this frame's media keys (`pump`), shortcuts, actions and tray
+        // clicks are applied: any of them is newer than a capture retry from the audio
+        // thread, and claimed playback as it came in, so the retry gives way.
+        if radio::finish_capture_resume(self) {
+            self.sync_dj_preroll();
+        }
         self.sync_title(ctx);
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.
@@ -2745,8 +2767,6 @@ impl eframe::App for App {
         storage.set_string("crossfade", b(self.crossfade));
         storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
         storage.set_string("crossfade_skips", b(self.crossfade_skips));
-        storage.set_string("dj_mix", b(self.dj_mix));
-        storage.set_string("dj_preset", self.dj_preset.as_u8().to_string());
         storage.set_string("uploader_inbox_on", b(self.uploader_ui.inbox_enabled));
         storage.set_string("uploader_inbox_dir", self.uploader_ui.inbox_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         storage.set_string("eq", b(self.eq_on));
@@ -2932,6 +2952,57 @@ struct PlayingAs {
     generation: u64,
     listed: String,
     song: Track,
+}
+
+/// The next song being mixed into, asked for as play `generation`.
+struct MixingIn {
+    generation: u64,
+    entry: queue::Entry,
+    cancel: Option<MixCancel>,
+    /// What the backend said plays for it, once it has: its song version, or itself (None).
+    playing_as: Option<Option<Track>>,
+}
+
+enum MixCancel {
+    Requested,
+    LoadFailed(String),
+}
+
+impl MixingIn {
+    fn mark_cancel_requested(&mut self) {
+        self.cancel.get_or_insert(MixCancel::Requested);
+    }
+
+    /// Record intent before asking the engine. A later PlayError must not turn a
+    /// user cancellation into a failure that removes a queue entry.
+    fn request_cancel(&mut self, reason: MixCancel) -> Option<AudioCmd> {
+        if self.cancel.is_some() {
+            return None;
+        }
+        self.cancel = Some(reason);
+        Some(AudioCmd::CancelDjPreroll { generation: Some(self.generation) })
+    }
+
+    fn cancel_if_replaced(&mut self, queue: &Queue) -> Option<AudioCmd> {
+        if queue.upcoming_entry().is_some_and(|next| next.id == self.entry.id) {
+            return None;
+        }
+        self.request_cancel(MixCancel::Requested)
+    }
+
+    /// Only a confirmed cancellation can remove a failed entry: B may have been
+    /// heard while the request was in flight, in which case the engine adopts it.
+    fn finish_cancel(pending: &mut Option<Self>, generation: u64, exhausted: bool, queue: &mut Queue) -> Option<(String, String)> {
+        let mix = pending.take_if(|m| m.generation == generation)?;
+        let reason = match mix.cancel {
+            Some(MixCancel::LoadFailed(reason)) => reason,
+            None if exhausted => crate::tr!("status-dj-unheard-end").to_owned(),
+            _ => return None,
+        };
+        let index = queue.entries.iter().position(|e| e.id == mix.entry.id)?;
+        queue.remove(index)?;
+        Some((mix.entry.track.title, reason))
+    }
 }
 
 /// The next track staged into the audio engine for gapless handoff behind `after`.

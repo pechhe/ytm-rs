@@ -147,7 +147,7 @@ fn local_state(app: &mut App, device: ytm_core::handoff::Device) -> (State, u64)
         state.current_index = app.queue.index.and_then(|i| u32::try_from(i).ok());
         state.repeat = wire_repeat(app.queue.repeat);
         state.shuffle = app.queue.shuffled();
-        state.dj_mode = app.dj_mix;
+        state.dj_mode = app.dj_on();
         // Carry a bounded prefix of the effective order. Cap metadata too so
         // even heavily escaped strings still fit inside a Handoff envelope.
         if let Some(i) = app.queue.index {
@@ -297,7 +297,7 @@ fn sync_start(app: &mut App) {
         radio::handoff_ready(app, generation, playing)
     } else if app.generation != generation || radio::on_bar(app).is_some() {
         Some(Err(TransferFailure::Canceled))
-    } else if playing && app.audio.status.started(generation) || !playing && app.audio.status.paused(generation) {
+    } else if playing && app.audio.status.started(generation) || !playing && app.audio.status.paused_and_resumable(generation) {
         Some(Ok(()))
     } else {
         None
