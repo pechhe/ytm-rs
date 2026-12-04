@@ -356,6 +356,7 @@ fn track_of(l: &Liked) -> Track {
         spotify_uri: None,
         first_played_at: None,
         album_id: None,
+        artist_id: None,
     };
     let mut t = record.to_track();
     if t.thumbs.is_empty() {

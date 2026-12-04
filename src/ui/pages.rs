@@ -1528,33 +1528,37 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         // Greyed out while a subscribe or unsubscribe runs: a click then wouldn't count.
         if a.channel_id.is_some() {
             let name = if a.subscribed { crate::tr!("ui-subscribed") } else { crate::tr!("ui-subscribe") };
-            if ui.add_enabled_ui(!subscribing, |ui| round_button(ui, RoundGlyph::Star(a.subscribed), name, tint.raised)).inner.clicked() {
+            if ui.add_enabled_ui(!subscribing, |ui| round_button(ui, RoundGlyph::Star(a.subscribed), name, &tint)).inner.clicked() {
                 acts.push(Action::Subscribe(!a.subscribed));
             }
         }
-        let target = Target::Artist(id.to_owned());
-        let active = widgets::active_state(ui, &target);
+        // Every top song: the playlist the heading opens (the page shows five), or the five
+        // without one. Playing either, it pauses.
+        let full = a.top_playlist.as_ref().filter(|_| !top.is_empty()).map(|pl| Target::Playlist(pl.clone()));
+        let active = full.iter().chain([&Target::Artist(id.to_owned())]).find_map(|t| widgets::active_state(ui, t));
         let (name, glyph) = if active == Some(true) { (crate::tr!("ui-pause"), icon::PAUSE) } else { (crate::tr!("ui-play"), icon::PLAY) };
-        if round_button(ui, RoundGlyph::Icon(glyph), name, tint.raised).clicked() {
+        if round_button(ui, RoundGlyph::Icon(glyph), name, &tint).clicked() {
             if active.is_some() {
                 acts.push(Action::TogglePlay);
+            } else if let Some(full) = full {
+                acts.push(Action::PlayCollection(full, false));
             } else if !header_tracks.is_empty() {
                 acts.push(play_all(&app.find, &app.page, &header_tracks));
             }
         }
         if let Some(first) = header_tracks.first()
-            && round_button(ui, RoundGlyph::Icon(icon::RADIO), crate::tr!("ui-radio"), tint.raised).clicked() {
+            && round_button(ui, RoundGlyph::Icon(icon::RADIO), crate::tr!("ui-radio"), &tint).clicked() {
                 acts.push(radio(first, &a.mix));
             }
         if let Some(s) = a.subscribers {
             ui.add_space(4.0);
-            ui.label(RichText::new(crate::tr!("status-subscribers", count = s, shown = crate::i18n::decimal(&compact(s)))).font(theme::regular(14.0)).color(theme::text_dim()));
+            ui.label(RichText::new(crate::tr!("status-subscribers", count = s, shown = crate::i18n::decimal(&compact(s)))).font(theme::regular(14.0)).color(tint.dim));
         }
     });
     if let Some((card, single)) = featured_release(&a.releases) {
         ui.add_space(20.0);
         let run = app.download_runs.iter().find(|r| matches!(&card.target, Target::Album(id) if *id == r.key));
-        featured_card(ui, card, single, &a.name, tint.raised, run.map(|r| r.cancelled), acts);
+        featured_card(ui, card, single, &a.name, &tint, run.map(|r| r.cancelled), acts);
     }
     if !top.is_empty() {
         ui.add_space(28.0);
@@ -1641,7 +1645,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if let Some(d) = a.description.as_deref().filter(|d| !d.trim().is_empty()) {
         shelf_header(ui, crate::tr!("settings-about"), None, None, None);
         let trimmed = d.trim();
-        let g = widgets::galley_wrapped(ui, trimmed, theme::regular(14.5), theme::text_dim(), ui.available_width().min(820.0), 8);
+        let g = widgets::galley_wrapped(ui, trimmed, theme::regular(14.5), tint.dim, ui.available_width().min(820.0), 8);
         let resp = ui.label(g.clone());
         if widgets::is_elided(&g, trimmed) {
             resp.on_hover_text(trimmed);
@@ -1711,14 +1715,14 @@ enum RoundGlyph {
 
 /// One of the round buttons under the artist's name: a disc of the page's raised tint,
 /// named for screen readers and on hover.
-fn round_button(ui: &mut Ui, glyph: RoundGlyph, name: &str, fill: Color32) -> egui::Response {
+fn round_button(ui: &mut Ui, glyph: RoundGlyph, name: &str, tint: &crate::art::PageTint) -> egui::Response {
     const D: f32 = 52.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(D), Sense::click());
     let resp = named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let hover = theme::anim_bool(ui.ctx(), ("round-button", resp.id), resp.hovered() && ui.is_enabled(), 0.12);
     let c = rect.center();
     let p = ui.painter();
-    p.circle_filled(c, D / 2.0, theme::lerp_color(fill, theme::text(), 0.08 * hover));
+    p.circle_filled(c, D / 2.0, theme::lerp_color(tint.raised, tint.hover, hover));
     let ink = theme::text();
     match glyph {
         RoundGlyph::Icon(g) => {
@@ -1752,7 +1756,7 @@ fn featured_release(shelves: &[crate::backend::ArtistReleaseShelf]) -> Option<(&
 
 /// The featured release as a card: its cover, what it is, its title, its kind and year, and
 /// a round button that downloads it (or, while it downloads, stops that). The card opens it.
-fn featured_card(ui: &mut Ui, card: &Card, single: bool, artist: &str, fill: Color32, run: Option<bool>, acts: &mut Vec<Action>) {
+fn featured_card(ui: &mut Ui, card: &Card, single: bool, artist: &str, tint: &crate::art::PageTint, run: Option<bool>, acts: &mut Vec<Action>) {
     let Target::Album(id) = &card.target else { return };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(460.0), 88.0), Sense::click());
     let dl = Rect::from_center_size(pos2(rect.right() - 34.0, rect.center().y), Vec2::splat(36.0));
@@ -1760,18 +1764,18 @@ fn featured_card(ui: &mut Ui, card: &Card, single: bool, artist: &str, fill: Col
     let resp = named(resp, &card.title).on_hover_cursor(egui::CursorIcon::PointingHand);
     let hover = theme::anim_bool(ui.ctx(), ("featured", &card.title), resp.hovered() && !dl_resp.hovered(), 0.12);
     let p = ui.painter();
-    p.rect_filled(rect, 18.0, theme::lerp_color(fill, theme::text(), 0.05 * hover));
+    p.rect_filled(rect, 18.0, theme::lerp_color(tint.raised, tint.hover, hover));
     let img = Rect::from_min_size(rect.min + vec2(12.0, 12.0), Vec2::splat(64.0));
     paint_cover(ui, img, &card.thumbs, 8.0, 1.0);
     widgets::download_veil(ui, img, 8.0, id);
     let x = img.right() + 14.0;
     let w = dl.left() - 12.0 - x;
     let label = if single { crate::tr!("nav-featured-single") } else { crate::tr!("nav-featured-album") };
-    widgets::text_at(ui, pos2(x, rect.top() + 17.0), &label.to_uppercase(), theme::semibold(11.0), theme::text_dim(), w);
+    widgets::text_at(ui, pos2(x, rect.top() + 17.0), &label.to_uppercase(), theme::semibold(11.0), tint.dim, w);
     widgets::text_at(ui, pos2(x, rect.top() + 33.0), &card.title, theme::semibold(16.0), theme::text(), w);
     // "Album • 2025": the artist, whose page this is, left out.
     let about = card.subtitle.split(" • ").filter(|s| *s != artist).collect::<Vec<_>>().join(" • ");
-    widgets::text_at(ui, pos2(x, rect.top() + 55.0), &about, theme::regular(13.0), theme::text_dim(), w);
+    widgets::text_at(ui, pos2(x, rect.top() + 55.0), &about, theme::regular(13.0), tint.dim, w);
     let (glyph, name) = match run {
         Some(_) => (icon::X, crate::tr!("ui-cancel-download")),
         None => (icon::DOWNLOAD, crate::tr!("settings-download")),
@@ -1779,7 +1783,7 @@ fn featured_card(ui: &mut Ui, card: &Card, single: bool, artist: &str, fill: Col
     let dl_resp = named(dl_resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let dl_hover = theme::anim_bool(ui.ctx(), ("featured-dl", &card.title), dl_resp.hovered(), 0.12);
     ui.painter().circle_filled(dl.center(), 18.0, theme::lerp_color(theme::glass(0.08), theme::glass(0.16), dl_hover));
-    widgets::icon_at(ui, dl.center(), glyph, 17.0, if run == Some(true) { theme::text_dim() } else { theme::text() });
+    widgets::icon_at(ui, dl.center(), glyph, 17.0, if run == Some(true) { tint.dim } else { theme::text() });
     widgets::focus_ring(ui, &dl_resp, dl, 18.0);
     if dl_resp.clicked() {
         match run {

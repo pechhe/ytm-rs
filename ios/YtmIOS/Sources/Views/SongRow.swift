@@ -20,10 +20,14 @@ struct SongRow: View {
 
     /// What shows under the title instead of the artist: on an artist's page, the album.
     var detail: String?
+    /// The colour of what says less (the detail, the menu's dots) where `.secondary`, the
+    /// title's colour faded, wouldn't read: on an artist page's tint, the tint's own.
+    var ink: Color?
 
-    init(song: TrackInputDTO, detail: String? = nil) {
+    init(song: TrackInputDTO, detail: String? = nil, ink: Color? = nil) {
         self.song = song
         self.detail = detail
+        self.ink = ink
     }
 
     var body: some View {
@@ -39,7 +43,7 @@ struct SongRow: View {
                     .lineLimit(1)
                 Text(subtitle)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
                     .lineLimit(1)
             }
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
@@ -49,7 +53,7 @@ struct SongRow: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.body)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
                     .frame(width: 32, height: 44)
                     .contentShape(Rectangle())
             }

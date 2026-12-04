@@ -83,7 +83,7 @@ enum SongActions {
 
     /// The page "Go to Artist" opens: the first credited artist of a song from YouTube Music.
     static func artist(of track: TrackInputDTO) -> ArtistRoute? {
-        track.is_upload || track.video_id.hasPrefix("file://") ? nil : ArtistRoute.credited(track.artist)
+        ArtistRoute.of(track)
     }
 }
 

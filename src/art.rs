@@ -390,25 +390,35 @@ pub fn readable_dim(shown: f32) -> f32 {
     eased / shown
 }
 
-/// A page tinted after a picture (an artist's photo): its background, and the fill of what
-/// stands on it (buttons, cards).
+/// A page tinted after a picture (an artist's photo): its background, the fill of what
+/// stands on it (buttons, cards) at rest and under the pointer, and its dimmed text.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageTint {
     pub bg: Color32,
     pub raised: Color32,
+    pub hover: Color32,
+    /// The theme's dimmed text, brought nearer its full text where it has to be to read
+    /// (WCAG AA, 4.5:1) on every one of the fills.
+    pub dim: Color32,
 }
 
 /// The page colours to a picture's `accent`: its hue kept, muted and dark on dark pages,
-/// pale on light ones, so the theme's text (white or near-black) reads on both at WCAG AA.
-/// A greyscale picture's neutral accent gives a neutral page.
+/// pale on light ones, so the theme's text (white or near-black) reads on all of them at
+/// WCAG AA. A greyscale picture's neutral accent gives a neutral page.
 pub fn page_tint(accent: Color32, light: bool) -> PageTint {
+    use crate::theme::{TEXT, TEXT_DIM, TEXT_DIM_LIGHT, TEXT_LIGHT, contrast};
     let hsv = egui::ecolor::HsvaGamma::from(accent);
     let tone = |sat: f32, cap: f32, v: f32| Color32::from(egui::ecolor::HsvaGamma { h: hsv.h, s: (hsv.s * sat).min(cap), v, a: 1.0 });
-    if light {
-        PageTint { bg: tone(0.3, 0.16, 0.95), raised: tone(0.42, 0.24, 0.89) }
+    let (bg, raised, hover, text, dim) = if light {
+        (tone(0.3, 0.16, 0.95), tone(0.42, 0.24, 0.89), tone(0.46, 0.26, 0.85), TEXT_LIGHT, TEXT_DIM_LIGHT)
     } else {
-        PageTint { bg: tone(0.75, 0.5, 0.16), raised: tone(0.7, 0.42, 0.25) }
-    }
+        (tone(0.75, 0.5, 0.16), tone(0.7, 0.42, 0.23), tone(0.7, 0.42, 0.27), TEXT, TEXT_DIM)
+    };
+    let dim = (0..=20)
+        .map(|i| crate::theme::lerp_color(dim, text, i as f32 / 20.0))
+        .find(|&c| [bg, raised, hover].iter().all(|&f| contrast(c, f) >= 4.5))
+        .unwrap_or(text);
+    PageTint { bg, raised, hover, dim }
 }
 
 #[cfg(test)]
@@ -726,8 +736,9 @@ mod tests {
         assert!(readable_dim(1.0) < 0.41);
     }
 
-    /// The artist page's tint keeps the theme's text and dimmed text readable (WCAG AA,
-    /// 4.5:1) on the page and on its buttons and cards, for any hue, in both modes.
+    /// The artist page's tint keeps the theme's text and its dimmed text readable (WCAG AA,
+    /// 4.5:1) on the page and on its buttons and cards, resting and hovered (the only state
+    /// a press shows), for any hue, in both modes; the dimmed text still dimmer.
     #[test]
     fn a_page_tint_keeps_text_readable() {
         use crate::theme::{TEXT, TEXT_DIM, TEXT_DIM_LIGHT, TEXT_LIGHT, contrast};
@@ -736,10 +747,17 @@ mod tests {
         for accent in accents {
             for (light, ink) in [(false, [TEXT, TEXT_DIM]), (true, [TEXT_LIGHT, TEXT_DIM_LIGHT])] {
                 let t = page_tint(accent, light);
-                for fill in [t.bg, t.raised] {
-                    for c in ink {
+                for fill in [t.bg, t.raised, t.hover] {
+                    for c in [ink[0], t.dim] {
                         assert!(contrast(c, fill) >= 4.5, "{accent:?} light {light}: {c:?} on {fill:?} is {}", contrast(c, fill));
                     }
+                    assert!(contrast(t.dim, fill) < contrast(ink[0], fill), "{accent:?} light {light}: dim text as strong as text");
+                }
+                // The rest of the page (its song rows) keeps the theme's dimmed text.
+                assert!(contrast(ink[1], t.bg) >= 4.5, "{accent:?} light {light}: theme dim on the page");
+                // The theme's own dimmed text wherever that reads.
+                if [t.bg, t.raised, t.hover].iter().all(|&f| contrast(ink[1], f) >= 4.5) {
+                    assert_eq!(t.dim, ink[1]);
                 }
             }
         }
@@ -753,8 +771,9 @@ mod tests {
             assert!(red.bg.r() > red.bg.g() && red.bg.r() > red.bg.b(), "{red:?}");
             let grey = page_tint(Color32::from_gray(140), light);
             assert!(grey.bg.r() == grey.bg.g() && grey.bg.g() == grey.bg.b(), "{grey:?}");
-            // Buttons stand apart from the page.
+            // Buttons stand apart from the page, and the pointer from them.
             assert_ne!(red.raised, red.bg);
+            assert_ne!(red.hover, red.raised);
         }
     }
 }

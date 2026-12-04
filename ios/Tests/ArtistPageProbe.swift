@@ -1,0 +1,207 @@
+// Build the host Rust core with cargo build -p ytm-core --locked, then run:
+// mkdir -p /tmp/ytm-artist-probe-scratch
+// swiftc -I crates/ytm-core/include -L "$CARGO_TARGET_DIR/debug" -lytm_core \
+//   ios/YtmIOS/Sources/{YTMClient,YTMAPI,YtmCoreBridge,SmartPlaylistDTO,RadioStream,RadioAlertPlan,ArtistTint}.swift \
+//   ios/Tests/ArtistPageProbe.swift -o /tmp/ytm-artist-probe-scratch/probe
+// /tmp/ytm-artist-probe-scratch/probe
+//
+// Artist pages on iPhone, against responses saved from YouTube Music (signed out, trimmed to
+// a few rows each, in ios/Tests/ArtistFixtures): the ids parsed from them, a subscription
+// YouTube Music refuses, searches answered out of order, and the page colours' contrast.
+import Foundation
+
+private let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("ArtistFixtures")
+
+private func fixture(_ name: String) -> [String: Any] {
+    let data = try! Data(contentsOf: fixtures.appendingPathComponent(name + ".json"))
+    return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+}
+
+private func check(_ ok: Bool, _ what: String) {
+    if !ok {
+        print("FAIL: \(what)")
+        exit(1)
+    }
+    print("ok: \(what)")
+}
+
+/// Answers the app's requests from the fixtures; a search for "slow" waits to be let go.
+private final class ArtistStub: URLProtocol, @unchecked Sendable {
+    static let held = AsyncStream<ArtistStub>.makeStream()
+    nonisolated(unsafe) static var subscription = #"{"status":"STATUS_FAILED"}"#
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let path = request.url!.path
+        if path == "/" {
+            reply(Data(#"{"LOGGED_IN":true,"VISITOR_DATA":"test"}"#.utf8))
+            return
+        }
+        let body = try! JSONSerialization.jsonObject(with: Self.body(request)) as! [String: Any]
+        switch path {
+        case "/youtubei/v1/subscription/subscribe", "/youtubei/v1/subscription/unsubscribe":
+            reply(Data(Self.subscription.utf8))
+        case "/youtubei/v1/search":
+            let songs = (body["params"] as? String) == "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
+            switch body["query"] as? String {
+            case "slow": Self.held.continuation.yield(self)
+            case "songs fail" where songs: reply(Data("{}".utf8), status: 500)
+            default: reply(try! JSONSerialization.data(withJSONObject: fixture(songs ? "search-songs-earfquake" : "search-artists-phoenix")))
+            }
+        default:
+            preconditionFailure("Unexpected request: \(path)")
+        }
+    }
+
+    static func body(_ request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        let stream = request.httpBodyStream!
+        stream.open()
+        defer { stream.close() }
+        var buffer = [UInt8](repeating: 0, count: 4096), bytes = Data()
+        while case let n = stream.read(&buffer, maxLength: buffer.count), n > 0 { bytes.append(contentsOf: buffer.prefix(n)) }
+        return bytes
+    }
+
+    func reply(_ data: Data, status: Int = 200) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didLoad: data)
+        client!.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@main
+struct ArtistPageProbe {
+    @MainActor static func main() async throws {
+        parsedIds()
+        storedIds()
+        tintContrast()
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ArtistStub.self]
+        config.httpShouldSetCookies = false
+        let api = YTMAPI(cookie: nil, session: URLSession(configuration: config))
+        let client = YTMClient(api: api, scope: nil)
+        await subscriptions(client)
+        await searches(client)
+        print("Artist page probe passed")
+    }
+
+    /// The ids every parsed song and page carries: a song's first credited artist's, from
+    /// its runs, wherever songs are read.
+    @MainActor static func parsedIds() {
+        let tyler = "UCo1DYcm1IZ9v3UPkpiAcgtg"
+        let songs = YTMAPI.tracks(in: fixture("search-songs-earfquake"))
+        check(songs.first?.title == "EARFQUAKE" && songs.first?.artist == "Tyler, The Creator", "search: EARFQUAKE by Tyler, The Creator")
+        check(songs.first?.artistId == tyler, "search: Tyler's id from the song's runs, comma and all")
+        check(songs.dropFirst().first?.artist == "DJ Fresh & Diplo" && songs.dropFirst().first?.artistId == "UCetjJyVFhwFf6P8-NXDNHuQ",
+              "search: two artists credited, the first one's id")
+        check(YTMClient.input(songs[0]).artist_id == tyler, "the id carried into what the store keeps")
+        check(YTMClient.input(songs[0], upload: true).artist_id == nil, "an upload has no artist page")
+
+        let queue = YTMAPI.panelTracks(in: fixture("next-earfquake"))
+        check(!queue.isEmpty && queue[0].artistId == tyler, "queue (next): Tyler's id from the byline")
+        check(queue.allSatisfy { $0.artistId?.hasPrefix("UC") == true }, "queue (next): every song an artist's id")
+
+        let release = YTMAPI.releaseTracks(in: fixture("release-igor"), title: "IGOR", artist: "Tyler, The Creator", artistId: tyler, artURL: "art")
+        check(release.count == 3 && release.allSatisfy { $0.album == "IGOR" && $0.artistId == tyler && !$0.artist.isEmpty },
+              "release page: its songs, the release's artist where a row leaves them out")
+
+        let phoenix = YTMAPI.artists(in: fixture("search-artists-phoenix"))
+        check(phoenix.count >= 2 && phoenix[0].name == "Phoenix" && phoenix[1].name == "Phoenix" && phoenix[0].id != phoenix[1].id,
+              "artist search: two artists called Phoenix, two pages")
+        check(YTMAPI.named("phoenix", in: phoenix)?.id == phoenix[0].id, "by name alone: the best match of that name")
+
+        let travis = YTMAPI.artist(id: "UCf_gP4AMRSgAfyzbkeS9k4g", from: fixture("artist-travis-scott"))
+        check(travis.name == "Travis Scott", "artist page: name")
+        check(travis.channelId == "UCtxdfwb9wfkoGocVUAJ-Bmg", "artist page: the channel Subscribe follows (not the page's own id)")
+        check(travis.radio?.playlistId.hasPrefix("RD") == true, "artist page: station playlist")
+        check(travis.topSongsPlaylistId?.hasPrefix("OLAK5uy_") == true || travis.topSongsPlaylistId?.hasPrefix("PL") == true,
+              "artist page: Top Songs playlist (\(travis.topSongsPlaylistId ?? "none"))")
+        check(!travis.topSongs.isEmpty && travis.topSongs.allSatisfy { $0.artistId?.hasPrefix("UC") == true }, "artist page: top songs with artists' ids")
+        check(!travis.albums.isEmpty && travis.albums.allSatisfy { $0.id.hasPrefix("MPREb_") }, "artist page: albums by their pages")
+        check(travis.albums.contains { $0.playlistId?.hasPrefix("OLAK5uy_") == true }, "artist page: albums' playlists")
+        check(travis.featured?.single == false, "artist page: an album featured")
+    }
+
+    /// A song record kept before artists' ids were still reads; one with an id keeps it.
+    static func storedIds() {
+        let old = #"{"video_id":"v","title":"t","artist":"a","album":null,"duration_secs":null,"art_url":null,"is_upload":false,"liked_at":null,"first_seen_at":0,"play_count":0,"skip_count":0,"last_played_at":null,"release_year":null,"bpm":null,"musical_key":null,"beat_offset_ms":null,"outro_cue_ms":null,"intro_cue_ms":null,"source":"ytm","spotify_uri":null}"#
+        let record = try? JSONDecoder().decode(TrackRecordDTO.self, from: Data(old.utf8))
+        check(record != nil && record?.artist_id == nil, "a stored song without an artist id decodes")
+        let new = old.replacingOccurrences(of: #""spotify_uri":null"#, with: #""spotify_uri":null,"artist_id":"UCx""#)
+        let withId = try? JSONDecoder().decode(TrackRecordDTO.self, from: Data(new.utf8))
+        check(withId?.artist_id == "UCx" && withId?.toInput().artist_id == "UCx", "a stored song's artist id, and into a write")
+        let encoded = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(withId!.toInput())) as! [String: Any]
+        check(encoded["artist_id"] as? String == "UCx", "the id written to the Rust store")
+    }
+
+    /// Every text colour reads (WCAG AA, 4.5:1) on every fill, resting and pressed, from any
+    /// photo: hues all round, pale to dark, grey to vivid.
+    static func tintContrast() {
+        var worst = (99.0, "")
+        for h in stride(from: 0.0, to: 1.0, by: 1.0 / 36) {
+            for s in [0, 0.2, 0.5, 0.8, 1] {
+                for b in stride(from: 0.0, through: 1.0, by: 0.05) {
+                    let t = ArtistTint(ArtistTint.RGB(hue: h, saturation: s, brightness: b))
+                    for fill in [t.background, t.raised, t.pressed] {
+                        for ink in [t.text, t.secondary] {
+                            let c = ink.contrast(fill)
+                            if c < worst.0 { worst = (c, "h \(h) s \(s) b \(b)") }
+                        }
+                    }
+                    if t.secondary.contrast(t.background) > t.text.contrast(t.background) * 0.95 {
+                        check(false, "secondary text dimmer than text at h \(h) s \(s) b \(b)")
+                    }
+                }
+            }
+        }
+        check(worst.0 >= 4.5, "tint: text and secondary text 4.5:1 or more on page, raised and pressed (worst \(String(format: "%.2f", worst.0)) at \(worst.1))")
+        // Doja Cat's photo ends in a warm mid pink, the colour round 1 measured 3.57:1 on.
+        let doja = ArtistTint(ArtistTint.RGB(0.78, 0.47, 0.52))
+        check([doja.background, doja.raised, doja.pressed].allSatisfy { doja.secondary.contrast($0) >= 4.5 }, "tint: a mid pink's featured card")
+        // The Romanian Phoenix's photo is grey: its fainter text still fainter.
+        let grey = ArtistTint(ArtistTint.RGB(0.42, 0.42, 0.42))
+        check(grey.secondary != grey.text, "tint: a mid grey's fainter text still fainter than its text")
+    }
+
+    /// YouTube Music answering 200 with STATUS_FAILED hasn't subscribed: the page's star
+    /// goes back, with a notice. An answer without that has.
+    @MainActor static func subscriptions(_ client: YTMClient) async {
+        client.setCookies("SAPISID=A")
+        let artist = YTMAPI.artist(id: "UCf_gP4AMRSgAfyzbkeS9k4g", from: fixture("artist-travis-scott"))
+        ArtistStub.subscription = #"{"status":"STATUS_FAILED"}"#
+        client.notice = nil
+        check(await client.setSubscribed(artist, true) == false, "subscribe refused (STATUS_FAILED): not subscribed")
+        check(client.notice?.contains("Couldn't subscribe") == true, "subscribe refused: a notice says so")
+        client.notice = nil
+        check(await client.setSubscribed(artist, false) == false, "unsubscribe refused (STATUS_FAILED): not changed")
+        check(client.notice?.contains("Couldn't unsubscribe") == true, "unsubscribe refused: a notice says so")
+        ArtistStub.subscription = #"{"actions":[]}"#
+        client.notice = nil
+        check(await client.setSubscribed(artist, true) == true && client.notice == nil, "subscribe accepted")
+        client.signOut()
+        check(await client.setSubscribed(artist, true) == false, "signed out: nothing to subscribe with")
+    }
+
+    /// A search answered after a newer one doesn't replace it, and songs failing leaves the
+    /// artists found.
+    @MainActor static func searches(_ client: YTMClient) async {
+        var held = ArtistStub.held.stream.makeAsyncIterator()
+        let slow = Task { await client.search(query: "slow") }
+        let first = await held.next()!, second = await held.next()!
+        await client.search(query: "fast")
+        check(client.searchResults.first?.title == "EARFQUAKE" && client.artistResults.first?.name == "Phoenix", "the newer search's results")
+        for request in [first, second] { request.reply(Data("{}".utf8)) }
+        await slow.value
+        check(client.searchResults.first?.title == "EARFQUAKE" && client.artistResults.first?.name == "Phoenix", "an older search answered late is dropped")
+
+        await client.search(query: "songs fail")
+        check(client.searchResults.isEmpty, "songs failing: no songs (not the last search's)")
+        check(client.artistResults.first?.name == "Phoenix", "songs failing: the artists found still shown")
+    }
+}

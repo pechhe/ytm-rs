@@ -218,6 +218,7 @@ mod tests {
                 spotify_uri: None,
                 first_played_at: None,
                 album_id: None,
+                artist_id: None,
             })
             .collect::<Vec<_>>();
         let prompt = "a playlist which captures liked songs for winter 2026, and when spring 2026 comes along a new one, and the same going back in time";

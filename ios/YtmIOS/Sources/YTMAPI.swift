@@ -24,6 +24,8 @@ public struct YtmTrack: Hashable, Codable {
     /// Its entry's id in a playlist (`playlistSetVideoId`): the same song twice in one
     /// playlist is two entries, and taking one out names it.
     public let setVideoId: String?
+    /// The first credited artist's page (`UC…`), from the row's runs.
+    public var artistId: String? = nil
 }
 
 /// One entry of a playlist.
@@ -500,7 +502,13 @@ public final class YTMAPI: @unchecked Sendable {
         }
         let thumbs = ((((item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]) ?? []
         let setVideoId = (itemData?["playlistSetVideoId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        return YtmTrack(videoId: videoId, title: title, artist: artist, album: album, durationSecs: duration, artURL: thumbs.last?["url"] as? String, setVideoId: setVideoId)
+        return YtmTrack(videoId: videoId, title: title, artist: artist, album: album, durationSecs: duration, artURL: thumbs.last?["url"] as? String,
+                        setVideoId: setVideoId, artistId: artistId(in: cols.indices.dropFirst().flatMap { col($0) }))
+    }
+
+    /// The first artist page (`UC…`) a row's runs open: a song's credit names it.
+    static func artistId(in runs: [[String: Any]]) -> String? {
+        runs.lazy.compactMap { browse($0) }.first { $0.type == "MUSIC_PAGE_TYPE_ARTIST" && $0.id.hasPrefix("UC") }?.id
     }
 
     /// The playlists in a library page (Liked Music among them).
@@ -611,7 +619,6 @@ public struct YtmArtist: Hashable {
     public let topSongs: [YtmTrack]
     /// Every top song, as a playlist (the page lists five).
     public let topSongsPlaylistId: String?
-    public let topSongsBrowseParams: String?
     public let albums: [YtmRelease]
     public let singles: [YtmRelease]
 
@@ -647,11 +654,35 @@ extension YTMAPI {
         return Self.artists(in: json)
     }
 
-    /// The artist named `name` (a song's first credited artist): the first search result
-    /// of that name, else the first result.
+    /// The artist a song credits by `name` alone (a song kept from before its artist's id
+    /// was, a handed-off one): an artist of exactly that name ("Tyler, The Creator"), else
+    /// of its first name of several ("Doja Cat, The Weeknd": Doja Cat), else the best match.
     public func findArtist(named name: String) async throws -> YtmArtistSummary? {
         let found = try await searchArtists(name)
-        return found.first { $0.name.caseInsensitiveCompare(name) == .orderedSame } ?? found.first
+        if let exact = Self.named(name, in: found) { return exact }
+        let first = name.components(separatedBy: ", ").first ?? name
+        if first != name, let exact = Self.named(first, in: try await searchArtists(first)) { return exact }
+        return found.first
+    }
+
+    static func named(_ name: String, in found: [YtmArtistSummary]) -> YtmArtistSummary? {
+        found.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    /// A release's songs from its page (`MPREb_…`), for one whose playlist isn't known.
+    /// Its rows leave out an artist the release is by, and covers: those are `artist`'s,
+    /// and the release's.
+    public func releaseTracks(_ browseId: String, title: String, artist: String, artistId: String?, artURL: String?) async throws -> [YtmTrack] {
+        Self.releaseTracks(in: try await call("browse", ["browseId": browseId]), title: title, artist: artist, artistId: artistId, artURL: artURL)
+    }
+
+    static func releaseTracks(in json: [String: Any], title: String, artist: String, artistId: String?, artURL: String?) -> [YtmTrack] {
+        tracks(in: json).map { t in
+            let credited = !t.artist.isEmpty
+            return YtmTrack(videoId: t.videoId, title: t.title, artist: credited ? t.artist : artist, album: title,
+                            durationSecs: t.durationSecs, artURL: t.artURL ?? artURL, setVideoId: nil,
+                            artistId: credited ? t.artistId : artistId)
+        }
     }
 
     /// The songs of a station: `next` with its playlist, as the web player starts it.
@@ -662,19 +693,20 @@ extension YTMAPI {
         return Self.panelTracks(in: try await call("next", body))
     }
 
-    /// Subscribes the account to a channel, or stops.
+    /// Subscribes the account to a channel, or stops; a response that says it didn't
+    /// happen throws.
     func setSubscribed(channelId: String, _ on: Bool, generation: UInt64) async throws {
-        _ = try await call(on ? "subscription/subscribe" : "subscription/unsubscribe", ["channelIds": [channelId]], generation: generation)
+        try await edit(on ? "subscription/subscribe" : "subscription/unsubscribe", ["channelIds": [channelId]], generation: generation)
     }
 
     static func thumbs(_ node: Any?) -> [[String: Any]] {
         (dig(node, ["musicThumbnailRenderer", "thumbnail", "thumbnails"]) as? [[String: Any]]) ?? []
     }
 
-    /// The page type a run or item opens, and its id.
-    static func browse(_ node: Any?) -> (id: String, type: String?, params: String?)? {
+    /// The page a run or item opens, and its type.
+    static func browse(_ node: Any?) -> (id: String, type: String?)? {
         guard let b = dig(node, ["navigationEndpoint", "browseEndpoint"]) as? [String: Any], let id = b["browseId"] as? String else { return nil }
-        return (id, dig(b, ["browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig", "pageType"]) as? String, b["params"] as? String)
+        return (id, dig(b, ["browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig", "pageType"]) as? String)
     }
 
     static func artist(id: String, from json: [String: Any]) -> YtmArtist {
@@ -685,7 +717,7 @@ extension YTMAPI {
             ?? dig(header, ["startRadioButton", "buttonRenderer", "navigationEndpoint", "watchPlaylistEndpoint"])) as? [String: Any]
         let sections = (dig(json, ["contents", "singleColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents"]) as? [[String: Any]]) ?? []
         var top: [YtmTrack] = []
-        var topList: (id: String, type: String?, params: String?)?
+        var topList: (id: String, type: String?)?
         var albums: [YtmRelease] = []
         var singles: [YtmRelease] = []
         for section in sections {
@@ -697,7 +729,8 @@ extension YTMAPI {
                         (dig($0, ["musicResponsiveListItemFlexColumnRenderer", "text", "runs"]) as? [[String: Any]]) ?? []
                     }
                     let album = runs.first { browse($0)?.type == "MUSIC_PAGE_TYPE_ALBUM" }?["text"] as? String
-                    return YtmTrack(videoId: t.videoId, title: t.title, artist: t.artist, album: album, durationSecs: t.durationSecs, artURL: t.artURL, setVideoId: nil)
+                    return YtmTrack(videoId: t.videoId, title: t.title, artist: t.artist, album: album, durationSecs: t.durationSecs, artURL: t.artURL,
+                                    setVideoId: nil, artistId: t.artistId)
                 }
                 topList = browse(dig(shelf, ["title", "runs", 0])) ?? browse(["navigationEndpoint": dig(shelf, ["bottomEndpoint"]) ?? [:]])
             } else if let shelf = section["musicCarouselShelfRenderer"] as? [String: Any] {
@@ -727,7 +760,7 @@ extension YTMAPI {
             channelId: sub?["channelId"] as? String, subscribed: sub?["subscribed"] as? Bool ?? false,
             subscribers: runsText(sub?["subscriberCountText"]).nilIfEmpty,
             radio: (radio?["playlistId"] as? String).map { ($0, radio?["videoId"] as? String, radio?["params"] as? String) },
-            topSongs: top, topSongsPlaylistId: listId, topSongsBrowseParams: topList?.params,
+            topSongs: top, topSongsPlaylistId: listId,
             albums: albums, singles: singles
         )
     }
@@ -767,7 +800,8 @@ extension YTMAPI {
                 videoId: id, title: runsText(v["title"]),
                 artist: artist.isEmpty ? (byline.first?["text"] as? String ?? "") : artist,
                 album: album, durationSecs: secs(runsText(v["lengthText"])),
-                artURL: (dig(v, ["thumbnail", "thumbnails"]) as? [[String: Any]])?.last?["url"] as? String, setVideoId: nil
+                artURL: (dig(v, ["thumbnail", "thumbnails"]) as? [[String: Any]])?.last?["url"] as? String, setVideoId: nil,
+                artistId: artistId(in: byline)
             )
         }
     }

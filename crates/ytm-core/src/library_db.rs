@@ -54,6 +54,10 @@ pub struct TrackRecord {
     /// The album's browse id, to find its rating by (recorded from this version on).
     #[serde(default)]
     pub album_id: Option<String>,
+    /// The first credited artist's browse id (`UC…`), to open their page by: names can be
+    /// shared, and can hold commas (recorded from this version on).
+    #[serde(default)]
+    pub artist_id: Option<String>,
 }
 
 /// Platform-independent track input for upserting/recording plays, skips, and likes.
@@ -68,6 +72,8 @@ pub struct TrackInput {
     pub is_upload: bool,
     #[serde(default)]
     pub album_id: Option<String>,
+    #[serde(default)]
+    pub artist_id: Option<String>,
 }
 
 /// Cross-device sync snapshot (Mac <-> iOS via iCloud Drive or JSON file).
@@ -436,6 +442,9 @@ impl LibraryDb {
         if !has_column("tracks", "album_id")? {
             tx.execute_batch("ALTER TABLE tracks ADD COLUMN album_id TEXT;")?;
         }
+        if !has_column("tracks", "artist_id")? {
+            tx.execute_batch("ALTER TABLE tracks ADD COLUMN artist_id TEXT;")?;
+        }
         if !has_column("smart_playlists", "output_json")? {
             tx.execute_batch("ALTER TABLE smart_playlists ADD COLUMN output_json TEXT;")?;
         }
@@ -529,13 +538,19 @@ impl LibraryDb {
         conn.execute(
             "INSERT INTO tracks (
                 video_id, title, artist, album, duration_secs, art_url,
-                is_upload, liked_at, first_seen_at, source, album_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12)
+                is_upload, liked_at, first_seen_at, source, album_id, artist_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12, ?13)
             ON CONFLICT(video_id) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                 artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
                 album = COALESCE(excluded.album, tracks.album),
                 album_id = COALESCE(excluded.album_id, tracks.album_id),
+                -- A new credit without an id leaves none: the old id was for the old name.
+                artist_id = CASE
+                    WHEN excluded.artist_id IS NOT NULL THEN excluded.artist_id
+                    WHEN excluded.artist != '' AND excluded.artist != tracks.artist THEN NULL
+                    ELSE tracks.artist_id
+                END,
                 duration_secs = COALESCE(excluded.duration_secs, tracks.duration_secs),
                 art_url = COALESCE(excluded.art_url, tracks.art_url),
                 is_upload = MAX(tracks.is_upload, excluded.is_upload),
@@ -563,6 +578,7 @@ impl LibraryDb {
                     None => -1i32,
                 },
                 track.album_id,
+                track.artist_id,
             ],
         )?;
         Ok(())
@@ -795,7 +811,7 @@ impl LibraryDb {
             "SELECT video_id, title, artist, album, duration_secs, art_url, is_upload,
                     liked_at, first_seen_at, play_count, skip_count, last_played_at,
                     release_year, bpm, musical_key, beat_offset_ms, outro_cue_ms,
-                    intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id
+                    intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id
              FROM tracks",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -823,6 +839,7 @@ impl LibraryDb {
                 loved_at: r.get(20)?,
                 first_played_at: r.get(21)?,
                 album_id: r.get(22)?,
+                artist_id: r.get(23)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1882,8 +1899,8 @@ impl LibraryDb {
                         video_id, title, artist, album, duration_secs, art_url,
                         is_upload, liked_at, first_seen_at, play_count, skip_count,
                         last_played_at, release_year, bpm, musical_key, beat_offset_ms,
-                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id
-                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
                     ON CONFLICT(video_id) DO UPDATE SET
                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                         artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
@@ -1921,7 +1938,9 @@ impl LibraryDb {
                                 THEN MIN(tracks.first_played_at, excluded.first_played_at)
                             ELSE COALESCE(tracks.first_played_at, excluded.first_played_at)
                         END,
-                        album_id = COALESCE(tracks.album_id, excluded.album_id)",
+                        album_id = COALESCE(tracks.album_id, excluded.album_id),
+                        artist_id = CASE WHEN excluded.artist != '' AND excluded.artist != tracks.artist
+                            THEN excluded.artist_id ELSE COALESCE(tracks.artist_id, excluded.artist_id) END",
                     params![
                         t.video_id,
                         t.title,
@@ -1946,6 +1965,7 @@ impl LibraryDb {
                         t.loved_at,
                         t.first_played_at,
                         t.album_id,
+                        t.artist_id,
                     ],
                 )?;
                 merged += 1;
@@ -2151,6 +2171,7 @@ fn capture_input(json: &str) -> Option<TrackInput> {
         art_url: art,
         is_upload: false,
         album_id: text(&v["album"]["id"]),
+        artist_id: text(&v["artists"][0]["id"]),
     })
 }
 
@@ -2848,6 +2869,28 @@ mod tests {
         lib.smart.push(b);
         assert!(Evaluator::new(&lib, 0).playlist(&a).is_err());
         assert!(smart_playlist::evaluate(&a, &lib, 0).is_empty());
+    }
+
+    /// A song keeps its artist's id while its credit stays, an upsert without one leaves it,
+    /// and a new credit without an id drops the old one (it named someone else).
+    #[test]
+    fn a_songs_artist_id_follows_its_credit() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let id = |db: &LibraryDb| db.all_tracks().unwrap()[0].artist_id.clone();
+        let song = |artist: &str, artist_id: Option<&str>| TrackInput {
+            video_id: "v1".into(), title: "EARFQUAKE".into(), artist: artist.into(), artist_id: artist_id.map(str::to_owned), ..Default::default()
+        };
+        db.upsert_track(&song("Tyler, The Creator", Some("UCsQBsZJltmLzlsJNG7HevBg")), None).unwrap();
+        assert_eq!(id(&db).as_deref(), Some("UCsQBsZJltmLzlsJNG7HevBg"));
+        db.upsert_track(&song("Tyler, The Creator", None), None).unwrap();
+        assert_eq!(id(&db).as_deref(), Some("UCsQBsZJltmLzlsJNG7HevBg"));
+        db.upsert_track(&song("Someone Else", None), None).unwrap();
+        assert_eq!(id(&db), None);
+        // A sync snapshot brings it too.
+        let other = LibraryDb::open_in_memory().unwrap();
+        other.upsert_track(&song("Someone Else", Some("UCother")), None).unwrap();
+        db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(id(&db).as_deref(), Some("UCother"));
     }
 
     #[test]

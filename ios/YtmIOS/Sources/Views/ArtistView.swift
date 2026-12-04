@@ -1,18 +1,21 @@
 import SwiftUI
 import UIKit
 
-/// An artist page to open: by its id, or by the name a song credits (songs here carry
-/// names, not ids), found by searching.
+/// An artist page to open: by its id, or, for a song kept without one, by the name it
+/// credits, found by searching.
 struct ArtistRoute: Identifiable, Hashable {
     let browseId: String?
     let name: String
 
     var id: String { browseId ?? "name:\(name)" }
 
-    /// The first artist a song credits ("Doja Cat, The Weeknd": Doja Cat).
-    static func credited(_ artist: String) -> ArtistRoute? {
-        let first = artist.components(separatedBy: ", ").first?.trimmingCharacters(in: .whitespaces) ?? ""
-        return first.isEmpty ? nil : ArtistRoute(browseId: nil, name: first)
+    /// The artist a song from YouTube Music credits first: by the id its credit carries
+    /// (two artists can share a name, and one can hold a comma), else by the name.
+    static func of(_ song: TrackInputDTO) -> ArtistRoute? {
+        if song.is_upload || song.video_id.hasPrefix("file://") { return nil }
+        if let id = song.artist_id, !id.isEmpty { return ArtistRoute(browseId: id, name: song.artist) }
+        let name = song.artist.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? nil : ArtistRoute(browseId: nil, name: name)
     }
 }
 
@@ -52,44 +55,28 @@ private struct ArtistSheet: View {
     }
 }
 
-/// The colours an artist page takes from the foot of their photo, so the photo runs into
-/// the page: that colour, the text on it, and the fill of what's raised on it.
-struct ArtistTint: Equatable {
-    let background: Color
-    /// Light text (a dark page) or dark.
-    let dark: Bool
-
-    static let fallback = ArtistTint(background: Color(red: 0.16, green: 0.15, blue: 0.17), dark: true)
-
-    init(background: Color, dark: Bool) {
-        self.background = background
-        self.dark = dark
-    }
-
-    /// A colour toned to sit under text: never so saturated that it shouts, and clearly to
-    /// one side of the middle: a pale colour stays pale under dark text; anything else is
-    /// taken down to where white text reads on it well (contrast 6:1 and up).
+extension ArtistTint.RGB {
     init(_ color: UIColor) {
-        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0
-        color.getHue(&h, saturation: &s, brightness: &b, alpha: nil)
-        s = min(s, 0.7)
-        func luminance(_ b: CGFloat) -> CGFloat {
-            var r: CGFloat = 0, g: CGFloat = 0, bl: CGFloat = 0
-            UIColor(hue: h, saturation: s, brightness: b, alpha: 1).getRed(&r, green: &g, blue: &bl, alpha: nil)
-            func lin(_ c: CGFloat) -> CGFloat { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
-            return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(bl)
-        }
-        let light = luminance(b) >= 0.45
-        if light {
-            b = min(b, 0.95)
-        } else {
-            while b > 0.1, luminance(b) > 0.125 { b -= 0.01 }
-            b = max(b, 0.1)
-        }
-        self.init(background: Color(uiColor: UIColor(hue: h, saturation: s, brightness: b, alpha: 1)), dark: !light)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: nil)
+        self.init(Double(r), Double(g), Double(b))
     }
 
-    var raised: Color { dark ? .white.opacity(0.14) : .black.opacity(0.08) }
+    var color: Color { Color(red: r, green: g, blue: b) }
+}
+
+/// A button on an artist page whose fill shows it's pressed, its label kept as it is (a
+/// dimmed label would no longer read).
+private struct RaisedButtonStyle<S: Shape>: ButtonStyle {
+    let tint: ArtistTint
+    let shape: S
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(tint.text.color)
+            .background(shape.fill((configuration.isPressed ? tint.pressed : tint.raised).color))
+            .contentShape(shape)
+    }
 }
 
 /// An artist's page, as Apple Music shows one: their photo with their name, Subscribe,
@@ -109,8 +96,9 @@ struct ArtistPage: View {
     @State private var problem: String?
     @State private var tint = ArtistTint.fallback
     @State private var busy: Busy?
+    @State private var subscribing = false
 
-    private enum Busy { case play, station, subscribe }
+    private enum Busy { case play, station }
 
     var body: some View {
         ScrollView {
@@ -139,8 +127,11 @@ struct ArtistPage: View {
         }
         .scrollIndicators(.hidden)
         .ignoresSafeArea(edges: .top)
-        .background(tint.background.ignoresSafeArea())
+        .background(tint.background.color.ignoresSafeArea())
         .environment(\.colorScheme, tint.dark ? .dark : .light)
+        // Its own text colour, which reads on its fills. Fainter text takes the tint's
+        // `secondary` by name: `.secondary` is this colour faded, which wouldn't read.
+        .foregroundStyle(tint.text.color)
         .animation(.easeInOut(duration: 0.4), value: tint)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -175,19 +166,20 @@ struct ArtistPage: View {
                     // The `-p` crop the address asks for keeps the face in the square.
                     ArtworkImage(url: Artwork.url(photo, px: 1200), placeholder: "music.mic")
                 } else {
-                    tint.background
+                    tint.background.color
                 }
             }
             .clipped()
             .overlay {
                 LinearGradient(stops: [
-                    .init(color: tint.background.opacity(0), location: 0.45),
-                    .init(color: tint.background.opacity(0.75), location: 0.82),
-                    .init(color: tint.background, location: 1),
+                    .init(color: tint.background.color.opacity(0), location: 0.45),
+                    .init(color: tint.background.color.opacity(0.75), location: 0.82),
+                    .init(color: tint.background.color, location: 1),
                 ], startPoint: .top, endPoint: .bottom)
             }
             .overlay(alignment: .bottom) {
-                Text(artist?.name ?? route.name)
+                // Opened by id, the song's credit may name others too: theirs comes with the page.
+                Text(artist?.name ?? (route.browseId == nil ? route.name : ""))
                     .font(.system(size: 34, weight: .bold))
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
@@ -201,9 +193,11 @@ struct ArtistPage: View {
 
     private func controls(_ artist: YtmArtist) -> some View {
         HStack(spacing: 18) {
-            round(artist.subscribed ? "star.fill" : "star", label: artist.subscribed ? "Unsubscribe" : "Subscribe", busy: busy == .subscribe) {
+            // At once, and back if YouTube Music doesn't make the change.
+            round(artist.subscribed ? "star.fill" : "star", label: artist.subscribed ? "Unsubscribe" : "Subscribe", busy: false) {
                 Task { await subscribe(artist) }
             }
+            .disabled(subscribing)
             .disabled(!client.isSignedIn || artist.channelId == nil)
             round("play.fill", label: "Play", busy: busy == .play) {
                 Task { await playTop(artist) }
@@ -218,7 +212,6 @@ struct ArtistPage: View {
     private func round(_ symbol: String, label: LocalizedStringKey, busy: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             ZStack {
-                Circle().fill(tint.raised)
                 if busy {
                     ProgressView()
                 } else {
@@ -229,12 +222,12 @@ struct ArtistPage: View {
             }
             .frame(width: 64, height: 64)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RaisedButtonStyle(tint: tint, shape: Circle()))
         .accessibilityLabel(label)
     }
 
     private func featured(_ release: YtmRelease, single: Bool, artist: YtmArtist) -> some View {
-        let route = SongListRoute(title: release.title, playlistId: release.playlistId, artURL: release.artURL,
+        let route = SongListRoute(title: release.title, source: .release(release, artist: artist.name, artistId: artist.id), artURL: release.artURL,
                                   subtitle: [artist.name, release.kind, release.year.map(String.init)].compactMap { $0 }.joined(separator: " · "))
         return NavigationLink(value: route) {
             HStack(spacing: 14) {
@@ -242,46 +235,42 @@ struct ArtistPage: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(single ? "FEATURED SINGLE" : "FEATURED ALBUM")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tint.secondary.color)
                     HStack(spacing: 4) {
                         Text(release.title).font(.headline).lineLimit(1)
                         if release.explicit {
-                            Image(systemName: "e.square.fill").font(.caption).foregroundStyle(.secondary)
+                            Image(systemName: "e.square.fill").font(.caption).foregroundStyle(tint.secondary.color)
                                 .accessibilityLabel("Explicit")
                         }
                     }
                     Text([release.kind, release.year.map(String.init)].compactMap { $0 }.joined(separator: " · "))
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tint.secondary.color)
                 }
                 Spacer(minLength: 8)
                 Button {
-                    Task { await playList(release.playlistId, fallback: [], context: release.title) }
+                    Task { await playRelease(route) }
                 } label: {
                     Image(systemName: "play.fill")
                         .font(.body.weight(.semibold))
                         .frame(width: 40, height: 40)
-                        .background(Circle().fill(tint.raised))
                 }
-                .buttonStyle(.plain)
-                .disabled(release.playlistId == nil)
+                .buttonStyle(RaisedButtonStyle(tint: tint, shape: Circle()))
                 .accessibilityLabel("Play \(release.title)")
             }
             .padding(12)
-            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(tint.raised))
-            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.primary)
+        .buttonStyle(RaisedButtonStyle(tint: tint, shape: RoundedRectangle(cornerRadius: 20, style: .continuous)))
     }
 
     private func topSongs(_ artist: YtmArtist) -> some View {
         let songs = artist.topSongs.map { YTMClient.input($0) }
         return VStack(alignment: .leading, spacing: 4) {
-            NavigationLink(value: SongListRoute(title: String(localized: "Top Songs"), playlistId: artist.topSongsPlaylistId, artURL: nil, subtitle: artist.name)) {
+            NavigationLink(value: SongListRoute(title: String(localized: "Top Songs"), source: artist.topSongsPlaylistId.map { .playlist($0) } ?? .none,
+                                                artURL: nil, subtitle: artist.name)) {
                 HStack(spacing: 4) {
                     Text("Top Songs").font(.title3.bold())
-                    Image(systemName: "chevron.right").font(.subheadline.weight(.bold)).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.subheadline.weight(.bold)).foregroundStyle(tint.secondary.color)
                 }
             }
             .buttonStyle(.plain)
@@ -289,7 +278,7 @@ struct ArtistPage: View {
             .padding(.horizontal, 20)
             .padding(.bottom, 4)
             ForEach(Array(songs.enumerated()), id: \.element.video_id) { idx, song in
-                SongRow(song: song, detail: song.album ?? song.artist)
+                SongRow(song: song, detail: song.album ?? song.artist, ink: tint.secondary.color)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 6)
                     .songRowActions(song) { play(songs, at: idx, context: artist.name) }
@@ -314,18 +303,23 @@ struct ArtistPage: View {
             let page = try await client.artist(id)
             artist = page
             if let url = Artwork.url(page.photoURL, px: 1200), let color = await ArtworkLoader.shared.footColor(url) {
-                tint = ArtistTint(color)
+                tint = ArtistTint(ArtistTint.RGB(color))
             }
         } catch {
             problem = error.localizedDescription
         }
     }
 
+    /// The star turns at once, and back (with a notice) if YouTube Music doesn't make the
+    /// change.
     private func subscribe(_ artist: YtmArtist) async {
-        busy = .subscribe
-        defer { busy = nil }
-        let now = await client.setSubscribed(artist, !artist.subscribed)
-        self.artist?.subscribed = now
+        let want = !artist.subscribed
+        subscribing = true
+        self.artist?.subscribed = want
+        defer { subscribing = false }
+        if await !client.setSubscribed(artist, want), self.artist?.id == artist.id {
+            self.artist?.subscribed = !want
+        }
     }
 
     /// Every top song (the page lists five), else the five.
@@ -342,6 +336,14 @@ struct ArtistPage: View {
             play(try await client.station(of: artist), at: 0, context: String(localized: "\(artist.name) Station"))
         } catch {
             client.notice = String(localized: "Couldn't start the station: \(error.localizedDescription)")
+        }
+    }
+
+    private func playRelease(_ route: SongListRoute) async {
+        do {
+            play(try await route.songs(client), at: 0, context: route.title)
+        } catch {
+            client.notice = String(localized: "Couldn't play \(route.title): \(error.localizedDescription)")
         }
     }
 
@@ -374,10 +376,30 @@ struct ArtistPage: View {
 
 /// A list of songs from YouTube Music: a release, or an artist's top songs.
 struct SongListRoute: Hashable {
+    enum Source: Hashable {
+        case playlist(String)
+        /// A release, by its playlist where known, else its page.
+        case release(YtmRelease, artist: String, artistId: String)
+        /// Nothing to load them from.
+        case none
+    }
+
     let title: String
-    let playlistId: String?
+    let source: Source
     let artURL: String?
     let subtitle: String
+
+    func songs(_ client: YTMClient) async throws -> [TrackInputDTO] {
+        switch source {
+        case .playlist(let id):
+            return try await client.songs(ofPlaylist: id)
+        case .release(let r, let artist, let artistId):
+            if let id = r.playlistId, let songs = try? await client.songs(ofPlaylist: id), !songs.isEmpty { return songs }
+            return try await client.songs(ofRelease: r.id, title: r.title, artist: artist, artistId: artistId, artURL: r.artURL)
+        case .none:
+            return []
+        }
+    }
 }
 
 /// A release's (or an artist's top) songs, playable in order or shuffled.
@@ -402,7 +424,9 @@ struct SongListView: View {
                     .frame(maxWidth: .infinity)
                     .listRowSeparator(.hidden)
                 }
-                if let songs {
+                if songs?.isEmpty == true {
+                    Text("These songs aren't available.").foregroundStyle(.secondary)
+                } else if let songs {
                     PlayShuffleButtons {
                         ArtistPage.play(songs, at: 0, context: route.title, store: store, player: player)
                     } shuffle: {
@@ -423,9 +447,9 @@ struct SongListView: View {
         .navigationTitle(route.title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            guard songs == nil, let id = route.playlistId else { return }
+            guard songs == nil else { return }
             do {
-                songs = try await client.songs(ofPlaylist: id)
+                songs = try await route.songs(client)
             } catch {
                 problem = error.localizedDescription
             }

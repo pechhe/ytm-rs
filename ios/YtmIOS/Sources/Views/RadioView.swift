@@ -268,11 +268,12 @@ extension RadioCapture {
     /// The song YouTube Music matched, saved in the desktop app's track shape.
     var song: TrackInputDTO? {
         struct Name: Decodable { let name: String }
+        struct Credit: Decodable { let name: String; let id: String? }
         struct Thumb: Decodable { let url: String }
         struct Track: Decodable {
             let id: String
             let title: String
-            let artists: [Name]?
+            let artists: [Credit]?
             let album: Name?
             let duration: UInt32?
             let thumbs: [Thumb]?
@@ -280,7 +281,8 @@ extension RadioCapture {
         guard let json = track_json, let t = try? JSONDecoder().decode(Track.self, from: Data(json.utf8)), !t.id.isEmpty else { return nil }
         let artist = t.artists?.map(\.name).joined(separator: ", ")
         return TrackInputDTO(video_id: t.id, title: t.title, artist: artist?.isEmpty == false ? artist! : self.artist,
-                             album: t.album?.name, duration_secs: t.duration, art_url: t.thumbs?.last?.url, is_upload: false)
+                             album: t.album?.name, duration_secs: t.duration, art_url: t.thumbs?.last?.url, is_upload: false,
+                             artist_id: t.artists?.first?.id)
     }
 
     /// Where "Go back" starts: a little before it was heard, since the song had begun.

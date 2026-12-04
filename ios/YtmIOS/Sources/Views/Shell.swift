@@ -147,6 +147,9 @@ private struct AreaScrollReport: ViewModifier {
 /// The app's root: the areas, the player, and Now Playing coming out of it.
 struct RootView: View {
     @EnvironmentObject private var client: YTMClient
+    #if DEBUG
+    @EnvironmentObject private var store: YtmCoreStore
+    #endif
     @EnvironmentObject private var alerts: RadioAlerts
     @AppStorage(ShellStyle.key) private var styleKey = ShellStyle.apple.rawValue
     @State private var area: Area = .radio
@@ -173,7 +176,7 @@ struct RootView: View {
             .nowPlaying(isPresented: $showNowPlaying, from: playerSpace)
             #if DEBUG
             .onAppear {
-                if let demo = Demo.artist { artistRoute = demo }
+                if let demo = Demo.artist(in: store) { artistRoute = demo }
                 if let demo = Demo.area { area = demo }
                 if Demo.area == .search { query = Demo.searchQuery }
                 if Demo.opensNowPlaying { showNowPlaying = true }

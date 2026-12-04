@@ -20,6 +20,7 @@ pub fn track_input(track: &Track, is_upload: bool) -> TrackInput {
         art_url: crate::model::pick(&track.thumbs, 226).map(str::to_owned),
         is_upload,
         album_id: track.album.as_ref().and_then(|a| a.id.clone()),
+        artist_id: track.artists.first().and_then(|a| a.id.clone()),
     }
 }
 
@@ -30,12 +31,17 @@ pub trait TrackRecordExt {
 
 impl TrackRecordExt for TrackRecord {
     fn to_track(&self) -> Track {
-        let artists = self
-            .artist
-            .split(", ")
-            .filter(|s| !s.trim().is_empty())
-            .map(|name| Link { name: name.trim().to_owned(), id: None })
-            .collect();
+        // With its artist's id, the credit opens their page as it is ("Tyler, The Creator" is
+        // one artist); without, each name of it stands alone, found by name.
+        let artists = match self.artist_id.as_ref().filter(|_| !self.artist.trim().is_empty()) {
+            Some(id) => vec![Link { name: self.artist.trim().to_owned(), id: Some(id.clone()) }],
+            None => self
+                .artist
+                .split(", ")
+                .filter(|s| !s.trim().is_empty())
+                .map(|name| Link { name: name.trim().to_owned(), id: None })
+                .collect(),
+        };
         let thumbs = self
             .art_url
             .as_ref()
@@ -76,5 +82,33 @@ impl LibraryDbDesktopExt for LibraryDb {
 
     fn record_like_state(&self, track: &Track, liked: bool) -> Result<()> {
         self.record_like_input(&track_input(track, crate::ytm::uploaded(&track.id)), liked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kept song opens its artist by the id it was kept with, its credit whole; one kept
+    /// without names each of its artists.
+    #[test]
+    fn a_kept_songs_artist_keeps_its_id() {
+        let dir = std::env::temp_dir().join(format!("ytm-artist-id-{}", uuid::Uuid::new_v4()));
+        let db = LibraryDb::open(&dir).unwrap();
+        let tyler = Track {
+            id: "v1".into(),
+            title: "EARFQUAKE".into(),
+            artists: vec![Link { name: "Tyler, The Creator".into(), id: Some("UCo1DYcm1IZ9v3UPkpiAcgtg".into()) }],
+            ..Default::default()
+        };
+        db.upsert_ytm_track(&tyler, false, None).unwrap();
+        db.upsert_track(&TrackInput { video_id: "v2".into(), artist: "Doja Cat, The Weeknd".into(), ..Default::default() }, None).unwrap();
+        let mut kept = db.all_tracks().unwrap();
+        kept.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+        let artists = |i: usize| kept[i].to_track().artists.into_iter().map(|l| (l.name, l.id)).collect::<Vec<_>>();
+        assert_eq!(artists(0), [("Tyler, The Creator".to_owned(), Some("UCo1DYcm1IZ9v3UPkpiAcgtg".to_owned()))]);
+        assert_eq!(artists(1), [("Doja Cat".to_owned(), None), ("The Weeknd".to_owned(), None)]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

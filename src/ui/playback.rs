@@ -713,6 +713,7 @@ impl App {
                     spotify_uri: None,
                     first_played_at: None,
                     album_id: None,
+                    artist_id: None,
                 })
             })
             .collect();
