@@ -215,6 +215,7 @@ struct AreaContent: View {
 private struct AppleShell: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     @Binding var area: Area
     @Binding var query: String
     let space: Namespace.ID
@@ -232,8 +233,8 @@ private struct AppleShell: View {
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
-        .tabViewBottomAccessory(isEnabled: Playing.current(player, radio) != nil) {
-            if let playing = Playing.current(player, radio) {
+        .tabViewBottomAccessory(isEnabled: Playing.current(player, radio, handoff) != nil) {
+            if let playing = Playing.current(player, radio, handoff) {
                 MiniPlayer(playing: playing, layout: .accessory)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: open)
@@ -249,6 +250,7 @@ private struct AppleShell: View {
 private struct PillShell: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     @Binding var area: Area
     @Binding var query: String
     let space: Namespace.ID
@@ -262,7 +264,7 @@ private struct PillShell: View {
             .environment(\.areaSwitch, AreaSwitch(current: area) { next in area = next })
             .environment(\.playerClearance, barHeight)
             .safeAreaBar(edge: .bottom) {
-                PlayerBar(playing: Playing.current(player, radio), open: open)
+                PlayerBar(playing: Playing.current(player, radio, handoff), open: open)
                     .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 2)
@@ -277,6 +279,7 @@ private struct PillShell: View {
 private struct CardShell: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     @Binding var area: Area
     @Binding var query: String
     let space: Namespace.ID
@@ -303,7 +306,7 @@ private struct CardShell: View {
     }
 
     private func withCard(_ content: some View) -> some View {
-        let playing = Playing.current(player, radio)
+        let playing = Playing.current(player, radio, handoff)
         return content
             .environment(\.playerClearance, playing == nil ? 0 : cardHeight)
             .safeAreaBar(edge: .bottom) {
@@ -323,6 +326,7 @@ private struct CardShell: View {
 private struct ClassicShell: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     @Binding var area: Area
     @Binding var query: String
     let space: Namespace.ID
@@ -333,7 +337,7 @@ private struct ClassicShell: View {
             ForEach(Area.allCases) { tab in
                 AreaContent(area: tab, isSelected: area == tab, query: $query)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
-                        if let playing = Playing.current(player, radio) {
+                        if let playing = Playing.current(player, radio, handoff) {
                             MiniPlayer(playing: playing, layout: .floating)
                                 .contentShape(Rectangle())
                                 .onTapGesture(perform: open)

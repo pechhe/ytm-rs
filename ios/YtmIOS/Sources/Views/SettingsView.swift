@@ -17,6 +17,10 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    NavigationLink { DevicesSettingsView() } label: { Label("Devices", systemImage: "laptopcomputer.and.iphone") }
+                }
+
                 Section("YouTube Music") {
                     if client.isSignedIn {
                         HStack {

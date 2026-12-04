@@ -1,15 +1,22 @@
 import SwiftUI
 
-/// What the player shows: a song from the queue, or a radio station.
+/// What the player shows: a song from the queue, a radio station, or the paired Mac's
+/// playback.
 enum Playing: Equatable {
     /// The song, with why it can't play when it can't.
     case song(TrackRecordDTO, problem: String?)
     /// The station, with what's on or that it's connecting, or why its stream isn't playing.
     case radio(RadioStation, line: String?, problem: String?)
+    /// The Mac's song or station, while the Mac is the player.
+    case remote(HandoffState)
 
-    /// The radio while it has playback, or while there's no song to show instead.
+    /// The Mac while it's the player; else the radio while it has playback, or while
+    /// there's no song to show instead.
     @MainActor
-    static func current(_ player: DjAudioEngine, _ radio: RadioModel) -> Playing? {
+    static func current(_ player: DjAudioEngine, _ radio: RadioModel, _ handoff: HandoffModel) -> Playing? {
+        if handoff.remoteIsThePlayer, let remote = handoff.remote {
+            return .remote(remote)
+        }
         if radio.isThePlayer(over: player), let station = radio.currentStation {
             let problem = radio.streamProblem
             return .radio(station, line: problem == nil ? radio.onAirLine : nil, problem: problem)
@@ -21,6 +28,7 @@ enum Playing: Equatable {
         switch self {
         case let .song(track, _): track.title
         case let .radio(station, line, _): line ?? station.name
+        case let .remote(state): state.title
         }
     }
 
@@ -28,6 +36,7 @@ enum Playing: Equatable {
         switch self {
         case let .song(track, _): track.artist
         case let .radio(station, line, _): line == nil ? station.about : station.name
+        case let .remote(state): state.playing ? String(localized: "Playing on Mac") : String(localized: "Paused on Mac")
         }
     }
 
@@ -35,6 +44,7 @@ enum Playing: Equatable {
     var problem: String? {
         switch self {
         case let .song(_, problem), let .radio(_, _, problem): problem
+        case .remote: nil
         }
     }
 }
@@ -51,13 +61,16 @@ struct PlayingArt: View {
             ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: size, corner: corner)
         case let .radio(station, _, _):
             StationTile(name: station.name, on: true, size: size)
+        case let .remote(state):
+            RemoteArtwork(state: state, size: size, corner: corner)
         }
     }
 }
 
 /// Play/pause and a second button, for whichever is playing: the next song, or on the
 /// radio "What's this song?". A station whose stream gave up with nothing left to play
-/// has Retry in place of play/pause, so one tap reconnects.
+/// has Retry in place of play/pause, so one tap reconnects. The Mac's playback is paused
+/// or resumed there, and moves on to its next song there.
 @MainActor
 struct PlayerActions {
     let toggleSymbol: String
@@ -70,7 +83,7 @@ struct PlayerActions {
     /// The second button's work is under way.
     var secondBusy = false
 
-    init(_ playing: Playing, player: DjAudioEngine, radio: RadioModel) {
+    init(_ playing: Playing, player: DjAudioEngine, radio: RadioModel, handoff: HandoffModel) {
         switch playing {
         case .song:
             toggleSymbol = player.isPlaying ? "pause.fill" : "play.fill"
@@ -89,6 +102,14 @@ struct PlayerActions {
             secondLabel = "What's this song?"
             canSecond = !radio.isAsking && radio.bufferRange != nil
             secondBusy = radio.isAsking
+        case let .remote(state):
+            toggleSymbol = state.playing ? "pause.fill" : "play.fill"
+            toggleLabel = state.playing ? "Pause on Mac" : "Resume on Mac"
+            toggle = handoff.remoteTogglePlay
+            second = { handoff.send(.next) }
+            secondSymbol = "forward.fill"
+            secondLabel = "Next on Mac"
+            canSecond = state.track != nil
         }
     }
 }
@@ -99,11 +120,12 @@ struct MiniPlayer: View {
 
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
     let layout: Layout
 
     var body: some View {
-        let actions = PlayerActions(playing, player: player, radio: radio)
+        let actions = PlayerActions(playing, player: player, radio: radio, handoff: handoff)
         HStack(spacing: 10) {
             PlayingArt(playing: playing, size: layout == .floating ? 40 : 30, corner: layout == .floating ? 8 : 6)
             if #available(iOS 26.0, *), layout == .accessory {
@@ -171,9 +193,16 @@ struct PlayerTitles: View {
                     if case .radio = playing {
                         LiveMark()
                     }
-                    Text(playing.subtitle)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if case .remote = playing {
+                        // Not this iPhone's: the devices button's color for the Mac.
+                        Label(playing.subtitle, systemImage: "laptopcomputer")
+                            .foregroundStyle(.pink)
+                            .lineLimit(1)
+                    } else {
+                        Text(playing.subtitle)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 .font(compact ? .caption : .subheadline)
             }
@@ -268,6 +297,7 @@ struct PlayerButtons: View {
 struct PlayerBar: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing?
     let open: () -> Void
 
@@ -277,7 +307,7 @@ struct PlayerBar: View {
                 PlayingArt(playing: playing, size: 44, corner: 10)
                 PlayerTitles(playing: playing, compact: false)
                 Spacer(minLength: 0)
-                PlayerButtons(actions: PlayerActions(playing, player: player, radio: radio), size: .regular)
+                PlayerButtons(actions: PlayerActions(playing, player: player, radio: radio, handoff: handoff), size: .regular)
             } else {
                 ArtworkView(url: nil, placeholder: "music.note", size: 44, corner: 10)
                 Text("Not Playing")
@@ -305,12 +335,13 @@ struct PlayerBar: View {
 struct PlayerCard: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
     let expanded: Bool
     let open: () -> Void
 
     var body: some View {
-        let actions = PlayerActions(playing, player: player, radio: radio)
+        let actions = PlayerActions(playing, player: player, radio: radio, handoff: handoff)
         VStack(spacing: 10) {
             HStack(spacing: 12) {
                 PlayingArt(playing: playing, size: expanded ? 52 : 38, corner: expanded ? 10 : 8)
@@ -335,10 +366,12 @@ struct PlayerCard: View {
     }
 }
 
-/// A thin progress line with times; on the radio, how far behind live.
+/// A thin progress line with times; on the radio, how far behind live; the Mac's, where
+/// it is there.
 struct PlayerProgress: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
 
     var body: some View {
@@ -364,6 +397,26 @@ struct PlayerProgress: View {
             }
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
+        case let .remote(state):
+            if state.track != nil {
+                TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                    let duration = max(1, Double(state.duration_ms) / 1_000)
+                    let position = min(Double(handoff.remotePosition(at: context.date)) / 1_000, duration)
+                    HStack(spacing: 10) {
+                        Text(Self.time(position))
+                        ProgressView(value: position, total: duration)
+                            .tint(.primary)
+                        Text("−" + Self.time(duration - position))
+                    }
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            } else {
+                Text(verbatim: state.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 

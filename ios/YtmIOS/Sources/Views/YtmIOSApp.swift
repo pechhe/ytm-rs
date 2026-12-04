@@ -6,6 +6,8 @@ struct YtmIOSApp: App {
     @StateObject private var client = YTMClient()
     @StateObject private var player = DjAudioEngine()
     @StateObject private var radio = RadioModel()
+    @StateObject private var handoff = HandoffModel.app()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup("Peach Music") {
@@ -14,6 +16,8 @@ struct YtmIOSApp: App {
                 .environmentObject(client)
                 .environmentObject(player)
                 .environmentObject(radio)
+                .environmentObject(handoff)
+                .onChange(of: scenePhase, initial: true) { _, phase in handoff.setActive(phase != .background) }
                 .onAppear {
                     player.bind(store: store, client: client)
                     if Self.libraryDirectory == nil { store.removeRadioFixtures() }
@@ -21,6 +25,7 @@ struct YtmIOSApp: App {
                     RadioSample.seed(store: store)
                     #endif
                     radio.bind(store: store)
+                    handoff.bind(HandoffAppPlayback(player: player, radio: radio, store: store))
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
                     if Demo.isOn {

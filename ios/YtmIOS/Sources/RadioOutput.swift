@@ -39,8 +39,10 @@ final class RadioOutput {
 
     var positionLine: Int64? { fifo.positionLine }
     var failure: String? { fifo.failure }
-    /// Decoded audio is waiting to be heard.
-    var hasQueued: Bool { fifo.count > 0 }
+    /// Stream audio, not silence, has gone to the output since this started.
+    var rendered: Bool { fifo.rendered }
+    /// Decoded audio from the playhead on is waiting to be heard: not just a position chosen.
+    var buffered: Bool { fifo.count > 0 }
 
     private final class Feed: @unchecked Sendable {
         let ring: RadioRing
@@ -116,6 +118,7 @@ final class RadioOutput {
         private var paused = false
         private var position: Int64?
         private var problem: String?
+        private var renderedAny = false
 
         init() {
             left = .allocate(capacity: cap)
@@ -131,6 +134,7 @@ final class RadioOutput {
         var count: Int { lock.withLock { size } }
         var positionLine: Int64? { lock.withLock { position } }
         var failure: String? { lock.withLock { problem } }
+        var rendered: Bool { lock.withLock { renderedAny } }
 
         func setPosition(_ line: Int64?) { lock.withLock { position = line } }
         func setFailure(_ message: String) { lock.withLock { problem = message } }
@@ -173,6 +177,7 @@ final class RadioOutput {
                 if n < frames { (dst + n).update(repeating: 0, count: frames - n) }
             }
             if n > 0 {
+                renderedAny = true
                 position = markers[(head + n - 1) % cap]
                 head = (head + n) % cap
                 size -= n

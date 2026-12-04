@@ -29,6 +29,7 @@
 		A10000290000000000000001 /* RadioTapeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000290000000000000001 /* RadioTapeView.swift */; };
 		A100000C0000000000000001 /* SongActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000C0000000000000001 /* SongActions.swift */; };
 		A100000D0000000000000001 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A200000D0000000000000001 /* Localizable.xcstrings */; };
+		A10000F10000000000000001 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A20000F10000000000000001 /* InfoPlist.xcstrings */; };
 		A100000E0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A200000E0000000000000001 /* Assets.xcassets */; };
 		A10000200000000000000001 /* RadioStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000200000000000000001 /* RadioStream.swift */; };
 		A10000210000000000000001 /* RadioDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000210000000000000001 /* RadioDecoder.swift */; };
@@ -37,6 +38,14 @@
 		A10000240000000000000001 /* RadioModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000240000000000000001 /* RadioModel.swift */; };
 		A10000250000000000000001 /* PlaybackSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000250000000000000001 /* PlaybackSession.swift */; };
 		A10000260000000000000001 /* RadioDebugView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000260000000000000001 /* RadioDebugView.swift */; };
+		A10000400000000000000001 /* HandoffCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000400000000000000001 /* HandoffCore.swift */; };
+		A10000410000000000000001 /* HandoffLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000410000000000000001 /* HandoffLinks.swift */; };
+		A10000420000000000000001 /* HandoffVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000420000000000000001 /* HandoffVault.swift */; };
+		A10000430000000000000001 /* HandoffModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000430000000000000001 /* HandoffModel.swift */; };
+		A10000440000000000000001 /* HandoffAppPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000440000000000000001 /* HandoffAppPlayback.swift */; };
+		A10000450000000000000001 /* DevicesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000450000000000000001 /* DevicesSettingsView.swift */; };
+		A10000460000000000000001 /* DevicePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000460000000000000001 /* DevicePickerSheet.swift */; };
+		A10000470000000000000001 /* RemoteNowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000470000000000000001 /* RemoteNowPlaying.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -64,6 +73,7 @@
 		A20000290000000000000001 /* RadioTapeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioTapeView.swift; sourceTree = "<group>"; };
 		A200000C0000000000000001 /* SongActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SongActions.swift; sourceTree = "<group>"; };
 		A200000D0000000000000001 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = YtmIOS/Localizable.xcstrings; sourceTree = "<group>"; };
+		A20000F10000000000000001 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = YtmIOS/InfoPlist.xcstrings; sourceTree = "<group>"; };
 		A200000E0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = YtmIOS/Assets.xcassets; sourceTree = "<group>"; };
 		A20000200000000000000001 /* RadioStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioStream.swift; sourceTree = "<group>"; };
 		A20000210000000000000001 /* RadioDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioDecoder.swift; sourceTree = "<group>"; };
@@ -72,6 +82,14 @@
 		A20000240000000000000001 /* RadioModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioModel.swift; sourceTree = "<group>"; };
 		A20000250000000000000001 /* PlaybackSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/PlaybackSession.swift; sourceTree = "<group>"; };
 		A20000260000000000000001 /* RadioDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioDebugView.swift; sourceTree = "<group>"; };
+		A20000400000000000000001 /* HandoffCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffCore.swift; sourceTree = "<group>"; };
+		A20000410000000000000001 /* HandoffLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffLinks.swift; sourceTree = "<group>"; };
+		A20000420000000000000001 /* HandoffVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffVault.swift; sourceTree = "<group>"; };
+		A20000430000000000000001 /* HandoffModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffModel.swift; sourceTree = "<group>"; };
+		A20000440000000000000001 /* HandoffAppPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffAppPlayback.swift; sourceTree = "<group>"; };
+		A20000450000000000000001 /* DevicesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/DevicesSettingsView.swift; sourceTree = "<group>"; };
+		A20000460000000000000001 /* DevicePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/DevicePickerSheet.swift; sourceTree = "<group>"; };
+		A20000470000000000000001 /* RemoteNowPlaying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/RemoteNowPlaying.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -91,6 +109,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A100000D0000000000000001 /* Localizable.xcstrings in Resources */,
+				A10000F10000000000000001 /* InfoPlist.xcstrings in Resources */,
 				A100000E0000000000000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -128,7 +147,16 @@
 				A20000360000000000000001 /* MiniPlayer.swift */,
 				A20000350000000000000001 /* Shell.swift */,
 				A200000B0000000000000001 /* Artwork.swift */,
+				A20000400000000000000001 /* HandoffCore.swift */,
+				A20000410000000000000001 /* HandoffLinks.swift */,
+				A20000420000000000000001 /* HandoffVault.swift */,
+				A20000430000000000000001 /* HandoffModel.swift */,
+				A20000440000000000000001 /* HandoffAppPlayback.swift */,
+				A20000450000000000000001 /* DevicesSettingsView.swift */,
+				A20000460000000000000001 /* DevicePickerSheet.swift */,
+				A20000470000000000000001 /* RemoteNowPlaying.swift */,
 				A200000D0000000000000001 /* Localizable.xcstrings */,
+				A20000F10000000000000001 /* InfoPlist.xcstrings */,
 				A200000E0000000000000001 /* Assets.xcassets */,
 				A20000100000000000000001 /* YtmCore.xcframework */,
 				A20000110000000000000001 /* Info.plist */,
@@ -224,6 +252,14 @@
 				A10000360000000000000001 /* MiniPlayer.swift in Sources */,
 				A10000350000000000000001 /* Shell.swift in Sources */,
 				A100000B0000000000000001 /* Artwork.swift in Sources */,
+				A10000400000000000000001 /* HandoffCore.swift in Sources */,
+				A10000410000000000000001 /* HandoffLinks.swift in Sources */,
+				A10000420000000000000001 /* HandoffVault.swift in Sources */,
+				A10000430000000000000001 /* HandoffModel.swift in Sources */,
+				A10000440000000000000001 /* HandoffAppPlayback.swift in Sources */,
+				A10000450000000000000001 /* DevicesSettingsView.swift in Sources */,
+				A10000460000000000000001 /* DevicePickerSheet.swift in Sources */,
+				A10000470000000000000001 /* RemoteNowPlaying.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -96,6 +96,8 @@ char *ytm_core_handoff_session_apply_json(YtmHandoffSession *handle, const char 
 char *ytm_core_handoff_peer_json(const YtmHandoffSession *handle, uint64_t now_ms);
 void ytm_core_handoff_session_free(YtmHandoffSession *handle);
 char *ytm_core_handoff_room_id_json(const char *pairing);
+// Bytes of the core's JSON for a State (absent fields as null), or -1 if it isn't one.
+int64_t ytm_core_handoff_state_size_json(const char *state);
 
 // Network I/O and compressed audio decoding are caller-owned.
 typedef struct YtmRadioSession YtmRadioSession;

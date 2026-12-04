@@ -216,6 +216,11 @@ public final class RadioModel: ObservableObject {
         PlaybackSession.shared.release(.radio)
     }
 
+    /// The station's sound is coming out: not just tuned or buffering.
+    public var isRendering: Bool { !isPaused && output?.rendered == true }
+    /// Decoded sound is waiting at the playhead, so playing would sound at once.
+    public var isPrimed: Bool { output?.buffered == true }
+
     public func pause() {
         guard let output else { return }
         isPaused = true
@@ -413,7 +418,7 @@ public final class RadioModel: ObservableObject {
         }
         hasAudioLeft = seeking.map { latest.live_ms - $0.to >= Self.endSlackMs }
             ?? Self.audioLeft(behindMs: current == nil ? nil : span.behind_ms,
-                              queued: output.hasQueued, decodable: output.failure == nil)
+                              queued: output.buffered, decodable: output.failure == nil)
         if changedTitle || isLive != oldLive { updateNowPlaying() }
     }
 

@@ -116,6 +116,31 @@ re-pair instead of zero-filling missing fields. Also re-pair if storage is lost
 or after a known checkpoint rollback. Phase 2 must test atomic checkpoint
 persistence, including that a failed write prevents sending or dispatching.
 
+## LAN transport
+
+Both apps use this on the same network; the relay carries the same frames
+elsewhere.
+
+- **Discovery.** The Mac advertises Bonjour `_peach-handoff._tcp`. The instance
+  name is its display name, with TXT `v=1` and `id=<Mac device id>`. The iPhone
+  matches its paired Mac by TXT `id`.
+- **One plain `ws://` server on that port, with two paths.** SPAKE2 protects
+  `/pair`, and `/link` carries only sealed frames, so no TLS is needed.
+  - `/pair` carries text messages of `PairingMessage` JSON only, 4 KiB max. The
+    Mac accepts it only while its code is on screen, and keeps one PIN holder
+    across connections. The iPhone sends `Join`, then `Proof`; the Mac replies
+    with `Offer`, then `Accepted` or `Rejected`. After `Rejected` the Mac closes
+    `/pair` and counts the attempt against the holder's limit. The iPhone shows
+    "Code didn't match" and lets the user retype; it never retries by itself.
+  - `/link` carries binary messages of PH v1 frames only, the same bytes as the
+    relay, 64 KiB max. Text `ping` gets text `pong` as a keepalive. A frame
+    that doesn't open (including one for another room) is dropped; the socket
+    stays open.
+- **Radio.** `station_id` is the station's stream URL and `station_name` its
+  name. The target tunes its own station with that URL, or an ad-hoc one built
+  from the URL and name.
+- **Device IDs** are random UUID strings, created once and kept per install.
+
 ## Session and playback
 
 Messages, commands, events, and effects use `{ "type": "snake_case_variant",
@@ -140,7 +165,8 @@ schema. `Device.kind` is `mac` or `iphone`.
   more inbound frames. `peer_position_now` extrapolates a playing track and
   clamps known-duration media; it does not advance live radio or paused media.
   Cap `upcoming` at 200 and trim/degrade metadata as needed to fit 64 KiB even
-  with the `Handoff` wrapper. `FrameTooLarge` means no sequence was used.
+  with the `Handoff` wrapper, measuring the core's JSON (`state_size_json` on
+  iPhone). `FrameTooLarge` means no sequence was used.
 - `Command`: `Pause`, `Resume`, `Next`, `Prev`, `SeekTo(ms)`,
   `TransferTo { target_device_id }`, `PullRequest`. There is no toggle on the
   wire: for a local toggle control targeting the peer, use the last known
@@ -192,6 +218,7 @@ finish. The Mac starts the PIN holder via Rust directly. Data passed to/from C:
 | `session_apply_json` | `Event` | `{outbound: Message[], effects: Effect[]}` |
 | `peer_json` | none | `{present, state, position_ms, last_transport}` |
 | `room_id_json` | `Pairing` | hex JSON string |
+| `state_size_json` | `State` | byte length of the core's JSON for it (absent fields as `null`), or -1 |
 
 Decode base64 for binary WebSocket/LAN sends; encode received bytes to base64
 only for the C ABI. For example, a remote seek input to `session_apply_json` is
