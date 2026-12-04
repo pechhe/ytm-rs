@@ -153,6 +153,22 @@ struct RadioTimelineProbe {
             if t >= 19 { check(abs(b.position - stallHeard(t)) < 400, "stalled at \(t): drawn \(b.position - stallHeard(t)) ms from where it's heard") }
         }
 
+        // Paused 5 s behind live: the output stops a few frames before the radio says it's
+        // paused, and played again, its reading moves a few frames after. Unchanged for 5 s,
+        // that's the pause, not a stall, so the knob still never goes back.
+        var resumed = RadioTimeline()
+        let resumedTimes = (0..<1_200).map { Double($0) / 60 }
+        let resumedShown = resumedTimes.map { t in
+            resumed.show(range: reading(t, behind: 30_000, chunk: 900).0,
+                         position: reading(t < 4.95 ? t : t < 10.05 ? 4.95 : t - 5.1, behind: 30_000, chunk: 900).1,
+                         pinned: false, coming: true, moving: !(5..<10).contains(t), holdsMs: holds, now: t)
+        }
+        for i in 61..<resumedTimes.count where !(5..<10 + 1.0 / 60).contains(resumedTimes[i]) {
+            let (a, b) = (resumedShown[i - 1], resumedShown[i])
+            check(b.ratio(b.position) >= a.ratio(a.position) && b.ago(b.position) <= a.ago(a.position),
+                  "played again at \(resumedTimes[i]): the knob went back (\(a) → \(b))")
+        }
+
         // Go live, then paused before the output gets there (nothing heard yet): the playhead
         // stays put, unpinned, while the live end runs on.
         var goPause = RadioTimeline()

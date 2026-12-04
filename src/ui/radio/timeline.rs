@@ -94,6 +94,12 @@ impl Steady {
         self.last = Some((at as f64, now));
     }
 
+    /// It stopped (paused): its reading not changing isn't a stall, however long; that's
+    /// timed from when it moves again.
+    fn halt(&mut self) {
+        self.read = None;
+    }
+
     /// How long its reading has been what it is.
     fn unchanged(&self, now: f64) -> f64 {
         self.read.map_or(0.0, |(_, t)| now - t)
@@ -246,6 +252,7 @@ impl Timeline {
         } else if !moving {
             // Paused (or played out): it stays where it was drawn, neither run on nor eased
             // back to the reading; only a reading far from it (a seek from elsewhere) moves it.
+            self.pos.halt();
             let pos = match (self.pos.coast(now, false), snap.position_ms) {
                 (Some(v), Some(p)) if (p - v).abs() as f64 > JUMP_MS => {
                     self.pos.set(p, now);
@@ -536,6 +543,31 @@ mod tests {
                 lead = lead.max(off);
             }
         }
+    }
+
+    #[test]
+    fn played_again_after_a_pause_behind_live_the_knob_never_goes_back() {
+        // 30 s behind; paused at 5 s for 5 s. As on the Mac, the output stops a few frames
+        // before the radio says it's paused, and played again, its reading moves a few frames
+        // after: it's unchanged for 5 s, but that's the pause, not a stall (which would let
+        // the knob go back as the live end runs on).
+        let heard = |t: f64| if t < 4.95 { t } else if t < 10.05 { 4.95 } else { t - 5.1 };
+        let snap = |t: f64| Snapshot {
+            position_ms: reading(heard(t), 30_000, 900, None).position_ms,
+            paused: (5.0..10.0).contains(&t),
+            ..reading(t, 30_000, 900, None)
+        };
+        let mut tl = Timeline::default();
+        let shown = run(&mut tl, 0.0, 20.0, snap);
+        for (i, w) in shown.windows(2).enumerate().skip(60) {
+            let (a, b, t) = (w[0], w[1], (i + 1) as f64 / 60.0);
+            if !(5.0..10.0 + 1.0 / 60.0).contains(&t) {
+                assert!(b.ratio(b.pos) >= a.ratio(a.pos) && b.hours(b.pos) >= a.hours(a.pos), "at {t:.2} s the knob went back ({a:?} → {b:?})");
+            }
+        }
+        let last = shown.last().unwrap();
+        let off = last.pos - snap(19.98).position_ms.unwrap();
+        assert!(off.abs() < 400, "drawn {off} ms from where it's heard");
     }
 
     #[test]

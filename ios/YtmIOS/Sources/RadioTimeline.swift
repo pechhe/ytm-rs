@@ -85,6 +85,10 @@ struct RadioTimeline {
 
         mutating func set(_ value: Int64, now: Double) { last = (Double(value), now) }
 
+        /// It stopped (paused): its reading not changing isn't a stall, however long; that's
+        /// timed from when it moves again.
+        mutating func halt() { read = nil }
+
         /// How long its reading has been what it is.
         func unchanged(now: Double) -> Double { read.map { now - $0.at } ?? 0 }
     }
@@ -181,6 +185,7 @@ struct RadioTimeline {
         } else if !moving {
             // Paused: it stays where it was drawn, neither run on nor eased back to the
             // reading; only a reading far from it (a seek from elsewhere) moves it.
+            position.halt()
             if let v = position.coast(now: now, moving: false) {
                 at = v
                 if let reading, Double(abs(reading - v)) > Steady.jumpMs {
