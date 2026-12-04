@@ -197,12 +197,16 @@ impl Alerts {
         if let Some(last) = last {
             f.updated_at_ms = f.updated_at_ms.max(last + 1);
         }
-        if let Err(e) = self.db.set_radio_follow(&f) {
-            log::warn!("radio follows: {e:#}");
-            return;
-        }
+        // As kept: one with every other follow of its show.
+        let follows = match self.db.set_radio_follow(&f).and_then(|_| self.db.radio_follows()) {
+            Ok(follows) => follows,
+            Err(e) => {
+                log::warn!("radio follows: {e:#}");
+                return;
+            }
+        };
         let mut st = self.state.lock().unwrap();
-        follow::merge(&mut st.follows, std::slice::from_ref(&f));
+        st.follows = follows;
         // Read what's newly followed's station's schedule now; the plan is made again
         // either way.
         st.due_ms = 0;

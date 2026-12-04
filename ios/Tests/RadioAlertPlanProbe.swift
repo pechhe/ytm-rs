@@ -351,6 +351,57 @@ struct RadioAlertPlanProbe {
         }
     }
 
+    /// The fourth review's counterexample, kept: as it should be.
+    static func fourthReviewCounterexamples() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-r4-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func exported(_ core: OpaquePointer) -> String {
+            ytm_core_export_sync_json(core).map { p in defer { ytm_core_free_string(p) }; return String(cString: p) } ?? ""
+        }
+
+        // 23. Bradley Zero's long and short titles under rhythmsection, and another show
+        // called just "Rhythm Section", each followed on a device of its own; the three
+        // snapshots imported in each of the six orders. The same rows and the same requests
+        // every time, the other show's among them; unfollowed by its row, none.
+        let long = show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", nil, now + day, key: "rhythmsection")
+        let short = show("Rhythm Section w/ Bradley Zero", nil, now + 2 * day, key: "rhythmsection")
+        let separate = show("Rhythm Section", nil, now + 3 * day, key: "rhythm-section-other")
+        var snapshots: [String] = []
+        for (i, (s, url)) in [(long, nts1), (short, nts2), (separate, nts1)].enumerated() {
+            let core = try openCore(dir, "device-\(i)")
+            _ = follow(core, s, url, "NTS", at: now + Int64(i))
+            snapshots.append(exported(core))
+            ytm_core_close(core)
+        }
+        let stations = whole([(nts1, "NTS 1", [long, short, separate])])
+        func plan(_ fs: [RadioFollow], _ pending: [String] = []) -> RadioAlertPlan? {
+            RadioAlertPlan.make(follows: fs, stations: stations, now_ms: now, headsUp: false, cap: 64, pending: pending)
+        }
+        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+        var results: [(follows: [RadioFollow], requests: [String])] = []
+        var cores: [OpaquePointer] = []
+        for (n, order) in orders.enumerated() {
+            let core = try openCore(dir, "order-\(n)")
+            cores.append(core)
+            for i in order { _ = snapshots[i].withCString { ytm_core_merge_sync_json(core, $0) } }
+            results.append((follows(core), plan(follows(core))?.add.map(\.id) ?? []))
+        }
+        defer { cores.forEach { ytm_core_close($0) } }
+        let starts = plan(results[0].follows)?.add.map(\.start_ms)
+        check(results.allSatisfy { $0.follows == results[0].follows && $0.requests == results[0].requests } && results[0].follows.count == 1
+              && starts == [long.start_ms, short.start_ms, separate.start_ms],
+              "three snapshots in all six orders: the same one row, and requests for all three shows' airings")
+        let row = results[0].follows[0]
+        _ = row.id.withCString { ytm_core_radio_unfollow(cores[0], $0, now + 10) }
+        let tombstone = exported(cores[0])
+        for (core, order) in zip(cores, orders).dropFirst() {
+            _ = tombstone.withCString { ytm_core_merge_sync_json(core, $0) }
+            for i in order { _ = snapshots[i].withCString { ytm_core_merge_sync_json(core, $0) } }
+        }
+        check(cores.allSatisfy { follows($0).allSatisfy { !$0.following } && Set(plan(follows($0), results[0].requests)?.remove ?? []) == Set(results[0].requests) },
+              "unfollowed by its row: every request cancelled on every device, the older follows synced after")
+    }
+
     static func main() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-plan-probe-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -437,6 +488,7 @@ struct RadioAlertPlanProbe {
         try reviewCounterexamples()
         try secondReviewCounterexamples()
         try thirdReviewCounterexamples()
+        try fourthReviewCounterexamples()
 
         print(failures == 0 ? "PASS: radio alert plan probe" : "FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)

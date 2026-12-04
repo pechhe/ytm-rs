@@ -399,7 +399,7 @@ pub unsafe extern "C" fn ytm_core_radio_follow_json(handle: *const YtmCoreHandle
         if h.db.set_radio_follow(&follow).is_err() {
             return null_mut();
         }
-        // As kept: one with any other follow of its show, known by the longer title.
+        // As kept: one with every other follow of its show.
         let kept = h.db.radio_follows().ok().and_then(|all| all.into_iter().find(|o| o.same_series(&follow)));
         json_c_string(&kept.unwrap_or(follow))
     })

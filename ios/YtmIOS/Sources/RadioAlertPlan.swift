@@ -17,6 +17,16 @@ public struct RadioFollow: Codable, Hashable, Identifiable {
     public let station_name: String
     let updated_at_ms: Int64
     let following: Bool
+    /// The other follows of its show it's kept as one with, each as followed: kept as the
+    /// core has them, so its airings stay theirs too.
+    var also: [RadioFollowedAs]? = nil
+}
+
+/// A follow kept as one with another of the same show: the provider's ID for the airing
+/// it was followed from, and the title it was followed by.
+public struct RadioFollowedAs: Codable, Hashable {
+    let key: String?
+    let title: String
 }
 
 /// When a followed show is next on, in the schedules read.

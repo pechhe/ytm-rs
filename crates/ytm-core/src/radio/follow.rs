@@ -12,10 +12,11 @@
 //! theirs is the title. An airing is a follow's when their series IDs are equal, or (see
 //! [`Follow::matches`]) when it's under the ID the follow was made from and its title is
 //! the follow's with more around it, or the other way round. Two follows are of one show
-//! by the same rule ([`Follow::same_series`]), and kept as one ([`canonical`]): known by the
-//! longer of their titles, the latest change winning. So one show followed on two devices,
-//! from one airing or from two titled either way, is one follow, and unfollowing it on
-//! either ends it.
+//! by the same rule ([`Follow::same_series`]), and those of one show, directly or through
+//! others, are kept as one ([`canonical`], the same in whatever order they come): the
+//! latest change, alerting for every airing any of them did, called by the longest title.
+//! So one show followed on two devices, from one airing or from two titled either way, is
+//! one follow, and unfollowing it on either ends it.
 //!
 //! Each app fetches [`Source::ahead_requests`] for the stations with followed shows,
 //! reads them into [`Schedule`]s and passes them to [`plan`]; [`Plan::reconcile`] then
@@ -58,6 +59,27 @@ pub struct Follow {
     /// When it was followed or unfollowed, in ms since the epoch: the later wins in a sync.
     pub updated_at_ms: i64,
     pub following: bool,
+    /// The other follows of its show it was kept as one with ([`canonical`]), each by the
+    /// provider's ID and title it was followed by: an airing that's any of theirs is its.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<FollowedAs>,
+}
+
+/// A follow of a show kept as one with another of the same show: the provider's ID for
+/// the airing it was followed from, and the title it was followed by.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FollowedAs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub title: String,
+}
+
+/// One way a follow knows its show's airings: its series ID, the provider's ID it was
+/// followed from, and its title key.
+struct Known {
+    id: String,
+    key: Option<String>,
+    title_key: String,
 }
 
 /// Whether `network`'s show IDs name a series, the same for each of its episodes whoever
@@ -102,6 +124,7 @@ impl Follow {
             station_name: station_name.into(),
             updated_at_ms: now_ms,
             following: true,
+            also: Vec::new(),
         };
         Some(f.canonical())
     }
@@ -116,28 +139,51 @@ impl Follow {
         self
     }
 
-    /// Whether `show`, on a station of `network`, is this one: of its series
-    /// ([`series_id`]); or, where the network's IDs aren't its series', under the ID it was
-    /// followed from with a title that's the series' with more around it, one way or the
-    /// other (Rhythm Section's "Bradley Zero Presents: Rhythm Section" and "Rhythm Section
-    /// w/ Bradley Zero", both under NTS's `rhythmsection`). Not under that ID with another
-    /// title: NTS lists an Early Bird Show under Flo's Breakfast Show's ID, and that's
-    /// neither one's airing for the other.
+    /// Whether `show`, on a station of `network`, is this one's, or one it was kept as one
+    /// with's ([`Self::also`]): of its series ([`series_id`]); or, where the network's IDs
+    /// aren't its series', under the ID it was followed from with a title that's the
+    /// series' with more around it, one way or the other (Rhythm Section's "Bradley Zero
+    /// Presents: Rhythm Section" and "Rhythm Section w/ Bradley Zero", both under NTS's
+    /// `rhythmsection`). Not under that ID with another title: NTS lists an Early Bird Show
+    /// under Flo's Breakfast Show's ID, and that's neither one's airing for the other.
     pub fn matches(&self, network: &str, show: &Show) -> bool {
-        self.following && self.network == network && self.of_series(&series_id(network, show), show.key.as_deref(), &title_key(&show.title))
+        let airing = known(network, show.key.as_deref(), &show.title);
+        self.following && self.network == network && self.known().iter().any(|k| k.of_series(network, &airing))
     }
 
-    /// Whether `other`, followed or not, is a follow of this one's show, by the rule
-    /// [`Self::matches`] has for an airing: the same series ID, or the same kept ID with
-    /// titles that agree. Followed from any airing of a show, a follow is that show's.
+    /// Whether `other`, followed or not, is a follow of this one's show: by the rule
+    /// [`Self::matches`] has for an airing, between any way each knows it.
     pub fn same_series(&self, other: &Follow) -> bool {
-        self.network == other.network && self.of_series(&other.id, other.key.as_deref(), &other.title_key)
+        let theirs = other.known();
+        self.network == other.network && self.known().iter().any(|k| theirs.iter().any(|t| k.of_series(&self.network, t)))
     }
 
-    /// Whether something of this one's network with this series ID, provider's ID and
-    /// title key is of its show.
-    fn of_series(&self, id: &str, key: Option<&str>, title_key: &str) -> bool {
-        self.id == id || !has_series_ids(&self.network) && self.key.is_some() && self.key.as_deref() == key && titles_agree(&self.title_key, title_key)
+    /// Each way it knows its show: as followed, and as each it was kept as one with.
+    fn known(&self) -> Vec<Known> {
+        let mut out = vec![Known { id: self.id.clone(), key: self.key.clone(), title_key: self.title_key.clone() }];
+        out.extend(self.also.iter().map(|a| known(&self.network, a.key.as_deref(), &a.title)));
+        out
+    }
+
+    /// Itself, and each it was kept as one with, as followed.
+    fn followed_as(&self) -> Vec<FollowedAs> {
+        let mut out = vec![FollowedAs { key: self.key.clone(), title: self.title.clone() }];
+        out.extend(self.also.iter().cloned());
+        out
+    }
+}
+
+/// An airing or follow on `network` under the provider's ID `key`, titled `title`.
+fn known(network: &str, key: Option<&str>, title: &str) -> Known {
+    let key = key.filter(|k| !k.is_empty());
+    let title_key = title_key(title);
+    Known { id: series_id_of(network, series_key(network, key), &title_key), key: key.map(str::to_owned), title_key }
+}
+
+impl Known {
+    /// Whether `other`, on this one's `network`, is of its show.
+    fn of_series(&self, network: &str, other: &Known) -> bool {
+        self.id == other.id || !has_series_ids(network) && self.key.is_some() && self.key == other.key && titles_agree(&self.title_key, &other.title_key)
     }
 }
 
@@ -180,50 +226,70 @@ pub fn title_key(title: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `follows` with each one's ID its series' ([`Follow::canonical`]) and one per show
-/// ([`Follow::same_series`]): see [`combine`]. In the order of each show's first.
+/// `follows` with each one's ID its series' ([`Follow::canonical`]) and one per show:
+/// those of one show, directly ([`Follow::same_series`]) or through others ("Rhythm
+/// Section w/ Bradley Zero" is both "Bradley Zero Presents: Rhythm Section"'s, under its
+/// ID, and another NTS show "Rhythm Section"'s, by its title), kept as one ([`combine`]).
+/// Taken as a whole, so the same follows give the same, in whatever order they come: in
+/// the order of each show's first.
 pub fn canonical(follows: impl IntoIterator<Item = Follow>) -> Vec<Follow> {
-    let mut out: Vec<Follow> = Vec::new();
-    for mut f in follows.into_iter().map(Follow::canonical) {
-        // Taking one in can make it another's too (a long title's and a short one's).
-        let mut at: Option<usize> = None;
-        while let Some(i) = out.iter().position(|o| o.same_series(&f)) {
-            f = combine(out.remove(i), f);
-            at = Some(at.map_or(i, |a| a.min(i)));
+    let all: Vec<Follow> = follows.into_iter().map(Follow::canonical).collect();
+    // Each one's show: the first of those it's one with, directly or through others.
+    let mut show: Vec<usize> = (0..all.len()).collect();
+    fn first(show: &mut [usize], mut i: usize) -> usize {
+        while show[i] != i {
+            show[i] = show[show[i]];
+            i = show[i];
         }
-        match at {
-            Some(i) => out.insert(i, f),
-            None => out.push(f),
+        i
+    }
+    for i in 0..all.len() {
+        for j in 0..i {
+            if all[i].same_series(&all[j]) {
+                let (a, b) = (first(&mut show, i), first(&mut show, j));
+                show[a.max(b)] = a.min(b);
+            }
         }
     }
-    out
+    let mut shows: Vec<(usize, Vec<Follow>)> = Vec::new();
+    for (i, f) in all.into_iter().enumerate() {
+        let at = first(&mut show, i);
+        match shows.iter_mut().find(|(s, _)| *s == at) {
+            Some((_, fs)) => fs.push(f),
+            None => shows.push((at, vec![f])),
+        }
+    }
+    shows.into_iter().map(|(_, fs)| combine(fs)).collect()
 }
 
-/// Two follows of one show as one: the later change (an unfollow winning a tie), known by
-/// the longer of their titles and the ID it was followed from, the same whichever comes
-/// first, so every device settles on the same one. The longer, as the more particular:
-/// "Bradley Zero Presents: Rhythm Section" under `rhythmsection` still matches its
-/// airings titled "Rhythm Section w/ Bradley Zero" (under that ID, its title within), but
-/// not another NTS show called just "Rhythm Section" under another ID, as following by
-/// the short title would.
-pub fn combine(a: Follow, b: Follow) -> Follow {
-    let (newer, older) = if later(&b, &a) { (b, a) } else { (a, b) };
-    let size = |f: &Follow| (f.title_key.split_whitespace().count(), f.title_key.len(), std::cmp::Reverse(f.title_key.clone()));
-    let named = if size(&older) > size(&newer) { older } else { newer.clone() };
-    Follow { id: named.id, key: named.key.or(newer.key.clone()), title_key: named.title_key, title: named.title, ..newer }
+/// The follows of one show as one, the same in whatever order they come, so every device
+/// settles on the same one: the latest change (an unfollow winning a tie), known by every
+/// way each was followed ([`Follow::also`]), so it alerts for whatever any of them did, and
+/// called by the longest title any was followed by (the first in order, of those as long).
+pub fn combine(follows: Vec<Follow>) -> Follow {
+    let order = |f: &Follow| (f.updated_at_ms, !f.following, f.station_url.clone(), f.station_name.clone(), f.title.clone(), f.key.clone());
+    let mut every: Vec<FollowedAs> = follows.iter().flat_map(Follow::followed_as).collect();
+    let latest = follows.into_iter().max_by_key(order).expect("one follow at least");
+    every.sort_by(|a, b| b.title.chars().count().cmp(&a.title.chars().count()).then_with(|| a.title.cmp(&b.title)).then_with(|| a.key.cmp(&b.key)));
+    let named = every.remove(0);
+    let mut one = Follow { key: named.key.clone(), title: named.title.clone(), also: Vec::new(), ..latest }.canonical();
+    // Once each way it's known, not again as it's called.
+    let mut also: Vec<FollowedAs> = Vec::new();
+    for a in every {
+        let k = known(&one.network, a.key.as_deref(), &a.title);
+        let same = |b: &FollowedAs| b.key == a.key && known(&one.network, b.key.as_deref(), &b.title).title_key == k.title_key;
+        if !(one.key == a.key && one.title_key == k.title_key) && !also.iter().any(same) {
+            also.push(a);
+        }
+    }
+    also.sort();
+    one.also = also;
+    one
 }
 
 /// Whether `a` is a later change to its show than `b`.
 pub fn later(a: &Follow, b: &Follow) -> bool {
     a.updated_at_ms > b.updated_at_ms || a.updated_at_ms == b.updated_at_ms && b.following && !a.following
-}
-
-/// Merges `incoming` follows (from the other device) into `mine`: one per show, the later
-/// change winning (see [`canonical`]). What changed in `mine`.
-pub fn merge(mine: &mut Vec<Follow>, incoming: &[Follow]) -> Vec<Follow> {
-    let before = canonical(std::mem::take(mine));
-    *mine = canonical(before.iter().cloned().chain(incoming.iter().cloned()));
-    mine.iter().filter(|f| !before.contains(f)).cloned().collect()
 }
 
 /// A station's shows ahead as read: what [`plan`] schedules from, and what says which of
@@ -774,8 +840,7 @@ mod tests {
             );
             assert!(one[0].matches("nts", &long) && one[0].matches("nts", &short));
         }
-        let mut mine = vec![mac.clone()];
-        merge(&mut mine, std::slice::from_ref(&phone));
+        let mine = canonical([mac.clone(), phone.clone()]);
         assert_eq!(mine.len(), 1);
         let schedule = lineup(vec![long.clone(), short.clone()]);
         let stations = [Ahead { url: NTS1, name: "NTS 1", schedule: &schedule }];
@@ -789,12 +854,61 @@ mod tests {
             let kept = canonical(off.iter().cloned().chain([f.clone()]));
             assert!(kept.len() == 1 && !kept[0].following);
         }
-        // A title containing it under another ID is another show, and so is another NTS
-        // show called just "Rhythm Section": the one follow doesn't alert for it.
+        // A title containing it under another ID is another show.
         let other = Follow::new(NTS1, "NTS 1", &show("Rhythm Section International", Some("rsi"), 0), 1).unwrap();
         assert!(!mac.same_series(&other) && !phone.same_series(&other));
         assert_eq!(canonical([mac.clone(), phone.clone(), other]).len(), 2);
-        assert!(!canonical([mac, phone])[0].matches("nts", &show("Rhythm Section w/ Someone Else", Some("rhythm-section-other"), 0)));
+        // Kept as one, it alerts for whatever either did: the short title's follow alone
+        // was another NTS show called just "Rhythm Section"'s too, so the one is.
+        let elsewhere = show("Rhythm Section w/ Someone Else", Some("rhythm-section-other"), 0);
+        assert!(phone.matches("nts", &elsewhere) && !mac.matches("nts", &elsewhere));
+        assert!(mine[0].matches("nts", &elsewhere));
+    }
+
+    /// The fourth review's case: Bradley Zero's long and short titles under
+    /// `rhythmsection`, and another show called just "Rhythm Section" under its own ID,
+    /// each from a snapshot of its own, taken in every order: always the same one follow,
+    /// alerting for all three shows' airings; unfollowed, for none.
+    #[test]
+    fn follows_kept_as_one_whatever_order_they_come_in() {
+        let long = show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", Some("rhythmsection"), 10 * H);
+        let short = show("Rhythm Section w/ Bradley Zero", Some("rhythmsection"), 34 * H);
+        let separate = show("Rhythm Section", Some("rhythm-section-other"), 58 * H);
+        let snapshots = [Follow::new(NTS1, "NTS 1", &long, 100).unwrap(), Follow::new(NTS2, "NTS 2", &short, 200).unwrap(), Follow::new(NTS1, "NTS 1", &separate, 150).unwrap()];
+        let schedule = lineup(vec![long.clone(), short.clone(), separate.clone()]);
+        let stations = [Ahead { url: NTS1, name: "NTS 1", schedule: &schedule }];
+        let airings = |fs: &[Follow]| plan(fs, &stations, 0, false, 64).alerts.iter().map(|a| a.start_ms).collect::<Vec<_>>();
+        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        let mut kept = Vec::new();
+        for order in orders {
+            // Taken in one by one, as each snapshot is imported, and all at once.
+            let mut one_by_one: Vec<Follow> = Vec::new();
+            for i in order {
+                one_by_one = canonical(one_by_one.into_iter().chain([snapshots[i].clone()]));
+            }
+            assert_eq!(one_by_one, canonical(order.map(|i| snapshots[i].clone())), "{order:?}");
+            assert_eq!(airings(&one_by_one), [long.start_ms, short.start_ms, separate.start_ms], "{order:?}");
+            kept.push(one_by_one);
+        }
+        assert!(kept.iter().all(|k| *k == kept[0]));
+        let one = &kept[0];
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].title.as_str(), one[0].updated_at_ms, one[0].station_name.as_str()), ("BRADLEY ZERO PRESENTS: RHYTHM SECTION", 200, "NTS 2"));
+        // Each alone alerts for no more than the one does.
+        for f in &snapshots {
+            assert!(airings(std::slice::from_ref(f)).iter().all(|a| airings(one).contains(a)));
+        }
+        // Unfollowed: none of them alerts, and no older follow of any of them brings it
+        // back, in whatever order they come.
+        let off = Follow { following: false, updated_at_ms: 300, ..one[0].clone() };
+        let pending: Vec<String> = plan(one, &stations, 0, false, 64).alerts.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(plan(std::slice::from_ref(&off), &stations, 0, false, 64).reconcile(&pending).remove, pending);
+        for order in orders {
+            let after = canonical([off.clone()].into_iter().chain(order.map(|i| snapshots[i].clone())));
+            let before = canonical(order.map(|i| snapshots[i].clone()).into_iter().chain([off.clone()]));
+            assert_eq!(after, before, "{order:?}");
+            assert!(after.len() == 1 && !after[0].following && airings(&after).is_empty(), "{order:?}");
+        }
     }
 
     #[test]
@@ -836,21 +950,22 @@ mod tests {
         let legacy = |key: &str, at: i64| Follow { id: format!("nts:{key}"), key: Some(key.into()), updated_at_ms: at, ..follow(NTS1, "The Early Bird Show", Some(key)) };
         let maria = legacy("early-bird-show-maria-somerville", 10);
         let jack = legacy("early-bird-show-jack-rollo", 20);
-        assert_eq!(canonical([maria.clone(), jack.clone()]), [Follow { id: "nts:title:the early bird show".into(), ..jack.clone() }]);
+        let maria_as = FollowedAs { key: maria.key.clone(), title: maria.title.clone() };
+        assert_eq!(canonical([maria.clone(), jack.clone()]), [Follow { id: "nts:title:the early bird show".into(), also: vec![maria_as], ..jack.clone() }]);
         // Followed on the Mac and the phone, merged: one follow; unfollowed later on one,
         // the unfollow wins for both.
-        let mut mac = vec![follow(NTS1, "THE EARLY BIRD SHOW W/ MARIA SOMERVILLE", Some("early-bird-show-maria-somerville"))];
+        let mac = follow(NTS1, "THE EARLY BIRD SHOW W/ MARIA SOMERVILLE", Some("early-bird-show-maria-somerville"));
         let phone = Follow { updated_at_ms: 5, ..follow(NTS1, "THE EARLY BIRD SHOW W/ JACK ROLLO", Some("early-bird-show-jack-rollo")) };
-        assert_eq!(phone.id, mac[0].id);
-        merge(&mut mac, std::slice::from_ref(&phone));
-        assert_eq!(mac.len(), 1);
-        let off = Follow { following: false, updated_at_ms: 6, ..mac[0].clone() };
-        merge(&mut mac, &[off, legacy("early-bird-show-jack-rollo", 5)]);
-        assert_eq!(mac.len(), 1);
-        assert!(!mac[0].following);
+        assert_eq!(phone.id, mac.id);
+        let one = canonical([mac, phone]);
+        assert_eq!(one.len(), 1);
+        let off = Follow { following: false, updated_at_ms: 6, ..one[0].clone() };
+        let one = canonical(one.into_iter().chain([off, legacy("early-bird-show-jack-rollo", 5)]));
+        assert_eq!(one.len(), 1);
+        assert!(!one[0].following);
         // A tie goes to the unfollow.
-        let tie = Follow { following: true, ..mac[0].clone() };
-        assert!(merge(&mut mac, &[tie]).is_empty());
+        let tie = Follow { following: true, ..one[0].clone() };
+        assert_eq!(canonical(one.iter().cloned().chain([tie])), one);
     }
 
     /// A complete read of `shows`.
@@ -1304,14 +1419,12 @@ mod tests {
     #[test]
     fn merges_follows_by_their_latest_change() {
         let f = follow(NTS1, "A", Some("a"));
-        let mut mine = vec![f.clone()];
         let later_off = Follow { following: false, updated_at_ms: 5, ..f.clone() };
         let other = follow(NTS1, "B", Some("b"));
-        assert_eq!(merge(&mut mine, &[later_off.clone(), other.clone()]), [later_off.clone(), other]);
-        assert!(!mine[0].following);
+        let mine = canonical([f.clone(), later_off.clone(), other.clone()]);
+        assert_eq!(mine, [later_off, other]);
         // An older follow doesn't undo the unfollow.
-        assert!(merge(&mut mine, &[f]).is_empty());
-        assert_eq!(mine.len(), 2);
+        assert_eq!(canonical(mine.iter().cloned().chain([f])), mine);
     }
 
     #[test]
