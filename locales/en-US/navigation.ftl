@@ -71,9 +71,18 @@ nav-drop-stage = { $count ->
     [one] Drop to add this song to the Uploader
    *[other] Drop to add { $count } songs to the Uploader
 }
+nav-drop-none = { $count ->
+    [one] This file can't be uploaded
+   *[other] These files can't be uploaded
+}
 nav-drop-formats = MP3, M4A, FLAC, OGG and WMA
-nav-drop-not-audio = Only audio files can be uploaded: MP3, M4A, FLAC, OGG and WMA
-nav-drop-sign-in = Sign in to upload music to your library
+nav-drop-stage-formats = MP3, M4A, FLAC, OGG, WMA, WAV, AIFF, Opus and ALAC
+nav-drop-only-audio = Only audio files can be uploaded: { $formats }
+nav-drop-staged-until-sign-in = They wait in the Uploader until you sign in.
+nav-drop-skipped = { $count ->
+    [one] 1 file that isn't audio will be skipped
+   *[other] { $count } files that aren't audio will be skipped
+}
 nav-open-uploader = Open Uploader
 nav-open-folder = Open folder
 nav-kept-playlists = Kept playlists

@@ -1751,9 +1751,15 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         ui.add_space(10.0);
         widgets::note(ui, crate::tr!("nav-library-sign-in"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
         ui.add_space(12.0);
-        if pill(ui, crate::tr!("settings-sign-in-with-google"), Some(icon::CIRCLE_USER), true).clicked() {
-            app.start_sign_in(ui.ctx());
-        }
+        ui.horizontal(|ui| {
+            if pill(ui, crate::tr!("settings-sign-in-with-google"), Some(icon::CIRCLE_USER), true).clicked() {
+                app.start_sign_in(ui.ctx());
+            }
+            // The Uploader stages files until sign-in.
+            if tab == LibTab::Uploads && pill(ui, crate::tr!("uploader-nav"), None, false).clicked() {
+                app.actions.push(Action::Go(Page::Uploader));
+            }
+        });
         return;
     }
     let rows = Rows::new(app, now);
@@ -2612,17 +2618,16 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
         ui.add_space(6.0);
         widgets::note(ui, tr!("settings-sign-in-finish"), theme::regular(12.5), theme::text_dim());
     }
-    // The Uploader's place, now that the sidebar hasn't got it.
-    if app.logged_in {
-        settings_section(ui, tr!("uploader-title"), None, None, |ui| {
-            setting_row(ui, tr!("uploader-nav"), Some(tr!("uploader-subtitle")), |ui| {
-                if pill(ui, tr!("nav-open-uploader"), Some(icon::UPLOAD), false).clicked() {
-                    app.settings_open = false;
-                    app.actions.push(Action::Go(Page::Uploader));
-                }
-            });
+    // The Uploader's place, now that the sidebar hasn't got it: signed out too, as it
+    // stages files until sign-in.
+    settings_section(ui, tr!("uploader-title"), None, None, |ui| {
+        setting_row(ui, tr!("uploader-nav"), Some(tr!("uploader-subtitle")), |ui| {
+            if pill(ui, tr!("nav-open-uploader"), Some(icon::UPLOAD), false).clicked() {
+                app.settings_open = false;
+                app.actions.push(Action::Go(Page::Uploader));
+            }
         });
-    }
+    });
     if sign_in {
         app.start_sign_in(ui.ctx());
     }

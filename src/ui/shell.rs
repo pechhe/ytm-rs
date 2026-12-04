@@ -321,7 +321,24 @@ pub fn overlay_light(painter: &egui::Painter, area: Rect, o: &crate::preset::Ove
 
 // ------------------------------------------------------------------ sidebar
 
-/// The button that collapses the sidebar to an icon rail and back: a panel with its left
+/// The ☰ button at the top of the sidebar: collapses it to an icon rail and back.
+fn menu_button(app: &mut App, ui: &mut Ui) {
+    let (r, resp) = ui.allocate_exact_size(vec2(40.0, 32.0), Sense::click());
+    let label = if is_rail(app) { crate::tr!("nav-expand-sidebar") } else { crate::tr!("settings-collapse-sidebar") };
+    let resp = named(resp, label).on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    ui.painter().circle_filled(r.center(), 18.0, theme::glass(0.08 * h));
+    let color = theme::lerp_color(theme::text_dim(), theme::text(), h);
+    for dy in [-5.5, 0.0, 5.5] {
+        let y = r.center().y + dy;
+        ui.painter().line_segment([pos2(r.center().x - 8.0, y), pos2(r.center().x + 8.0, y)], egui::Stroke::new(1.8, color));
+    }
+    if resp.clicked() {
+        app.sidebar_collapsed = !app.sidebar_collapsed;
+    }
+}
+
+/// On the chrome (`page_card`), the button that collapses the sidebar to an icon rail and back: a panel with its left
 /// side marked off (Lucide's panel-left), drawn as the icon font hasn't got it.
 fn collapse_button(app: &mut App, ui: &mut Ui, r: Rect) {
     let resp = ui.interact(r, ui.scope_id().with("collapse-sidebar"), Sense::click());
@@ -627,17 +644,54 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let shift = (rail_w - item.rail_px.max(60.0)).max(0.0) / 2.0 * t;
     let icon_x = ICON_X + shift;
 
-    // The collapse button: on macOS in the window buttons' row, at the open sidebar's end; on
-    // the rail, which has no room beside them, in a row of its own under them.
-    let lights = super::titlebar::lights_rect(ui.ctx());
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), if lights.is_some() { 36.0 * t } else { 36.0 }), Sense::hover());
-    let open_at = match lights {
-        Some(l) => pos2(ui.max_rect().right() - 14.0, l.center().y),
-        None => pos2(row.left() + icon_x, row.top() + 18.0),
-    };
-    let at = pos2(lerp(open_at.x..=row.center().x, t), lerp(open_at.y..=row.top() + 18.0, t));
-    collapse_button(app, ui, Rect::from_center_size(at, vec2(32.0, 28.0)));
-    ui.add_space(if lights.is_some() { 6.0 * t } else { 6.0 });
+    // On the chrome, no logo: the collapse button, then the areas as a tray (see `areas`).
+    // Elsewhere the theme's header, the menu button and the app's name.
+    let tray = app.look().app.page_card;
+    if tray {
+        // The collapse button: on macOS in the window buttons' row, at the open sidebar's end; on
+        // the rail, which has no room beside them, in a row of its own under them.
+        let lights = super::titlebar::lights_rect(ui.ctx());
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), if lights.is_some() { 36.0 * t } else { 36.0 }), Sense::hover());
+        let open_at = match lights {
+            Some(l) => pos2(ui.max_rect().right() - 14.0, l.center().y),
+            None => pos2(row.left() + icon_x, row.top() + 18.0),
+        };
+        let at = pos2(lerp(open_at.x..=row.center().x, t), lerp(open_at.y..=row.top() + 18.0, t));
+        collapse_button(app, ui, Rect::from_center_size(at, vec2(32.0, 28.0)));
+        ui.add_space(if lights.is_some() { 6.0 * t } else { 6.0 });
+    } else {
+        // Menu button, logo. Laid out on its own, with only its height taken here: on the rail
+        // it's wider than the rail, and would widen every row under it past what's seen, their
+        // highlights cut off at the rail's edge.
+        let row_w = ui.available_width();
+        let head_rect = Rect::from_min_size(ui.cursor().min, vec2(row_w, ui.spacing().interact_size.y));
+        let mut head = ui.new_child(egui::UiBuilder::new().max_rect(head_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        {
+            let ui = &mut head;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(4.0 + shift);
+            menu_button(app, ui);
+            ui.add_space(8.0);
+            ui.multiply_opacity(a);
+            let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+            crate::appicon::get(crate::appicon::CLASSIC).paint_at(ui, r);
+            ui.add_space(8.0);
+            let logo = app.look().app.top_bar.clone();
+            let text_r = if logo.logo_text.is_empty() {
+                ui.label(egui::RichText::new(crate::APP_NAME).font(theme::bold(17.0)).color(theme::text())).rect
+            } else {
+                logo_name(ui, &logo, app.accent_color())
+            };
+            let resp = ui.interact(r.union(text_r), ui.scope_id().with("logo-home"), if collapsed { Sense::hover() } else { Sense::click() });
+            let resp = named(resp, crate::tr!("settings-home"));
+            let resp = if collapsed { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
+            if resp.clicked() && !collapsed {
+                app.actions.push(Action::Go(Page::Home));
+            }
+        }
+        ui.allocate_space(vec2(row_w, head.min_rect().height()));
+        ui.add_space(22.0);
+    }
 
     let mut go_to: Option<Page> = None;
     let look = NavLook::of(app);
@@ -699,8 +753,18 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             *go_to = Some(page);
         }
     };
-    if let Some(page) = areas(app, ui, t) {
-        go_to = Some(page);
+    if tray {
+        if let Some(page) = areas(app, ui, t) {
+            go_to = Some(page);
+        }
+    } else {
+        nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
+        nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::Mood(_)), &mut go_to);
+        nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
+        let jam_label = jam_label(app);
+        nav(ui, icon::RADIO, crate::tr!("radio-title"), Page::Radio, p == Page::Radio, &mut go_to);
+        nav(ui, icon::UPLOAD, crate::tr!("uploader-nav"), Page::Uploader, p == Page::Uploader, &mut go_to);
+        nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
     }
 
     ui.add_space(14.0);
@@ -2020,17 +2084,40 @@ fn transport_extent(chrome: &crate::preset::Chrome, tight: bool) -> f32 {
         + (18.0 * chrome.icon_scale.clamp(0.75, 1.5) * chrome.transport_scale.clamp(0.75, 1.5) + 16.0) / 2.0
 }
 
-fn right_button_count(edit_transition: bool, tempo: bool, jam: bool) -> f32 {
-    // Now playing, mini player, queue, DJ, lyrics and output (on macOS, Devices: the paired
-    // iPhone, in the same slot); then the optional buttons.
-    (6 + u8::from(edit_transition) + u8::from(tempo) + u8::from(jam)) as f32
+fn right_button_count(edit_transition: bool, tempo: bool) -> f32 {
+    // Now playing, mini player, queue, DJ, lyrics, output (on macOS, Devices: the paired
+    // iPhone, in the same slot) and Listen together; then the optional buttons.
+    (7 + u8::from(edit_transition) + u8::from(tempo)) as f32
 }
 
-/// Whether the bar has Listen together's button: it folds away first on the narrowest
-/// bars, where the buttons would otherwise squeeze to their least. Listening together is
-/// in the command palette too.
-fn jam_button_fits(chrome: &crate::preset::Chrome, grid: &BarGrid, edit_transition: bool, tempo: bool) -> bool {
-    let count = right_button_count(edit_transition, tempo, true);
+/// Listen together's name on its button: how many are listening, while a session is on.
+fn jam_label(app: &App) -> String {
+    match app.jam.member_count() {
+        n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
+        _ => crate::tr!("nav-listen-together").to_owned(),
+    }
+}
+
+/// Listen together's button on the radio's bar and the remote one, centred at `at`, as on
+/// the song player's: lit while a session is on; a click opens it.
+pub(super) fn jam_button(app: &mut App, ui: &mut Ui, at: Pos2, dot_floor: f32) {
+    let active = app.jam.active();
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(at, Vec2::splat(34.0))));
+    c.multiply_opacity(app.look().chrome.icon_alpha.clamp(0.5, 1.0));
+    let resp = icon_button(&mut c, icon::USERS, 18.0, &jam_label(app), active);
+    if active {
+        ui.painter().circle_filled(pos2(resp.rect.center().x, (resp.rect.bottom() + 2.0).min(dot_floor)), 2.0, app.accent_color());
+    }
+    if resp.clicked() {
+        app.actions.push(Action::Go(Page::Jam));
+    }
+}
+
+/// Whether DJ mixing's Edit transition, while it's on, has a button of its own beside DJ:
+/// not on the narrowest bars, where the buttons would otherwise squeeze to their least.
+/// It's the first to go, as a right-click on DJ opens it too.
+fn edit_button_fits(chrome: &crate::preset::Chrome, grid: &BarGrid, tempo: bool) -> bool {
+    let count = right_button_count(true, tempo);
     // Where the song ends when it's in the middle: at the longest, with Dislike.
     let song_end = if grid.song_middle {
         let (_, title, room) = song_bar_place(chrome, grid, 2_000.0, true, count);
@@ -2039,6 +2126,18 @@ fn jam_button_fits(chrome: &crate::preset::Chrome, grid: &BarGrid, edit_transiti
         0.0
     };
     song_bar_room(chrome, grid, count, song_end, 0.0).right_step > MIN_RIGHT_BUTTON_STEP
+}
+
+/// The time's widths in the song bar: its click target's, the widest it gets, wherever it
+/// goes; and the room it takes from the volume's side, only where it goes there.
+#[derive(Debug, PartialEq)]
+struct TimeWidths {
+    target: f32,
+    room: f32,
+}
+
+fn time_widths(at: crate::preset::TimeAt, widest: f32) -> TimeWidths {
+    TimeWidths { target: widest, room: if at == crate::preset::TimeAt::Right { widest } else { 0.0 } }
 }
 
 #[derive(Debug, PartialEq)]
@@ -2406,9 +2505,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let time_g = (total > 0.0).then(|| time_galley(pos, app.time_left));
     // Room for the widest it gets, all the time left from the start, so neither a click on
     // the time nor its counting down folds it away or moves it.
-    // None beside the volume when it goes over or under the progress line instead.
-    let time_beside = !time_under && chrome.time_at != crate::preset::TimeAt::AboveProgress;
-    let time_w = time_g.as_ref().filter(|_| time_beside).map_or(0.0, |_| time_galley(0.0, true).size().x);
+    let time = time_widths(chrome.time_at, time_g.as_ref().map_or(0.0, |_| time_galley(0.0, true).size().x));
+    let time_w = time.target;
     // Where the song starts: at the left, or just right of the left-hand transport, the
     // middle of what's left then being about the bar's.
     let art_side = grid.art_side;
@@ -2430,12 +2528,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     });
     let dj_on = app.dj_on();
     let edit_transition = dj_on || app.dj.panel.is_some();
-    let jam_button = jam_button_fits(chrome, &grid, edit_transition, app.tempo_on);
-    let right_count = right_button_count(edit_transition, app.tempo_on, jam_button);
+    let edit_button = edit_transition && edit_button_fits(chrome, &grid, app.tempo_on);
+    let right_count = right_button_count(edit_button, app.tempo_on);
     let place = |text: f32| {
         let (art, title, room) = song_bar_place(chrome, &grid, text, show_dislike, right_count);
         let song_end = if song_middle && track.is_some() { title + text.min(title_w(room)).max(10.0) + song_tail } else { 0.0 };
-        (art, title, room, song_bar_room(chrome, &grid, right_count, song_end, time_w))
+        (art, title, room, song_bar_room(chrome, &grid, right_count, song_end, time.room))
     };
     // The album only takes room that's free: never the volume slider's or the time's.
     let plain = place(plain_text);
@@ -2444,7 +2542,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let (art_x, song_x, middle_room, room) = if album_fits { album } else { plain };
     let SongBarRoom { right_step, tight, compact_vol, time_fits } = room;
     let shuffle_left = grid.transport.x - transport_extent(chrome, tight);
-    let show_time = time_fits && time_beside;
+    let show_time = time_fits && chrome.time_at == crate::preset::TimeAt::Right;
     // In a narrow window the thumbs-down folds into the song's menu (Dislike is there too)
     // rather than leave the title a few points: it was cut to "…" at the smallest size. Only
     // with the song on the left, where the room depends on the window's width alone. A disliked
@@ -2749,7 +2847,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if dj_btn.secondary_clicked() {
         app.dj_open_panel(None);
     }
-    if edit_transition {
+    if edit_button {
         let open = app.dj_panel_shown();
         let edit = right_btn(ui, ' ', crate::tr!("dj-edit-transition"), open);
         super::dj::edit_glyph(ui, &edit, size, open);
@@ -2787,12 +2885,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let popup = widgets::menu_popup(&out).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
         super::pages::play_on_menu(app, out.clicked(), popup, 320.0);
     }
-    // Listen together: lit while a session is on, saying how many are in it.
-    let jam = match app.jam.member_count() {
-        n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
-        _ => crate::tr!("nav-listen-together").to_owned(),
-    };
-    if jam_button && right_btn(ui, icon::USERS, &jam, app.jam.active()).clicked() {
+    if right_btn(ui, icon::USERS, &jam_label(app), app.jam.active()).clicked() {
         app.actions.push(Action::Go(Page::Jam));
     }
     if app.tempo_on {
@@ -3130,35 +3223,60 @@ pub(super) fn toast_hovered(ctx: &egui::Context) -> bool {
     }))
 }
 
-/// While files are dragged over the window: what letting go of them will do. Dropped, they
-/// go up to the library, or onto the Uploader's list while that's open (see `logic`).
+/// Whether files dropped on the window go onto the Uploader's list rather than straight up
+/// to the library: while it's open, and while signed out, when the list holds them until
+/// sign-in.
+pub fn drops_to_uploader(on_uploader: bool, signed_in: bool) -> bool {
+    on_uploader || !signed_in
+}
+
+/// What the drop overlay says: a title and the lines under it.
+#[derive(Clone, Debug, PartialEq)]
+struct DropMessage {
+    title: String,
+    lines: Vec<String>,
+}
+
+/// What letting go of `paths` will do (`hovered` files, where the platform doesn't say
+/// which): upload them, stage them in the Uploader (until sign-in, signed out), or nothing,
+/// for files that aren't audio it takes.
+fn drop_message(paths: &[std::path::PathBuf], hovered: usize, on_uploader: bool, signed_in: bool) -> DropMessage {
+    let staging = drops_to_uploader(on_uploader, signed_in);
+    let takes = |p: &std::path::PathBuf| if staging { crate::uploader::is_supported_audio(p) } else { super::account::uploadable(p) };
+    let (taken, total) = if paths.is_empty() { (hovered, hovered) } else { (paths.iter().filter(|p| takes(p)).count(), paths.len()) };
+    let formats = if staging { crate::tr!("nav-drop-stage-formats") } else { crate::tr!("nav-drop-formats") };
+    if taken == 0 {
+        return DropMessage { title: crate::tr!("nav-drop-none", count = total.max(1)), lines: vec![crate::tr!("nav-drop-only-audio", formats = formats)] };
+    }
+    let title = if staging { crate::tr!("nav-drop-stage", count = taken) } else { crate::tr!("nav-drop-upload", count = taken) };
+    let mut lines = vec![formats.to_owned()];
+    if !signed_in {
+        lines.push(crate::tr!("nav-drop-staged-until-sign-in").to_owned());
+    }
+    if total > taken {
+        lines.push(crate::tr!("nav-drop-skipped", count = total - taken));
+    }
+    DropMessage { title, lines }
+}
+
+/// While files are dragged over the window: what letting go of them will do (see
+/// [`drop_message`]; `logic` does it).
 pub fn drop_overlay(app: &App, ctx: &egui::Context) {
-    let files: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect());
     let dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
     let e = theme::anim_bool(ctx, "drop-overlay", dragging, 0.15);
     if e <= 0.001 {
         return;
     }
     // Kept while it fades out, once the files have gone.
-    let kept = egui::Id::unique("drop-overlay-files");
-    let (count, total) = if dragging {
-        let staging = app.page == Page::Uploader;
-        let n = files.iter().filter(|f| if staging { crate::uploader::is_supported_audio(f) } else { super::account::uploadable(f) }).count();
-        // A platform that doesn't say which files: as many as there are.
-        let counts = if files.is_empty() { ctx.input(|i| i.raw.hovered_files.len()) } else { n };
-        ctx.data_mut(|d| d.insert_temp(kept, (counts, files.len())));
-        (counts, files.len())
+    let kept = egui::Id::unique("drop-overlay-message");
+    let message = if dragging {
+        let (paths, hovered): (Vec<std::path::PathBuf>, usize) = ctx.input(|i| (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect(), i.raw.hovered_files.len()));
+        let m = drop_message(&paths, hovered, app.page == Page::Uploader, app.logged_in);
+        ctx.data_mut(|d| d.insert_temp(kept, m.clone()));
+        m
     } else {
-        ctx.data(|d| d.get_temp::<(usize, usize)>(kept)).unwrap_or_default()
-    };
-    let (title, line) = if !app.logged_in && app.page != Page::Uploader {
-        (crate::tr!("nav-drop-upload", count = count.max(1)), crate::tr!("nav-drop-sign-in").to_owned())
-    } else if count == 0 && total > 0 {
-        (crate::tr!("nav-drop-upload", count = total), crate::tr!("nav-drop-not-audio").to_owned())
-    } else if app.page == Page::Uploader {
-        (crate::tr!("nav-drop-stage", count = count), crate::tr!("nav-drop-formats").to_owned())
-    } else {
-        (crate::tr!("nav-drop-upload", count = count), crate::tr!("nav-drop-formats").to_owned())
+        let Some(m) = ctx.data(|d| d.get_temp::<DropMessage>(kept)) else { return };
+        m
     };
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::unique("drop-overlay")).order(egui::Order::Foreground).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
@@ -3173,10 +3291,15 @@ pub fn drop_overlay(app: &App, ctx: &egui::Context) {
         let c = zone.center() - vec2(0.0, 30.0) + vec2(0.0, 8.0 * (1.0 - theme::ease_out(e)));
         p.circle_filled(c, 34.0, theme::with_alpha(accent, 0.16));
         icon_at(ui, c, icon::UPLOAD, 28.0, accent);
-        let title = widgets::galley(ui, &title, theme::semibold(20.0), theme::text(), zone.width() - 64.0);
+        let title = widgets::galley(ui, &message.title, theme::semibold(20.0), theme::text(), zone.width() - 64.0);
         p.galley(pos2(c.x - title.size().x / 2.0, c.y + 50.0), title, theme::text());
-        let line = widgets::galley(ui, &line, theme::regular(14.0), theme::text_dim(), zone.width() - 64.0);
-        p.galley(pos2(c.x - line.size().x / 2.0, c.y + 82.0), line, theme::text_dim());
+        let mut y = c.y + 82.0;
+        for line in &message.lines {
+            let g = widgets::galley(ui, line, theme::regular(14.0), theme::text_dim(), zone.width() - 64.0);
+            let h = g.size().y;
+            p.galley(pos2(c.x - g.size().x / 2.0, y), g, theme::text_dim());
+            y += h + 4.0;
+        }
     });
 }
 
@@ -3257,7 +3380,7 @@ mod tests {
 
     #[test]
     fn song_bar_controls_clear_each_other_in_every_theme() {
-        use super::{bar_grid, jam_button_fits, right_button_count, song_bar_place, song_bar_room, song_title_width, transport_extent, COMPACT_VOLUME_ROOM, FULL_VOLUME_ROOM};
+        use super::{bar_grid, edit_button_fits, right_button_count, song_bar_place, song_bar_room, song_title_width, transport_extent, COMPACT_VOLUME_ROOM, FULL_VOLUME_ROOM};
         use egui::{Pos2, Rect, vec2};
         for theme in crate::preset::all() {
             let chrome = &theme.chrome;
@@ -3275,16 +3398,19 @@ mod tests {
                     for tempo in [false, true] {
                         for dislike in [false, true] {
                             let at = format!("{} at {window} px (Edit: {edit}, speed: {tempo}, Dislike: {dislike})", theme.id);
-                            let jam = jam_button_fits(chrome, &grid, edit, tempo);
-                            let count = right_button_count(edit, tempo, jam);
-                            assert_eq!(count, 6.0 + if edit { 1.0 } else { 0.0 } + if tempo { 1.0 } else { 0.0 } + if jam { 1.0 } else { 0.0 });
+                            // Edit transition's own button folds away on the narrowest bars;
+                            // Listen together never does.
+                            let edit_shown = edit && edit_button_fits(chrome, &grid, tempo);
                             if window >= 900.0 {
-                                assert!(jam, "{at}: no room for Listen together");
+                                assert_eq!(edit_shown, edit, "{at}: Edit transition folded away");
                             }
+                            let count = right_button_count(edit_shown, tempo);
+                            // Now playing, mini player, queue, DJ, lyrics, output and Listen together.
+                            assert_eq!(count, 7.0 + if edit_shown { 1.0 } else { 0.0 } + if tempo { 1.0 } else { 0.0 }, "{at}: Listen together has its slot");
                             let tail = if dislike { 116.0 } else { 80.0 };
                             let (art, title, room) = song_bar_place(chrome, &grid, 2_000.0, dislike, count);
                             let middle_end = if grid.song_middle { title + song_title_width(&grid, room) + tail } else { 0.0 };
-                            let time_w = if theme.app.all_bold { 88.0 } else { 76.0 };
+                            let time_w = super::time_widths(chrome.time_at, if theme.app.all_bold { 88.0 } else { 76.0 }).room;
                             let plan = song_bar_room(chrome, &grid, count, middle_end, time_w);
                             let extent = transport_extent(chrome, plan.tight);
                             let transport_min = grid.transport.x - extent;
@@ -3304,6 +3430,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The drop overlay says what letting go does: files that aren't audio are said to be
+    /// skipped, or that nothing will happen; signed out, the songs wait in the Uploader
+    /// until sign-in; the Uploader takes the formats it converts too.
+    #[test]
+    fn the_drop_overlay_says_what_a_drop_will_do() {
+        use super::drop_message;
+        let paths = |names: &[&str]| names.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        // Not audio, signed in or out: nothing goes up.
+        for signed_in in [false, true] {
+            let m = drop_message(&paths(&["notes.txt"]), 1, false, signed_in);
+            assert_eq!(m.title, "This file can't be uploaded", "signed in: {signed_in}");
+            assert!(m.lines[0].starts_with("Only audio files"), "{m:?}");
+        }
+        // Signed out: staged until sign-in, WAV among them.
+        let m = drop_message(&paths(&["a.mp3", "b.wav", "c.txt"]), 3, false, false);
+        assert_eq!(m.title, "Drop to add 2 songs to the Uploader");
+        assert!(m.lines[0].contains("WAV"), "{m:?}");
+        assert!(m.lines.iter().any(|l| l.contains("until you sign in")), "{m:?}");
+        assert!(m.lines.iter().any(|l| l.contains("1 file that isn't audio")), "{m:?}");
+        // Signed in, the Uploader open: staged, WAV and all, no sign-in line.
+        let m = drop_message(&paths(&["b.wav"]), 1, true, true);
+        assert_eq!(m.title, "Drop to add this song to the Uploader");
+        assert!(m.lines[0].contains("WAV") && m.lines.len() == 1, "{m:?}");
+        // Signed in elsewhere: straight up to the library, which doesn't take WAV.
+        let m = drop_message(&paths(&["a.mp3", "b.wav"]), 2, false, true);
+        assert_eq!(m.title, "Drop to upload this song to your library");
+        assert!(!m.lines[0].contains("WAV"), "{m:?}");
+    }
+
+    /// The time over the progress line (or under the transport) takes no room by the
+    /// volume, but its click target stays as wide as the time gets: a click on its
+    /// digits away from the middle still flips elapsed and remaining.
+    #[test]
+    fn time_target_keeps_its_width_wherever_the_time_goes() {
+        use super::{TimeWidths, time_widths};
+        use crate::preset::TimeAt;
+        assert_eq!(time_widths(TimeAt::Right, 76.0), TimeWidths { target: 76.0, room: 76.0 });
+        assert_eq!(time_widths(TimeAt::AboveProgress, 76.0), TimeWidths { target: 76.0, room: 0.0 });
+        assert_eq!(time_widths(TimeAt::UnderTransport, 76.0), TimeWidths { target: 76.0, room: 0.0 });
     }
 
     #[test]

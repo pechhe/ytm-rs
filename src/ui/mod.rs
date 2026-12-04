@@ -2102,8 +2102,13 @@ impl eframe::App for App {
         let mut files = self.picked_uploads.lock().unwrap().take().unwrap_or_default();
         files.extend(ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()));
         if !files.is_empty() {
-            if self.page == Page::Uploader {
+            // Signed out, they wait in the Uploader for sign-in, opened to show them.
+            if shell::drops_to_uploader(self.page == Page::Uploader, self.logged_in) {
+                let staged = files.iter().any(|f| crate::uploader::is_supported_audio(f));
                 self.uploader_ui.add_paths(files);
+                if staged && self.page != Page::Uploader {
+                    self.go(Page::Uploader);
+                }
             } else {
                 self.upload_files(files);
             }

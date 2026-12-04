@@ -19,6 +19,7 @@
     "sidebar": "glass",
     "page_card": true,
     "nav_item": { "hide_divider": true },
+    "controls": { "focus": { "color": "accent", "px": 2 } },
     "bar_alpha": 0.55,
     "card_radius": 8,
     "thumb_radius": 5,
