@@ -16,7 +16,7 @@ use egui::{Color32, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use super::widgets::{self, pill};
 use super::{Action, App, Page};
-use crate::library_db::{RadioCapture, RadioStation};
+use crate::library_db::{RadioCapture, RadioLogoWanted, RadioStation};
 use crate::model::{Link, Thumb, Track};
 use crate::radio::{CaptureProblem, Health, Live, Snapshot, Station, go_back_point};
 use crate::theme::{self, icon};
@@ -27,9 +27,9 @@ const HOLDS_MS: i64 = crate::radio::BUFFER_MAX_AGE.as_millis() as i64;
 const LIVE_MS: i64 = 8_000;
 
 type Found = Arc<Mutex<Option<Result<Vec<Station>, String>>>>;
-/// Logos found for the user's stations, to keep: each station's address and its logo's
-/// (empty for none).
-type Logos = Arc<Mutex<Vec<(String, String)>>>;
+/// Logos looked for, for the user's stations, to keep: the station looked for, and its
+/// logo's address (empty for none).
+type Logos = Arc<Mutex<Vec<(RadioLogoWanted, String)>>>;
 
 #[derive(Default)]
 pub struct RadioUi {
@@ -41,8 +41,8 @@ pub struct RadioUi {
     name: String,
     added: Vec<RadioStation>,
     logos: Logos,
-    /// Stations whose logo is being looked for, or was this run (once a run is enough).
-    logos_asked: std::collections::HashSet<String>,
+    /// Stations (address and generation) whose logo is being looked for, or was this run.
+    logos_asked: std::collections::HashSet<(String, i64)>,
     history: CaptureHistory,
     /// `Radio::captures_changed` when the lists were read.
     seen: Option<u64>,
@@ -441,9 +441,15 @@ fn refresh(app: &mut App) {
         app.radio_ui.added = app.library_db.radio_stations().unwrap_or_default();
         find_logos(app);
     }
-    for (url, logo) in std::mem::take(&mut *app.radio_ui.logos.lock().unwrap()) {
-        let _ = app.library_db.set_radio_station_logo(&url, &logo);
-        if let Some(s) = app.radio_ui.added.iter_mut().find(|s| s.url == url) {
+    for (wanted, logo) in std::mem::take(&mut *app.radio_ui.logos.lock().unwrap()) {
+        // Not if the station was removed (or removed and added again) while it was looked for.
+        if !app.library_db.set_radio_station_logo(&wanted, &logo).unwrap_or(false) {
+            continue;
+        }
+        if !logo.is_empty() {
+            app.radio.set_logo(&wanted.url, &logo);
+        }
+        if let Some(s) = app.radio_ui.added.iter_mut().find(|s| s.url == wanted.url) {
             s.logo = Some(logo);
         }
     }
@@ -455,21 +461,26 @@ fn refresh(app: &mut App) {
     }
 }
 
-/// Looks for the logos of the user's stations that have none yet, off the UI thread.
+/// Looks for the logos of the user's stations that have none yet, off the UI thread. A look
+/// that couldn't tell (offline, say) is tried again a little later, then next launch.
 fn find_logos(app: &mut App) {
-    for s in &app.radio_ui.added {
-        if s.logo.is_some() || !app.radio_ui.logos_asked.insert(s.url.clone()) {
+    for wanted in app.library_db.radio_logos_wanted().unwrap_or_default() {
+        if !app.radio_ui.logos_asked.insert((wanted.url.clone(), wanted.generation)) {
             continue;
         }
-        let (slot, http, backend, url, name) = (app.radio_ui.logos.clone(), app.backend.http(), app.backend.clone(), s.url.clone(), s.name.clone());
+        let (slot, backend, dir) = (app.radio_ui.logos.clone(), app.backend.clone(), crate::radio::logos::dir(&app.backend));
         app.backend.spawn(async move {
-            match crate::radio::stations::find_logo(&http, &url, &name).await {
-                Ok(logo) => {
-                    slot.lock().unwrap().push((url, logo.unwrap_or_default()));
+            for attempt in 1.. {
+                if let Ok(found) = crate::radio::logos::find(&dir, &wanted.url, &wanted.name).await {
+                    slot.lock().unwrap().push((wanted, found.unwrap_or_default()));
                     backend.wake();
+                    return;
                 }
-                Err(e) => log::info!("radio: no logo for {name} yet: {e:#}"),
+                let Some(wait) = ytm_core::radio::logo::retry_after(attempt) else { break };
+                log::info!("radio: no answer about {}'s logo yet; asking again in {wait} s", wanted.name);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
             }
+            log::info!("radio: no answer about {}'s logo; asking again next launch", wanted.name);
         });
     }
 }
@@ -1033,10 +1044,10 @@ fn result_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
 
 // ---- Shared drawing ---------------------------------------------------------------------
 
-/// The station's tile: its logo, once that has loaded and proved big enough (see
-/// [`logo_shown`]), else its short name, `lit` in the station's colour (see
-/// `station_color`) while it's the one on. True when it's the logo.
-fn station_art(ui: &Ui, rect: Rect, logo: Option<&str>, name: &str, lit: Option<Color32>) -> bool {
+/// The station's art, at any size, a badge's to the hero's: its logo, once that has loaded
+/// and proved big enough (see [`logo_shown`]), else its short name on a tile, lit in the
+/// station's colour while it's the one on. True when it's the logo.
+fn station_art(ui: &Ui, rect: Rect, name: &str, Art { logo, lit }: Art) -> bool {
     let radius = (rect.width() * 0.14).clamp(6.0, 22.0);
     match logo.map(|url| logo_shown(ui, rect, radius, url)) {
         Some(Some(true)) => return true,
@@ -1060,12 +1071,51 @@ fn station_art(ui: &Ui, rect: Rect, logo: Option<&str>, name: &str, lit: Option<
     false
 }
 
+/// A station's own colour, for its mark: the same every time, whatever song played last
+/// (the accent follows the song's cover).
+fn station_color(station: &Station) -> Color32 {
+    const COLORS: [Color32; 8] = [
+        theme::RED,
+        Color32::from_rgb(255, 122, 48),
+        Color32::from_rgb(242, 179, 61),
+        Color32::from_rgb(46, 184, 114),
+        Color32::from_rgb(32, 176, 196),
+        Color32::from_rgb(58, 123, 213),
+        Color32::from_rgb(132, 94, 230),
+        Color32::from_rgb(226, 72, 160),
+    ];
+    // FNV-1a of its address, which is what tells stations apart: the same on every run.
+    let hash = station.url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    COLORS[(hash % COLORS.len() as u64) as usize]
+}
+
+/// The art of the station on: its logo, and its colour.
+fn mark_of(snap: &Snapshot) -> Art<'_> {
+    snap.station.as_ref().map_or_else(Art::default, |s| Art::of(s, true))
+}
+
+/// What a station's tile shows besides its name: its logo, if it has one, and its colour
+/// while it's the one on (see `station_color`).
+#[derive(Clone, Copy, Default)]
+struct Art<'a> {
+    logo: Option<&'a str>,
+    lit: Option<Color32>,
+}
+
+impl<'a> Art<'a> {
+    /// A station's, lit while it's `on`.
+    fn of(station: &'a Station, on: bool) -> Self {
+        Self { logo: station.logo.as_deref(), lit: on.then(|| station_color(station)) }
+    }
+}
+
 /// The station's logo on its tile, on white (what logos are made to sit on, so a dark one
 /// with see-through parts still shows in Dark): a square one to the tile's edges, any
 /// other whole and centred. None while it loads; false if it can't be had, or is too
-/// small or too far from square to be a logo.
+/// small or too far from square to be a logo. Drawn from the kept copy (`radio::logos`),
+/// which was checked before it was kept.
 fn logo_shown(ui: &Ui, rect: Rect, radius: f32, url: &str) -> Option<bool> {
-    let texture = match egui::Image::new(url).load_for_size(ui.ctx(), rect.size()) {
+    let texture = match egui::Image::new(format!("{}{url}", crate::radio::logos::URI)).load_for_size(ui.ctx(), rect.size()) {
         Ok(egui::load::TexturePoll::Ready { texture }) => texture,
         Ok(egui::load::TexturePoll::Pending { .. }) => return None,
         Err(_) => return Some(false),
@@ -1089,34 +1139,6 @@ fn logo_shown(ui: &Ui, rect: Rect, radius: f32, url: &str) -> Option<bool> {
     // Its edge, so a white logo doesn't melt into a light page.
     ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, Color32::from_black_alpha(20)), egui::StrokeKind::Inside);
     Some(true)
-}
-
-/// The station on's logo, if it has one.
-fn logo_of(snap: &Snapshot) -> Option<&str> {
-    snap.station.as_ref().and_then(|s| s.logo.as_deref())
-}
-
-/// A station's own colour, for its mark: the same every time, whatever song played last
-/// (the accent follows the song's cover).
-fn station_color(station: &Station) -> Color32 {
-    const COLORS: [Color32; 8] = [
-        theme::RED,
-        Color32::from_rgb(255, 122, 48),
-        Color32::from_rgb(242, 179, 61),
-        Color32::from_rgb(46, 184, 114),
-        Color32::from_rgb(32, 176, 196),
-        Color32::from_rgb(58, 123, 213),
-        Color32::from_rgb(132, 94, 230),
-        Color32::from_rgb(226, 72, 160),
-    ];
-    // FNV-1a of its address, which is what tells stations apart: the same on every run.
-    let hash = station.url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    COLORS[(hash % COLORS.len() as u64) as usize]
-}
-
-/// The mark's colour for the station on.
-fn mark_of(snap: &Snapshot) -> Option<Color32> {
-    snap.station.as_ref().map(station_color)
 }
 
 /// The time a song aired, for a list's time column: today's as a time, older ones with
@@ -1255,7 +1277,7 @@ fn search_results(app: &mut App, ui: &mut Ui) {
                 if h > 0.0 {
                     ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
                 }
-                station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(36.0, 36.0)), s.logo.as_deref(), &s.name, None);
+                station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(36.0, 36.0)), &s.name, Art::of(s, false));
                 let tw = rect.width() - 150.0;
                 widgets::text_at(ui, pos2(rect.left() + 54.0, rect.top() + 7.0), &s.name, theme::semibold(13.5), theme::text(), tw);
                 widgets::text_at(ui, pos2(rect.left() + 54.0, rect.top() + 26.0), &s.about, theme::regular(12.0), theme::text_dim(), tw);

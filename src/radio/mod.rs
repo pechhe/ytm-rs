@@ -6,6 +6,7 @@
 
 mod decode;
 mod ingest;
+pub mod logos;
 mod output;
 pub mod stations;
 
@@ -149,6 +150,13 @@ impl Radio {
         *self.session.lock().unwrap() = Some(Session { station, buffer, live, stop });
         if self.capture.lock().unwrap().on {
             self.start_capture();
+        }
+    }
+
+    /// A logo found for the station at `url` since it was tuned in: the one on shows it now.
+    pub fn set_logo(&self, url: &str, logo: &str) {
+        if let Some(s) = self.session.lock().unwrap().as_mut().filter(|s| s.station.url == url) {
+            s.station.logo = Some(logo.to_owned());
         }
     }
 

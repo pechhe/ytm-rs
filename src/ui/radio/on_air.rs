@@ -60,7 +60,7 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
     let art = Rect::from_min_size(rect.min, vec2(side, side));
     let name = station_name(snap);
-    station_art(ui, art, logo_of(snap), &name, mark_of(snap));
+    station_art(ui, art, &name, mark_of(snap));
     let x = art.right() + 30.0;
     let tw = rect.right() - x - 50.0;
     let live = snap.live.health == Health::Live && snap.position_ms.is_some() && snap.behind().as_millis() < LIVE_MS as u128;
@@ -249,7 +249,7 @@ fn stations(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) 
         if h > 0.0 || on {
             ui.painter().rect_filled(rect, 10.0, theme::glass(if on { 0.06 } else { 0.0 } + 0.05 * h));
         }
-        station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(40.0, 40.0)), s.logo.as_deref(), &s.name, on.then(|| station_color(&s)));
+        station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(40.0, 40.0)), &s.name, Art::of(&s, on));
         let tw = rect.width() - 100.0;
         widgets::text_at(ui, pos2(rect.left() + 58.0, rect.top() + 8.0), &s.name, theme::semibold(14.0), theme::text(), tw);
         widgets::text_at(ui, pos2(rect.left() + 58.0, rect.top() + 28.0), &s.about, theme::regular(12.0), theme::text_dim(), tw);

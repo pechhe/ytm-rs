@@ -67,7 +67,7 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     let text_w = if bare && !grid.song_middle { plan.text_w.max(cx - try_w / 2.0 - CLEAR - plan.text_x) } else { plan.text_w };
 
     let art = Rect::from_center_size(pos2(plan.art_x, cy), Vec2::splat(grid.art_side));
-    station_art(ui, art, logo_of(snap), &name, mark_of(snap));
+    station_art(ui, art, &name, mark_of(snap));
     let open = ui.interact(Rect::from_min_max(art.min, pos2(plan.text_x + text_need.min(text_w), art.bottom())), ui.scope_id().with("radio-open"), Sense::click());
     let open = widgets::named(open, crate::tr!("radio-title")).on_hover_cursor(egui::CursorIcon::PointingHand);
     if open.clicked() && app.page != Page::Radio {
