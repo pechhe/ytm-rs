@@ -61,6 +61,8 @@ public final class DjAudioEngine: ObservableObject {
     /// The play fading out into the next song.
     private var fadingToken: Int?
     private var attachedToken: Int?
+    /// Where play `token` starts, and whether paused: a song moved here from another device.
+    private var startOffset: (token: Int, seconds: Double, paused: Bool)?
 
     // Real-time Rust DJ filter DSP engine for local audio files & offline playback
     private let audioEngine = AVAudioEngine()
@@ -76,6 +78,11 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     public var currentTrack: TrackRecordDTO? { currentItem?.track }
+
+    /// Each start of a song is a new playback; seeks and pauses aren't.
+    public var playbackInstance: Int { playToken }
+    /// The current play's audio is loaded, not still being looked up.
+    public var isLoaded: Bool { activePlayer != nil && attachedToken == playToken }
 
     public init() {
         PlaybackSession.shared.register(.music, .init(
@@ -132,6 +139,13 @@ public final class DjAudioEngine: ObservableObject {
 
     /// Plays `track` right after the current song; with nothing playing, now. `origin` is
     /// the playlist entry it was picked from.
+    /// Plays `items` from `index`, `seconds` into the song, as another device was.
+    public func playList(_ items: [QueueItem], startAt index: Int, context: String?, from seconds: Double, paused: Bool) {
+        playList(items, startAt: index, context: context)
+        startOffset = (playToken, seconds, paused)
+        positionSecs = seconds
+    }
+
     public func playNext(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
         let item = QueueItem(track, from: origin)
         guard let current = currentItem, let idx = currentIndex else {
@@ -407,8 +421,19 @@ public final class DjAudioEngine: ObservableObject {
         activePlayer?.pause()
         activePlayer = player
         attachedToken = token
-        player.play()
-        isPlaying = true
+        let start = startOffset?.token == token ? startOffset : nil
+        startOffset = nil
+        if let start {
+            player.seek(to: CMTime(seconds: start.seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            positionSecs = start.seconds
+        }
+        if start?.paused == true {
+            isPlaying = false
+            updateNowPlayingInfo()
+        } else {
+            player.play()
+            isPlaying = true
+        }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 // A fade out moves on by itself.

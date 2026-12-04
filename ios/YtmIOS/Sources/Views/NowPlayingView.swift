@@ -8,6 +8,7 @@ struct NowPlayingView: View {
     @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var handoff: HandoffModel
     @Environment(\.dismiss) private var dismiss
 
     private static let defaultBackdrop = UIColor(red: 0.28, green: 0.2, blue: 0.24, alpha: 1)
@@ -40,6 +41,9 @@ struct NowPlayingView: View {
         }
         .animation(.easeInOut(duration: 0.8), value: backdrop.description)
         .foregroundStyle(.white)
+        .accessibilityHidden(handoff.remoteIsThePlayer)
+        .overlay { if handoff.remoteIsThePlayer { RemoteNowPlaying() } }
+        .devicePicker()
         .offset(y: pull)
         .task(id: player.currentTrack?.art_url) {
             let art = player.currentTrack?.art_url
@@ -203,6 +207,7 @@ struct NowPlayingView: View {
             .accessibilityLabel("Song menu")
             .opacity(menu ? 1 : 0)
             .disabled(!menu)
+            .overlay { if !menu { HandoffDevicesButton() } }
         }
         .padding(.horizontal, -12)
         .frame(height: 44)
@@ -292,6 +297,8 @@ struct NowPlayingView: View {
     private var bottomRow: some View {
         HStack {
             DjButton { showDj = true }
+            Spacer()
+            HandoffDevicesButton()
             Spacer()
             Button { showQueue = true } label: {
                 Image(systemName: "list.bullet").font(.title3.weight(.semibold)).frame(width: 44, height: 44)

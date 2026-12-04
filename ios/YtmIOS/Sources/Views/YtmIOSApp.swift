@@ -6,6 +6,8 @@ struct YtmIOSApp: App {
     @StateObject private var client = YTMClient()
     @StateObject private var player = DjAudioEngine()
     @StateObject private var radio = RadioModel()
+    @StateObject private var handoff = HandoffModel.app()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup("Peach Music") {
@@ -14,13 +16,16 @@ struct YtmIOSApp: App {
                 .environmentObject(client)
                 .environmentObject(player)
                 .environmentObject(radio)
+                .environmentObject(handoff)
                 .preferredColorScheme(.dark)
+                .onChange(of: scenePhase, initial: true) { _, phase in handoff.setActive(phase != .background) }
                 .onAppear {
                     player.bind(store: store, client: client)
                     #if DEBUG
                     RadioSample.seed(store: store)
                     #endif
                     radio.bind(store: store)
+                    handoff.bind(HandoffAppPlayback(player: player, radio: radio, store: store))
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
                     if Demo.isOn {
@@ -111,13 +116,14 @@ struct RootTabView: View {
 private struct MiniPlayerPlacement: ViewModifier {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     let asAccessory: Bool
     let open: () -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
             if asAccessory {
-                content.tabViewBottomAccessory(isEnabled: player.currentTrack != nil || radio.currentStation != nil) {
+                content.tabViewBottomAccessory(isEnabled: player.currentTrack != nil || radio.currentStation != nil || handoff.remoteIsThePlayer) {
                     bar(chrome: false)
                         .contentShape(Rectangle())
                         .onTapGesture(perform: open)
@@ -138,7 +144,9 @@ private struct MiniPlayerPlacement: ViewModifier {
     }
 
     @ViewBuilder private func bar(chrome: Bool) -> some View {
-        if radio.isThePlayer(over: player), let station = radio.currentStation {
+        if handoff.remoteIsThePlayer, let remote = handoff.remote {
+            RemoteMiniPlayerBar(state: remote, chrome: chrome)
+        } else if radio.isThePlayer(over: player), let station = radio.currentStation {
             RadioMiniPlayerBar(station: station, chrome: chrome)
         } else if let track = player.currentTrack {
             MiniPlayerBar(track: track, chrome: chrome)

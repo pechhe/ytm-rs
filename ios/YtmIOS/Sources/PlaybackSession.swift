@@ -71,6 +71,12 @@ final class PlaybackSession: ObservableObject {
         }
     }
 
+    /// Controls from elsewhere (a paired Mac) take the lock screen's paths.
+    func play() { current?.play() }
+    func pause() { current?.pause() }
+    func next() { current?.next() }
+    func previous() { current?.previous() }
+
     func register(_ owner: Owner, _ controls: Controls) {
         switch owner {
         case .music: music = controls
