@@ -538,7 +538,9 @@ mod tests {
                 // A homepage that moved on its own site, its icon beside where it went.
                 "/station" => return (302, format!("{web}/stations/kiosk/"), Vec::new()),
                 "/stations/kiosk/" => (200, br#"<html><head><link rel="icon" sizes="128x128" href="logo.png"></head></html>"#.to_vec()),
-                "/stations/kiosk/logo.png" => (200, png(128, 128)),
+                "/stations/kiosk/logo.png" | "/commented/logo.png" => (200, png(128, 128)),
+                // A <base> commented out, which isn't the page's.
+                "/commented/" => (200, br#"<html><head><!-- <base href='/old/'> --><link rel="icon" sizes="128x128" href="logo.png"></head></html>"#.to_vec()),
                 "/forbidden" => (403, Vec::new()),
                 _ => (404, Vec::new()),
             };
@@ -580,6 +582,7 @@ mod tests {
         assert_eq!(find(&["portal-loop.png"]).await, Err(Miss::Unsure), "a sign-in page sent its picture round and round");
         let beside = format!("{web}/stations/kiosk/logo.png");
         assert_eq!(find(&["home/station"]).await, Ok(Some(beside)), "an icon beside where its homepage moved to");
+        assert_eq!(find(&["home/commented/"]).await, Ok(Some(format!("{web}/commented/logo.png"))), "not where a commented-out <base> says");
         let logo = format!("{web}/logo.png");
         assert_eq!(find(&["logo.png"]).await, Ok(Some(logo.clone())));
         let kept = read_kept(&crate::images::disk_path(&dir, &logo)).unwrap();

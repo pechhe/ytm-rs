@@ -302,15 +302,30 @@ fn side_of(sizes: &str) -> Option<u32> {
 }
 
 /// The `<base>`, `<link>` and `<meta>` tags in `html`, each with its attributes (names lowercased).
+/// Tags in a comment (`<!-- … -->`, as far as its first `-->`, or the page's end if it has
+/// none) aren't the page's, nor is what a `<script>` or `<style>` holds.
 fn tags(html: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut out = Vec::new();
     let mut rest = html;
     while let Some(at) = rest.find('<') {
         rest = &rest[at + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            // `<!-->` and `<!--->` end as soon as they begin.
+            let end = ["->", ">"].iter().find_map(|e| comment.strip_prefix(e)).or_else(|| comment.find("-->").map(|e| &comment[e + 3..]));
+            let Some(after) = end else { break };
+            rest = after;
+            continue;
+        }
         let name_end = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
         let name = rest[..name_end].to_ascii_lowercase();
         if name == "body" {
             break;
+        }
+        if matches!(name.as_str(), "script" | "style") {
+            let closes = |at: &usize| rest.get(at + 2..at + 2 + name.len()).is_some_and(|n| n.eq_ignore_ascii_case(&name));
+            let Some(end) = rest.match_indices("</").map(|(at, _)| at).find(closes) else { break };
+            rest = &rest[end + 2 + name.len()..];
+            continue;
         }
         if !matches!(name.as_str(), "base" | "link" | "meta") {
             continue;
@@ -480,6 +495,33 @@ mod tests {
         assert_eq!(candidates(Some(moved), Some(based), None)[0], "https://kiosk.example/static/logo.png", "as its <base> says");
         let odd = r#"<head><base href="javascript:void(0)"><link rel="icon" sizes="128x128" href="logo.png"></head>"#;
         assert_eq!(candidates(Some(moved), Some(odd), None)[0], "https://kiosk.example/stations/kiosk/logo.png", "a <base> off the web isn't");
+    }
+
+    #[test]
+    fn whats_commented_out_isnt_the_pages() {
+        let page = Some("https://kiosk.example/stations/kiosk/");
+        let first = |html: &str| candidates(page, Some(html), None).into_iter().next();
+        let icon = r#"<link rel="icon" sizes="128x128" href="logo.png">"#;
+        let beside = Some("https://kiosk.example/stations/kiosk/logo.png".to_owned());
+        assert_eq!(first(&format!("<head><!-- <base href='/old/'> -->{icon}</head>")), beside, "a commented-out <base>");
+        assert_eq!(
+            first(&format!(r#"<head><!-- <link rel="icon" sizes="512x512" href="/old.png"> -->{icon}</head>"#)),
+            beside,
+            "a commented-out icon"
+        );
+        assert_eq!(first(&format!("<head><!--><!---><base href='/static/'>{icon}</head>")).as_deref(), Some("https://kiosk.example/static/logo.png"), "comments that end as they begin");
+        // A comment that never ends runs to the end of the page.
+        assert_eq!(first(&format!("<head>{icon}<!-- <base href='/old/'> <link rel=\"icon\" sizes=\"512x512\" href=\"/old.png\">")), beside);
+        assert_eq!(first(&format!("<head><!--{icon}")), Some("https://kiosk.example/apple-touch-icon.png".to_owned()), "only the usual icon");
+        assert_eq!(first("<head><!--"), Some("https://kiosk.example/apple-touch-icon.png".to_owned()));
+        assert_eq!(first("<head><!-"), Some("https://kiosk.example/apple-touch-icon.png".to_owned()));
+        // "-->" in a tag's value is just part of it, and a comment ends at its first "-->".
+        let arrow = r#"<link rel="icon" sizes="128x128" href="a-->b.png">"#;
+        assert_eq!(first(&format!("<head>{arrow}</head>")).as_deref(), Some("https://kiosk.example/stations/kiosk/a--%3Eb.png"));
+        assert_eq!(first(&format!("<head><!-- x --> {icon} --></head>")), beside);
+        // Nor is what a script holds, a comment's start included.
+        assert_eq!(first(&format!(r#"<head><script>var s = "<!--"; var b = "<base href='/old/'>";</SCRIPT>{icon}</head>"#)), beside);
+        assert_eq!(first(&format!("<head><script>{icon}")), Some("https://kiosk.example/apple-touch-icon.png".to_owned()), "a script that never ends");
     }
 
     #[test]
