@@ -137,17 +137,24 @@ final class RadioAlerts: ObservableObject {
 
     private func run(readNow: Bool) async {
         // Nothing ever followed here (an unfollow is kept): notifications aren't touched.
-        guard !all.isEmpty else { return }
-        let stations = stationsToRead()
-        if readNow || readAt.map({ -$0.timeIntervalSinceNow > Self.readEvery }) ?? true || stations.contains(where: { ahead[$0.url] == nil }) {
-            reading = true
-            let read = await Self.readAhead(stations.map(\.url))
+        guard !all.isEmpty else {
             reading = false
-            guard !Task.isCancelled else { return }
+            return
+        }
+        let stations = stationsToRead()
+        let toRead = readNow || readAt.map({ -$0.timeIntervalSinceNow > Self.readEvery }) ?? true || stations.contains(where: { ahead[$0.url] == nil })
+        // Each run says whether it's reading, so one cancelled while it read (by a follow, say)
+        // can't say it's done while the one after it reads on.
+        reading = toRead
+        if toRead {
+            let read = await Self.readAhead(stations.map(\.url))
+            // Kept even if cancelled meanwhile: it's as read.
             // One that failed keeps what it had; one part read keeps it where it didn't read.
             for (url, fresh) in read {
                 ahead[url] = ahead[url].map { $0.overlaid(with: fresh) } ?? fresh
             }
+            guard !Task.isCancelled else { return }
+            reading = false
             // Read again in a few hours, or soon if any of them wasn't read in full.
             let whole = stations.allSatisfy { read[$0.url]?.complete == true }
             readAt = whole ? .now : Date(timeIntervalSinceNow: Self.retryIn - Self.readEvery)
