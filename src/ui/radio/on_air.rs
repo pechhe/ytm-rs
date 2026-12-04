@@ -14,13 +14,10 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         ui.add_space(26.0);
         rewind(app, ui, snap, accent);
         ui.add_space(24.0);
-        ui.horizontal_wrapped(|ui| {
-            capture_toggle(app, ui, snap);
-            if let Some(status) = capture_status(snap) {
-                dim(ui, &status, 13.0);
-            }
-        });
-        ui.add_space(12.0);
+        if let Some(status) = capture_status(snap) {
+            dim(ui, &status, 13.0);
+            ui.add_space(12.0);
+        }
         result(app, ui, snap);
     } else {
         dim(ui, crate::tr!("radio-pick"), 14.0);

@@ -22,7 +22,7 @@ struct RadioStationsView: View {
                 }
                 Text("Heard on the radio").font(.title3.bold()).padding(.top, 10)
                 if radio.captures.isEmpty {
-                    Text("Nothing heard yet. Play a station and press What's this song?")
+                    Text("Nothing heard yet. Play a station and turn on What's this song?")
                         .font(.subheadline).foregroundStyle(.secondary)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {

@@ -82,6 +82,8 @@ struct PlayerActions {
     let canSecond: Bool
     /// The second button's work is under way.
     var secondBusy = false
+    /// The second button is a switch, and on: "What's this song?".
+    var secondOn = false
 
     init(_ playing: Playing, player: DjAudioEngine, radio: RadioModel, handoff: HandoffModel) {
         switch playing {
@@ -97,11 +99,12 @@ struct PlayerActions {
             toggleSymbol = radio.playPauseIcon
             toggleLabel = radio.playPauseLabel
             toggle = radio.playPause
-            second = radio.identify
-            secondSymbol = "shazam.logo"
+            second = { radio.setCapturing(!radio.capturing) }
+            secondSymbol = radio.capturing ? "waveform" : "shazam.logo"
             secondLabel = "What's this song?"
-            canSecond = !radio.isAsking && radio.bufferRange != nil
-            secondBusy = radio.isAsking
+            canSecond = true
+            secondOn = radio.capturing
+            secondBusy = radio.capturing && radio.isAsking
         case let .remote(state):
             toggleSymbol = state.playing ? "pause.fill" : "play.fill"
             toggleLabel = state.playing ? "Pause on Mac" : "Resume on Mac"
@@ -287,10 +290,17 @@ struct PlayerButtons: View {
                 Image(systemName: actions.secondSymbol)
                     .font(size == .compact ? .body : .title3)
                     .symbolEffect(.variableColor.iterative, isActive: actions.secondBusy)
+                    .contentTransition(.symbolEffect(.replace))
+                    .foregroundStyle(actions.secondOn ? Color(.systemBackground) : .primary)
+                    // On, filled, as "What's this song?" is on the Radio screen.
+                    .background {
+                        if actions.secondOn { Circle().fill(.primary).frame(width: 32, height: 32) }
+                    }
                     .frame(width: 40, height: 40)
             }
             .disabled(!actions.canSecond)
             .accessibilityLabel(String(localized: actions.secondLabel))
+            .accessibilityAddTraits(actions.secondOn ? .isSelected : [])
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)

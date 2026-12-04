@@ -1,6 +1,6 @@
 //! The player bar while a station is on: the song player's grid, with the station where the
-//! song goes, its transport over the rewind in the middle, and song capture beside the
-//! volume on the right, with Devices on macOS.
+//! song goes, its transport over the rewind in the middle, and "What's this song?" (song
+//! capture's switch) beside the volume on the right, with Devices on macOS.
 
 use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
 
@@ -57,7 +57,8 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     let byline_font = theme::regular(chrome.bar_byline_px);
     let text_need = [(&name, &title_font), (&byline, &byline_font)].iter().map(|(t, f)| ui.painter().layout_no_wrap((*t).clone(), (*f).clone(), egui::Color32::PLACEHOLDER).size().x).fold(0.0, f32::max);
 
-    let ask_w = widgets::pill_width(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL));
+    // As wide as its wider label, so switching it doesn't move the rest.
+    let ask_w = [false, true].map(|on| widgets::pill_width(ui, ask_label(on), Some(icon::MIC_VOCAL))).into_iter().fold(0.0, f32::max);
     let plan = layout(&chrome, full, held_w, state_w, ask_w, text_need);
     let cx = plan.cx;
     // Failed with nothing held: no rewind, and Try again alone in the middle, so what went
@@ -145,28 +146,19 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     rx = vol.left() - GAP;
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(plan.right_start, cy - 20.0), pos2(rx, cy + 20.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
     c.spacing_mut().item_spacing.x = GAP;
-    let status = capture_status(snap).unwrap_or_else(|| crate::tr!("radio-capture").to_owned());
-    // Lit with a dot under it while it's on, as the bar's other switches; dimmed while it
-    // has a problem. What it's doing is in its tip.
-    let capture = widgets::icon_button(&mut c, icon::SPARKLES, 18.0, &status, snap.capturing);
-    if snap.capturing {
-        let dot = if snap.problem.is_some() { theme::text_dim() } else { accent };
-        c.painter().circle_filled(pos2(capture.rect.center().x, (capture.rect.bottom() + 2.0).min(dot_floor)), 2.0, dot);
+    // "What's this song?", a switch: filled (or lit, folded to its icon) while it's on, with
+    // a dot under it as the bar's other switches. What it's doing is in its tip.
+    let on = snap.capturing;
+    let asked = if plan.ask_icon {
+        widgets::icon_button(&mut c, icon::MIC_VOCAL, 18.0, ask_label(on), on)
+    } else {
+        pill(&mut c, ask_label(on), Some(icon::MIC_VOCAL), on)
+    };
+    if on {
+        listening_dot(&c, pos2(asked.rect.center().x, (asked.rect.bottom() + 2.0).min(dot_floor)), snap, accent);
     }
-    if capture.clicked() {
-        set_capture(app, !snap.capturing);
-    }
-    let can_ask = !snap.asking && snap.span.is_some();
-    let asked = c.add_enabled_ui(can_ask, |ui| {
-        if plan.ask_icon {
-            widgets::icon_button(ui, icon::MIC_VOCAL, 18.0, crate::tr!("radio-whats-this"), snap.asking)
-        } else {
-            pill(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL), true)
-        }
-    });
-    let asked = if snap.asking { asked.inner.on_disabled_hover_text(crate::tr!("radio-listening")) } else { asked.inner };
-    if asked.clicked() {
-        identify(app);
+    if asked.on_hover_text(ask_tip(snap)).clicked() {
+        set_capture(app, !on);
     }
 }
 
@@ -243,7 +235,7 @@ impl Plan {
     /// leave the song player's place to keep Live.
     #[allow(clippy::too_many_arguments)]
     fn at(span: egui::Rangef, song_middle: bool, transport_x: f32, s: &Sizes, want: f32, room: f32, compact_vol: bool, ask_icon: bool, give: bool) -> Self {
-        let cluster = BUTTON_STEP + DEVICES + if compact_vol { 36.0 } else { 136.0 } + GAP + 34.0 + GAP + if ask_icon { 34.0 } else { s.ask };
+        let cluster = BUTTON_STEP + DEVICES + if compact_vol { 36.0 } else { 136.0 } + GAP + if ask_icon { 34.0 } else { s.ask };
         let right_start = span.max - cluster;
         let th = s.transport_half;
         let need_held = th + LABEL_GAP + s.held;

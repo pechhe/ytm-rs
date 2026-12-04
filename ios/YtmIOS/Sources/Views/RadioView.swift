@@ -406,7 +406,7 @@ struct CaptureList: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Heard on the radio").font(.title3.bold())
             if radio.captures.isEmpty {
-                Text("Nothing heard yet. Play a station and press What's this song?")
+                Text("Nothing heard yet. Play a station and turn on What's this song?")
                     .font(.subheadline).foregroundStyle(.secondary)
             } else {
                 LazyVStack(spacing: 2) {
@@ -417,28 +417,31 @@ struct CaptureList: View {
     }
 }
 
-/// "What's this song?": the one capture button, naming the song being heard.
+/// "What's this song?": the one capture switch. On, it's filled and says it's identifying
+/// songs, its sign moving while it listens; it names each song as it comes on.
 struct WhatsThisButton: View {
     @EnvironmentObject private var radio: RadioModel
     var compact = false
 
     var body: some View {
+        let on = radio.capturing
         Button {
-            radio.identify()
+            radio.setCapturing(!on)
         } label: {
-            Label(radio.isAsking ? "Listening…" : "What's this song?", systemImage: radio.isAsking ? "waveform" : "shazam.logo")
+            Label(on ? "Identifying songs" : "What's this song?", systemImage: on ? "waveform" : "shazam.logo")
                 .font(.body.weight(.semibold))
                 .lineLimit(1)
                 .frame(maxWidth: compact ? nil : .infinity)
                 .padding(.vertical, compact ? 10 : 14)
                 .padding(.horizontal, compact ? 14 : 0)
-                .symbolEffect(.variableColor.iterative, isActive: radio.isAsking)
+                .symbolEffect(.variableColor.iterative, isActive: on && radio.isAsking)
+                .contentTransition(.symbolEffect(.replace))
         }
         .buttonStyle(.plain)
-        .foregroundStyle(Color(.systemBackground))
-        .background(.primary, in: Capsule())
-        .opacity(radio.bufferRange == nil ? 0.5 : 1)
-        .disabled(radio.isAsking || radio.bufferRange == nil)
+        .foregroundStyle(on ? Color(.systemBackground) : .primary)
+        .background(on ? AnyShapeStyle(.primary) : AnyShapeStyle(.fill.secondary), in: Capsule())
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityHint("Identifies each song as it comes on")
     }
 }
 

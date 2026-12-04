@@ -32,6 +32,10 @@ struct YtmIOSApp: App {
                         Demo.seed(store: store, client: client, player: player)
                         if Demo.radio, let station = radio.stations.first {
                             radio.tune(Demo.broken ? Demo.brokenStation(station) : station)
+                            radio.setCapturing(Demo.capture)
+                            if Demo.rewind {
+                                Task { try? await Task.sleep(for: .seconds(40)); radio.rewind() }
+                            }
                         }
                         return
                     }
@@ -80,13 +84,17 @@ enum Fixtures {
 /// Screenshot runs, without signing in or playing audio: `-YtmDemo YES` fills the fixtures
 /// library with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
 /// `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue` what's open,
-/// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song.
+/// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song;
+/// `-YtmDemoCapture YES` switches "What's this song?" on, and `-YtmDemoRewind YES` goes back
+/// 30 s once 40 s are held.
 /// `-YtmDemoBroken YES` makes it fail for real: a song that won't load is played, or the
 /// station's stream can't be reached.
 enum Demo {
     static var isOn: Bool { UserDefaults.standard.bool(forKey: "YtmDemo") }
     static var panel: String? { UserDefaults.standard.string(forKey: "YtmDemoPanel") }
     static var radio: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRadio") }
+    static var capture: Bool { UserDefaults.standard.bool(forKey: "YtmDemoCapture") }
+    static var rewind: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRewind") }
     static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
 
     /// The station, at an address that can't resolve.

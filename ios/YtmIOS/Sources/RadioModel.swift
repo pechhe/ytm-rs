@@ -35,6 +35,10 @@ public final class RadioModel: ObservableObject {
     @Published private(set) var shown: RadioTimeline.Shown?
     @Published public private(set) var captures: [RadioCapture] = []
     @Published public private(set) var captureState: CaptureState = .idle
+    /// "What's this song?" switched on: it names each song as it comes on, at the playhead,
+    /// while the station plays (see `RadioCadence`). Off at launch, and stays on across
+    /// stations until switched off.
+    @Published public private(set) var capturing = false
     /// The radio has the playback session: the mini player, Now Playing and the lock
     /// screen are its, until a song takes over.
     @Published public private(set) var ownsPlayback = false
@@ -61,6 +65,7 @@ public final class RadioModel: ObservableObject {
     private var seeking: (to: Int64, at: ContinuousClock.Instant)?
     private let recognition = RadioRecognition()
     private var timeline = RadioTimeline()
+    private var cadence = RadioCadence(now: 0)
 
     public init() {
         stations = radioJSON([RadioStation].self, ytm_core_radio_stations_json(nil)) ?? []
@@ -128,6 +133,7 @@ public final class RadioModel: ObservableObject {
     public func tune(_ station: RadioStation) {
         stop()
         currentStation = station
+        cadence = RadioCadence(now: Self.uptime)
         do {
             // The radio is the player from here, whether or not the station plays: a song
             // gives way, and the mini player and Now Playing say why it won't.
@@ -274,6 +280,7 @@ public final class RadioModel: ObservableObject {
         if isPaused { play() }
         followingLive = false
         timeline.jump(to: to)
+        cadence.moved(now: Self.uptime)
         output.seek(to)
     }
 
@@ -290,6 +297,7 @@ public final class RadioModel: ObservableObject {
         followingLive = true
         lastLiveRefresh = .now
         timeline.jump(to: nil)
+        cadence.moved(now: Self.uptime)
         output?.seek(nil)
     }
 
@@ -309,13 +317,43 @@ public final class RadioModel: ObservableObject {
         }
     }
 
-    public func identify() {
+    /// "What's this song?" on or off. Switched on, it asks at once.
+    public func setCapturing(_ on: Bool) {
+        guard on != capturing else { return }
+        capturing = on
+        cadence = RadioCadence(now: Self.uptime)
+        if !on, capture != nil {
+            capture?.cancel(); capture = nil
+            captureState = .idle
+        }
+    }
+
+    /// How much of the stream one question to Shazam is about.
+    static let listenMs: Int64 = 12_000
+
+    /// Song capture's turn, each refresh: asks about the `listenMs` up to the playhead when
+    /// it's due, while the station plays and that much is held.
+    private func captureIfDue() {
+        guard capturing, capture == nil, !isPaused, hasAudioLeft, let range = bufferRange, let at = position,
+              at - range.lowerBound >= Self.listenMs,
+              cadence.ready(now: Self.uptime, playing: true) else { return }
+        identify { [weak self] in self?.cadence.asked(now: Self.uptime, $0) }
+    }
+
+    /// Seconds on a steady clock, for song capture's cadence.
+    private static var uptime: Double { ProcessInfo.processInfo.systemUptime }
+
+    /// Asks Shazam once what's at the playhead (the debug probe's, and song capture's), and
+    /// says what came of it.
+    func identify(then done: ((RadioCadence.Asked) -> Void)? = nil) {
         guard capture == nil, let station = currentStation, let ring, let span = ring.span() else { return }
         let at = min(span.live_ms, max(span.oldest_ms, position ?? span.live_ms))
-        let from = max(span.oldest_ms, at - 12_000)
+        let from = max(span.oldest_ms, at - Self.listenMs)
         captureState = .listening
         capture = Task { [weak self, recognition] in
             defer { if self?.ring === ring { self?.capture = nil } }
+            var outcome = RadioCadence.Asked.nothing
+            defer { if !Task.isCancelled { done?(outcome) } }
             do {
                 let build = Task.detached(priority: .userInitiated) { try RadioFingerprint.make(ring: ring, from: from, to: at) }
                 let fingerprint = try await withTaskCancellationHandler { try await build.value } onCancel: { build.cancel() }
@@ -327,7 +365,9 @@ public final class RadioModel: ObservableObject {
                     return
                 }
                 try Task.checkCancellation()
-                // Asked again about the song already caught: that entry, not a second one.
+                outcome = .named
+                // Asked again about the song already caught (still on, or gone back to):
+                // that entry, not a second one.
                 if let again = self.flatMap({ Self.heardBefore(in: $0.captures, station: station.name, title: heard.title,
                                                                artist: heard.subtitle ?? "", at: from) }) {
                     self?.captureState = .saved(again)
@@ -342,6 +382,9 @@ public final class RadioModel: ObservableObject {
                 self?.captures = store.radioCaptures()
                 self?.captureState = .saved(item)
             } catch {
+                if case RadioError.rateLimited = error {
+                    outcome = .busy(until: Self.uptime + (await recognition.waitLeft()))
+                }
                 if !Task.isCancelled { self?.captureState = .failed(error.localizedDescription) }
             }
         }
@@ -432,7 +475,8 @@ public final class RadioModel: ObservableObject {
         // the seek went.
         shown = timeline.show(range: span.oldest_ms...span.live_ms, position: seeking == nil ? position : nil,
                               pinned: isLive, coming: !streamGaveUp, moving: !isPaused && current != nil,
-                              holdsMs: RadioFormat.holdsMs, now: ProcessInfo.processInfo.systemUptime)
+                              holdsMs: RadioFormat.holdsMs, now: Self.uptime)
+        captureIfDue()
         if changedTitle || isLive != oldLive { updateNowPlaying() }
     }
 

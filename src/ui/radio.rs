@@ -565,7 +565,7 @@ impl Sample {
             paused_at: None,
             asking_since: None,
             identified,
-            capturing: true,
+            capturing: false,
             added: vec![
                 RadioStation { url: "https://kioskradio.example/stream".into(), name: "Kiosk Radio".into(), added_at: 0 },
                 RadioStation { url: "https://dublab.example/stream".into(), name: "Dublab".into(), added_at: 0 },
@@ -662,15 +662,12 @@ fn toggle_pause(app: &mut App, snap: &Snapshot) {
     app.radio.set_paused(!snap.paused);
 }
 
-fn capture_toggle(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    if widgets::chip(ui, crate::tr!("radio-capture"), snap.capturing).clicked() {
-        set_capture(app, !snap.capturing);
-    }
-}
-
+/// "What's this song?" on or off: song capture, one switch wherever it's shown.
 fn set_capture(app: &mut App, on: bool) {
     if let Some(sample) = &mut app.radio_ui.sample {
         sample.capturing = on;
+        // Names a song as it would on switching on: at once, after a listen.
+        sample.asking_since = on.then(now_ms);
     } else {
         app.radio.set_capture(on);
     }
@@ -682,19 +679,38 @@ fn rewind_30(app: &mut App, snap: &Snapshot) {
     }
 }
 
+/// "What's this song?" as a switch: on, it's filled, says it's identifying songs, and has
+/// a dot under it, as the player bar's switches do, that pulses while it listens.
 fn ask(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    if ui.add_enabled_ui(!snap.asking && snap.span.is_some(), |ui| pill(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL), true)).inner.clicked() {
-        identify(app);
+    let on = snap.capturing;
+    let resp = pill(ui, ask_label(on), Some(icon::MIC_VOCAL), on);
+    if on {
+        listening_dot(ui, pos2(resp.rect.center().x, resp.rect.bottom() + 6.0), snap, app.accent_color());
+    }
+    if resp.on_hover_text(ask_tip(snap)).clicked() {
+        set_capture(app, !on);
     }
 }
 
-/// "What's this song?": what's on at the moment being heard.
-fn identify(app: &mut App) {
-    if let Some(s) = &mut app.radio_ui.sample {
-        s.asking_since = Some(now_ms());
-    } else {
-        app.radio.identify_now();
+fn ask_label(on: bool) -> &'static str {
+    if on { crate::tr!("radio-identifying") } else { crate::tr!("radio-whats-this") }
+}
+
+/// What "What's this song?" does, or (on) what it's doing.
+fn ask_tip(snap: &Snapshot) -> String {
+    capture_status(snap).unwrap_or_else(|| crate::tr!("radio-whats-this-tip").to_owned())
+}
+
+/// Under "What's this song?" while it's on: the accent, dimmed while it has a problem, and
+/// pulsing while it listens.
+fn listening_dot(ui: &Ui, at: egui::Pos2, snap: &Snapshot, accent: Color32) {
+    let ink = if snap.problem.is_some() { theme::text_dim() } else { accent };
+    if snap.asking {
+        let t = (ui.input(|i| i.time) % 1.2 / 1.2) as f32;
+        ui.painter().circle_filled(at, 2.0 + 4.0 * t, theme::with_alpha(ink, 0.4 * (1.0 - t)));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
+    ui.painter().circle_filled(at, 2.0, ink);
 }
 
 pub(super) fn tune(app: &mut App, station: Station) {
