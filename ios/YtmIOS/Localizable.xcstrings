@@ -48,6 +48,7 @@
     "Empty folder": {},
     "End value (e.g. 2025-08-31, 132)": {},
     "Export Sync Snapshot to Files / iCloud": {},
+    "FAIL: A failed station didn't take the player, or offered Retry with audio left to play.": {},
     "Field": {},
     "Filter": {},
     "Find stations": {},
@@ -90,6 +91,7 @@
     "On": {},
     "On air": {},
     "Operator": {},
+    "PASS: A failed station took the player and offered Retry only with nothing left to play.": {},
     "Pause": {},
     "Pick a station to start listening. You can rewind up to three hours once it's on.": {},
     "Play": {},
@@ -117,6 +119,7 @@
     "Repeat off": {},
     "Repeat one": {},
     "Repeating this song": {},
+    "Retry": {},
     "Rewind": {},
     "Rewinds to %@ · %@ held": {},
     "Rule group (%lld items)": {

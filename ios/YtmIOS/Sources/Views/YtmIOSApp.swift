@@ -240,10 +240,13 @@ struct RadioMiniPlayerBar: View {
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                 HStack(spacing: 6) {
-                    if radio.isPaused {
+                    if radio.isPaused && !radio.needsRetry {
                         Text("Paused").foregroundStyle(.secondary)
                     } else if radio.bufferRange != nil {
                         BehindLabel().fontWeight(.semibold)
+                    }
+                    if radio.streamProblem != nil && !radio.isAsking {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
                     if let line = (radio.isAsking ? radio.captureStatus : nil) ?? radio.onAirLine {
                         Text(verbatim: line).foregroundStyle(.secondary)
@@ -256,14 +259,14 @@ struct RadioMiniPlayerBar: View {
             Spacer()
 
             Button {
-                radio.isPaused ? radio.resume() : radio.pause()
+                radio.playPause()
             } label: {
-                Image(systemName: radio.isPaused ? "play.fill" : "pause.fill")
+                Image(systemName: radio.playPauseIcon)
                     .font(.title3)
                     .foregroundStyle(.primary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(radio.isPaused ? "Play" : "Pause")
+            .accessibilityLabel(radio.playPauseLabel)
 
             Button {
                 radio.identify()

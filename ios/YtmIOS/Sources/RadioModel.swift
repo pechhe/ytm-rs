@@ -29,6 +29,8 @@ public final class RadioModel: ObservableObject {
     /// The radio has the playback session: the mini player, Now Playing and the lock
     /// screen are its, until a song takes over.
     @Published public private(set) var ownsPlayback = false
+    /// Audio is still there to be heard: decoded and waiting, or held ahead of the playhead.
+    @Published private var hasAudioLeft = false
 
     private weak var store: YtmCoreStore?
     private var imports: AnyCancellable?
@@ -41,6 +43,8 @@ public final class RadioModel: ObservableObject {
     private var interrupted = false
     private var followingLive = true
     private var lastLiveRefresh: ContinuousClock.Instant?
+    /// Since when playback following live has sat outside the live target's window.
+    private var lagSince: ContinuousClock.Instant?
     private let recognition = RadioRecognition()
 
     public init() {
@@ -105,12 +109,11 @@ public final class RadioModel: ObservableObject {
     public func tune(_ station: RadioStation) {
         stop()
         currentStation = station
-        guard let url = URL(string: station.url), RadioStream.supported(url) else {
-            health = .failed(RadioError.unsupported.localizedDescription)
-            return
-        }
         do {
+            // The radio is the player from here, whether or not the station plays: a song
+            // gives way, and the mini player and Now Playing say why it won't.
             try PlaybackSession.shared.activate(.radio)
+            guard let url = URL(string: station.url), RadioStream.supported(url) else { throw RadioError.unsupported }
             let ring = RadioRing()
             let player = RadioOutput(ring: ring)
             try player.start()
@@ -126,9 +129,40 @@ public final class RadioModel: ObservableObject {
                 }
             }
         } catch {
-            PlaybackSession.shared.release(.radio)
             health = .failed(error.localizedDescription)
+            updateNowPlaying()
         }
+    }
+
+    /// The stream gave up and there's nothing left to play: nothing was held, or what was
+    /// has played to its end. Play is Retry then, a fresh connection: the Mac's `failed`.
+    /// Until then what's held plays on, and the failure is only said.
+    public var needsRetry: Bool {
+        switch health {
+        case .failed, .ended: !hasAudioLeft
+        case .idle, .connecting, .ready, .reconnecting: false
+        }
+    }
+
+    /// Tunes the station in afresh: what was held ended with the stream.
+    public func retry() {
+        if let currentStation { tune(currentStation) }
+    }
+
+    /// The transport's middle button: Retry once the stream has given up, else play or pause.
+    public func playPause() {
+        if needsRetry { retry() } else if isPaused { resume() } else { pause() }
+    }
+
+    /// Nearer the end of what's held than this, with nothing decoded waiting, is the end.
+    static let endSlackMs: Int64 = 1_000
+
+    /// Whether there's audio left to hear: some decoded and waiting, or held ahead of a
+    /// playhead that can still decode it.
+    static func audioLeft(behindMs: Int64?, queued: Bool, decodable: Bool) -> Bool {
+        if queued { return true }
+        guard decodable, let behindMs else { return false }
+        return behindMs >= endSlackMs
     }
 
     public func stop() {
@@ -142,6 +176,7 @@ public final class RadioModel: ObservableObject {
         health = .idle
         isPaused = false
         isLive = false
+        hasAudioLeft = false
         behindLive = 0
         position = nil
         bufferRange = nil
@@ -150,6 +185,7 @@ public final class RadioModel: ObservableObject {
         lastFailedChunk = nil
         followingLive = true
         lastLiveRefresh = nil
+        lagSince = nil
         PlaybackSession.shared.release(.radio)
     }
 
@@ -164,10 +200,7 @@ public final class RadioModel: ObservableObject {
     }
 
     public func resume() {
-        guard let output else {
-            if let currentStation { tune(currentStation) }
-            return
-        }
+        guard let output, !needsRetry else { return retry() }
         do {
             try PlaybackSession.shared.activate(.radio)
             interrupted = false
@@ -217,6 +250,11 @@ public final class RadioModel: ObservableObject {
                     return
                 }
                 try Task.checkCancellation()
+                // Asked again about the song already caught: that entry, not a second one.
+                if let again = self?.heardJustNow(station: station.name, title: heard.title, artist: heard.subtitle ?? "", at: from) {
+                    self?.captureState = .saved(again)
+                    return
+                }
                 self?.captureState = .matching
                 let (track, sure) = (try? await recognition.match(heard)) ?? (nil, false)
                 try Task.checkCancellation()
@@ -266,21 +304,12 @@ public final class RadioModel: ObservableObject {
         let span = current.flatMap { ring.span(at: $0) } ?? latest
         let title = ring.title
         let oldLive = isLive
+        let oldRetry = needsRetry
         let changedTitle = nowPlaying != title
         if changedTitle { nowPlaying = title }
         bufferRange = span.oldest_ms...span.live_ms
         position = current == nil ? nil : span.position_ms
         behindLive = Double(span.behind_ms) / 1_000
-        let live = ring.liveEdge
-        isLive = current != nil && !isPaused && span.behind_ms <= live.delay + live.tolerance
-        // A fast initial burst or reconnection can append seconds ahead of the
-        // starting playhead. Correct only in follow-live mode, never during rewind.
-        if followingLive, !isPaused, current != nil, live.primed, output.failure == nil,
-           span.behind_ms > live.delay + live.tolerance + 2_000,
-           lastLiveRefresh.map({ $0.duration(to: .now) >= .seconds(2) }) ?? true {
-            lastLiveRefresh = .now
-            output.seek(nil)
-        }
         if let failure = output.failure { health = .failed(failure) }
         else {
             switch health {
@@ -289,10 +318,48 @@ public final class RadioModel: ObservableObject {
             default: break
             }
         }
-        if changedTitle || isLive != oldLive { updateNowPlaying() }
+        let live = ring.liveEdge
+        // Following live is live; otherwise, as on the Mac, near enough to it is (and an
+        // HLS station's own start, a segment and a half back, always counts).
+        isLive = current != nil && !isPaused && health == .ready
+            && (followingLive || span.behind_ms < max(Self.liveMs, live.delay + live.tolerance))
+        // A station's connect burst (Rinse FM sends 16 s) or a reconnection can append
+        // seconds ahead of the starting playhead, and the offset then holds: playback
+        // doesn't drift. Bring it back to the live target: at once when it's far out, and
+        // when it's only just outside the target's window once it has stayed there long
+        // enough not to be jitter or an HLS segment's publish. Only in follow-live mode,
+        // never during rewind.
+        let window = live.delay + live.tolerance
+        let following = followingLive && !isPaused && current != nil && live.primed && output.failure == nil
+        lagSince = following && span.behind_ms > window ? lagSince ?? .now : nil
+        let settled = lagSince.map { $0.duration(to: .now) >= .milliseconds(max(4_000, live.delay * 2)) } ?? false
+        if following, span.behind_ms > window + 2_000 || settled,
+           lastLiveRefresh.map({ $0.duration(to: .now) >= .seconds(2) }) ?? true {
+            lastLiveRefresh = .now
+            lagSince = nil
+            output.seek(nil)
+        }
+        hasAudioLeft = Self.audioLeft(behindMs: current == nil ? nil : span.behind_ms,
+                                      queued: output.hasQueued, decodable: output.failure == nil)
+        if changedTitle || isLive != oldLive || needsRetry != oldRetry { updateNowPlaying() }
     }
 
     private var lastFailedChunk: UInt64?
+
+    /// Nearer live than this is live: the Mac's `LIVE_MS`.
+    static let liveMs: Int64 = 8_000
+    /// The same song heard again within this long is the same airing: the Mac's `SAME_SONG`.
+    static let sameSongMs: Int64 = 15 * 60_000
+
+    /// The song identified again: the station's latest capture, if it's this song heard in
+    /// the same airing.
+    private func heardJustNow(station: String, title: String, artist: String, at: Int64) -> RadioCapture? {
+        guard let last = captures.filter({ $0.station == station }).max(by: { $0.heard_at_ms < $1.heard_at_ms }),
+              last.title.caseInsensitiveCompare(title) == .orderedSame,
+              last.artist.caseInsensitiveCompare(artist) == .orderedSame,
+              abs(at - last.heard_at_ms) < Self.sameSongMs else { return nil }
+        return last
+    }
 
     private func interruption(began: Bool, resume: Bool) {
         interrupted = began || !resume
@@ -307,6 +374,29 @@ public final class RadioModel: ObservableObject {
     }
 
     #if DEBUG
+    /// The failure rules without a stream: a station whose address isn't a stream still
+    /// takes the player from a song, to say why; and what's held plays on through a failure,
+    /// with Retry only once it's played out.
+    func failureProbe() -> Bool {
+        stop()
+        defer { stop() }
+        try? PlaybackSession.shared.activate(.music)
+        tune(RadioStation(name: "Broken Station", url: "sample:not-a-stream", about: "", added: true))
+        guard PlaybackSession.shared.owner == .radio, ownsPlayback, case .failed = health, needsRetry,
+              MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 0 else {
+            return false
+        }
+        // (ms behind live, decoded audio waiting, decoder still working) → audio left
+        let cases: [(Int64?, Bool, Bool, Bool)] = [
+            (nil, false, true, false),       // nothing held
+            (300_000, false, true, true),    // held and behind: it plays on
+            (400, false, true, false),       // played to the end
+            (400, true, true, true),         // the last of it still to be heard
+            (300_000, false, false, false),  // held, but it can't be decoded
+        ]
+        return cases.allSatisfy { Self.audioLeft(behindMs: $0.0, queued: $0.1, decodable: $0.2) == $0.3 }
+    }
+
     /// Exercise the model transition directly, without a live stream or a system interruption.
     func interruptionProbe() throws -> Bool {
         guard let station = stations.first else { return false }
@@ -339,7 +429,7 @@ public final class RadioModel: ObservableObject {
             MPMediaItemPropertyTitle: nowPlaying ?? station.name,
             MPMediaItemPropertyArtist: station.name,
             MPNowPlayingInfoPropertyIsLiveStream: isLive,
-            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : 1.0
+            MPNowPlayingInfoPropertyPlaybackRate: isPaused || needsRetry ? 0.0 : 1.0
         ]
     }
 }

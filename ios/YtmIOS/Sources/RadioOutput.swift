@@ -39,6 +39,8 @@ final class RadioOutput {
 
     var positionLine: Int64? { fifo.positionLine }
     var failure: String? { fifo.failure }
+    /// Decoded audio is waiting to be heard.
+    var hasQueued: Bool { fifo.count > 0 }
 
     private final class Feed: @unchecked Sendable {
         let ring: RadioRing

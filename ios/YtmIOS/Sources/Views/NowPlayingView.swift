@@ -154,14 +154,19 @@ struct NowPlayingView: View {
 
             gap(min: 16, max: .infinity)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: radio.onAirLine ?? station.name)
+                let show = RadioFormat.worthShowing(radio.nowPlaying)
+                Text(verbatim: show ?? station.name)
                     .font(.title2.bold())
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                Text(verbatim: radio.onAirLine == nil ? station.about : station.name)
-                    .font(.body)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .lineLimit(1)
+                if let problem = radio.streamProblem {
+                    StreamProblem(text: problem).font(.body)
+                } else {
+                    Text(verbatim: show == nil ? station.about : station.name)
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.7))
+                        .lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             gap(min: 14, max: 36)
