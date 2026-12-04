@@ -14,6 +14,7 @@ final class MemoryVault: HandoffVault, @unchecked Sendable {
     private let lock = NSLock()
     private var held: HandoffStored
     private var failingSaves = false
+    private var failNextSave = false
     private var failingClears = false
     /// Runs inside each save, on the vault's queue.
     private var onSave: (@Sendable () -> Void)?
@@ -25,6 +26,7 @@ final class MemoryVault: HandoffVault, @unchecked Sendable {
 
     var stored: HandoffStored { lock.withLock { held } }
     func failSaves(_ on: Bool) { lock.withLock { failingSaves = on } }
+    func failOneSave() { lock.withLock { failNextSave = true } }
     func failClears(_ on: Bool) { lock.withLock { failingClears = on } }
     func duringSave(_ work: (@Sendable () -> Void)?) { lock.withLock { onSave = work } }
     /// Saves from now on wait until `release()`.
@@ -49,7 +51,10 @@ final class MemoryVault: HandoffVault, @unchecked Sendable {
             gate.wait()
             lock.withLock { waiting -= 1 }
         }
-        let (fail, work) = lock.withLock { (failingSaves, onSave) }
+        let (fail, work) = lock.withLock {
+            defer { failNextSave = false }
+            return (failingSaves || failNextSave, onSave)
+        }
         work?()
         if fail { throw Failed() }
         lock.withLock { held = .record(record) }
@@ -138,9 +143,9 @@ final class Mac {
     }
 
     /// Frames for what the session sends, and its effects.
-    func apply(_ event: Data) -> (frames: [Data], effects: [[String: Any]]) {
-        guard let update = rawApply(event) else { return ([], []) }
-        let frames = update.outbound.compactMap { codec.seal($0, nowMs: HandoffClock.nowMs()) }
+    func apply(_ event: Data, nowMs: UInt64 = HandoffClock.nowMs()) -> (frames: [Data], effects: [[String: Any]]) {
+        guard let update = rawApply(event, nowMs: nowMs) else { return ([], []) }
+        let frames = update.outbound.compactMap { codec.seal($0, nowMs: nowMs) }
         return (frames, update.effects)
     }
 
@@ -152,17 +157,17 @@ final class Mac {
     /// Opens what the iPhone sent since last time and hands it to the session; returns
     /// those messages' types.
     @discardableResult
-    func drain(_ links: MemoryLinks) -> [String] {
+    func drain(_ links: MemoryLinks, nowMs: UInt64? = nil) -> [String] {
         var types: [String] = []
         for frame in links.take() {
-            guard let message = codec.open(frame, nowMs: HandoffClock.nowMs()),
+            guard let message = codec.open(frame, nowMs: nowMs ?? HandoffClock.nowMs()),
                   let dict = try? JSONSerialization.jsonObject(with: message) as? [String: Any] else { continue }
             if dict["type"] as? String == "command", let command = dict["data"] as? [String: Any] {
                 types.append("command:\(command["type"] as? String ?? "?")")
             } else {
                 types.append(dict["type"] as? String ?? "?")
             }
-            effects += apply(HandoffEvent.inbound(message, via: .lan)).effects
+            effects += apply(HandoffEvent.inbound(message, via: .lan), nowMs: nowMs ?? HandoffClock.nowMs()).effects
         }
         seen += types
         return types
@@ -181,9 +186,9 @@ final class Mac {
         return HandoffEvent.localState(state, generation: generation)
     }
 
-    private func rawApply(_ event: Data) -> (outbound: [Data], effects: [[String: Any]])? {
+    private func rawApply(_ event: Data, nowMs: UInt64) -> (outbound: [Data], effects: [[String: Any]])? {
         // The session's raw effects: the iPhone's HandoffEffect only parses what the iPhone acts on.
-        guard let update = session.apply(event, nowMs: HandoffClock.nowMs()) else { return nil }
+        guard let update = session.apply(event, nowMs: nowMs) else { return nil }
         let effects = update.effects.map { effect -> [String: Any] in
             switch effect {
             case .apply(let command): ["type": "apply_command", "command": command.json]
@@ -261,6 +266,9 @@ enum Probe {
         await startsAckOnlyWhenThere()
         await pausedMacStaysThePlayer()
         await ackAndDeadlineAreOneDecision()
+        await ackSaveFailuresNeverPauseTheMac()
+        await ownershipOnlyChangesOnConfirmedPlayback()
+        await takeoverHoldsForSourcePause()
         await onlyChangesAnswerTaps()
         await queueWithNullsFitsInAFrame()
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
@@ -498,6 +506,8 @@ enum Probe {
             mac.drain(links)
             check(!model.remoteIsThePlayer, "paused move to the Mac: this iPhone is the player until it's moved")
             let id = mac.effects.last { $0["type"] as? String == "start_from_snapshot" }?["transfer_id"] as? String ?? ""
+            await deliver(mac, model, playing: true, title: "Mac starts before ack")
+            check(!model.remoteIsThePlayer, "move to the Mac: target State doesn't take ownership before ack")
             for frame in mac.apply(mac.state(playing: false, title: "Moved song")).frames + mac.apply(HandoffEvent.started(id)).frames {
                 model.receive(frame, via: .lan)
             }
@@ -507,10 +517,12 @@ enum Probe {
     }
 
     /// The Mac pushes to an idle phone; returns once the start is under way here.
-    static func pushedHere() async -> (HandoffModel, MemoryLinks, MemoryVault, Mac, FakePlayback) {
+    static func pushedHere(at nowMs: UInt64 = HandoffClock.nowMs()) async -> (HandoffModel, MemoryLinks, MemoryVault, Mac, FakePlayback) {
         let playback = FakePlayback(HandoffState.idle(phone))
         let (model, links, vault, mac) = await pair(playback)
-        for frame in mac.apply(mac.state(playing: true)).frames + mac.apply(HandoffEvent.push).frames { model.receive(frame, via: .lan) }
+        for frame in mac.apply(mac.state(playing: true)).frames + mac.apply(HandoffEvent.push, nowMs: nowMs).frames {
+            model.receive(frame, via: .lan)
+        }
         await settle(model)
         mac.drain(links)
         return (model, links, vault, mac, playback)
@@ -520,41 +532,46 @@ enum Probe {
     /// the start is undone: never neither.
     static func ackAndDeadlineAreOneDecision() async {
         // Ready while another job's write is held: the ack queues behind it, and the
-        // deadline passes before its turn.
+        // send margin passes before its turn, but the Mac still has time to get a failure.
         do {
-            let (model, links, vault, mac, playback) = await pushedHere()
+            let pushedAt = HandoffClock.nowMs()
+            let (model, links, vault, mac, playback) = await pushedHere(at: pushedAt)
             let started = playback.generation
             vault.hold()
             model.send(.next)
             check(await until { vault.waitingSaves == 1 }, "deadline: a write is held")
             playback.ready = true
-            try? await Task.sleep(for: .milliseconds(200))
-            model.now = { HandoffClock.nowMs() + 11_000 }
+            check(await until { model.hasQueuedStartAcknowledgment }, "deadline: the ack is queued behind the held write")
+            let atMargin = pushedAt + 9_550
+            model.now = { atMargin }
             check(await until { playback.abandoned.contains(started) }, "deadline: the start is undone while the write is still held")
             vault.release()
             await settle(model)
             model.now = HandoffClock.nowMs
-            mac.drain(links)
-            check(!mac.seen.contains("handoff_started") && !mac.saw("pause_local"), "deadline: and no ack goes out once it's released")
+            mac.drain(links, nowMs: atMargin)
+            check(mac.seen.contains("handoff_failed") && mac.saw("transfer_failed") && !mac.seen.contains("handoff_started") && !mac.saw("pause_local"), "deadline: missed the margin, so sends failure instead of ack")
             check(playback.state.playing == false && model.problem != nil && model.transfer == nil, "deadline: not left playing, and it says so")
         }
-        // The ack's own write is held across the deadline (the new playback has gone out
-        // already, so the ack's is the only write).
-        do {
-            let (model, links, vault, mac, playback) = await pushedHere()
+        // The ack's own write is held past the margin, with and without time left for failure.
+        for actuallyExpired in [false, true] {
+            let pushedAt = HandoffClock.nowMs()
+            let (model, links, vault, mac, playback) = await pushedHere(at: pushedAt)
             let started = playback.generation
-            model.publishLocal()
-            await settle(model)
-            mac.drain(links)
-            vault.hold()
-            playback.ready = true
-            check(await until { vault.waitingSaves == 1 }, "deadline: the ack's job is saving")
-            model.now = { HandoffClock.nowMs() + 11_000 }
+            guard await holdAck(model, vault, playback) else { return check(false, "deadline: the ack's job is saving") }
+            let advanced = pushedAt + (actuallyExpired ? 11_000 : 9_550)
+            model.now = { advanced }
             check(await until { playback.abandoned.contains(started) }, "deadline: undone while the ack's write is held")
             vault.release()
             await settle(model)
             model.now = HandoffClock.nowMs
-            mac.drain(links)
+            if actuallyExpired {
+                let expired = mac.apply(HandoffEvent.tick, nowMs: advanced)
+                check(expired.effects.contains { $0["reason"] as? String == "timeout" }, "deadline: after expiry, the Mac's own timeout settles it")
+            }
+            mac.drain(links, nowMs: advanced)
+            if !actuallyExpired {
+                check(mac.seen.contains("handoff_failed") && mac.saw("transfer_failed"), "deadline: held ack save missed the margin, reports failure")
+            }
             check(!mac.seen.contains("handoff_started") && !mac.saw("pause_local"), "deadline: the saved ack is never sent")
             check(playback.state.playing == false, "deadline: not left playing")
         }
@@ -567,6 +584,107 @@ enum Probe {
             vault.release()
             check(await until { mac.drain(links); return mac.saw("pause_local") }, "deadline: released in time, the ack goes out and the Mac pauses")
             check(playback.abandoned.isEmpty && model.transfer == nil, "deadline: nothing undone")
+        }
+    }
+
+    /// Hold the ack's save specifically, not the State that precedes it.
+    static func holdAck(_ model: HandoffModel, _ vault: MemoryVault, _ playback: FakePlayback) async -> Bool {
+        model.publishLocal()
+        await settle(model)
+        vault.hold()
+        playback.ready = true
+        let waiting = await until { vault.waitingSaves == 1 }
+        if waiting { return true }
+        vault.release()
+        return false
+    }
+
+    static func ackSaveFailuresNeverPauseTheMac() async {
+        for replace in [true, false] {
+            let (model, links, vault, mac, playback) = await pushedHere()
+            guard await holdAck(model, vault, playback) else { return check(false, "ack save: write held") }
+            if replace {
+                playback.state = song("Replacement")
+                playback.replace()
+            } else {
+                vault.failOneSave()
+            }
+            vault.release()
+            await settle(model)
+            mac.drain(links)
+            let reason = replace ? "generation replaced" : "save failed"
+            check(mac.seen.contains("handoff_failed") && mac.saw("transfer_failed"), "ack save: \(reason), Mac gets failure")
+            check(!mac.seen.contains("handoff_started") && !mac.saw("pause_local"), "ack save: \(reason), Mac doesn't pause")
+            check(model.transfer == nil && model.problem != nil && playback.state.playing == replace,
+                  "ack save: \(reason), undo leaves any replacement alone")
+        }
+    }
+
+    static func ownershipOnlyChangesOnConfirmedPlayback() async {
+        do {
+            let playback = FakePlayback(HandoffState.idle(phone))
+            let (model, links, _, mac) = await pair(playback)
+            await deliver(mac, model, playing: false)
+            check(model.remoteIsThePlayer, "ownership: paused Mac is the only player")
+            for frame in mac.apply(HandoffEvent.push).frames { model.receive(frame, via: .lan) }
+            await settle(model)
+            let started = playback.generation
+            await deliver(mac, model, playing: false, title: "Mac heartbeat while loading")
+            check(model.remoteIsThePlayer && model.transfer == .toHere, "ownership: loading phone doesn't steal a paused Mac's Now Playing")
+            playback.ready = false
+            check(await until { playback.abandoned.contains(started) }, "ownership: failed transfer undone")
+            await settle(model)
+            mac.drain(links)
+            check(model.remoteIsThePlayer && mac.seen.contains("handoff_failed"), "ownership: failed transfer leaves the Mac selected")
+        }
+        do {
+            let (model, _, _, mac) = await pair(FakePlayback(song(playing: false)))
+            await deliver(mac, model, playing: false)
+            check(!model.remoteIsThePlayer, "ownership: iPhone owns Now Playing when both start paused")
+            model.remoteTogglePlay()
+            check(model.remote?.playing == true && !model.remoteIsThePlayer, "ownership: Resume shows without taking over before confirmation")
+            model.now = { HandoffClock.nowMs() + HandoffModel.intentGrace + 1 }
+            check(await until { model.remote?.playing == false }, "ownership: unconfirmed Resume expires")
+            check(!model.remoteIsThePlayer, "ownership: expired Resume leaves the iPhone selected")
+            model.now = HandoffClock.nowMs
+            model.remoteTogglePlay()
+            await deliver(mac, model, playing: true)
+            check(model.remoteIsThePlayer, "ownership: confirmed Mac playback changes the player")
+        }
+    }
+
+    static func takeoverHoldsForSourcePause() async {
+        for release in ["pause", "peer loss", "expiry"] {
+            let (model, links, vault, mac, playback) = await pushedHere()
+            guard await holdAck(model, vault, playback) else { return check(false, "takeover: ack saving") }
+            let ackAt = HandoffClock.nowMs()
+            model.now = { ackAt }
+            let heartbeat = mac.apply(mac.state(playing: true, title: "Mac heartbeat before ack")).frames
+            // The audio rendered before the save, but is paused by the time it finishes.
+            playback.state.playing = false
+            vault.release()
+            await settle(model)
+            check(model.transfer == nil && !model.remoteIsThePlayer, "takeover: a paused iPhone owns Now Playing once the ack leaves")
+            if release != "expiry" { mac.drain(links) }
+            for frame in heartbeat { model.receive(frame, via: .lan) }
+            await settle(model)
+            check(!model.remoteIsThePlayer, "takeover: a stale playing State doesn't take ownership back")
+            switch release {
+            case "pause":
+                await deliver(mac, model, playing: false)
+                check(!model.remoteIsThePlayer, "takeover: both paused, iPhone still owns Now Playing")
+                await deliver(mac, model, playing: true)
+                check(model.remoteIsThePlayer, "takeover: a fresh Mac play edge can own Now Playing")
+            case "peer loss":
+                for frame in mac.apply(HandoffEvent.bye).frames { model.receive(frame, via: .lan) }
+                await settle(model)
+                check(model.remote == nil, "takeover: the Mac went away")
+                await deliver(mac, model, playing: true)
+                check(model.remoteIsThePlayer, "takeover: after peer loss, confirmed Mac playback can own Now Playing")
+            default:
+                model.now = { ackAt + 3_001 }
+                check(await until { model.remoteIsThePlayer }, "takeover: if no pause arrives, confirmed playback wins after three seconds")
+            }
         }
     }
 
@@ -678,11 +796,14 @@ enum Probe {
 
         let playback = FakePlayback(state)
         let (model, links, _, mac) = await pair(playback)
+        // This tests frame size, not a transfer timing out while the host is busy.
+        let at = HandoffClock.nowMs()
+        model.now = { at }
         model.playOnMac()
         await settle(model)
         let biggest = links.sent.map(\.count).max() ?? 0
         check(biggest <= 64 * 1024 && biggest > 50_000, "nulls: the Handoff seals, \(biggest) bytes")
-        mac.drain(links)
+        mac.drain(links, nowMs: at)
         check(mac.saw("start_from_snapshot"), "nulls: the Mac opens the Handoff")
     }
 }

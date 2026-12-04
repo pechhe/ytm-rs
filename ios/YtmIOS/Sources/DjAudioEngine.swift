@@ -75,9 +75,11 @@ public final class DjAudioEngine: ObservableObject {
     /// The play whose move here went wrong: its seek there, or its getting ready paused
     /// there, didn't finish.
     private var carryFailedToken: Int?
-    /// The play moved here paused whose sound is decoded and ready at where it was moved from.
+    /// The carried seek that completed, and the play proved decoded by rendering or preroll.
+    private var carriedSeekToken: Int?
     private var primedToken: Int?
     private var priming: NSKeyValueObservation?
+    private var primeAttempt = 0
 
     // Real-time Rust DJ filter DSP engine for local audio files & offline playback
     private let audioEngine = AVAudioEngine()
@@ -281,10 +283,15 @@ public final class DjAudioEngine: ObservableObject {
     /// still loading arrives paused.
     public func pause() {
         fadingToken = nil
+        // Capture rendering before AVPlayer switches to paused. If it hasn't rendered
+        // yet but reached the carried position, preroll there instead.
+        let needsPrime = isPlaying && carriedSeekToken == playToken && !carryFailed && !isPrimed
+        if needsPrime && isRendering { primedToken = playToken }
         activePlayer?.pause()
         activePlayer?.volume = 1
         if attachedToken != playToken { heldToken = playToken }
         isPlaying = false
+        if needsPrime, !isPrimed, let activePlayer { prime(activePlayer, token: playToken) }
         updateNowPlayingInfo()
     }
 
@@ -302,12 +309,23 @@ public final class DjAudioEngine: ObservableObject {
             return
         }
         isPlaying = true
+        // Ignore results from the paused attempt if another pause starts a new preroll.
+        primeAttempt += 1
+        priming = nil
+        activePlayer?.cancelPendingPrerolls()
         // Mid-way to a carried-over start, it plays once there.
         if seekingToken != playToken { activePlayer?.play() }
         updateNowPlayingInfo()
     }
 
     public func seek(to seconds: Double) {
+        if carriedSeekToken == playToken || seekingToken == playToken {
+            // A different seek can't establish readiness at the carried position.
+            carryFailedToken = playToken
+            primeAttempt += 1
+            priming = nil
+            activePlayer?.cancelPendingPrerolls()
+        }
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         activePlayer?.seek(to: target)
         positionSecs = seconds
@@ -494,10 +512,10 @@ public final class DjAudioEngine: ObservableObject {
                         // Not there: the move fails, rather than play from somewhere else.
                         self.carryFailedToken = token
                         self.isPlaying = false
-                    } else if self.isPlaying {
-                        player.play()
-                    } else {
-                        self.prime(player, token: token)
+                    } else if !self.carryFailed {
+                        self.carriedSeekToken = token
+                        if self.isPlaying { player.play() }
+                        else { self.prime(player, token: token) }
                     }
                     self.updateNowPlayingInfo()
                 }
@@ -533,16 +551,19 @@ public final class DjAudioEngine: ObservableObject {
     /// Gets play `token`, paused where it was moved to, ready to sound at once: its audio
     /// there decoded, not just the item loaded.
     private func prime(_ player: AVPlayer, token: Int) {
+        primeAttempt += 1
+        let attempt = primeAttempt
         priming = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
-                guard let self, token == self.playToken, self.priming != nil, item.status != .unknown else { return }
+                guard let self, token == self.playToken, attempt == self.primeAttempt,
+                      self.priming != nil, item.status != .unknown else { return }
                 self.priming = nil
                 guard item.status == .readyToPlay else { return }
                 // Played meanwhile: playing is its own proof.
                 guard !self.isPlaying, player.rate == 0 else { return }
                 player.preroll(atRate: 1) { [weak self] done in
                     Task { @MainActor [weak self] in
-                        guard let self, token == self.playToken else { return }
+                        guard let self, token == self.playToken, attempt == self.primeAttempt else { return }
                         if done {
                             self.primedToken = token
                         } else if !self.isPlaying {
