@@ -60,6 +60,14 @@ struct RadioDebugView: View {
                 if RadioModel.dedupeProbe() { record("PASS: A song asked about again after another was caught returned its first capture.") }
                 else { record("FAIL: A song asked about again after another was caught was saved twice, or matched the wrong capture.") }
             }
+            if args.contains("--radio-schedule-check") {
+                if RadioFormat.scheduleDayProbe() { record("PASS: Today's schedule ended at local midnight on the days the clocks change, with tomorrow's shows apart.") }
+                else { record("FAIL: Today's schedule ended at the wrong time on a day the clocks change, or mixed in tomorrow's shows.") }
+            }
+            if args.contains("--radio-shows-check") {
+                if await radio.showsProbe() { record("PASS: A schedule was kept at once with the pictures already read, though others were slow, and a forgotten station's old read left the new line-up alone.") }
+                else { record("FAIL: A slow picture held up the schedule or hid a picture already read, or a forgotten station's old read overwrote the new line-up.") }
+            }
             // `--radio-denied-check <url>`: a stream that refuses before sending any audio.
             if let i = args.firstIndex(of: "--radio-denied-check"), args.indices.contains(i + 1) { await deniedProbe(args[i + 1]) }
             // `--radio-rewind-check <url>`: a stream that sends some audio, drops, and refuses

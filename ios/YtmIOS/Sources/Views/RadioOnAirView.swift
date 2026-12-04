@@ -6,6 +6,8 @@ import SwiftUI
 struct RadioOnAirView: View {
     @EnvironmentObject private var radio: RadioModel
     @State private var addingStream = false
+    /// The show's picture in the hero, once it's there to see.
+    @State private var pictured: String?
 
     var body: some View {
         ScrollView {
@@ -49,7 +51,7 @@ struct RadioOnAirView: View {
         let show = radio.streamProblem == nil ? radio.heardShow : nil
         let line = show.map(RadioFormat.title) ?? RadioFormat.worthShowing(radio.nowPlaying)
         return HStack(alignment: .center, spacing: 16) {
-            StationArt(name: station.name, image: show?.image, size: 112)
+            StationArt(name: station.name, image: show?.image, size: 112) { pictured = $0 }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     if radio.isLive {
@@ -60,8 +62,8 @@ struct RadioOnAirView: View {
                     }
                     if line != nil {
                         // The show's picture in the station's place: the station's own
-                        // beside its name.
-                        if show?.image != nil {
+                        // beside its name, once the picture is there to see.
+                        if let image = show?.image, pictured == image {
                             StationTile(name: station.name, on: true, size: 22).padding(.leading, 2)
                         }
                         Text(verbatim: station.name).foregroundStyle(.secondary).lineLimit(1)
@@ -77,7 +79,10 @@ struct RadioOnAirView: View {
                 } else if radio.health == .connecting {
                     Text("Connecting…").font(.subheadline).foregroundStyle(.secondary)
                 } else if let show {
-                    Text(verbatim: RadioFormat.hours(show)).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    Text(verbatim: RadioFormat.when(show)).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    if let about = show.about {
+                        Text(verbatim: about).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                    }
                     if let next = radio.nextShow {
                         Text("Next: \(RadioFormat.title(next)) at \(RadioFormat.clock(next.start_ms))")
                             .font(.footnote.weight(.semibold)).lineLimit(1)
@@ -120,62 +125,49 @@ struct RadioOnAirView: View {
     }
 }
 
-/// Today's line-up on the station on, from the show on now (or the next few, late at
-/// night), each with its picture where the schedule has them: the Mac's.
+/// Today's line-up on the station on, from the show on now, each with its picture (the
+/// station's own where a show has none, so every row has one, even when none has); late
+/// at night, the first few of tomorrow's under it, said to be tomorrow's. Days are the
+/// device's own, ending at its local midnight. The Mac's.
 private struct ShowSchedule: View {
     @EnvironmentObject private var radio: RadioModel
     let station: RadioStation
 
-    /// The most shown, so what's below stays near.
-    private static let rows = 6
-
-    private var shows: [RadioShow] {
-        let now = Int64(Date().timeIntervalSince1970 * 1_000)
-        let midnight = Calendar.current.startOfDay(for: .now).addingTimeInterval(86_400).timeIntervalSince1970 * 1_000
-        let today = radio.lineup.filter { $0.end_ms > now && Double($0.start_ms) < midnight }.prefix(Self.rows)
-        return today.count >= 3 ? Array(today) : Array(radio.lineup.filter { $0.end_ms > now }.prefix(3))
-    }
-
     var body: some View {
-        let shows = shows
-        if !shows.isEmpty {
-            let now = Int64(Date().timeIntervalSince1970 * 1_000)
-            let pictures = shows.contains { $0.image != nil }
-            let followable = RadioAlerts.canFollow(on: station.url)
+        let now = RadioRing.now
+        let (today, tomorrow) = RadioFormat.restOfDay(radio.lineup, now: now)
+        if !today.isEmpty || !tomorrow.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Today on \(station.name)").font(.title3.bold())
-                ForEach(shows, id: \.start_ms) { show in
-                    let on = show.isOn(at: now)
-                    HStack(spacing: 12) {
-                        Text(verbatim: RadioFormat.clock(show.start_ms))
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(on ? Color.pink : .secondary)
-                            .frame(width: 46, alignment: .leading)
-                        if pictures {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.primary.opacity(0.07))
-                                .frame(width: 40, height: 40)
-                                .overlay {
-                                    if let url = show.image.flatMap(URL.init(string:)) {
-                                        ShowPicture(url: url).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    }
-                                }
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: RadioFormat.title(show)).font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text(verbatim: show.about ?? RadioFormat.hours(show)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        if followable {
-                            FollowButton(show: show, station: station, compact: true)
-                        }
-                    }
-                    .padding(.vertical, 6).padding(.horizontal, 8)
-                    .background(on ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                Text(today.isEmpty ? "Tomorrow on \(station.name)" : "Today on \(station.name)").font(.title3.bold())
+                ForEach(today, id: \.start_ms) { row($0, now: now) }
+                if !today.isEmpty && !tomorrow.isEmpty {
+                    Text("Tomorrow").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 4)
                 }
+                ForEach(tomorrow, id: \.start_ms) { row($0, now: now) }
             }
             .padding(.top, 6)
         }
+    }
+
+    private func row(_ show: RadioShow, now: Int64) -> some View {
+        let on = show.isOn(at: now)
+        return HStack(spacing: 12) {
+            Text(verbatim: RadioFormat.clock(show.start_ms))
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(on ? Color.pink : .secondary)
+                .frame(width: 46, alignment: .leading)
+            StationArt(name: station.name, image: show.image, size: 40, on: false)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: RadioFormat.title(show)).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(verbatim: show.about ?? RadioFormat.hours(show)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if RadioAlerts.canFollow(on: station.url) {
+                FollowButton(show: show, station: station, compact: true)
+            }
+        }
+        .padding(.vertical, 6).padding(.horizontal, 8)
+        .background(on ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 

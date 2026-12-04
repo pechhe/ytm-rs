@@ -1026,6 +1026,8 @@ pub struct App {
     pub(super) disable_rtss: bool,
     /// Settings › App icon (`appicon::ALL` id).
     app_icon: &'static str,
+    /// The window shows the icon's art for while music plays (`sync_window_icon`).
+    icon_playing: bool,
     /// The tray icon, while "Close to tray" is on.
     tray: Option<crate::tray::Tray>,
     /// The window's title as last set (`sync_title`).
@@ -1320,6 +1322,7 @@ impl App {
             wgpu_renderer,
             disable_rtss,
             app_icon,
+            icon_playing: false,
             tray: None,
             window_title: crate::APP_NAME.to_owned(),
             song_notifications: get("song_notifications").is_some_and(|v| v == "1"),
@@ -2179,6 +2182,7 @@ impl eframe::App for App {
             self.sync_dj_preroll();
         }
         self.sync_title(ctx);
+        self.sync_window_icon(ctx);
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.
         if self.window_hidden || self.mini.busy() {

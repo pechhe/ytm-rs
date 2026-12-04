@@ -22,7 +22,7 @@ The areas are Radio, Library, Smart and Search; Settings opens from the account 
 - **B**: the player is the whole bottom bar, and the areas are the title's menu (a button on Radio, whose title is its switch).
 - **C**: tabs along the bottom, with the player a card above them that shrinks to a pill as a list scrolls.
 
-In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station; `-YtmDemoBroken YES` makes the song (or, with the radio, the station's stream) fail, to show how a failure reads. The demo flags work in Debug builds only, and keep what they seed in a separate fixtures library.
+In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station (`-YtmDemoStation <name>` for another, and `-YtmDemoRadioPage stations|tape` to open on that page); `-YtmDemoBroken YES` makes the song (or, with the radio, the station's stream) fail, to show how a failure reads. The demo flags work in Debug builds only, and keep what they seed in a separate fixtures library.
 
 ## Radio engine
 
