@@ -1,0 +1,154 @@
+// What the iPhone schedules for followed shows (RadioAlertPlan.make, as RadioAlerts uses
+// it), against fixture schedules, through a core made of the host Rust build. Build it with
+// cargo build -p ytm-core --locked, then run:
+// mkdir -p /tmp/radio-alert-plan-probe
+// swiftc -parse-as-library -I crates/ytm-core/include -L "$CARGO_TARGET_DIR/debug" -lytm_core \
+//   ios/YtmIOS/Sources/RadioStream.swift ios/YtmIOS/Sources/RadioAlertPlan.swift \
+//   ios/Tests/RadioAlertPlanProbe.swift -o /tmp/radio-alert-plan-probe/probe
+// /tmp/radio-alert-plan-probe/probe
+import Foundation
+import YtmCoreC
+
+@main
+struct RadioAlertPlanProbe {
+    static let nts1 = "https://stream-relay-geo.ntslive.net/stream"
+    static let nts2 = "https://stream-relay-geo.ntslive.net/stream2"
+    static let rinse = "https://admin.stream.rinse.fm/proxy/rinse_uk/stream"
+    static let hour: Int64 = 3_600_000
+    static let day = 24 * hour
+    /// Monday 7 December 2026, 00:00 UTC.
+    static let monday: Int64 = 1_796_601_600_000
+    static let now = monday + 6 * hour
+
+    static var failures = 0
+    static func check(_ ok: Bool, _ what: String) {
+        print(ok ? "ok: \(what)" : "FAIL: \(what)")
+        if !ok { failures += 1 }
+    }
+
+    static func show(_ title: String, _ hosts: String?, _ start: Int64, hours: Int64 = 2, key: String? = nil) -> RadioShow {
+        RadioShow(title: title, hosts: hosts, start_ms: start, end_ms: start + hours * hour, about: nil, image: nil, key: key)
+    }
+
+    /// The Early Bird Show, 07:00 on weekdays for `days`, its host changing each day (and
+    /// with it NTS's alias for the episode), a rerun on the weekend; around it, other shows.
+    static func nts1Shows(days: Int64) -> [RadioShow] {
+        let hosts = ["MARIA SOMERVILLE", "JACK ROLLO", "SPIRIT BLUE", "PAM", "JOHN GÓMEZ"]
+        var out: [RadioShow] = []
+        for d in 0..<days {
+            let at = monday + d * day
+            if d % 7 < 5 {
+                let host = hosts[Int(d) % hosts.count]
+                // Live, NTS titles some episodes "<show> W/ <host>", others plain with the host apart.
+                out.append(d % 2 == 0
+                    ? show("THE EARLY BIRD SHOW W/ \(host)", nil, at + 7 * hour, hours: 3, key: "the-early-bird-show-\(host.lowercased().replacingOccurrences(of: " ", with: "-"))")
+                    : show("The Early Bird Show", host, at + 7 * hour, hours: 3, key: "early-bird-\(d)"))
+            } else {
+                out.append(show("The Early Bird Show (R)", nil, at + 8 * hour, key: "early-bird-rerun"))
+            }
+            out.append(show("Soup To Nuts", "Maï-Linh", at + 11 * hour))
+            out.append(show("THE EARLY BIRD SHOWCASE", nil, at + 14 * hour))
+        }
+        return out
+    }
+
+    /// Rhythm Section on NTS 2, Thursdays at 13:00, titled two ways with the same key.
+    static func nts2Shows(days: Int64) -> [RadioShow] {
+        var out: [RadioShow] = []
+        for d in 0..<days {
+            let at = monday + d * day
+            if d % 7 == 3 {
+                out.append(show(d % 14 == 3 ? "BRADLEY ZERO PRESENTS: RHYTHM SECTION" : "Rhythm Section w/ Bradley Zero", nil, at + 13 * hour, key: "rhythmsection"))
+            }
+            out.append(show("Rhythm Section", "someone else", at + 16 * hour, key: "rhythm-section-other"))
+        }
+        return out
+    }
+
+    static func main() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-plan-probe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        guard let core = dir.path.withCString({ ytm_core_open($0) }) else { fatalError("core didn't open") }
+        defer { ytm_core_close(core) }
+
+        // Follows, made as the store makes them: from one episode each.
+        func follow(_ s: RadioShow, _ url: String, _ name: String) -> RadioFollow? {
+            let json = String(decoding: try! JSONEncoder().encode(s), as: UTF8.self)
+            return url.withCString { u in name.withCString { n in json.withCString { radioJSON(RadioFollow.self, ytm_core_radio_follow_json(core, u, n, $0, now)) } } }
+        }
+        func follows() -> [RadioFollow] { radioJSON([RadioFollow].self, ytm_core_radio_follows_json(core)) ?? [] }
+        let twoWeeks: Int64 = 14
+        let earlyBird = follow(show("The Early Bird Show", "Jack Rollo", monday - 3 * day + 7 * hour, key: "early-bird-jack"), nts1, "NTS 1")
+        let rhythm = follow(show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", nil, monday - 4 * day + 13 * hour, key: "rhythmsection"), nts2, "NTS 2")
+        check(earlyBird != nil && rhythm != nil, "two follows made through the core")
+        let stations: [(url: String, name: String, shows: [RadioShow])] = [
+            (nts1, "NTS 1", nts1Shows(days: twoWeeks)), (nts2, "NTS 2", nts2Shows(days: twoWeeks)),
+            (rinse, "Rinse FM", [show("The Early Bird Show", nil, monday + 7 * hour + 30 * 60_000)]),
+        ]
+
+        // 1. From nothing pending.
+        guard let plan = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: []) else {
+            fatalError("no plan")
+        }
+        let weekdays = (0..<twoWeeks).filter { $0 % 7 < 5 }.count
+        let reruns = (0..<twoWeeks).filter { $0 % 7 >= 5 }.count
+        let birds = plan.add.filter { $0.station_url == nts1 }
+        let rhythms = plan.add.filter { $0.station_url == nts2 }
+        check(birds.count == weekdays + reruns, "Early Bird: every episode whatever its host, and the reruns (\(birds.count) of \(weekdays)+\(reruns))")
+        check(Set(birds.map { "\($0.title) \($0.hosts ?? "")" }).count >= 5, "Early Bird: its rotating hosts' episodes, under NTS's differing titles and keys")
+        check(!plan.add.contains { $0.title.uppercased().contains("SHOWCASE") }, "not a show whose title only starts the same")
+        check(!plan.add.contains { $0.station_url == rinse }, "not a same-titled show on another network")
+        check(rhythms.count == 2 && rhythms.allSatisfy { $0.title.lowercased().contains("rhythm section") && $0.station_name == "NTS 2" },
+              "Rhythm Section: both Thursdays on NTS 2, by its key, under either title")
+        check(!plan.add.contains { $0.hosts == "someone else" }, "not NTS's other show called Rhythm Section")
+        check(plan.add.map(\.fire_at_ms) == plan.add.map(\.fire_at_ms).sorted(), "soonest first")
+        check(plan.add.allSatisfy { $0.fire_at_ms > now && !$0.heads_up && $0.fire_at_ms == $0.start_ms }, "each at its show's start, none already past")
+        check(plan.add.allSatisfy { $0.id.hasPrefix("radio-alert:") } && Set(plan.add.map(\.id)).count == plan.add.count, "unique identifiers, all the app's own")
+        check(plan.add.allSatisfy { abs($0.delay(from: now) - Double($0.fire_at_ms - now) / 1_000) < 0.001 }, "trigger intervals are the time to each start")
+        check(plan.remove.isEmpty, "nothing to remove")
+        let firstBird = birds.first
+        check(firstBird?.start_ms == monday + 7 * hour, "the first is this morning's 07:00")
+        check(plan.next.count == 2 && plan.next.first { $0.follow_id == earlyBird?.id }?.start_ms == monday + 7 * hour, "next airings, for the Following list")
+
+        // 2. Again with those pending: no change. The other app's own and stale ones.
+        let ids = plan.add.map(\.id)
+        let foreign = "someone-elses-request"
+        let stale = "radio-alert:1796000000000:on:0123456789abcdef"
+        let again = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: ids + [foreign, stale])
+        check(again?.add.isEmpty == true, "already pending: nothing added")
+        check(again?.remove == [stale], "only the app's stale request removed, another's left")
+
+        // 3. A show moved: its old request goes, the new one comes.
+        var moved = stations
+        moved[0].shows = moved[0].shows.map { $0.start_ms == monday + 8 * day + 7 * hour ? show("The Early Bird Show", "PAM", $0.start_ms + hour, hours: 3, key: "early-bird-8") : $0 }
+        let shifted = RadioAlertPlan.make(follows: follows(), stations: moved, now_ms: now, headsUp: false, cap: 64, pending: ids)
+        check(shifted?.remove.count == 1 && shifted?.add.count == 1 && shifted?.add.first?.start_ms == monday + 8 * day + 8 * hour,
+              "moved an hour: one removed, one added at the new time")
+
+        // 4. Heads-up: one 5 minutes before each, before its start.
+        let heads = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: true, cap: 64, pending: ids)
+        let soon = heads?.add.filter(\.heads_up) ?? []
+        check(soon.count == plan.add.count && soon.allSatisfy { $0.fire_at_ms == $0.start_ms - 5 * 60_000 } && heads?.remove.isEmpty == true,
+              "heads-up on: \(soon.count) added, 5 minutes before each start, the rest kept")
+
+        // 5. The cap: six weeks of mornings with the heads-up, the soonest 64.
+        let long: [(url: String, name: String, shows: [RadioShow])] = [(nts1, "NTS 1", nts1Shows(days: 42)), (nts2, "NTS 2", nts2Shows(days: 42))]
+        let all = RadioAlertPlan.make(follows: follows(), stations: long, now_ms: now, headsUp: true, cap: 1_000, pending: [])?.add ?? []
+        let capped = RadioAlertPlan.make(follows: follows(), stations: long, now_ms: now, headsUp: true, cap: 64, pending: [])?.add ?? []
+        check(all.count > 64 && capped.count == 64, "capped at 64 (\(all.count) wanted)")
+        check(capped.map(\.id) == Array(all.prefix(64)).map(\.id), "the 64 soonest")
+        let full = RadioAlertPlan.make(follows: follows(), stations: long, now_ms: now + 2 * day, headsUp: true, cap: 64, pending: capped.map(\.id))
+        let gone = capped.filter { $0.fire_at_ms <= now + 2 * day }.count
+        check(full?.add.count == gone && full?.remove.count == gone, "two days on, \(gone) past ones replaced by as many later ones")
+
+        // 6. Unfollowed: its requests all go; the other's stay.
+        _ = rhythm.map { r in r.id.withCString { ytm_core_radio_unfollow(core, $0, now + 1) } }
+        check(follows().filter { $0.following }.count == 1, "Rhythm Section unfollowed")
+        let after = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: ids)
+        check(Set(after?.remove ?? []) == Set(rhythms.map(\.id)) && after?.add.isEmpty == true, "unfollowed: its 2 removed, nothing else")
+
+        print(failures == 0 ? "PASS: radio alert plan probe" : "FAILED: \(failures)")
+        exit(failures == 0 ? 0 : 1)
+    }
+}

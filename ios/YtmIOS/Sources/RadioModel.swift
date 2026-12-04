@@ -460,7 +460,8 @@ public final class RadioModel: ObservableObject {
             guard !Task.isCancelled, currentStation?.url == url else { return }
             let wait: Int64
             if let read {
-                lineup = read.shows
+                lineup = RadioFake.added(to: read.shows, on: url)
+                RadioAlerts.shared.lineupRead(lineup, url: url)
                 failures = 0
                 wait = read.refresh_at_ms - now
             } else {

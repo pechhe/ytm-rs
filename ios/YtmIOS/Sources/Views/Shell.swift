@@ -147,6 +147,7 @@ private struct AreaScrollReport: ViewModifier {
 /// The app's root: the areas, the player, and Now Playing coming out of it.
 struct RootView: View {
     @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var alerts: RadioAlerts
     @AppStorage(ShellStyle.key) private var styleKey = ShellStyle.apple.rawValue
     @State private var area: Area = .radio
     @State private var query = ""
@@ -164,6 +165,8 @@ struct RootView: View {
                 Task { await client.search(query: found) }
             }
             .tint(.pink)
+            // A followed show's notification, tapped: Radio, on its station.
+            .onChange(of: alerts.opened) { area = .radio }
             .songNotices()
             .nowPlaying(isPresented: $showNowPlaying, from: playerSpace)
             #if DEBUG

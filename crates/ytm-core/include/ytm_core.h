@@ -139,6 +139,8 @@ char *ytm_radio_lineup_json(const char *station_url, const char *responses, int6
 // Following shows (see radio::follow). What to fetch for the shows ahead, read with
 // ytm_radio_lineup_json; NULL with no schedule source.
 char *ytm_radio_ahead_requests_json(const char *station_url, int64_t now_ms);
+// Which of stations (JSON [url]) have a show followed on their network: [url].
+char *ytm_radio_stations_to_read_json(const char *follows, const char *stations);
 // [follow ID or null] for each of shows ([Show]) on the station, from follows ([Follow]).
 char *ytm_radio_followed_json(const char *follows, const char *station_url, const char *shows);
 // {"follows", "stations": [{"url", "name", "shows"}], "now_ms", "heads_up", "cap", "pending"}

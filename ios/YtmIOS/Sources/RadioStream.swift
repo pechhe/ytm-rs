@@ -30,6 +30,9 @@ public struct RadioShow: Codable, Hashable {
     public let about: String?
     /// Its picture, square, about 640 px.
     public let image: String?
+    /// The show's own ID at its station, the same for each episode where it has one: how
+    /// following tells shows apart (see the Rust `radio::follow`).
+    public var key: String? = nil
 
     func isOn(at ms: Int64) -> Bool { start_ms <= ms && ms < end_ms }
 }
