@@ -139,9 +139,10 @@ elsewhere.
 - **Radio.** `station_id` is the station's stream URL and `station_name` its
   name; `logo`, when the sender has one, is the address of the station's logo (an
   optional field: a peer that doesn't know it ignores it, and one sent without it
-  reads as none). The target tunes its own station with that URL, or an ad-hoc one
-  built from the URL, name and logo, and draws the logo it has for the station, else
-  the one sent.
+  reads as none). Only a web address of at most 2048 bytes goes: the core leaves any
+  other out of the frame rather than lose the State as too large. The target tunes its
+  own station with that URL (as it keeps it), or an ad-hoc one built from the URL, name
+  and logo, and draws the logo it has for the station, else the one sent.
 - **Device IDs** are random UUID strings, created once and kept per install.
 
 ## Session and playback

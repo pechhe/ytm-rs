@@ -29,9 +29,14 @@ struct HandoffRadio: Codable, Equatable {
     /// peer neither sends nor reads it.
     var logo: String? = nil
 
-    /// `logo`, if it's one to fetch: a web address of a sane length.
-    var logoURL: String? {
-        logo.flatMap { l in l.count <= 2048 && (l.hasPrefix("https://") || l.hasPrefix("http://")) ? l : nil }
+    /// `logo`, if it's one to fetch.
+    var logoURL: String? { Self.fetchable(logo) }
+
+    /// A logo's address, if it's one to fetch and send: a web address of at most 2048
+    /// bytes, as the core's `handoff::logo_url`. The core leaves any other out of what it
+    /// seals too, so a huge one never costs the whole State.
+    static func fetchable(_ logo: String?) -> String? {
+        logo.flatMap { l in l.utf8.count <= 2048 && (l.hasPrefix("https://") || l.hasPrefix("http://")) ? l : nil }
     }
 }
 

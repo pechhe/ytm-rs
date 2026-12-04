@@ -91,16 +91,28 @@ pub struct Radio {
     pub station_name: String,
     pub live: bool,
     /// The station's logo's address, if the sender has one. Added after the first
-    /// release: one sent without it reads as none, and it isn't sent when there's none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// release: one sent without it reads as none. It goes across only when it's one to
+    /// fetch ([`logo_url`]): another, or a huge one, is left out rather than the State lost
+    /// as too big, whichever device fills it in.
+    #[serde(default, skip_serializing_if = "unsendable")]
     pub logo: Option<String>,
 }
 
 impl Radio {
-    /// [`Self::logo`], if it's one to fetch: a web address of a sane length.
+    /// [`Self::logo`], if it's one to fetch.
     pub fn logo_url(&self) -> Option<&str> {
-        self.logo.as_deref().filter(|l| l.len() <= 2048 && (l.starts_with("https://") || l.starts_with("http://")))
+        logo_url(self.logo.as_deref())
     }
+}
+
+/// A station logo's address, if it's one to fetch and send: a web address of at most
+/// 2048 bytes. Both ends apply it on the way out (the core writes every frame) and in.
+pub fn logo_url(logo: Option<&str>) -> Option<&str> {
+    logo.filter(|l| l.len() <= 2048 && (l.starts_with("https://") || l.starts_with("http://")))
+}
+
+fn unsendable(logo: &Option<String>) -> bool {
+    logo_url(logo.as_deref()).is_none()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,5 +247,25 @@ mod wire {
         for odd in ["file:///etc/hosts", "javascript:alert(1)", ""] {
             assert_eq!(Radio { logo: Some(odd.into()), ..got.clone() }.logo_url(), None, "{odd}");
         }
+    }
+
+    #[test]
+    fn a_logo_too_big_to_send_is_left_out_not_the_state() {
+        let huge = format!("https://kiosk.example/{}.png", "a".repeat(70_000));
+        let mut state = tests::state();
+        state.track = None;
+        state.upcoming.clear();
+        state.radio = Some(Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true, logo: Some(huge) });
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json["radio"].get("logo").is_none(), "left out");
+        assert_eq!(json["radio"]["station_name"], "Kiosk");
+        for odd in ["file:///etc/hosts", ""] {
+            state.radio.as_mut().unwrap().logo = Some(odd.into());
+            assert!(serde_json::to_value(&state).unwrap()["radio"].get("logo").is_none(), "{odd}");
+        }
+        let at_most = format!("https://kiosk.example/{}", "a".repeat(2048 - 22));
+        assert_eq!(at_most.len(), 2048);
+        state.radio.as_mut().unwrap().logo = Some(at_most.clone());
+        assert_eq!(serde_json::to_value(&state).unwrap()["radio"]["logo"], at_most.as_str());
     }
 }
