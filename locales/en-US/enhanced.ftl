@@ -305,3 +305,5 @@ radio-show-start = Start of this show
 radio-show-start-tip = Go back to the start of { $show }
 radio-show-held-tip = Go back as far as the tape holds of { $show }
 radio-schedule = Today on { $station }
+radio-schedule-tomorrow = Tomorrow on { $station }
+radio-tomorrow = Tomorrow
