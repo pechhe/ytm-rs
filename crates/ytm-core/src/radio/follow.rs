@@ -183,28 +183,43 @@ pub fn merge(mine: &mut Vec<Follow>, incoming: &[Follow]) -> Vec<Follow> {
 pub struct Schedule {
     #[serde(flatten)]
     pub lineup: Lineup,
-    /// Every request for it was answered and read, so an airing missing from it, between
-    /// its first show's start and its last's end, isn't on. Otherwise that's known only
-    /// where its shows run on unbroken ([`Schedule::spans`]): a request that failed leaves
-    /// a gap, and an alert in a gap stays.
+    /// Every request for it was answered and read.
     #[serde(default)]
     pub complete: bool,
+    /// Where it says what's on, so an airing missing there isn't on: see [`Self::spans`].
+    /// Left out, it's worked out from the shows and `complete`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<Vec<(i64, i64)>>,
 }
 
 /// Shows further apart than this aren't taken to run on from one to the next.
 const GAP_MS: i64 = 60_000;
 
 impl Schedule {
-    /// The shows ahead from the responses to `requests` ([`Source::ahead_requests`]):
-    /// complete only if each request has a response, and each reads.
-    pub fn read<'a>(source: &Source, requests: &[String], responses: impl IntoIterator<Item = (&'a str, &'a str)> + Clone) -> Result<Self, String> {
+    /// The shows from the responses to `requests` (a station's [`Source::ahead_requests`],
+    /// or its line-up's [`Source::requests`]) made at `now_ms`: complete only if each
+    /// request has a response, and each reads. What follows up on them (a later show's
+    /// picture, say) has no say. A complete read says what's on from `now_ms` (or its first
+    /// show, if that started before) to its last show's end, even where it has no show:
+    /// nothing's on there.
+    pub fn read<'a>(source: &Source, requests: &[String], responses: impl IntoIterator<Item = (&'a str, &'a str)> + Clone, now_ms: i64) -> Result<Self, String> {
         let complete = requests.iter().all(|r| responses.clone().into_iter().any(|(q, body)| q == r && source.parse(q, body).is_ok()));
-        Ok(Self { lineup: Lineup::from_responses(source, responses)?, complete })
+        let mut read = Self { lineup: Lineup::from_responses(source, responses)?, complete, known: None };
+        if complete {
+            let shows = &read.lineup.shows;
+            let end = shows.iter().map(|s| s.end_ms).max();
+            read.known = Some(end.map(|end| vec![(shows[0].start_ms.min(now_ms), end)]).unwrap_or_default());
+        }
+        Ok(read)
     }
 
-    /// Where it says what's on: from its first show's start to its last's end if it's
-    /// complete, else each run of shows one after another.
+    /// Where it says what's on: as read ([`Self::read`]), else from its first show's start
+    /// to its last's end if it's complete, else each run of shows one after another (a
+    /// request that failed leaves a gap, and an alert in a gap stays).
     pub fn spans(&self) -> Vec<(i64, i64)> {
+        if let Some(known) = &self.known {
+            return known.clone();
+        }
         let mut out: Vec<(i64, i64)> = Vec::new();
         for s in &self.lineup.shows {
             match out.last_mut() {
@@ -220,19 +235,26 @@ impl Schedule {
         self.spans().iter().any(|&(from, to)| from <= at_ms && at_ms < to)
     }
 
-    /// `fresh`, a later read of the same station's shows, taken in: all of it if it's
-    /// complete, else in place of what this had where it [`Self::spans`] (a line-up read
-    /// for what's on now, say), the rest kept as it was.
+    /// `fresh`, a later read of the same station's shows (its schedule ahead again, or a
+    /// line-up read for what's on now), taken in: in place of what this had where `fresh`
+    /// says what's on ([`Self::spans`]), the rest kept as it was. Its `complete` is the
+    /// later read's.
     pub fn overlay(&mut self, fresh: Schedule) {
-        if fresh.complete {
-            *self = fresh;
-            return;
-        }
         let spans = fresh.spans();
+        let mut known = self.spans();
+        known.extend(spans.iter().copied());
+        known.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (from, to) in known {
+            match merged.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => merged.push((from, to)),
+            }
+        }
         let mut shows = std::mem::take(&mut self.lineup.shows);
         shows.retain(|s| !spans.iter().any(|&(from, to)| from <= s.start_ms && s.start_ms < to));
         shows.extend(fresh.lineup.shows);
-        self.lineup = Lineup::new(shows);
+        *self = Self { lineup: Lineup::new(shows), complete: fresh.complete, known: Some(merged) };
     }
 }
 
@@ -557,7 +579,7 @@ mod tests {
 
     /// A complete read of `shows`.
     fn lineup(shows: Vec<Show>) -> Schedule {
-        Schedule { lineup: Lineup::new(shows), complete: true }
+        Schedule { lineup: Lineup::new(shows), complete: true, known: None }
     }
 
     #[test]
@@ -685,12 +707,12 @@ mod tests {
         // The week's eight days asked for; two answered.
         let requests = src.ahead_requests(now);
         let [d4, d5] = bbc_days();
-        let read = |days: &[&(String, String)]| Schedule::read(&src, &requests, days.iter().map(|(r, b)| (r.as_str(), b.as_str()))).unwrap();
+        let read = |days: &[&(String, String)]| Schedule::read(&src, &requests, days.iter().map(|(r, b)| (r.as_str(), b.as_str())), now).unwrap();
         let two = read(&[&d4, &d5]);
         assert!(!two.complete);
         // Every request answered: complete.
         let all: Vec<(String, String)> = requests.iter().map(|r| (r.clone(), if r == &d5.0 { d5.1.clone() } else { d4.1.clone() })).collect();
-        assert!(Schedule::read(&src, &requests, all.iter().map(|(r, b)| (r.as_str(), b.as_str()))).unwrap().complete);
+        assert!(Schedule::read(&src, &requests, all.iter().map(|(r, b)| (r.as_str(), b.as_str())), now).unwrap().complete);
 
         // A programme on tomorrow followed, and its alert pending.
         let tomorrow = two.lineup.shows.iter().find(|s| s.start_ms > now + 86_400_000 && s.key.is_some()).unwrap().clone();
@@ -727,32 +749,79 @@ mod tests {
         let before = Schedule {
             lineup: Lineup::new(vec![show("Breakfast", Some("b"), now), show("Followed", Some("f"), 3 * H), show("After", Some("x"), 4 * H)]),
             complete: true,
+            known: None,
         };
         let f = [follow(NTS1, "Followed", Some("f"))];
         let at = |s: &Schedule| plan(&f, &[Ahead { url: NTS1, name: "NTS 1", schedule: s }], now, false, 64);
         let pending: Vec<String> = at(&before).alerts.iter().map(|a| a.id.clone()).collect();
         let mut breakfast = show("Breakfast", Some("b"), now);
         breakfast.end_ms = 4 * H;
-        let on_air = Schedule { lineup: Lineup::new(vec![breakfast, show("Followed", Some("f"), 4 * H)]), complete: false };
+        let on_air = Schedule { lineup: Lineup::new(vec![breakfast, show("Followed", Some("f"), 4 * H)]), complete: false, known: None };
         let mut after = before.clone();
         after.overlay(on_air);
         assert_eq!(after.lineup.shows.iter().map(|s| s.start_ms).collect::<Vec<_>>(), [now, 4 * H]);
         let c = at(&after).reconcile(&pending);
         assert_eq!(c.remove, pending);
         assert_eq!(c.add.iter().map(|a| a.start_ms).collect::<Vec<_>>(), [4 * H]);
-        // A complete read replaces what was there.
+        // A complete read replaces what was there where it says what's on; the rest stays.
         let mut whole = before.clone();
-        whole.overlay(lineup(vec![show("Other", None, 10 * H)]));
-        assert_eq!(whole.lineup.shows.len(), 1);
+        whole.overlay(Schedule { known: Some(vec![(now, 11 * H)]), ..lineup(vec![show("Other", None, 10 * H)]) });
+        assert_eq!(whole.lineup.shows.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Other"]);
+        let mut later = before.clone();
+        later.overlay(lineup(vec![show("Other", None, 10 * H)]));
+        assert_eq!(later.lineup.shows.len(), 4);
+        assert_eq!(later.spans(), [(now, 5 * H), (10 * H, 11 * H)]);
+    }
+
+    #[test]
+    fn a_complete_line_up_read_says_nothing_is_on_before_its_first_show() {
+        // The reviewer's case: the followed show's airing at 10 s, as the schedule ahead had
+        // it; then the line-up, read in full at 0, has it at 20 s and nothing before. The
+        // gap before its first show is its too: the old alert goes, the new one comes.
+        let s = |start: i64| Show { title: "Followed".into(), start_ms: start, end_ms: start + 100, key: Some("followed".into()), ..Default::default() };
+        let f = [follow(NTS1, "Followed", Some("followed"))];
+        let at = |s: &Schedule| plan(&f, &[Ahead { url: NTS1, name: "NTS", schedule: s }], 0, false, 64);
+        let mut ahead = Schedule { lineup: Lineup::new(vec![s(10_000)]), complete: true, known: None };
+        let pending: Vec<String> = at(&ahead).alerts.iter().map(|a| a.id.clone()).collect();
+        // As Schedule::read has a complete read made at 0.
+        ahead.overlay(Schedule { lineup: Lineup::new(vec![s(20_000)]), complete: true, known: Some(vec![(0, 20_100)]) });
+        let c = at(&ahead).reconcile(&pending);
+        assert_eq!(c.remove, pending);
+        assert_eq!(c.add.iter().map(|a| a.start_ms).collect::<Vec<_>>(), [20_000]);
+        // Part read, it's known only where its shows are: the old alert stays.
+        let mut part = Schedule { lineup: Lineup::new(vec![s(10_000)]), complete: true, known: None };
+        part.overlay(Schedule { lineup: Lineup::new(vec![s(20_000)]), complete: false, known: None });
+        assert!(at(&part).reconcile(&pending).remove.is_empty());
+    }
+
+    #[test]
+    fn a_complete_read_is_known_from_when_it_was_read() {
+        let src = source_of(NTS1).unwrap();
+        let body = include_str!("../radio/testdata/shows-nts-schedule-1-ahead.json");
+        let requests = ["https://www.nts.live/api/v2/radio/schedule/1".to_owned()];
+        let responses = [(requests[0].as_str(), body)];
+        let first = Lineup::from_responses(&src, responses).unwrap().shows[0].clone();
+        let last_end = Lineup::from_responses(&src, responses).unwrap().shows.iter().map(|s| s.end_ms).max().unwrap();
+        // Read an hour before its first show: known from then.
+        let early = first.start_ms - H;
+        let read = Schedule::read(&src, &requests, responses, early).unwrap();
+        assert!(read.complete);
+        assert_eq!(read.spans(), [(early, last_end)]);
+        // Read during it: from its start.
+        assert_eq!(Schedule::read(&src, &requests, responses, first.start_ms + 1).unwrap().spans(), [(first.start_ms, last_end)]);
+        // A request unanswered: only where its shows run unbroken.
+        let both = [requests[0].clone(), "https://www.nts.live/api/v2/live".to_owned()];
+        let part = Schedule::read(&src, &both, responses, early).unwrap();
+        assert!(!part.complete && part.known.is_none() && !part.covers(early));
     }
 
     #[test]
     fn a_schedule_says_whats_on_where_it_runs_unbroken() {
         let shows = vec![show("A", None, 0), show("B", None, H), show("C", None, 5 * H)];
-        let partial = Schedule { lineup: Lineup::new(shows.clone()), complete: false };
+        let partial = Schedule { lineup: Lineup::new(shows.clone()), complete: false, known: None };
         assert_eq!(partial.spans(), [(0, 2 * H), (5 * H, 6 * H)]);
         assert!(partial.covers(H) && !partial.covers(3 * H) && partial.covers(5 * H) && !partial.covers(6 * H));
-        let complete = Schedule { lineup: Lineup::new(shows), complete: true };
+        let complete = Schedule { lineup: Lineup::new(shows), complete: true, known: None };
         assert_eq!(complete.spans(), [(0, 6 * H)]);
     }
 

@@ -143,8 +143,9 @@ struct RadioAlertPlanProbe {
         let bbcDay = try String(contentsOf: repo.appendingPathComponent("crates/ytm-core/src/radio/testdata/shows-bbc-6music-2026-12-04.json"), encoding: .utf8)
         let bbcNext = bbcDay.replacingOccurrences(of: "2026-12-04", with: "2026-12-05").replacingOccurrences(of: "2026-12-05T00:00", with: "2026-12-06T00:00")
         let readAt: Int64 = 1_796_381_100_000 // 4 December 2026, 10:45 UTC
-        let full = RadioSchedule.read(url: bbc, responses: [(dec4, bbcDay), (dec5, bbcNext)], now_ms: readAt)
-        let part = RadioSchedule.read(url: bbc, responses: [(dec4, bbcDay)], now_ms: readAt)
+        let week = bbc.withCString { radioJSON([String].self, ytm_radio_ahead_requests_json($0, readAt)) } ?? []
+        let full = RadioSchedule.read(url: bbc, requests: week, responses: [(dec4, bbcDay), (dec5, bbcNext)], now_ms: readAt)
+        let part = RadioSchedule.read(url: bbc, requests: week, responses: [(dec4, bbcDay)], now_ms: readAt)
         check(full?.complete == false && part?.complete == false, "two of the week's eight days read: not complete")
         let tomorrow = full?.shows.first { s in s.start_ms > readAt && !(part?.shows.contains { $0.start_ms == s.start_ms } ?? true) && s.key != nil }
         let tomorrowFollow = tomorrow.flatMap { follow(mac, $0, bbc, "BBC 6 Music") }
@@ -174,6 +175,40 @@ struct RadioAlertPlanProbe {
         let moved = movePlan(before)
         check(before.count == 1 && moved?.remove == before && moved?.add.map(\.start_ms) == [now + 4 * hour],
               "a line-up read moves the airing: its old request removed, the new one added")
+
+        // 13. The reviewer's RefreshProbe, as it was (its follow in the shape an earlier
+        // version made, by its NTS ID): the schedule ahead has the followed
+        // airing at 10 s; the line-up, read in full at 0, has it at 20 s and nothing before.
+        // A complete read says what's on from when it was made, so the old request goes too.
+        let s: (Int64) -> RadioShow = { RadioShow(title: "Followed", hosts: nil, start_ms: $0, end_ms: $0 + 100, about: nil, image: nil, key: "followed") }
+        let keyed = RadioFollow(id: "nts:followed", network: "nts", key: "followed", title_key: "followed", title: "Followed", station_url: nts1, station_name: "NTS", updated_at_ms: 0, following: true)
+        var cache = RadioSchedule(shows: [s(10_000)], complete: true)
+        func refreshPlan(_ pending: [String]) -> RadioAlertPlan? {
+            RadioAlertPlan.make(follows: [keyed], stations: [(nts1, "NTS", cache)], now_ms: 0, headsUp: false, cap: 64, pending: pending)
+        }
+        let ids = refreshPlan([])?.add.map(\.id) ?? []
+        // As RadioSchedule.read has a complete read made at 0 (checked on NTS's own below).
+        cache = cache.overlaid(with: RadioSchedule(shows: [s(20_000)], complete: true, known: [[0, 20_100]]))
+        let refreshed = refreshPlan(ids)
+        check(ids.count == 1 && refreshed?.remove == ids && refreshed?.add.map(\.start_ms) == [20_000],
+              "reviewer's moved airing: the 10 s request removed, the 20 s one added")
+        // Part read, the gap before its first show isn't its: the old request stays.
+        let partCache = RadioSchedule(shows: [s(10_000)], complete: true).overlaid(with: RadioSchedule(shows: [s(20_000)], complete: false))
+        let kept = RadioAlertPlan.make(follows: [keyed], stations: [(nts1, "NTS", partCache)], now_ms: 0, headsUp: false, cap: 64, pending: ids)
+        check(kept?.remove.isEmpty == true, "a part line-up read keeps the request in the gap before its first show")
+
+        // 14. NTS 1's line-up as read (its live listing and schedule), an hour before its
+        // first show: complete, and known from then. Without the live listing: neither.
+        let live = try String(contentsOf: repo.appendingPathComponent("crates/ytm-core/src/radio/testdata/shows-nts-live.json"), encoding: .utf8)
+        let sched = try String(contentsOf: repo.appendingPathComponent("crates/ytm-core/src/radio/testdata/shows-nts-schedule-1.json"), encoding: .utf8)
+        let lineupAsked = nts1.withCString { radioJSON([String].self, ytm_radio_show_requests_json($0, now)) } ?? []
+        let bodies = lineupAsked.map { ($0, $0.hasSuffix("/live") ? live : sched) }
+        let first = RadioSchedule.read(url: nts1, requests: lineupAsked, responses: bodies, now_ms: now)?.shows.first?.start_ms ?? 0
+        let readEarly = RadioSchedule.read(url: nts1, requests: lineupAsked, responses: bodies, now_ms: first - hour)
+        let noLive = RadioSchedule.read(url: nts1, requests: lineupAsked, responses: bodies.filter { !$0.0.hasSuffix("/live") }, now_ms: first - hour)
+        check(lineupAsked.count == 2 && readEarly?.complete == true && readEarly?.known?.first?.first == first - hour
+              && noLive?.complete == false && noLive?.known == nil,
+              "a line-up read in full is known from when it was made; one missing its live listing isn't complete")
     }
 
     static func main() throws {

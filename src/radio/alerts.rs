@@ -258,10 +258,11 @@ impl Alerts {
                 let mut failed = false;
                 for url in urls {
                     let Some(src) = source(&url) else { continue };
-                    let requests = src.ahead_requests(now_ms());
+                    let at = now_ms();
+                    let requests = src.ahead_requests(at);
                     let mut bodies = Vec::new();
                     super::shows::fetch_all(&http, requests.clone(), &mut bodies).await;
-                    match Schedule::read(&src, &requests, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str()))) {
+                    match Schedule::read(&src, &requests, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str())), at) {
                         Ok(mut s) => {
                             super::shows::dev_fake(&url, &mut s.lineup);
                             // Part read: what was read is kept, but it cancels nothing beyond
@@ -304,6 +305,21 @@ impl Alerts {
         });
         if spawned.is_err() {
             self.state.lock().unwrap().answered(generation, false, now);
+        }
+    }
+
+    /// The line-up of the station streaming from `url` read (for what's on now and next):
+    /// taken into its schedule ahead, if it has one, where it says what's on. A complete
+    /// read says that from when it was made, so an airing moved there, or gone, is
+    /// cancelled; a part read only where its shows run unbroken.
+    pub fn lineup_read(&self, url: &str, fresh: Schedule) {
+        let mut st = self.state.lock().unwrap();
+        let Some(old) = st.ahead.get(url) else { return };
+        let mut schedule = Schedule::clone(old);
+        schedule.overlay(fresh);
+        if *old.as_ref() != schedule {
+            st.ahead.insert(url.to_owned(), Arc::new(schedule));
+            st.changed();
         }
     }
 

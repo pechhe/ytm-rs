@@ -137,15 +137,22 @@ pub struct Radio {
 
 impl Radio {
     pub fn new(backend: crate::backend::Backend, db: Arc<LibraryDb>) -> Arc<Self> {
+        let alerts = alerts::Alerts::new(db.clone());
+        // A station's line-up read says what's on now and next on it: its followed shows'
+        // alerts are made to match.
+        let shows = shows::Shows::new({
+            let alerts = alerts.clone();
+            move |url, schedule| alerts.lineup_read(url, schedule)
+        });
         Arc::new(Self {
             backend,
-            alerts: alerts::Alerts::new(db.clone()),
+            alerts,
+            shows,
             db,
             output: output::Output::new(),
             session: Mutex::new(None),
             capture: Mutex::new(Capture::default()),
             captures_changed: 0.into(),
-            shows: shows::Shows::default(),
         })
     }
 

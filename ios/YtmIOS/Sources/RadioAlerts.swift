@@ -122,13 +122,16 @@ final class RadioAlerts: ObservableObject {
         work = Task { await run(readNow: readNow) }
     }
 
-    /// The station on read its line-up: what's followed on it is planned from that too.
-    /// The line-up covers less time than the schedule ahead, and may be part read: it
-    /// replaces the schedule's shows only where its own run unbroken, so an airing moved
-    /// there is cancelled, and nothing else is.
-    func lineupRead(_ shows: [RadioShow], url: String) {
-        guard let schedule = ahead[url], !shows.isEmpty else { return }
-        ahead[url] = schedule.overlaid(with: RadioSchedule(shows: shows, complete: false))
+    /// A station's line-up read (for what's on now and next): what's followed on it is
+    /// planned from that too. It covers less time than the schedule ahead, and replaces
+    /// that only where it says what's on: a complete read from when it was made to its last
+    /// show's end, so an airing moved there, or gone, is cancelled; a part read only where
+    /// its shows run unbroken.
+    func lineupRead(_ read: RadioSchedule, url: String) {
+        guard let schedule = ahead[url] else { return }
+        let overlaid = schedule.overlaid(with: read)
+        guard overlaid != schedule else { return }
+        ahead[url] = overlaid
         reschedule()
     }
 
@@ -217,7 +220,7 @@ final class RadioAlerts: ObservableObject {
                 // By the address as asked for: the core matches each response to its request.
                 responses.append((url: asked, body: String(decoding: data, as: UTF8.self)))
             }
-            guard var schedule = RadioSchedule.read(url: url, responses: responses, now_ms: now) else { continue }
+            guard var schedule = RadioSchedule.read(url: url, requests: requests, responses: responses, now_ms: now) else { continue }
             schedule.shows = RadioFake.added(to: schedule.shows, on: url)
             out[url] = schedule
         }

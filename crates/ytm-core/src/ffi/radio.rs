@@ -324,22 +324,24 @@ pub unsafe extern "C" fn ytm_radio_followed_json(follows: *const c_char, station
     })
 }
 
-/// The shows ahead on the station streaming from `station_url`, from the `responses`
-/// (`[{"url", "body"}]`) to `ytm_radio_ahead_requests_json(station_url, now_ms)`, those
-/// that failed left out: a `Schedule`, `{"shows": [Show], "complete": bool}`, complete
-/// only if every request was answered and read. Null if none could be read.
+/// The shows on the station streaming from `station_url` from the `responses`
+/// (`[{"url", "body"}]`) to `requests` (a JSON array of addresses: its
+/// `ytm_radio_ahead_requests_json`, or its line-up's `ytm_radio_show_requests_json`) made
+/// at `now_ms`, those that failed left out: a `Schedule`, `{"shows": [Show], "complete":
+/// bool, "known": [[from, to]]}`, complete only if every request was answered and read
+/// (what follows up on them, a later show's picture, has no say); see
+/// `radio::follow::Schedule::read`. Null if none could be read.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ytm_radio_ahead_read_json(station_url: *const c_char, responses: *const c_char, now_ms: i64) -> *mut c_char {
+pub unsafe extern "C" fn ytm_radio_schedule_read_json(station_url: *const c_char, requests: *const c_char, responses: *const c_char, now_ms: i64) -> *mut c_char {
     ffi_or(null_mut(), || {
         #[derive(serde::Deserialize)]
         struct Response {
             url: String,
             body: String,
         }
-        let (Some(source), Some(responses)) = (cstr_to_str(station_url).and_then(radio::shows::source), cstr_to_str(responses)) else { return null_mut() };
-        let Ok(responses) = serde_json::from_str::<Vec<Response>>(responses) else { return null_mut() };
-        let requests = source.ahead_requests(now_ms);
-        match radio::follow::Schedule::read(&source, &requests, responses.iter().map(|r| (r.url.as_str(), r.body.as_str()))) {
+        let (Some(source), Some(requests), Some(responses)) = (cstr_to_str(station_url).and_then(radio::shows::source), cstr_to_str(requests), cstr_to_str(responses)) else { return null_mut() };
+        let (Ok(requests), Ok(responses)) = (serde_json::from_str::<Vec<String>>(requests), serde_json::from_str::<Vec<Response>>(responses)) else { return null_mut() };
+        match radio::follow::Schedule::read(&source, &requests, responses.iter().map(|r| (r.url.as_str(), r.body.as_str())), now_ms) {
             Ok(schedule) => json_c_string(&schedule),
             Err(_) => null_mut(),
         }
@@ -347,7 +349,7 @@ pub unsafe extern "C" fn ytm_radio_ahead_read_json(station_url: *const c_char, r
 }
 
 /// `schedule` (a `Schedule`) with `fresh`, a later read of the same station's shows (a
-/// `Schedule`; a line-up read for what's on now isn't complete), taken in: see
+/// `Schedule`: its schedule ahead again, or a line-up read for what's on now), taken in: see
 /// `radio::follow::Schedule::overlay`. Null if either doesn't read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_radio_ahead_overlay_json(schedule: *const c_char, fresh: *const c_char) -> *mut c_char {
@@ -389,6 +391,8 @@ pub unsafe extern "C" fn ytm_radio_alert_plan_json(request: *const c_char) -> *m
             pending: Vec<String>,
         }
         let Some(Ok(mut req)) = cstr_to_str(request).filter(|r| r.len() <= MAX_INPUT * 4).map(serde_json::from_str::<Request>) else { return null_mut() };
+        // Each by its series' ID, as the store keeps them, whatever made them.
+        req.follows = radio::follow::canonical(std::mem::take(&mut req.follows));
         for s in &mut req.stations {
             s.schedule.lineup = radio::shows::Lineup::new(std::mem::take(&mut s.schedule.lineup.shows));
         }
@@ -504,13 +508,19 @@ mod tests {
             let body = include_str!("../radio/testdata/shows-nts-schedule-1-ahead.json");
             let now = 1_796_601_600_000_i64;
             let answered = serde_json::json!([{"url": "https://www.nts.live/api/v2/radio/schedule/1", "body": body}]);
-            let read = take(ytm_radio_ahead_read_json(nts.as_ptr(), cs(&answered).as_ptr(), now));
+            let asked = cs(&serde_json::json!(["https://www.nts.live/api/v2/radio/schedule/1"]));
+            let read = take(ytm_radio_schedule_read_json(nts.as_ptr(), asked.as_ptr(), cs(&answered).as_ptr(), now));
             assert_eq!(read["complete"], true);
             assert_eq!(read["shows"].as_array().unwrap().len(), 80);
-            assert!(ytm_radio_ahead_read_json(nts.as_ptr(), c"[]".as_ptr(), now).is_null());
+            assert_eq!(read["known"].as_array().unwrap().len(), 1);
+            assert!(ytm_radio_schedule_read_json(nts.as_ptr(), asked.as_ptr(), c"[]".as_ptr(), now).is_null());
+            // Its line-up's two requests, one answered: read, but not complete.
+            let lineup_asked = take(ytm_radio_show_requests_json(nts.as_ptr(), now));
+            let part = take(ytm_radio_schedule_read_json(nts.as_ptr(), cs(&lineup_asked).as_ptr(), cs(&answered).as_ptr(), now));
+            assert_eq!(part["complete"], false);
             let fresh = serde_json::json!({"shows": [show("NEW", "new", 1_796_670_000_000)], "complete": false});
             let both = take(ytm_radio_ahead_overlay_json(cs(&read).as_ptr(), cs(&fresh).as_ptr()));
-            assert_eq!(both["complete"], true);
+            assert_eq!(both["complete"], false);
             assert!(both["shows"].as_array().unwrap().iter().any(|s| s["title"] == "NEW"));
         }
     }

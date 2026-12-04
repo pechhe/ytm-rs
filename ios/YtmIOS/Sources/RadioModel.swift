@@ -522,11 +522,13 @@ public final class RadioModel: ObservableObject {
         let source = showsSource
         let schedule = await Self.within(source.scheduleTime) { await Self.readSchedule(url, now: now, known: known, source) }
         guard isReading(url, number) else { return }
-        guard case .read(let lineup, let responses, let missing)? = schedule else {
+        guard case .read(let lineup, let responses, let missing, let read)? = schedule else {
             finishShows(url, schedule ?? .failed)
             return
         }
         keepLineup(url, lineup)
+        // Followed shows' notifications, from the schedule as read: the pictures have no say.
+        if let read { RadioAlerts.shared.lineupRead(read, url: url) }
         if !missing.isEmpty,
            let (richer, fetched) = await Self.within(source.picturesTime, { await Self.readPictures(url, responses, missing: missing, now: now, source) }) ?? nil,
            isReading(url, number) {
@@ -577,7 +579,6 @@ public final class RadioModel: ObservableObject {
         read.due = max(RadioRing.now + 30_000, lineup.refresh_at_ms)
         showsReads[url] = read
         let shows = RadioFake.added(to: lineup.shows, on: url)
-        RadioAlerts.shared.lineupRead(shows, url: url)
         if lineups[url] != shows {
             lineups[url] = shows
             if url == currentStation?.url { updateNowPlaying() }
@@ -595,8 +596,9 @@ public final class RadioModel: ObservableObject {
     private enum ShowsResult {
         /// The station has no schedule to read.
         case none
-        /// With the responses it was read from, and the later shows' details not yet read.
-        case read(RadioLineup, responses: [ShowResponse], missing: [String])
+        /// With the responses it was read from, and the later shows' details not yet read;
+        /// and the schedule as read, complete or not, for followed shows' notifications.
+        case read(RadioLineup, responses: [ShowResponse], missing: [String], schedule: RadioSchedule?)
         case failed
     }
 
@@ -632,6 +634,8 @@ public final class RadioModel: ObservableObject {
         guard let requests = source.requests(url, now) else { return .none }
         var responses = await source.fetch(requests)
         guard var lineup = source.lineup(url, responses, now) else { return .failed }
+        var schedule = RadioSchedule.read(url: url, requests: requests, responses: responses.map { ($0.url, $0.body) }, now_ms: now)
+        if let shows = schedule?.shows { schedule?.shows = RadioFake.added(to: shows, on: url) }
         var missing: [String] = []
         var cached: [ShowResponse] = []
         for request in lineup.more_requests {
@@ -645,7 +649,7 @@ public final class RadioModel: ObservableObject {
             responses += cached
             lineup = source.lineup(url, responses, now) ?? lineup
         }
-        return .read(lineup, responses: responses, missing: missing)
+        return .read(lineup, responses: responses, missing: missing, schedule: schedule)
     }
 
     /// The line-up again with the `missing` details fetched (the later shows' pictures not
