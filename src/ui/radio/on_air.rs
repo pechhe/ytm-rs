@@ -60,7 +60,7 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     station_art(ui, art, &name, mark_of(snap));
     let x = art.right() + 30.0;
     let tw = rect.right() - x - 50.0;
-    let live = snap.live.health == Health::Live && snap.position_ms.is_some() && snap.behind().as_millis() < LIVE_MS as u128;
+    let live = snap.live.health == Health::Live && is_live(app, snap);
     // Live, or rewound (how far is under the bar).
     let mut lx = x;
     if live {
@@ -161,10 +161,11 @@ fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
             rewind_30(app, snap);
         }
         let behind = behind_ms(snap, pos);
-        if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
+        let badge = playback_badge(snap, is_live(app, snap));
+        if badge == Some(PlaybackBadge::Behind) && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
             go_live(app);
         }
-        if playback_badge(snap, behind) == Some(PlaybackBadge::Behind) {
+        if badge == Some(PlaybackBadge::Behind) {
             ui.add_space(8.0);
             ui.label(RichText::new(behind_label(snap, behind, Some(pos))).font(theme::semibold(13.5)).color(theme::text()));
         }

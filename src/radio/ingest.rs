@@ -163,6 +163,7 @@ async fn hls(http: &reqwest::Client, url: &str, buffer: &Timeshift, live: &Mutex
             let data = get_bytes(http, seg).await?;
             let audio = if data.first() == Some(&0x47) { crate::hls::unpack_audio(&data)? } else { data };
             buffer.push(now_ms(), (dur * 1000.0) as i64, audio);
+            buffer.note_segment((dur * 1000.0) as i64);
             next = Some(n + 1);
             let mut l = live.lock().unwrap();
             if l.health != Health::Live {

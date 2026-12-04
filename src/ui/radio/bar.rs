@@ -36,7 +36,7 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     let inner = transport_inner(&chrome);
     let pos = app.radio_ui.scrub.or(snap.position_ms);
     let behind = pos.map_or(0, |p| behind_ms(snap, p));
-    let badge = playback_badge(snap, behind);
+    let badge = playback_badge(snap, is_live(app, snap));
     let (held, state) = labels(ui, snap, behind, badge, accent);
     // Room for the widest the labels get, so the middle keeps its width as they change.
     let widest = |text: &str, font| widgets::galley(ui, text, font, theme::text(), f32::INFINITY).size().x;
@@ -80,7 +80,7 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     // The transport: back 30 s, play or pause, and live; or, once the stream has failed
     // with nothing left to play, Try again in their place (the byline says why).
     let dot_floor = full.bottom() - 3.0;
-    let is_behind = behind >= LIVE_MS;
+    let is_behind = badge == Some(PlaybackBadge::Behind);
     if failed(snap) {
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(pos2(cx, if bare { cy } else { ty }), vec2(try_w, 38.0))));
         if pill(&mut c, crate::tr!("ui-try-again"), None, true).clicked() {

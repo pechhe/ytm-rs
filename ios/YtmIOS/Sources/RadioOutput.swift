@@ -69,9 +69,8 @@ final class RadioOutput {
         func fill() {
             guard !failed, let span = ring.span() else { return }
             if readSequence == nil {
-                let live = ring.liveEdge
-                if wanted == nil && !live.primed { return }
-                let target = min(span.live_ms, max(span.oldest_ms, wanted ?? (span.live_ms - live.delay)))
+                if wanted == nil && !ring.primed { return }
+                guard let target = wanted.map({ min(span.live_ms, max(span.oldest_ms, $0)) }) ?? ring.live()?.at else { return }
                 trimLine = target - span.anchor_ms
                 fifo.setPosition(trimLine)
                 readSequence = ring.seek(target)

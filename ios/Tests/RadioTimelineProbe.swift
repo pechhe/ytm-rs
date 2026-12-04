@@ -1,8 +1,14 @@
-// Run on the host with swiftc ios/YtmIOS/Sources/RadioTimeline.swift ios/Tests/RadioTimelineProbe.swift -o /tmp/ytm-radio-timeline-probe && /tmp/ytm-radio-timeline-probe
+// Live is the Rust core's (see RadioLive). Build the host core with
+// cargo build -p ytm-core --locked, then run on the host:
+// swiftc -I crates/ytm-core/include -L "$CARGO_TARGET_DIR/debug" -lytm_core \
+//   ios/YtmIOS/Sources/{RadioTimeline,RadioLive}.swift ios/Tests/RadioTimelineProbe.swift \
+//   -o /tmp/ytm-radio-timeline-probe && /tmp/ytm-radio-timeline-probe
 import Foundation
+import YtmCoreC
 
 /// The rewind bars' playhead, as the Mac's `timeline` tests have it: pinned while live, and
-/// behind live it never goes back, nor hops, as the readings step.
+/// behind live it never goes back, nor hops, as the readings step. And live, as `RadioModel`
+/// reads it from the core: an HLS station heard live stays live.
 @main
 struct RadioTimelineProbe {
     static let t0: Int64 = 1_700_000_000_000
@@ -163,8 +169,58 @@ struct RadioTimelineProbe {
               "going live then paused, the playhead stays put: \(pausedGoing.last!)")
         check(pausedGoing.last!.live > pausedGoing.first!.position + 2_000, "the live end ran on")
 
+        // BBC Radio 6 Music, as `RadioModel.refresh` reads it every 250 ms from the core's
+        // session (the Mac's `an_hls_station_heard_live_stays_live_and_its_knob_never_goes_back`):
+        // 6 s segments, three at once on tuning in, then each fetched 0.4 to 1.4 s after it's
+        // published; heard steadily 15 s behind the station's present, so 8 to 15 s behind
+        // the newest segment. By the newest audio held, Live flickered off and on with each
+        // segment and the knob dropped back.
+        do {
+            let session = ytm_radio_create()!
+            defer { ytm_radio_destroy(session) }
+            var frame = [UInt8](repeating: 0, count: 300)
+            frame.replaceSubrange(0..<7, with: [0xff, 0xf1, 0x50, 0x80, 37, 0x9f, 0xfc])
+            let segment = Array(Array(repeating: frame, count: 30).joined())
+            func push(arrival: Int64) {
+                _ = segment.withUnsafeBufferPointer { ytm_radio_push(session, $0.baseAddress, $0.count, arrival, 6_000) }
+            }
+            func late(_ k: Int64) -> Int64 { 400 + (k * 7919 % 11) * 100 }
+            for _ in 0..<3 { push(arrival: t0 + 400) }
+            var (fetched, state, tl) = (Int64(0), RadioLive(), RadioTimeline())
+            var (shown, ahead) = ([RadioTimeline.Shown](), [Int64]())
+            for i in 0..<(120 * 60) {
+                let t = 0.5 + Double(i) / 60
+                let now = t0 + Int64(t * 1000)
+                while t0 + (fetched + 1) * 6_000 + late(fetched + 1) <= now {
+                    fetched += 1
+                    push(arrival: t0 + fetched * 6_000 + late(fetched))
+                }
+                var (live, holdBack, span) = (Int64(0), Int64(0), YtmRadioSpan())
+                guard ytm_radio_live_at(session, now, &live, &holdBack), ytm_radio_span_at(session, .max, &span) else {
+                    check(false, "nothing held at \(t)"); break
+                }
+                let heard = t0 + Int64(t * 1000) / 26 * 26 - 15_000
+                // Read four times a second, drawn every frame.
+                if i % 15 == 0 {
+                    check(state.read(behindMs: max(0, live - heard), holdBackMs: holdBack, playing: true), "at \(t) it isn't live")
+                    ahead.append(span.live_ms - heard)
+                }
+                shown.append(tl.show(range: span.oldest_ms...live, position: heard, pinned: state.isLive, coming: true,
+                                     moving: true, holdsMs: holds, now: t))
+            }
+            for (j, (a, b)) in zip(shown, shown.dropFirst()).enumerated() {
+                let t = 0.5 + Double(j + 1) / 60
+                check(b.pinned, "at \(t) it's not pinned live: \(b)")
+                check(b.ratio(b.position) >= a.ratio(a.position) && b.ago(b.position) <= a.ago(a.position),
+                      "at \(t) the knob went back (\(a) → \(b))")
+            }
+            let scene = ahead.dropFirst(4)
+            check((scene.min() ?? .max) <= 8_500 && (scene.max() ?? 0) >= 14_900,
+                  "the newest segment is 8 to 15 s ahead: \(scene.min() ?? 0)...\(scene.max() ?? 0)")
+        }
+
         if failures.isEmpty {
-            print("PASS: the rewind bars' playhead is pinned while live, stays put paused (going live too), goes to a seek at once, stops with a stalled output and is drawn where it's heard again, and otherwise never goes back or hops")
+            print("PASS: the rewind bars' playhead is pinned while live, stays put paused (going live too), goes to a seek at once, stops with a stalled output and is drawn where it's heard again, and otherwise never goes back or hops; an HLS station heard live stays live")
         } else {
             print(failures.prefix(10).joined(separator: "\n")); print("(\(failures.count) failures; last: \(failures.last!))")
             exit(1)

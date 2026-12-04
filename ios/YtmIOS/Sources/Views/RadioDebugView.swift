@@ -156,8 +156,7 @@ struct RadioDebugView: View {
     private var meetsLiveThreshold: Bool {
         // A network failure can change health before the next playback refresh.
         guard radio.health == .ready, radio.position != nil else { return false }
-        // Only HLS plays further back to ride out segment publishing jitter.
-        return radio.isSegmented ? radio.behindLive < 15 : radio.isLive
+        return radio.isLive
     }
 
     private func liveProbe() async {

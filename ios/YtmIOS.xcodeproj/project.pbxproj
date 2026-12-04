@@ -38,6 +38,7 @@
 		A10000240000000000000001 /* RadioModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000240000000000000001 /* RadioModel.swift */; };
 		A10000480000000000000001 /* RadioTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000480000000000000001 /* RadioTimeline.swift */; };
 		A10000490000000000000001 /* RadioCadence.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000490000000000000001 /* RadioCadence.swift */; };
+		A100004A0000000000000001 /* RadioLive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004A0000000000000001 /* RadioLive.swift */; };
 		A10000250000000000000001 /* PlaybackSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000250000000000000001 /* PlaybackSession.swift */; };
 		A10000260000000000000001 /* RadioDebugView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000260000000000000001 /* RadioDebugView.swift */; };
 		A10000400000000000000001 /* HandoffCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000400000000000000001 /* HandoffCore.swift */; };
@@ -84,6 +85,7 @@
 		A20000240000000000000001 /* RadioModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioModel.swift; sourceTree = "<group>"; };
 		A20000480000000000000001 /* RadioTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioTimeline.swift; sourceTree = "<group>"; };
 		A20000490000000000000001 /* RadioCadence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioCadence.swift; sourceTree = "<group>"; };
+		A200004A0000000000000001 /* RadioLive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioLive.swift; sourceTree = "<group>"; };
 		A20000250000000000000001 /* PlaybackSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/PlaybackSession.swift; sourceTree = "<group>"; };
 		A20000260000000000000001 /* RadioDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioDebugView.swift; sourceTree = "<group>"; };
 		A20000400000000000000001 /* HandoffCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffCore.swift; sourceTree = "<group>"; };
@@ -135,6 +137,7 @@
 				A20000240000000000000001 /* RadioModel.swift */,
 				A20000480000000000000001 /* RadioTimeline.swift */,
 				A20000490000000000000001 /* RadioCadence.swift */,
+				A200004A0000000000000001 /* RadioLive.swift */,
 				A20000250000000000000001 /* PlaybackSession.swift */,
 				A20000260000000000000001 /* RadioDebugView.swift */,
 				A20000030000000000000001 /* DjAudioEngine.swift */,
@@ -242,6 +245,7 @@
 				A10000240000000000000001 /* RadioModel.swift in Sources */,
 				A10000480000000000000001 /* RadioTimeline.swift in Sources */,
 				A10000490000000000000001 /* RadioCadence.swift in Sources */,
+				A100004A0000000000000001 /* RadioLive.swift in Sources */,
 				A10000250000000000000001 /* PlaybackSession.swift in Sources */,
 				A10000260000000000000001 /* RadioDebugView.swift in Sources */,
 				A10000030000000000000001 /* DjAudioEngine.swift in Sources */,

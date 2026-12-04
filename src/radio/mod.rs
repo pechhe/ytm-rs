@@ -63,6 +63,9 @@ struct Session {
     buffer: Arc<Timeshift>,
     live: Arc<Mutex<Live>>,
     stop: Arc<AtomicBool>,
+    /// Playback was live when last looked at (see `ytm_core::radio::still_live`), or was
+    /// sent there (tuning in, going live) and hasn't been heard yet.
+    at_live: AtomicBool,
 }
 
 impl Drop for Session {
@@ -286,8 +289,11 @@ pub struct Snapshot {
     pub live: Live,
     /// The moment being heard, in ms since the epoch.
     pub position_ms: Option<i64>,
-    /// The oldest and newest moments held.
+    /// The oldest moment held, and live (`Timeshift::live_at`): where playing live plays, the
+    /// one live that the badge, Go live, the bars and song capture all go by.
     pub span: Option<(i64, i64)>,
+    /// Playback is live: playing, and near live, with hysteresis (`ytm_core::radio::still_live`).
+    pub at_live: bool,
     /// What's held has all been heard, and no more is coming: the stream gave up, and
     /// playback reached the end of it.
     pub played_out: bool,
@@ -297,6 +303,19 @@ pub struct Snapshot {
     pub asking: bool,
     pub problem: Option<CaptureProblem>,
     pub identified: Option<String>,
+}
+
+/// What's held up to live at `now_ms` (`Timeshift::live_at`), and whether playback at
+/// `position` is live, `was` it when last read: playing, and near live, with hysteresis
+/// (`ytm_core::radio::still_live`). Until the output is heard (`None`), as it was sent.
+pub fn live_reading(buffer: &Timeshift, now_ms: i64, position: Option<i64>, was: bool, playing: bool) -> (Option<(i64, i64)>, bool) {
+    let span = buffer.span().zip(buffer.live_at(now_ms)).map(|((from, _), live)| (from, live));
+    let live = playing
+        && match position.zip(span) {
+            Some((p, (_, live))) => ytm_core::radio::still_live(was, live - p, buffer.hold_back()),
+            None => was,
+        };
+    (span, live)
 }
 
 impl Snapshot {
@@ -351,8 +370,8 @@ impl Radio {
             // Under capture's lock, as every change of what's heard (see `Radio::publish`).
             let mut s = self.session.lock().unwrap();
             let mut c = self.capture.lock().unwrap();
-            self.output.play_mode(buffer.clone(), output::LIVE, paused);
-            *s = Some(Session { station, buffer, live, stop });
+            self.output.play_mode(buffer.clone(), output::From::Live, paused);
+            *s = Some(Session { station, buffer, live, stop, at_live: AtomicBool::new(true) });
             c.halted();
             c.heading = None;
             c.on
@@ -371,13 +390,16 @@ impl Radio {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        if self.session.lock().unwrap().is_some() {
+        let s = self.session.lock().unwrap();
+        if let Some(s) = s.as_ref() {
             // Under capture's lock, so an ask's last check and its save come wholly before
             // or wholly after (see `Radio::publish`).
             let mut c = self.capture.lock().unwrap();
             self.output.set_paused(paused);
             if paused {
                 c.halted();
+                // Paused isn't live, however near: played again, it's live only if near.
+                s.at_live.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -390,19 +412,23 @@ impl Radio {
     pub fn seek_to(&self, at_ms: i64) {
         let s = self.session.lock().unwrap();
         if let Some(s) = s.as_ref()
-            && let Some(seq) = s.buffer.seq_at(at_ms)
+            && s.buffer.span().is_some()
         {
             let mut c = self.capture.lock().unwrap();
-            self.output.play(s.buffer.clone(), seq);
+            self.output.play(s.buffer.clone(), output::From::At(at_ms));
+            // Moved by hand: live again only if it's near live.
+            s.at_live.store(false, Ordering::Relaxed);
             c.seeked(Some(at_ms));
         }
     }
 
+    /// Plays from live, which is live at once.
     pub fn go_live(&self) {
         let s = self.session.lock().unwrap();
         if let Some(s) = s.as_ref() {
             let mut c = self.capture.lock().unwrap();
-            self.output.play(s.buffer.clone(), output::LIVE);
+            self.output.play(s.buffer.clone(), output::From::Live);
+            s.at_live.store(true, Ordering::Relaxed);
             c.seeked(None);
         }
     }
@@ -414,13 +440,19 @@ impl Radio {
             return Snapshot { capturing: c.on, identified: c.identified.clone(), ..Default::default() };
         };
         let (position, output_ready) = self.output.playback();
+        let position = (position > 0).then_some(position);
+        let (paused, played_out) = (self.output.paused.load(Ordering::Relaxed), self.output.played_out());
+        let was = s.at_live.load(Ordering::Relaxed);
+        let (span, at_live) = live_reading(&s.buffer, ingest::now_ms(), position, was, !paused && !played_out);
+        s.at_live.store(at_live, Ordering::Relaxed);
         Snapshot {
             station: Some(s.station.clone()),
             live: s.live.lock().unwrap().clone(),
-            position_ms: (position > 0).then_some(position),
-            span: s.buffer.span(),
-            played_out: self.output.played_out(),
-            paused: self.output.paused.load(Ordering::Relaxed),
+            position_ms: position,
+            span,
+            at_live,
+            played_out,
+            paused,
             output_ready,
             capturing: c.on,
             asking: c.asking,
@@ -481,7 +513,8 @@ impl Radio {
     /// station plays and that much is held. Until the output says it plays from where it
     /// was last sent (a seek, going live, a new station), where it was sent.
     fn window(&self, s: &Session, c: &Capture) -> Option<(i64, i64)> {
-        let (from, live) = s.buffer.span()?;
+        let (from, _) = s.buffer.span()?;
+        let live = s.buffer.live_at(ingest::now_ms())?;
         if self.output.paused.load(Ordering::Relaxed) || self.output.played_out() {
             return None;
         }
@@ -699,7 +732,7 @@ mod tests {
             buffer.push(t0 + (i as i64 + 1) * 1_000, 1_000, bytes::Bytes::copy_from_slice(part));
         }
         let station = Station { name: "NTS 1".into(), url: "https://example.invalid/stream".into(), about: String::new(), added: false };
-        *radio.session.lock().unwrap() = Some(Session { station, buffer, live: Default::default(), stop: Default::default() });
+        *radio.session.lock().unwrap() = Some(Session { station, buffer, live: Default::default(), stop: Default::default(), at_live: AtomicBool::new(true) });
         let run = radio.capture.lock().unwrap().switch(true);
         (fake, radio, run)
     }

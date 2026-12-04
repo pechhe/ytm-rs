@@ -134,6 +134,7 @@ impl RadioSession {
             start = end;
             start_ms = end_ms;
         }
+        self.buffer.note_segment(ms);
         Ok(())
     }
 
@@ -149,6 +150,11 @@ impl RadioSession {
         let (oldest_ms, live_ms, anchor_ms) = self.buffer.edges()?;
         let position_ms = position_ms.clamp(oldest_ms, live_ms);
         Some(RadioSpan { oldest_ms, live_ms, position_ms, behind_ms: live_ms - position_ms, anchor_ms })
+    }
+
+    /// Live at `now_ms`, and the stream's hold-back (see [`Timeshift::live_at`]).
+    pub fn live_at(&self, now_ms: i64) -> Option<(i64, i64)> {
+        Some((self.buffer.live_at(now_ms)?, self.buffer.hold_back()))
     }
 
     pub fn seek(&self, position_ms: i64) -> Option<u64> {
@@ -196,5 +202,9 @@ mod tests {
         assert_eq!(t.read(seq).unwrap().bytes, aac.repeat(11));
         assert!(t.push_segment(&body[..body.len() - 1], 700, 10_700).is_err());
         assert_eq!(t.span_at(i64::MAX).unwrap().live_ms, 10_000);
+        // Live holds back two segments from the present, but never past what's held.
+        assert_eq!(t.live_at(10_000), Some((9_300, 1_400)));
+        assert_eq!(t.live_at(11_000), Some((9_600, 1_400)));
+        assert_eq!(t.live_at(20_000), Some((10_000, 1_400)));
     }
 }

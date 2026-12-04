@@ -105,6 +105,27 @@ pub unsafe extern "C" fn ytm_radio_span_at(handle: *const RadioSession, position
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_live_at(handle: *const RadioSession, now_ms: i64, live_ms: *mut i64, hold_back_ms: *mut i64) -> bool {
+    ffi_or(false, || {
+        let Some(h) = (unsafe { handle.as_ref() }) else { return false };
+        if live_ms.is_null() || hold_back_ms.is_null() {
+            return false;
+        }
+        let Some((live, hold)) = h.live_at(now_ms) else { return false };
+        unsafe {
+            ptr::write(live_ms, live);
+            ptr::write(hold_back_ms, hold);
+        }
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_still_live(was: bool, behind_ms: i64, hold_back_ms: i64) -> bool {
+    crate::radio::still_live(was, behind_ms, hold_back_ms)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_radio_seek(handle: *const RadioSession, position_ms: i64) -> u64 {
     ffi_or(u64::MAX, || {
         unsafe { handle.as_ref() }.and_then(|h| h.seek(position_ms)).unwrap_or(u64::MAX)

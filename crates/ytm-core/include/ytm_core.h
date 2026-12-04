@@ -120,6 +120,11 @@ bool ytm_radio_set_title(const YtmRadioSession *handle, const char *title);
 char *ytm_radio_title(const YtmRadioSession *handle);
 // On success, initializes *span. The caller need not initialize it first.
 bool ytm_radio_span_at(const YtmRadioSession *handle, int64_t position_ms, YtmRadioSpan *span);
+// Live at now_ms (where playing live plays; see Timeshift::live_at) and the stream's
+// hold-back, for ytm_radio_still_live. False while nothing is held.
+bool ytm_radio_live_at(const YtmRadioSession *handle, int64_t now_ms, int64_t *live_ms, int64_t *hold_back_ms);
+// Whether playback behind_ms behind live is live, given whether it was last time.
+bool ytm_radio_still_live(bool was, int64_t behind_ms, int64_t hold_back_ms);
 // Resolve a position to an independent read cursor; UINT64_MAX if empty.
 uint64_t ytm_radio_seek(const YtmRadioSession *handle, int64_t position_ms);
 // Returns bytes needed, without copying if capacity is insufficient; 0 if not yet held.

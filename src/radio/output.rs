@@ -14,7 +14,7 @@ use super::decode::{Pcm, StreamDecoder};
 
 enum Cmd {
     /// `feed`: the play's number, for `Output::played_out`.
-    Play { buffer: Arc<Timeshift>, from: u64, started: Arc<Started>, paused: bool, feed: u64 },
+    Play { buffer: Arc<Timeshift>, from: From, started: Arc<Started>, paused: bool, feed: u64 },
     Pause,
     Resume,
     Stop,
@@ -50,13 +50,12 @@ impl Output {
         Self { tx, started: Default::default(), paused: AtomicBool::new(false), feed: AtomicU64::new(0), ran_out }
     }
 
-    /// Plays `buffer` from chunk `from` on (`LIVE`: from a moment behind the live edge, once
-    /// the station's first burst is in), in place of what played.
-    pub fn play(&self, buffer: Arc<Timeshift>, from: u64) {
+    /// Plays `buffer` from `from` on, in place of what played.
+    pub fn play(&self, buffer: Arc<Timeshift>, from: From) {
         self.play_mode(buffer, from, false);
     }
 
-    pub fn play_mode(&self, buffer: Arc<Timeshift>, from: u64, paused: bool) {
+    pub fn play_mode(&self, buffer: Arc<Timeshift>, from: From, paused: bool) {
         let started = Arc::<Started>::default();
         // A draining old feed must never mark a new station as playing.
         *self.started.lock().unwrap() = started.clone();
@@ -92,11 +91,14 @@ impl Output {
     }
 }
 
-/// `Output::play`'s `from` for playing live.
-pub const LIVE: u64 = u64::MAX;
-
-/// How far behind the live edge live is: room for the stream's jitter.
-const LIVE_LAG_MS: i64 = 2_000;
+/// Where `Output::play` plays from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum From {
+    /// Live (`Timeshift::live_at`), once the station's first burst is in.
+    Live,
+    /// That moment, in ms since the epoch (the oldest held, if it's gone).
+    At(i64),
+}
 
 fn run(rx: &Receiver<Cmd>, ran_out: &Arc<AtomicU64>) {
     // Opened on the first play, kept until the app quits.
@@ -170,8 +172,10 @@ fn run(rx: &Receiver<Cmd>, ran_out: &Arc<AtomicU64>) {
     }
 }
 
-/// Decodes from chunk `from` on, as far ahead as the channel holds.
-fn decode(buffer: &Timeshift, from: u64, stop: &AtomicBool, tx: &Sender<(i64, Pcm)>) {
+/// Decodes from `from` on, as far ahead as the channel holds: from the chunk it's in, less
+/// the sound before it, so it's heard from there exactly (an HLS station's chunk is a whole
+/// segment, seconds long).
+fn decode(buffer: &Timeshift, from: From, stop: &AtomicBool, tx: &Sender<(i64, Pcm)>) {
     let codec = loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -182,19 +186,26 @@ fn decode(buffer: &Timeshift, from: u64, stop: &AtomicBool, tx: &Sender<(i64, Pc
         std::thread::sleep(Duration::from_millis(100));
     };
     let mut decoder = StreamDecoder::new(codec);
-    let mut seq = from;
-    if from == LIVE {
-        // Just tuned in: the burst a station sends on connecting takes a moment to come in.
-        let started = std::time::Instant::now();
-        while buffer.span().is_none_or(|(from, to)| to - from < 3_000 && started.elapsed() < Duration::from_millis(1200)) {
-            if stop.load(Ordering::Relaxed) || buffer.ended() {
-                return;
+    let target = match from {
+        From::At(at) => at,
+        From::Live => {
+            // Just tuned in: the burst a station sends on connecting takes a moment to come
+            // in (an HLS station's is a few segments, fetched one at a time).
+            let started = std::time::Instant::now();
+            let held = |b: &Timeshift| b.edges().is_some_and(|(from, to, _)| to - from >= b.hold_back());
+            let patience = |b: &Timeshift| Duration::from_millis(if b.segmented() { 3_000 } else { 1_200 });
+            while !held(buffer) && started.elapsed() < patience(buffer) {
+                if stop.load(Ordering::Relaxed) || buffer.ended() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            buffer.live_at(super::ingest::now_ms()).unwrap_or(i64::MIN)
         }
-        let (_, live) = buffer.span().unwrap_or_default();
-        seq = buffer.seq_at(live - LIVE_LAG_MS).unwrap_or(0);
-    }
+    };
+    let mut seq = buffer.seq_before(target).unwrap_or(0);
+    // The sound before `target` in the first chunk, still to leave out.
+    let mut skip = Some(target);
     while !stop.load(Ordering::Relaxed) {
         let Some(chunk) = buffer.get(seq, Duration::from_millis(250)) else {
             if buffer.ended() {
@@ -203,8 +214,26 @@ fn decode(buffer: &Timeshift, from: u64, stop: &AtomicBool, tx: &Sender<(i64, Pc
             continue;
         };
         seq = chunk.seq + 1;
-        for pcm in decoder.decode(&chunk.bytes) {
-            let mut item = (chunk.at_ms, pcm);
+        let mut at = chunk.at_ms;
+        for mut pcm in decoder.decode(&chunk.bytes) {
+            if let Some(to) = skip {
+                let channels = pcm.channels.max(1) as usize;
+                let frames = pcm.samples.len() / channels;
+                let ms = |frames: usize| (frames as u64 * 1000 / pcm.rate.max(1) as u64) as i64;
+                let cut = ((to - at).max(0) as u64 * pcm.rate as u64 / 1000).min(frames as u64) as usize;
+                if cut == frames && ms(frames) < to - at {
+                    at += ms(frames);
+                    continue;
+                }
+                pcm.samples.drain(..cut * channels);
+                at += ms(cut);
+                skip = None;
+                if pcm.samples.is_empty() {
+                    continue;
+                }
+            }
+            // The rest of a chunk goes by where its first sound heard is.
+            let mut item = (at, pcm);
             loop {
                 match tx.send_timeout(item, Duration::from_millis(100)) {
                     Ok(()) => break,

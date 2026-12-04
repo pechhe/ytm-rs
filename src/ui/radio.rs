@@ -24,8 +24,8 @@ use crate::theme::{self, icon};
 
 /// How much the buffer can hold.
 const HOLDS_MS: i64 = crate::radio::BUFFER_MAX_AGE.as_millis() as i64;
-/// Nearer live than this is live.
-const LIVE_MS: i64 = 8_000;
+/// Nearer live than this is live (and, once live, a little further: see `Snapshot::at_live`).
+use ytm_core::radio::LIVE_MS;
 
 type Found = Arc<Mutex<Option<Result<Vec<Station>, String>>>>;
 
@@ -365,12 +365,23 @@ enum PlaybackBadge {
     Behind,
 }
 
-/// At the end of a failed stream there's no live edge to catch up to.
-fn playback_badge(snap: &Snapshot, behind: i64) -> Option<PlaybackBadge> {
+/// Whether playback is live: the one live the badge, Go live, the bars and song capture go
+/// by (`Snapshot::at_live`). While the rewind is dragged, whether it will be where it's let
+/// go: a move by hand is live only if it's near live.
+fn is_live(app: &App, snap: &Snapshot) -> bool {
+    match app.radio_ui.scrub {
+        Some(at) => !snap.paused && behind_ms(snap, at) < LIVE_MS,
+        None => snap.at_live,
+    }
+}
+
+/// Live or behind it, as `live` says (see `is_live`). At the end of a failed stream there's
+/// no live edge to catch up to.
+fn playback_badge(snap: &Snapshot, live: bool) -> Option<PlaybackBadge> {
     snap.span?;
     if failed(snap) {
         None
-    } else if behind >= LIVE_MS {
+    } else if !live {
         Some(PlaybackBadge::Behind)
     } else if stream_failed(snap) {
         None
@@ -391,7 +402,7 @@ fn behind_label(snap: &Snapshot, behind: i64, pos: Option<i64>) -> String {
 fn media_line(app: &App, snap: &Snapshot) -> String {
     match (heard_now(app, snap), snap.position_ms) {
         (Some(song), _) => song,
-        (None, Some(pos)) if playback_badge(snap, behind_ms(snap, pos)) == Some(PlaybackBadge::Live) => crate::tr!("radio-live").to_owned(),
+        (None, Some(_)) if playback_badge(snap, snap.at_live) == Some(PlaybackBadge::Live) => crate::tr!("radio-live").to_owned(),
         _ => on_air(snap),
     }
 }
@@ -587,6 +598,7 @@ impl Sample {
             live: Live { health: Health::Live, station_name: None, on_air: Some(self.show.clone()) },
             position_ms: Some(self.position(now)),
             span: Some((self.from_ms, now)),
+            at_live: self.paused_at.is_none() && now - self.position(now) < ytm_core::radio::LIVE_MS,
             played_out: false,
             paused: self.paused_at.is_some(),
             output_ready: true,
@@ -1309,16 +1321,16 @@ mod tests {
     fn a_failed_stream_never_has_a_live_badge() {
         let mut snap = Snapshot { span: Some((0, 10_000)), ..Snapshot::default() };
         snap.live.health = Health::Live;
-        assert_eq!(playback_badge(&snap, LIVE_MS - 1), Some(PlaybackBadge::Live));
-        assert_eq!(playback_badge(&snap, LIVE_MS), Some(PlaybackBadge::Behind));
+        assert_eq!(playback_badge(&snap, true), Some(PlaybackBadge::Live));
+        assert_eq!(playback_badge(&snap, false), Some(PlaybackBadge::Behind));
 
         snap.live.health = Health::Failed("ended".into());
-        assert_eq!(playback_badge(&snap, LIVE_MS), Some(PlaybackBadge::Behind));
+        assert_eq!(playback_badge(&snap, false), Some(PlaybackBadge::Behind));
         assert_eq!(behind_label(&snap, LIVE_MS, Some(2_000)), crate::tr!("radio-behind-short", time = mmss(LIVE_MS)));
-        assert_eq!(playback_badge(&snap, LIVE_MS - 1), None);
+        assert_eq!(playback_badge(&snap, true), None);
         snap.played_out = true;
-        assert_eq!(playback_badge(&snap, 0), None);
-        assert_eq!(playback_badge(&snap, LIVE_MS), None);
+        assert_eq!(playback_badge(&snap, true), None);
+        assert_eq!(playback_badge(&snap, false), None);
     }
 
     #[test]

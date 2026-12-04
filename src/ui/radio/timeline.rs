@@ -9,7 +9,7 @@
 //! Only a seek, a new station, or a reading far from it (the stream came back after a
 //! drop) moves it at once.
 
-use super::{PlaybackBadge, Snapshot, Health, HOLDS_MS, behind_ms, failed, playback_badge, stream_failed};
+use super::{PlaybackBadge, Snapshot, Health, HOLDS_MS, failed, playback_badge, stream_failed};
 
 /// A reading this far from the steady value is a real move, not a step: it's taken at once.
 const JUMP_MS: f64 = 10_000.0;
@@ -197,9 +197,8 @@ impl Timeline {
         let live_at = self.live.follow(live, now, coming, RUNS_ON_S, false);
         let from_at = self.from.follow(from, now, coming && full, RUNS_ON_S, false).min(live_at);
         let moving = !snap.paused && !failed(snap) && !snap.played_out;
-        let behind = snap.position_ms.map_or(0, |p| behind_ms(snap, p));
         // Paused, it isn't live, however near it stopped.
-        let live_now = moving && snap.position_ms.is_some() && playback_badge(snap, behind) == Some(PlaybackBadge::Live);
+        let live_now = moving && snap.position_ms.is_some() && playback_badge(snap, snap.at_live) == Some(PlaybackBadge::Live);
         let mut fresh = false;
         if let Some(seek) = &mut self.seek
             && seek.since.is_none()
@@ -319,6 +318,7 @@ impl Timeline {
 mod tests {
     use super::*;
     use crate::radio::Live;
+    use ytm_core::radio::{LIVE_MS, Timeshift};
 
     const T0: i64 = 1_700_000_000_000;
 
@@ -337,6 +337,8 @@ mod tests {
             span: Some((T0, live)),
             position_ms: Some(pos),
             paused: paused_at.is_some(),
+            // Live as the radio says (here without its hysteresis).
+            at_live: paused_at.is_none() && live - pos < LIVE_MS,
             output_ready: true,
             ..Default::default()
         }
@@ -542,7 +544,7 @@ mod tests {
         run(&mut tl, 0.0, 5.0, |t| reading(t, 30_000, 900, None));
         tl.jump(None);
         // The output was sent live and hasn't played yet (nothing heard), and it's paused.
-        let going = |t: f64| Snapshot { position_ms: None, paused: t >= 5.2, ..reading(t, 30_000, 900, None) };
+        let going = |t: f64| Snapshot { position_ms: None, paused: t >= 5.2, at_live: t < 5.2, ..reading(t, 30_000, 900, None) };
         let shown = run(&mut tl, 5.0, 3.0, going);
         assert!(shown[0].pinned && shown[0].pos == shown[0].live, "drawn live at once");
         let paused: Vec<_> = shown.iter().skip(13).collect();
@@ -552,5 +554,65 @@ mod tests {
             assert_eq!(s.pos, at, "paused, the playhead stays put while the live end runs on: {s:?}");
         }
         assert!(paused.last().unwrap().live > at + 2_000, "the live end ran on");
+    }
+
+    /// BBC Radio 6 Music as the radio reads it, `t` s after tuning in: 6 s segments, three
+    /// at once on tuning in, then each fetched 0.4 to 1.4 s after it's published, into the
+    /// radio's own buffer; heard steadily `lag_ms` behind the station's present. Live and
+    /// whether playback is live as the radio has them (`live_reading`), from `was`.
+    fn hls(buffer: &Timeshift, t: f64, lag_ms: i64, was: &std::cell::Cell<bool>) -> Snapshot {
+        let late = |k: i64| 400 + (k * 7919 % 11) * 100;
+        let now = T0 + (t * 1000.0) as i64;
+        // Segment k (from 1) is published at 6k s and arrives `late(k)` after.
+        let held = buffer.edges().map_or(0, |(_, newest, _)| (newest - T0 - 400) / 6_000);
+        if buffer.span().is_none() {
+            for _ in 0..3 {
+                buffer.push(T0 + 400, 6_000, bytes::Bytes::from_static(b"x"));
+                buffer.note_segment(6_000);
+            }
+        }
+        for k in held + 1.. {
+            if T0 + k * 6_000 + late(k) > now {
+                break;
+            }
+            buffer.push(T0 + k * 6_000 + late(k), 6_000, bytes::Bytes::from_static(b"x"));
+        }
+        let heard = T0 + ((t * 1000.0) as i64 / 26 * 26) - lag_ms;
+        let (span, live) = crate::radio::live_reading(buffer, now, Some(heard), was.get(), true);
+        was.set(live);
+        Snapshot {
+            live: Live { health: Health::Live, ..Default::default() },
+            span,
+            position_ms: Some(heard),
+            at_live: live,
+            output_ready: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_hls_station_heard_live_stays_live_and_its_knob_never_goes_back() {
+        // Heard 8 to 15 s behind the newest segment, which steps 6 s at a time: by the newest
+        // audio held, Live flickered off and on with each segment and the knob dropped back.
+        let buffer = Timeshift::default();
+        let was = std::cell::Cell::new(true);
+        let read = std::cell::RefCell::new(Vec::new());
+        let mut tl = Timeline::default();
+        let shown = run(&mut tl, 0.5, 120.0, |t| {
+            let s = hls(&buffer, t, 15_000, &was);
+            read.borrow_mut().push((t, s.clone(), buffer.edges().unwrap().1));
+            s
+        });
+        for (w, (t, s, newest)) in shown.windows(2).zip(read.borrow().iter().skip(1)) {
+            let (a, b) = (w[0], w[1]);
+            assert_eq!(playback_badge(s, s.at_live), Some(PlaybackBadge::Live), "at {t:.2} s the badge says behind ({} ms behind the newest)", newest - s.position_ms.unwrap());
+            assert!(b.pinned, "at {t:.2} s it's not pinned live: {b:?}");
+            assert!(b.ratio(b.pos) >= a.ratio(a.pos) && b.hours(b.pos) >= a.hours(a.pos), "at {t:.2} s the knob went back ({a:?} → {b:?})");
+            assert!(b.pos >= a.pos && b.live >= a.live, "at {t:.2} s ({a:?} → {b:?})");
+        }
+        // The scene is the one that flickered: the newest segment 8 to 15 s ahead.
+        let ahead: Vec<_> = read.borrow().iter().skip(60).map(|(_, s, newest)| newest - s.position_ms.unwrap()).collect();
+        let (nearest, furthest) = (*ahead.iter().min().unwrap(), *ahead.iter().max().unwrap());
+        assert!(nearest <= 8_100 && furthest >= 14_900, "{nearest}..{furthest} ms behind the newest segment");
     }
 }

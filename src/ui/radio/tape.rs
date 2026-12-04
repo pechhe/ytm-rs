@@ -190,7 +190,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     }
     // Live, at the right end, until the stream gives up.
     if !stream_failed(snap) {
-        live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, playing(snap) && pos >= live - LIVE_MS);
+        live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, playing(snap) && is_live(app, snap));
         let g = widgets::galley(ui, crate::tr!("radio-live"), theme::semibold(12.0), accent, f32::INFINITY);
         p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
     }
@@ -295,10 +295,11 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
             rewind_30(app, snap);
         }
         let behind = live - pos;
-        if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
+        let badge = playback_badge(snap, is_live(app, snap));
+        if badge == Some(PlaybackBadge::Behind) && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
             go_live(app);
         }
-        if let Some(badge) = playback_badge(snap, behind) {
+        if let Some(badge) = badge {
             ui.add_space(8.0);
             let (text, ink) = match badge {
                 PlaybackBadge::Live => (crate::tr!("radio-live").to_owned(), accent),
