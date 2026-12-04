@@ -1488,15 +1488,25 @@ impl LibraryDb {
     // ---- Radio ----
 
     pub fn add_radio_capture(&self, c: &RadioCapture) -> Result<()> {
+        self.add_radio_capture_if(c, || Some(())).map(drop)
+    }
+
+    /// Saves `c` if `wanted` still wants it once it's written: the write, and any wait for
+    /// another writer, come before `wanted` is asked, and only the commit after. So whatever
+    /// `wanted` locks is held for no I/O but the commit, and what it guards sees the capture
+    /// wholly saved or not at all. Its guard comes back, still held, when it's saved.
+    pub fn add_radio_capture_if<G>(&self, c: &RadioCapture, wanted: impl FnOnce() -> Option<G>) -> Result<Option<G>> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT OR REPLACE INTO radio_captures (id, station, heard_at_ms, title, artist, track_json, sure) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![c.id, c.station, c.heard_at_ms, c.title, c.artist, c.track_json, c.sure as i32],
         )?;
         Self::index_capture(&tx, c, false)?;
+        // Not wanted: dropped, it's rolled back.
+        let Some(guard) = wanted() else { return Ok(None) };
         tx.commit()?;
-        Ok(())
+        Ok(Some(guard))
     }
 
     /// The newest first.

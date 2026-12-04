@@ -139,6 +139,9 @@ struct Capture {
     cool_down: Option<Instant>,
     /// The playhead was moved (a seek, or going live) since capture last looked.
     moved: bool,
+    /// Where the output was last sent (`None`: live), for what's heard until it says
+    /// it's playing there.
+    heading: Option<i64>,
     /// Counts asks: one under way is stale, and comes to nothing, once this has moved on.
     ask: u64,
     /// The song it named last, saved or already heard: what the result card shows.
@@ -171,16 +174,23 @@ impl Capture {
         self.asking = false;
     }
 
-    /// The playhead was moved (a seek, or going live): what was being asked about isn't
+    /// The playhead was moved to `to` (`None`: live): what was being asked about isn't
     /// what's heard, and what is will be asked about soon.
-    fn seeked(&mut self) {
+    fn seeked(&mut self, to: Option<i64>) {
         self.stale();
         self.moved = true;
+        self.heading = to;
     }
 
     /// Paused, stopped, or another station: nothing to ask about until it plays again.
     fn halted(&mut self) {
         self.stale();
+    }
+
+    /// Whether an ask may go to Shazam at `now`: no move since the cadence last looked (it
+    /// would wait a moment after it), and Shazam's wait, whoever's answer set it, is over.
+    fn may_ask(&self, now: Instant) -> bool {
+        !self.moved && self.cool_down.is_none_or(|until| until <= now)
     }
 
     /// Shazam asked to be left alone until `until`: the later of that and any wait already
@@ -344,6 +354,7 @@ impl Radio {
             self.output.play_mode(buffer.clone(), output::LIVE, paused);
             *s = Some(Session { station, buffer, live, stop });
             c.halted();
+            c.heading = None;
             c.on
         };
         if on {
@@ -383,7 +394,7 @@ impl Radio {
         {
             let mut c = self.capture.lock().unwrap();
             self.output.play(s.buffer.clone(), seq);
-            c.seeked();
+            c.seeked(Some(at_ms));
         }
     }
 
@@ -392,7 +403,7 @@ impl Radio {
         if let Some(s) = s.as_ref() {
             let mut c = self.capture.lock().unwrap();
             self.output.play(s.buffer.clone(), output::LIVE);
-            c.seeked();
+            c.seeked(None);
         }
     }
 
@@ -451,8 +462,10 @@ impl Radio {
                     cadence.busy(until);
                 }
             }
-            if cadence.ready(now, self.listening_to().is_some())
-                && let Some(ask) = self.begin_ask(run)
+            // Whether the station plays, where, and whether anything since says to wait, are
+            // all looked at again with the ask's ticket.
+            if cadence.ready(now, true)
+                && let Some(ask) = self.begin_ask(run, now)
             {
                 // A stale ask (seeked, paused, stopped, switched off) leaves the cadence as
                 // what made it stale left it.
@@ -464,34 +477,32 @@ impl Radio {
         }
     }
 
-    /// What there is to ask about: the `LISTEN` up to the moment being heard (the live
-    /// edge until playback starts), while the station plays and that much is held.
-    fn listening_to(&self) -> Option<(i64, i64)> {
-        self.window(self.session.lock().unwrap().as_ref()?)
-    }
-
-    fn window(&self, s: &Session) -> Option<(i64, i64)> {
+    /// What there is to ask about: the `LISTEN` up to the moment being heard, while the
+    /// station plays and that much is held. Until the output says it plays from where it
+    /// was last sent (a seek, going live, a new station), where it was sent.
+    fn window(&self, s: &Session, c: &Capture) -> Option<(i64, i64)> {
         let (from, live) = s.buffer.span()?;
         if self.output.paused.load(Ordering::Relaxed) || self.output.played_out() {
             return None;
         }
         let (position, _) = self.output.playback();
-        let at = if position > 0 { position } else { live };
+        let at = if position > 0 { position } else { c.heading.unwrap_or(live) };
         let start = at - LISTEN.as_millis() as i64;
         (start >= from).then_some((start, at))
     }
 
-    /// An ask about what's heard now, for song capture's run `run`: the audio is read and the
-    /// ticket taken under the locks a seek takes (the session's, then capture's), so a seek
-    /// can't come between them and give old audio a current ticket.
-    fn begin_ask(&self, run: u64) -> Option<Ask> {
+    /// An ask about what's heard at `now`, for song capture's run `run`: whether to ask at
+    /// all, the audio and the ticket are all settled under the locks a seek takes (the
+    /// session's, then capture's), so a seek can't come between them and give old audio, or
+    /// the live edge for a seek's, a current ticket.
+    fn begin_ask(&self, run: u64, now: Instant) -> Option<Ask> {
         let s = self.session.lock().unwrap();
         let s = s.as_ref()?;
         let mut c = self.capture.lock().unwrap();
-        if !(c.on && c.run == run) {
+        if !(c.on && c.run == run && c.may_ask(now)) {
             return None;
         }
-        let (from_ms, to_ms) = self.window(s)?;
+        let (from_ms, to_ms) = self.window(s, &c)?;
         let codec = s.buffer.codec()?;
         let chunks = s.buffer.window(from_ms, to_ms);
         if chunks.is_empty() {
@@ -532,7 +543,8 @@ impl Radio {
 
     /// Does `publish` with capture's lock held, only if `ticket`'s ask is still wanted. Every
     /// seek, pause, stop and switch takes that lock to make asks stale, so none comes between
-    /// the last check and the save: it's wholly before (nothing is saved or shown) or after.
+    /// the last check and what's shown: it's wholly before (nothing is shown) or after. A new
+    /// capture's save is committed the same way (`LibraryDb::add_radio_capture_if`).
     fn publish<T>(&self, ticket: Ticket, publish: impl FnOnce(&mut Capture) -> T) -> Option<T> {
         let shown = {
             let mut c = self.capture.lock().unwrap();
@@ -555,7 +567,12 @@ impl Radio {
         let decoded = tokio::task::spawn_blocking(move || decode::mono(codec, &chunks)).await.ok().flatten();
         // Not about silence (a station between shows), and not once it's stale: no quota spent.
         let audio = decoded.filter(|(audio, rate)| audio.len() >= *rate as usize * 3 && audio.iter().any(|s| s.abs() > 1e-3));
-        if !self.owns(ticket) {
+        // Still wanted, and Shazam hasn't since asked (another ask's answer) to be left alone.
+        let send = {
+            let c = self.capture.lock().unwrap();
+            self.still_wanted(&c, ticket) && c.cool_down.is_none_or(|until| until <= Instant::now())
+        };
+        if !send {
             self.done(ticket, None, None);
             return None;
         }
@@ -592,15 +609,26 @@ impl Radio {
         }
         let (track_json, sure) = self.host.find(heard.title.clone(), heard.artist.clone()).await;
         let capture = RadioCapture { id: uuid::Uuid::new_v4().to_string(), station, heard_at_ms: heard_at, title: heard.title, artist: heard.artist, track_json, sure };
-        self.publish(ticket, |c| {
-            if let Err(e) = self.db.add_radio_capture(&capture) {
-                log::warn!("radio: saving a capture: {e:#}");
-            } else {
+        // Written (and any wait for another writer) without capture's lock, which every
+        // control takes; committed only with it, if still wanted (see `Radio::publish`).
+        let saved = self.db.add_radio_capture_if(&capture, || {
+            let c = self.capture.lock().unwrap();
+            self.still_wanted(&c, ticket).then_some(c)
+        });
+        let named = match saved {
+            Ok(Some(mut c)) => {
                 c.identified = Some(capture.id.clone());
+                self.captures_changed.fetch_add(1, Ordering::Relaxed);
+                true
             }
-            self.captures_changed.fetch_add(1, Ordering::Relaxed);
-        })
-        .map(|()| Asked::Named)
+            Ok(None) => false,
+            Err(e) => {
+                log::warn!("radio: saving a capture: {e:#}");
+                self.owns(ticket)
+            }
+        };
+        self.host.wake();
+        named.then_some(Asked::Named)
     }
 }
 
@@ -656,9 +684,13 @@ mod tests {
     /// A radio playing a station with 16 s of real audio held, capture switched on: the
     /// fake, the radio and capture's run.
     fn tuned() -> (Arc<Fake>, Arc<Radio>, u64) {
+        tuned_in(&std::env::temp_dir().join(format!("ytm-radio-{}", uuid::Uuid::new_v4())))
+    }
+
+    /// `tuned`, with its library in `dir`.
+    fn tuned_in(dir: &std::path::Path) -> (Arc<Fake>, Arc<Radio>, u64) {
         let fake = Arc::new(Fake::default());
-        let dir = std::env::temp_dir().join(format!("ytm-radio-{}", uuid::Uuid::new_v4()));
-        let radio = Radio::with_host(fake.clone(), LibraryDb::open(&dir).unwrap());
+        let radio = Radio::with_host(fake.clone(), LibraryDb::open(dir).unwrap());
         let buffer = Arc::new(Timeshift::default());
         buffer.set_codec(ytm_core::radio::Codec::Mp3);
         let mp3 = include_bytes!("../../ios/RadioFixtures/test.mp3");
@@ -673,7 +705,7 @@ mod tests {
     }
 
     fn ask(radio: &Arc<Radio>, run: u64) -> Option<Asked> {
-        let a = radio.begin_ask(run).expect("there's something to ask about");
+        let a = radio.begin_ask(run, Instant::now()).expect("there's something to ask about");
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(radio.identify(a))
     }
 
@@ -734,30 +766,114 @@ mod tests {
     #[test]
     fn a_seek_during_decoding_spends_no_quota() {
         let (fake, radio, run) = tuned();
-        let a = radio.begin_ask(run).unwrap();
-        radio.seek_to(1_700_000_004_000);
+        let a = radio.begin_ask(run, Instant::now()).unwrap();
+        radio.seek_to(SEEK_TO);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         assert_eq!(rt.block_on(radio.identify(a)), None);
         assert_eq!(fake.asked.load(Ordering::Relaxed), 0, "Shazam wasn't asked");
-        // And the next ask is about what's heard now, with a ticket of its own.
-        let next = radio.begin_ask(run).unwrap();
+        // And the next ask (once the loop has seen the move) is about what's heard now, with
+        // a ticket of its own.
+        radio.capture.lock().unwrap().moved = false;
+        let next = radio.begin_ask(run, Instant::now()).unwrap();
         assert!(radio.owns(next.ticket));
+    }
+
+    /// Where the seeks in these tests go: 14 s into the 16 s held, so there's an ask's worth
+    /// before it.
+    const SEEK_TO: i64 = 1_700_000_014_000;
+
+    #[test]
+    fn a_seek_between_the_cadence_and_the_ticket_asks_about_where_it_went() {
+        // The loop found an ask due; before it took the ticket, a seek. The output hasn't
+        // played from there yet (it says nothing is heard), so the live edge is no stand-in.
+        let (_, radio, run) = tuned();
+        let now = Instant::now();
+        radio.seek_to(SEEK_TO);
+        assert!(radio.begin_ask(run, now).is_none(), "not until the loop has seen the move");
+        // The loop sees it, and asks after its moment, about where the seek went.
+        radio.capture.lock().unwrap().moved = false;
+        let a = radio.begin_ask(run, now + AFTER_SEEK).expect("an ask");
+        assert_eq!(a.to_ms, SEEK_TO, "about the seek's moment, not the live edge");
+        assert_eq!(a.from_ms, SEEK_TO - LISTEN.as_millis() as i64);
+        // Going live: the live edge it went to.
+        radio.go_live();
+        radio.capture.lock().unwrap().moved = false;
+        let live = radio.snapshot().span.unwrap().1;
+        assert_eq!(radio.begin_ask(run, now + AFTER_SEEK).unwrap().to_ms, live);
+    }
+
+    #[test]
+    fn shazams_wait_set_while_decoding_holds_the_ask_back() {
+        // An older run's ask came back asking to be left alone while this one decoded.
+        let (fake, radio, run) = tuned();
+        let a = radio.begin_ask(run, Instant::now()).unwrap();
+        radio.capture.lock().unwrap().wait(Instant::now() + S(300));
+        *fake.answer.lock().unwrap() = Some(Ok(Some(HEARD())));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(rt.block_on(radio.identify(a)), None);
+        assert_eq!(fake.asked.load(Ordering::Relaxed), 0, "Shazam wasn't asked");
+        assert!(!radio.capture.lock().unwrap().asking, "and it no longer says it's asking");
+        // Nor does another ask begin until the wait is over.
+        assert!(radio.begin_ask(run, Instant::now()).is_none());
+        assert!(radio.begin_ask(run, Instant::now() + S(301)).is_some());
+    }
+
+    #[test]
+    fn a_busy_library_never_holds_up_the_controls_and_a_stale_save_is_undone() {
+        // Another writer holds the library while the song is saved: the save waits for it
+        // (SQLite's busy wait, up to 5 s), and a seek then must not wait with it.
+        let dir = std::env::temp_dir().join(format!("ytm-radio-{}", uuid::Uuid::new_v4()));
+        let (fake, radio, run) = tuned_in(&dir);
+        let writer = rusqlite::Connection::open(dir.join("library.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        *fake.answer.lock().unwrap() = Some(Ok(Some(HEARD())));
+        let a = radio.begin_ask(run, Instant::now()).unwrap();
+        let r = radio.clone();
+        let saving = std::thread::spawn(move || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(r.identify(a)));
+        // Until the save holds the library (another of its readers then waits).
+        loop {
+            let db = radio.db.clone();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            std::thread::spawn(move || tx.send(db.radio_stations().is_ok()).ok());
+            if rx.recv_timeout(Duration::from_millis(100)).is_err() {
+                break;
+            }
+        }
+        let t = Instant::now();
+        radio.seek_to(SEEK_TO);
+        radio.set_paused(true);
+        let snap = radio.snapshot();
+        assert!(t.elapsed() < Duration::from_millis(500), "the controls waited {:?} for the library", t.elapsed());
+        assert!(snap.paused);
+        writer.execute_batch("COMMIT").unwrap();
+        assert_eq!(saving.join().unwrap(), None, "the ask went stale while it saved");
+        assert_eq!(saved(&radio), 0, "and its save was undone");
+        assert_eq!(radio.snapshot().identified, None);
+        assert_eq!(radio.captures_changed.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn a_stale_answer_never_shortens_shazams_wait() {
         let (fake, radio, run) = tuned();
         let long = Instant::now() + S(300);
-        radio.capture.lock().unwrap().wait(long);
-        // An older ask, made stale by a seek, comes back with a shorter wait.
+        // While Shazam is asked, another ask's answer sets a long wait, and a seek makes this
+        // one stale; it comes back with a shorter wait.
         *fake.answer.lock().unwrap() = Some(Err(Problem::RateLimited(Instant::now() + S(5))));
         let r = Arc::downgrade(&radio);
-        *fake.while_identifying.lock().unwrap() = Some(Box::new(move || r.upgrade().unwrap().seek_to(1_700_000_004_000)));
+        *fake.while_identifying.lock().unwrap() = Some(Box::new(move || {
+            let r = r.upgrade().unwrap();
+            r.capture.lock().unwrap().wait(long);
+            r.seek_to(SEEK_TO);
+        }));
         assert_eq!(ask(&radio, run), None);
         assert_eq!(radio.capture.lock().unwrap().cool_down, Some(long), "still the longer wait");
-        // A longer one, current, does lengthen it.
+        // A longer one, current, does lengthen it (the long wait set while it was asked).
+        radio.capture.lock().unwrap().cool_down = None;
+        radio.capture.lock().unwrap().moved = false;
         let longer = Instant::now() + S(600);
         *fake.answer.lock().unwrap() = Some(Err(Problem::RateLimited(longer)));
+        let r = Arc::downgrade(&radio);
+        *fake.while_identifying.lock().unwrap() = Some(Box::new(move || r.upgrade().unwrap().capture.lock().unwrap().wait(long)));
         assert_eq!(ask(&radio, run), Some(Asked::Busy(longer)));
         assert_eq!(radio.capture.lock().unwrap().cool_down, Some(longer));
     }
@@ -844,7 +960,7 @@ mod tests {
         };
         type Event = fn(&mut Capture);
         let events: [(&str, Event); 4] = [
-            ("a seek or going live", |c| c.seeked()),
+            ("a seek or going live", |c| c.seeked(None)),
             ("a pause, a stop or another station", |c| c.halted()),
             ("switching off", |c| {
                 c.switch(false);
