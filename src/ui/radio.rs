@@ -396,13 +396,14 @@ fn cover_file_there(file: &str) -> bool {
 /// address, the short key its file is named by (a long signed address is too long for a
 /// file name), and the file once there. One song's cover replaces another's in their
 /// folder, so a file kept is checked before it's handed over again, and fetched again if
-/// it's gone. A download that failed is tried again a little later, a few times.
+/// it's gone. A download that failed, or never answered, is tried again a little later, a
+/// few times in all.
 struct MediaCover {
     url: String,
     key: String,
     file: Option<String>,
-    /// When its download began, while it's under way. One overtaken by another cover's
-    /// says nothing, so after a while it's taken to have ended.
+    /// When its download began, while it's under way. One overtaken by another cover's is
+    /// dropped and says nothing, so past its deadline it's taken to have failed.
     fetching: Option<std::time::Instant>,
     failures: u32,
     retry_at: Option<std::time::Instant>,
@@ -422,8 +423,9 @@ impl MediaCover {
     /// Downloads of one picture tried before giving up on it (until it's asked for again
     /// after another).
     const TRIES: u32 = 4;
-    /// How long a download is waited for before it's taken to have ended.
-    const FETCH_WAIT: Duration = Duration::from_secs(30);
+    /// How long a download is waited for before it's taken to have failed: past its own
+    /// deadline (a station logo's, see `integrations::COVER_DEADLINE`), so it has ended.
+    const FETCH_WAIT: Duration = Duration::from_secs(ytm_core::radio::logo::DEADLINE_SECS + 5);
 
     /// The short key for a picture's address: `radio-` and its SHA-256.
     fn key(url: &str) -> String {
@@ -444,7 +446,14 @@ impl MediaCover {
             // Gone (another cover took its folder): fetched again.
             cover.file = None;
         }
-        if cover.fetching.is_some_and(|since| now < since + Self::FETCH_WAIT) || cover.failures >= Self::TRIES || cover.retry_at.is_some_and(|at| now < at) {
+        if let Some(since) = cover.fetching {
+            if now < since + Self::FETCH_WAIT {
+                return CoverStep::Wait;
+            }
+            // No answer: a try that failed.
+            cover.failed(now);
+        }
+        if cover.failures >= Self::TRIES || cover.retry_at.is_some_and(|at| now < at) {
             return CoverStep::Wait;
         }
         cover.fetching = Some(now);
@@ -454,19 +463,23 @@ impl MediaCover {
     /// The download for `key` ended: in `file`, or failed (None). Whether it was this one's.
     fn fetched(slot: &mut Option<Self>, key: &str, file: Option<&str>, now: std::time::Instant) -> bool {
         let Some(cover) = slot.as_mut().filter(|c| c.key == key) else { return false };
-        cover.fetching = None;
         match file {
             Some(file) => {
+                cover.fetching = None;
                 cover.file = Some(file.to_owned());
                 cover.failures = 0;
                 cover.retry_at = None;
             }
-            None => {
-                cover.failures += 1;
-                cover.retry_at = Some(now + Duration::from_secs(2 << cover.failures.min(4)));
-            }
+            None => cover.failed(now),
         }
         true
+    }
+
+    /// Its download failed: tried again after 4, 8, then 16 s.
+    fn failed(&mut self, now: std::time::Instant) {
+        self.fetching = None;
+        self.failures += 1;
+        self.retry_at = Some(now + Duration::from_secs(2 << self.failures.min(4)));
     }
 }
 
@@ -1577,8 +1590,6 @@ mod tests {
         // The logo, downloaded and handed over.
         let CoverStep::Fetch(key) = MediaCover::next(&mut slot, logo, now, exists) else { panic!("the logo is fetched") };
         assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Wait, "one download at a time");
-        let later = now + MediaCover::FETCH_WAIT;
-        assert_eq!(MediaCover::next(&mut slot, logo, later, exists), CoverStep::Fetch(key.clone()), "one that never answered (overtaken) is asked again");
         files.borrow_mut().insert("file:///covers/logo.jpg".into());
         assert!(MediaCover::fetched(&mut slot, &key, Some("file:///covers/logo.jpg"), now));
         assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Use("file:///covers/logo.jpg".into()));
@@ -1609,6 +1620,16 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(MediaCover::next(&mut slot, logo, now, cover_file_there), CoverStep::Fetch(key));
+    }
+
+    #[test]
+    fn a_download_that_never_answers_counts_as_a_failed_try() {
+        let (start, url) = (std::time::Instant::now(), "https://kiosk.example/logo.png");
+        let mut slot = None;
+        // An hour of asking, a second at a time, with no download ever answering.
+        let fetches = (0..3600).filter(|s| matches!(MediaCover::next(&mut slot, url, start + Duration::from_secs(*s), |_| false), CoverStep::Fetch(_))).count();
+        assert_eq!(fetches, MediaCover::TRIES as usize);
+        assert_eq!(slot.as_ref().map(|c| c.failures), Some(MediaCover::TRIES));
     }
 
     #[test]

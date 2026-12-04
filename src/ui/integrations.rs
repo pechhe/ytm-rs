@@ -584,8 +584,10 @@ impl App {
         let asked = MEDIA_COVERS.ask();
         self.backend.spawn(async move {
             let res = async {
-                let bytes = b.http().get(&url).send().await?.error_for_status()?.bytes().await?;
-                // Overtaken by a newer cover while downloading: the folder is the newer one's.
+                // Overtaken by a newer cover while downloading: dropped, and the folder is
+                // the newer one's.
+                let overtaken = || MEDIA_COVERS.latest.load(Ordering::SeqCst) != asked;
+                let Some(bytes) = download_cover(&b.http(), &url, COVER_DEADLINE, overtaken).await? else { return Ok(false) };
                 MEDIA_COVERS.store(asked, &dir, &video_id, &bytes, |path| *slot.lock().unwrap() = Some((video_id.clone(), Some(format!("file://{}", path.display())))))
             }
             .await;
@@ -601,6 +603,38 @@ impl App {
                 }
             }
         });
+    }
+}
+
+/// How long a cover's download may take, all told: as long as a station logo's.
+const COVER_DEADLINE: Duration = Duration::from_secs(ytm_core::radio::logo::DEADLINE_SECS);
+/// Bigger than this, it's no cover.
+const COVER_MAX_BYTES: usize = 10 << 20;
+
+/// A cover's picture, downloaded within `deadline` all told (a server that trickles it is
+/// given up on), or None once `overtaken` says a newer cover was asked for: its download is
+/// dropped then, not left running. Its errors never carry the address, which can be signed.
+async fn download_cover(http: &reqwest::Client, url: &str, deadline: Duration, overtaken: impl Fn() -> bool) -> anyhow::Result<Option<Vec<u8>>> {
+    let get = async {
+        let mut res = http.get(url).send().await.and_then(reqwest::Response::error_for_status).map_err(reqwest::Error::without_url)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(reqwest::Error::without_url)? {
+            anyhow::ensure!(body.len() + chunk.len() <= COVER_MAX_BYTES, "more than {COVER_MAX_BYTES} bytes");
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    };
+    let watch = async {
+        while !overtaken() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        got = tokio::time::timeout(deadline, get) => match got {
+            Ok(body) => body.map(Some),
+            Err(_) => anyhow::bail!("not downloaded within {} s", deadline.as_secs_f32()),
+        },
+        () = watch => Ok(None),
     }
 }
 
@@ -696,6 +730,57 @@ mod tests {
         assert_eq!(window_title(Some(("Get Lucky", String::new()))), "Get Lucky");
         assert_eq!(window_title(Some(("", String::new()))), "Peach Music");
         assert_eq!(window_title(None), "Peach Music");
+    }
+
+    /// A server that answers every request with a picture's headers, then trickles its
+    /// body a byte at a time, never finishing within a test: its address.
+    async fn trickling() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 100000\r\n\r\n").await;
+                    while socket.write_all(b"x").await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        });
+        at
+    }
+
+    #[tokio::test]
+    async fn a_cover_trickled_in_is_given_up_on_at_its_deadline() {
+        let web = trickling().await;
+        let signed = format!("{web}/cover.jpg?X-Amz-Signature=SECRETSIGNATURE&token=hunter2");
+        let began = std::time::Instant::now();
+        let got = download_cover(&reqwest::Client::new(), &signed, Duration::from_millis(600), || false).await;
+        let e = got.expect_err("never whole");
+        assert!(began.elapsed() < Duration::from_secs(3), "given up at its deadline, not left running: {:?}", began.elapsed());
+        let said = format!("{e:#}");
+        assert!(!said.contains("SECRET") && !said.contains("hunter2") && !said.contains("127.0.0.1"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_cover_overtaken_by_a_newer_one_is_dropped() {
+        let web = trickling().await;
+        let began = std::time::Instant::now();
+        let got = download_cover(&reqwest::Client::new(), &format!("{web}/cover.jpg"), Duration::from_secs(30), || began.elapsed() > Duration::from_millis(300)).await;
+        assert!(matches!(got, Ok(None)), "dropped, nothing kept");
+        assert!(began.elapsed() < Duration::from_secs(3), "dropped at once, not at its deadline");
+    }
+
+    #[tokio::test]
+    async fn a_failed_cover_says_why_without_its_address() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let signed = format!("http://user:pass@{closed}/cover.jpg?X-Amz-Signature=SECRETSIGNATURE");
+        let e = download_cover(&reqwest::Client::new(), &signed, COVER_DEADLINE, || false).await.expect_err("nothing there");
+        let said = format!("{e:#}");
+        assert!(!said.contains("SECRET") && !said.contains("pass@") && !said.contains("cover.jpg"), "{said}");
     }
 
     #[test]
