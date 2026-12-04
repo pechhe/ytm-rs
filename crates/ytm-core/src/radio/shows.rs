@@ -181,11 +181,13 @@ impl Lineup {
     /// Every response's shows for `source`; responses that fail to read are left out,
     /// unless all do. Whatever order they came back in, a listing that has the last word
     /// on what's on (NTS's live one, for the show on and the next) wins over a plainer
-    /// one for the hours it covers. A page that only fills in pictures stands in for the
-    /// schedule it fills in, if that couldn't be read.
+    /// one for the hours it covers: a plainer show starting in them is out of date, and
+    /// one starting before them ends where they begin. A page that only fills in pictures
+    /// stands in for the schedule it fills in, if that couldn't be read or had no shows.
     pub fn from_responses<'a>(source: &Source, responses: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Self, String> {
         let (mut firm, mut plain, mut extra, mut stand_in) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut why = None;
+        let mut any = false;
         for (request, body) in responses {
             match source.parse(request, body) {
                 Ok(s) if Source::fills_in(request) => {
@@ -194,33 +196,46 @@ impl Lineup {
                     }
                     extra.extend(s);
                 }
-                Ok(s) if source.has_last_word(request) => firm.push(s),
-                Ok(s) => plain.push(s),
+                Ok(s) if source.has_last_word(request) => {
+                    any = true;
+                    firm.extend(s);
+                }
+                Ok(s) => {
+                    any = true;
+                    plain.extend(s);
+                }
                 Err(e) => why = Some(e),
             }
         }
-        let read = !firm.is_empty() || !plain.is_empty();
-        let firm: Vec<Show> = firm.into_iter().flatten().collect();
-        // What a plainer listing has where the firm one has its own shows is out of date.
-        let plain = plain.into_iter().flatten().filter(|p| !firm.iter().any(|f| p.start_ms < f.end_ms && f.start_ms < p.end_ms));
+        // What a plainer listing has where the firm one has its own shows is out of date;
+        // one that began before them was on until they began, as far as the tape goes.
+        let plain = plain.into_iter().filter_map(|mut p| {
+            let Some(first) = firm.iter().filter(|f| p.start_ms < f.end_ms && f.start_ms < p.end_ms).map(|f| f.start_ms).min() else { return Some(p) };
+            (p.start_ms < first).then(|| {
+                p.end_ms = first;
+                p
+            })
+        });
         let mut lineup = Self::new(firm.iter().cloned().chain(plain));
-        if !read {
+        // A schedule read but empty ({"schedules":[]}) is no better than none for the page.
+        if lineup.shows.is_empty() && !stand_in.is_empty() {
             lineup = Self::new(stand_in);
-            if lineup.shows.is_empty() {
-                return Err(why.unwrap_or_else(|| "nothing fetched".into()));
-            }
+        } else if !any {
+            return Err(why.unwrap_or_else(|| "nothing fetched".into()));
         }
         lineup.fill_in(extra);
         Ok(lineup)
     }
 
-    /// What's left of today at `now_ms`, today ending at `day_end_ms` (see [`day_end_ms`]):
-    /// the show on and those after it, at most `most`; and while fewer than `least` of
-    /// today's are left, the first of tomorrow's to make them up, apart, as they're not
-    /// today's.
-    pub fn rest_of_day(&self, now_ms: i64, day_end_ms: i64, most: usize, least: usize) -> (Vec<&Show>, Vec<&Show>) {
-        let today: Vec<&Show> = self.between(now_ms, day_end_ms).take(most).collect();
-        let tomorrow = self.shows.iter().filter(|s| s.start_ms >= day_end_ms).take(least.saturating_sub(today.len())).collect();
+    /// What's left of today at `now_ms`, its days `tz`'s, ending at its local midnight (see
+    /// [`day_end_ms`]): the show on and those after it, at most `most`; and while fewer
+    /// than `least` of today's are left, the first of tomorrow's (starting by the midnight
+    /// after) to make them up, apart, as they're not today's.
+    pub fn rest_of_day<Tz: TimeZone>(&self, tz: &Tz, now_ms: i64, most: usize, least: usize) -> (Vec<&Show>, Vec<&Show>) {
+        let Some(today_end) = day_end_ms(tz, now_ms) else { return (Vec::new(), Vec::new()) };
+        let tomorrow_end = day_end_ms(tz, today_end).unwrap_or(today_end);
+        let today: Vec<&Show> = self.between(now_ms, today_end).take(most).collect();
+        let tomorrow = self.shows.iter().filter(|s| s.start_ms >= today_end && s.start_ms < tomorrow_end).take(least.saturating_sub(today.len())).collect();
         (today, tomorrow)
     }
 
@@ -854,6 +869,11 @@ mod tests {
             assert_eq!(on.title, "Miche (Live From DJOON)");
             assert!(on.image.as_deref().unwrap().starts_with("https://imgix.cosmicjs.com/"));
         }
+        // Radiocult up but with nothing on: the page's shows still.
+        let lineup = Lineup::from_responses(&src, [(reqs[0].as_str(), r#"{"schedules":[]}"#), (reqs[1].as_str(), WWFM)]).unwrap();
+        assert_eq!(lineup.shows.len(), 12);
+        // An empty schedule and no page is an empty line-up, read.
+        assert!(Lineup::from_responses(&src, [(reqs[0].as_str(), r#"{"schedules":[]}"#)]).unwrap().shows.is_empty());
         // Both down is none.
         assert!(Lineup::from_responses(&src, [(reqs[0].as_str(), "oops"), (reqs[1].as_str(), "<html>")]).is_err());
     }
@@ -901,6 +921,30 @@ mod tests {
             assert!(lineup.shows.iter().all(|s| !s.title.starts_with("STALE")));
             // The schedule's earlier hours are still there for the tape.
             assert!(lineup.on_at(at("2026-12-04T08:30:00Z")).is_some());
+        }
+    }
+
+    #[test]
+    fn a_show_before_the_live_one_ends_where_it_begins() {
+        let src = Source::Nts { channel: 1 };
+        let reqs = src.requests(0);
+        // The schedule runs its 08:00 show on to 09:30; the live listing has its own from
+        // 09:00. The earlier show stays on the tape, until 09:00.
+        let mut stale: Value = serde_json::from_str(NTS_SCHEDULE).unwrap();
+        let day = stale["results"].as_array_mut().unwrap().iter_mut().find(|d| d.to_string().contains("2026-12-04T09:00:00Z")).unwrap();
+        let broadcasts = day["broadcasts"].as_array_mut().unwrap();
+        broadcasts.retain(|b| s(b, "start_timestamp").and_then(|t| time_ms(Some(t))) != Some(at("2026-12-04T09:00:00Z")));
+        let early = broadcasts.iter_mut().find(|b| s(b, "end_timestamp").and_then(|t| time_ms(Some(t))) == Some(at("2026-12-04T09:00:00Z"))).unwrap();
+        early["broadcast_title"] = "EARLY RUNS ON".into();
+        early["end_timestamp"] = "2026-12-04T09:30:00Z".into();
+        let early_start = time_ms(s(early, "start_timestamp")).unwrap();
+        let stale = stale.to_string();
+        for order in [[(reqs[1].as_str(), stale.as_str()), (reqs[0].as_str(), NTS_LIVE)], [(reqs[0].as_str(), NTS_LIVE), (reqs[1].as_str(), stale.as_str())]] {
+            let lineup = Lineup::from_responses(&src, order).unwrap();
+            let early = lineup.shows.iter().find(|s| s.title == "EARLY RUNS ON").expect("the earlier show is kept");
+            assert_eq!((early.start_ms, early.end_ms), (early_start, at("2026-12-04T09:00:00Z")));
+            assert_eq!(lineup.on_at(at("2026-12-04T09:15:00Z")).unwrap().title, "THE NTS BREAKFAST SHOW");
+            assert_eq!(lineup.on_at(at("2026-12-04T08:45:00Z")).unwrap().title, "EARLY RUNS ON");
         }
     }
 
@@ -968,27 +1012,51 @@ mod tests {
         // The 25-hour day the clocks go back: shows every two hours from 18:00 GMT.
         let base = day("2026-10-25") + 18 * h;
         let lineup = Lineup::new((0..6).map(|i| show(&format!("S{i}"), base + i * 2 * h, base + (i + 1) * 2 * h)));
-        let end = day_end_ms(&London, base + 3 * h).unwrap();
-        assert_eq!(end, day("2026-10-26"));
+        assert_eq!(day_end_ms(&London, base + 3 * h), Some(day("2026-10-26")));
         let titles = |v: Vec<&Show>| v.into_iter().map(|s| s.title.clone()).collect::<Vec<_>>();
         // At 19:00, three of today's left: those alone.
-        let (today, tomorrow) = lineup.rest_of_day(base + h, end, 6, 3);
+        let (today, tomorrow) = lineup.rest_of_day(&London, base + h, 6, 3);
         assert_eq!((titles(today), titles(tomorrow)), (vec!["S0".to_owned(), "S1".into(), "S2".into()], vec![]));
         // At 21:00: two of today's left (the one on, 22:00), and one of tomorrow's apart.
-        let (today, tomorrow) = lineup.rest_of_day(base + 3 * h, end, 6, 3);
+        let (today, tomorrow) = lineup.rest_of_day(&London, base + 3 * h, 6, 3);
         assert_eq!((titles(today), titles(tomorrow)), (vec!["S1".to_owned(), "S2".into()], vec!["S3".to_owned()]));
-        let (today, tomorrow) = lineup.rest_of_day(base + 5 * h, end, 6, 3);
+        let (today, tomorrow) = lineup.rest_of_day(&London, base + 5 * h, 6, 3);
         assert_eq!((titles(today), titles(tomorrow)), (vec!["S2".to_owned()], vec!["S3".to_owned(), "S4".into()]));
         // At 23:30 on the 23-hour spring day: midnight BST is 23:00 UTC, so 23:00 UTC's show
         // is tomorrow's.
         let spring = day("2026-03-29") + 20 * h;
         let lineup = Lineup::new((0..4).map(|i| show(&format!("P{i}"), spring + i * h, spring + (i + 1) * h)));
         let end = day_end_ms(&London, spring + 2 * h + h / 2).unwrap();
-        let (today, tomorrow) = lineup.rest_of_day(spring + 2 * h + h / 2, end, 6, 3);
+        let (today, tomorrow) = lineup.rest_of_day(&London, spring + 2 * h + h / 2, 6, 3);
         assert_eq!((titles(today), titles(tomorrow)), (vec!["P2".to_owned()], vec!["P3".to_owned()]));
         // A show running over midnight is today's.
         let late = Lineup::new([show("Late", end - h, end + h)]);
-        assert_eq!(late.rest_of_day(end - h / 2, end, 6, 3).0.len(), 1);
+        assert_eq!(late.rest_of_day(&London, end - h / 2, 6, 3).0.len(), 1);
+    }
+
+    #[test]
+    fn tomorrow_is_only_tomorrows_shows() {
+        let h = 3_600_000;
+        let day = |d: &str| at(&format!("{d}T00:00:00Z"));
+        let titles = |v: Vec<&Show>| v.into_iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+        // Late on the 25-hour day the clocks go back, with nothing scheduled tomorrow (the
+        // 26th) and shows again the day after: those aren't tomorrow's, so there's no
+        // Tomorrow at all.
+        let now = day("2026-10-25") + 23 * h;
+        let after = day("2026-10-27") + 9 * h;
+        let lineup = Lineup::new([show("Tonight", now - h, now + h / 2), show("Later", after, after + 2 * h), show("Later still", after + 2 * h, after + 4 * h)]);
+        assert_eq!(lineup.rest_of_day(&London, now, 6, 3), (vec![&lineup.shows[0]], vec![]));
+        // One the evening of the 26th is tomorrow's: the day after is still left out, and
+        // tomorrow ends at its own midnight (00:00 GMT on the 27th).
+        let evening = day("2026-10-26") + 23 * h;
+        let lineup = Lineup::new([show("Tonight", now - h, now + h / 2), show("Tomorrow night", evening, evening + h), show("Later", after, after + 2 * h)]);
+        let (today, tomorrow) = lineup.rest_of_day(&London, now, 6, 3);
+        assert_eq!((titles(today), titles(tomorrow)), (vec!["Tonight".to_owned()], vec!["Tomorrow night".to_owned()]));
+        // In summer, the day after tomorrow begins at 23:00 UTC, midnight BST.
+        let summer = day("2026-07-04") + 21 * h;
+        let lineup = Lineup::new([show("Tomorrow late", day("2026-07-05") + 22 * h, day("2026-07-05") + 23 * h), show("Day after", day("2026-07-05") + 23 * h, day("2026-07-06"))]);
+        let (_, tomorrow) = lineup.rest_of_day(&London, summer, 6, 3);
+        assert_eq!(titles(tomorrow), vec!["Tomorrow late".to_owned()]);
     }
 
     fn show(title: &str, start: i64, end: i64) -> Show {

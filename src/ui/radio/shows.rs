@@ -41,12 +41,13 @@ pub(super) fn on_now(app: &App, url: &str) -> Option<String> {
     app.radio.shows.lineup(url)?.on_at(now_ms()).map(title)
 }
 
+/// A show's hours, "22:00–00:00": the clock alone, its day said elsewhere.
 fn hours(show: &Show) -> String {
-    crate::tr!("radio-show-hours", from = clock(show.start_ms), to = clock(show.end_ms))
+    crate::tr!("radio-show-hours", from = hhmm(show.start_ms), to = hhmm(show.end_ms))
 }
 
 /// The line under the show's name: who presents it and its hours, and, while it's still
-/// on, until when.
+/// on, until when (with the day, if not today's).
 fn when(show: &Show) -> String {
     let mut parts = Vec::new();
     if let Some(hosts) = &show.hosts {
@@ -137,17 +138,16 @@ const SCHEDULE_ROWS: usize = 6;
 const SCHEDULE_LEAST: usize = 3;
 
 /// Today's line-up on the station on, from the show on now, with each show's picture (the
-/// station's own where a show has none); late at night, the first few of tomorrow's under
-/// it, said to be tomorrow's. Days are the device's own, ending at its local midnight.
+/// station's own where a show has none, so every row has one, even when none has); late at
+/// night, the first few of tomorrow's under it, said to be tomorrow's. Days are the
+/// device's own, ending at its local midnight.
 pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
     let (Some(lineup), Some(station)) = (&snap.shows, &snap.station) else { return };
     let now = now_ms();
-    let Some(day_end) = ytm_core::radio::shows::day_end_ms(&chrono::Local, now) else { return };
-    let (today, tomorrow) = lineup.rest_of_day(now, day_end, SCHEDULE_ROWS, SCHEDULE_LEAST);
+    let (today, tomorrow) = lineup.rest_of_day(&chrono::Local, now, SCHEDULE_ROWS, SCHEDULE_LEAST);
     if today.is_empty() && tomorrow.is_empty() {
         return;
     }
-    let pictures = today.iter().chain(&tomorrow).any(|s| s.image.is_some());
     let name = station.name.as_str();
     if today.is_empty() {
         heading(ui, &crate::tr!("radio-schedule-tomorrow", station = name));
@@ -156,7 +156,7 @@ pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
     }
     ui.add_space(8.0);
     for s in today.iter().copied() {
-        schedule_row(ui, s, name, now, pictures, accent);
+        schedule_row(ui, s, name, now, accent);
     }
     if !today.is_empty() && !tomorrow.is_empty() {
         ui.add_space(6.0);
@@ -164,14 +164,14 @@ pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
         widgets::text_at(ui, pos2(rect.left() + 10.0, rect.top() + 2.0), crate::tr!("radio-tomorrow"), theme::semibold(12.5), theme::text_dim(), rect.width());
     }
     for s in tomorrow {
-        schedule_row(ui, s, name, now, pictures, accent);
+        schedule_row(ui, s, name, now, accent);
     }
     ui.add_space(18.0);
 }
 
-/// One show in the schedule: its start, its picture where the schedule has pictures, its
-/// name and a line about it.
-fn schedule_row(ui: &mut Ui, s: &Show, station: &str, now: i64, pictures: bool, accent: Color32) {
+/// One show in the schedule: its start, its picture (the station's own where it has none),
+/// its name and a line about it.
+fn schedule_row(ui: &mut Ui, s: &Show, station: &str, now: i64, accent: Color32) {
     let on = s.on_at(now);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
     if on {
@@ -186,22 +186,20 @@ fn schedule_row(ui: &mut Ui, s: &Show, station: &str, now: i64, pictures: bool, 
         widgets::text_at(ui, pos2(x, rect.top() + 8.0), &start, theme::semibold(13.0), theme::text_dim(), 60.0);
     }
     let thumb = Rect::from_min_size(pos2(x + 62.0, rect.center().y - 19.0), vec2(38.0, 38.0));
-    if pictures {
-        // The station's own under it, while it loads and where there's none.
-        station_art(ui, thumb, station, None);
-        if let Some(url) = &s.image {
-            show_picture(ui, thumb, url);
-        }
+    // The station's own under it, while it loads and where there's none.
+    station_art(ui, thumb, station, None);
+    if let Some(url) = &s.image {
+        show_picture(ui, thumb, url);
     }
-    let tx = if pictures { thumb.right() + 12.0 } else { x + 64.0 };
+    let tx = thumb.right() + 12.0;
     let tw = rect.right() - tx - 10.0;
     widgets::text_at(ui, pos2(tx, rect.top() + 7.0), &title(s), theme::semibold(14.0), theme::text(), tw);
     let line = s.about.clone().unwrap_or_else(|| hours(s));
     widgets::text_at(ui, pos2(tx, rect.top() + 27.0), &line, theme::regular(12.5), theme::text_dim(), tw);
 }
 
-/// A show's start in the schedule, on the device's clock, without its day: the schedule
-/// says which day.
+/// A time on the device's clock, without its day: the schedule, or the "until", says
+/// which day.
 fn hhmm(ms: i64) -> String {
     use chrono::TimeZone;
     chrono::Local.timestamp_millis_opt(ms).single().map_or_else(String::new, |t| t.format("%H:%M").to_string())
@@ -243,5 +241,17 @@ mod tests {
         assert!(start_of_show(&snap_at(h + 5_000, 0), h + 5_000).is_none());
         assert!(on_tape(&snap_at(0, 0), 2 * h, 3 * h));
         assert!(!on_tape(&Snapshot::default(), 0, h));
+    }
+
+    #[test]
+    fn hours_across_midnight_are_the_clock_alone() {
+        use chrono::{Local, TimeZone};
+        let today = Local::now().date_naive();
+        let local = |d: chrono::NaiveDate, h: u32| Local.from_local_datetime(&d.and_hms_opt(h, 0, 0).unwrap()).earliest().unwrap().timestamp_millis();
+        let tomorrow = today.succ_opt().unwrap();
+        let late = Show { title: "Late".into(), start_ms: local(today, 22), end_ms: local(tomorrow, 0), ..Default::default() };
+        assert_eq!(hours(&late), crate::tr!("radio-show-hours", from = "22:00", to = "00:00"));
+        let after = Show { title: "After".into(), start_ms: local(tomorrow, 2), end_ms: local(tomorrow, 4), ..Default::default() };
+        assert_eq!(hours(&after), crate::tr!("radio-show-hours", from = "02:00", to = "04:00"));
     }
 }
