@@ -222,6 +222,7 @@ impl Media {
             let cover_url = cover_url.filter(|url| {
                 url.strip_prefix("file://").is_none_or(|path| std::path::Path::new(path).is_file())
             });
+            log::debug!("media controls: {:?} by {:?}, art {:?}", t.title, t.artist, cover_url);
             let _ = self.controls.set_metadata(MediaMetadata {
                 title: Some(&t.title),
                 artist: Some(&t.artist),
