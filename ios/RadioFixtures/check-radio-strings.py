@@ -12,7 +12,7 @@ def main():
     build = Path(sys.argv[1])
     missing = set()
     for name in ("RadioStream", "RadioAlerts", "RadioDebugView", "RadioView", "RadioOnAirView", "RadioStationsView", "RadioTapeView",
-                 "HandoffModel", "DevicesSettingsView", "DevicePickerSheet", "RemoteNowPlaying"):
+                 "HandoffModel", "DevicesSettingsView", "DevicePickerSheet", "RemoteNowPlaying", "WelcomeView", "SettingsView"):
         keys = {
             item["key"]
             for path in build.rglob(f"{name}.stringsdata")
@@ -24,7 +24,7 @@ def main():
     if missing:
         sys.exit("Missing from Localizable.xcstrings:\n" + "\n".join(sorted(missing)))
     check_permission_prompts(catalog.parent, build)
-    print("PASS: All extracted radio, Radio screen, probe and handoff strings are in Localizable.xcstrings,")
+    print("PASS: All extracted radio, Radio screen, probe, handoff, welcome and Settings strings are in Localizable.xcstrings,")
     print("      and every permission prompt is in InfoPlist.xcstrings and the built app")
 
 

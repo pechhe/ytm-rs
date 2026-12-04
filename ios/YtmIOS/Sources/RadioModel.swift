@@ -18,6 +18,13 @@ public final class RadioModel: ObservableObject {
     }
 
     @Published public private(set) var stations: [RadioStation] = []
+    /// The stations picked in the welcome, by address in the order picked: they come first
+    /// in `listed`. Kept on this device only.
+    @Published public var picks = UserDefaults.standard.stringArray(forKey: RadioPicks.key) ?? [] {
+        didSet { UserDefaults.standard.set(picks, forKey: RadioPicks.key) }
+    }
+    /// The stations as Stations and On air list them: those picked first, then the rest.
+    public var listed: [RadioStation] { RadioPicks.pickedFirst(stations, picks: picks, url: \.url) }
     @Published public private(set) var currentStation: RadioStation?
     /// Counts station starts, including the same station tuned again; not a logo found
     /// for the station on.

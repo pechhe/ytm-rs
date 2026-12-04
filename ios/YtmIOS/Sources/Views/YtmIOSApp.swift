@@ -8,12 +8,16 @@ struct YtmIOSApp: App {
     @StateObject private var player = DjAudioEngine()
     @StateObject private var radio = RadioModel()
     @StateObject private var handoff = HandoffModel.app()
+    @StateObject private var welcome = WelcomeModel()
     @ObservedObject private var alerts = RadioAlerts.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup("Peach Music") {
             root
+                // The welcome the first time, and the splash at each launch, over the app.
+                .overlay { WelcomeGate() }
+                .environmentObject(welcome)
                 .environmentObject(store)
                 .environmentObject(client)
                 .environmentObject(player)
