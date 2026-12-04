@@ -70,8 +70,14 @@ public final class RadioModel: ObservableObject {
     /// The station's own tile, drawn for the lock screen where there's no other picture:
     /// its logo once that has loaded (`logo`), else its name.
     private var stationArtwork: (url: String, logo: String?, art: MPMediaItemArtwork)?
-    /// Logos asked for, for the lock screen.
-    private var lockScreenLogosAsked: Set<String> = []
+    /// Logos being loaded for the lock screen (or waiting to be tried again), and how many
+    /// tries of each have failed.
+    private var lockScreenLogoLoading: Set<String> = []
+    private var lockScreenLogoFailures: [String: Int] = [:]
+    /// How long after a failed try a logo is tried again: this, then twice it, then four
+    /// times (the logos' own loader waits a minute between tries of its own).
+    private var lockScreenLogoRetry: Duration = .seconds(60)
+    private static let lockScreenLogoTries = 4
     private var ring: RadioRing?
     private var output: RadioOutput?
     private var interrupted = false
@@ -116,13 +122,14 @@ public final class RadioModel: ObservableObject {
     }
 
     /// The station list, read again: the station on takes a logo found for it since it
-    /// was tuned in, for On air, the tape and the player, in place of none or of the one
-    /// the other device sent. It's the same tune still.
+    /// was tuned in, for On air, the tape, the player and the lock screen, in place of none
+    /// or of the one the other device sent. It's the same tune still.
     private func stationsChanged(_ list: [RadioStation]) {
         stations = list
         if let on = currentStation, on.logo == nil || on.logo == handedLogo,
            let logo = list.first(where: { $0.url == on.url })?.logo, !logo.isEmpty, logo != on.logo {
             currentStation?.logo = logo
+            updateNowPlaying()
         }
     }
 
@@ -1033,6 +1040,58 @@ public final class RadioModel: ObservableObject {
         return currentStation?.logo == found
     }
 
+    /// The lock screen's station art, with no song or show picture: a logo found for the
+    /// station on is drawn there at once; one drawn stays though it leaves memory; and one
+    /// whose load failed is tried again later and drawn then, with nothing else changing.
+    func lockScreenLogoProbe() async -> Bool {
+        let saved = stations
+        let retry = lockScreenLogoRetry
+        stop()
+        let (found, later) = ("https://kiosk.example/lock-logo.png", "https://127.0.0.1:9/lock-logo.png")
+        defer {
+            stop()
+            stations = saved
+            lockScreenLogoRetry = retry
+            RadioLogos.forget(found)
+            RadioLogos.forget(later)
+        }
+        let logo = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256)).image { c in
+            UIColor.systemTeal.setFill()
+            c.fill(CGRect(x: 0, y: 0, width: 256, height: 256))
+        }
+        func shown() -> MPMediaItemArtwork? {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork
+        }
+        func until(_ done: () -> Bool) async -> Bool {
+            for _ in 0..<100 where !done() { try? await Task.sleep(for: .milliseconds(100)) }
+            return done()
+        }
+        let kept = RadioStation(name: "Kiosk", url: "sample:lock-logo", about: "", added: true)
+        stations = saved + [kept]
+        tune(kept)
+        updateNowPlaying()
+        guard PlaybackSession.shared.owner == .radio, stationArtwork?.logo == nil, shown() != nil else { return false }
+        // Found while it's on: on the lock screen at once.
+        RadioLogos.remember(logo, for: found)
+        var withLogo = kept
+        withLogo.logo = found
+        stationsChanged(saved + [withLogo])
+        guard stationArtwork?.logo == found, shown() === stationArtwork?.art else { return false }
+        // Gone from memory: what's drawn stays.
+        RadioLogos.forget(found)
+        updateNowPlaying()
+        guard stationArtwork?.logo == found, shown() === stationArtwork?.art else { return false }
+        // A logo that can't be had at first: the tile, then the logo once a later try has it.
+        lockScreenLogoRetry = .milliseconds(300)
+        var failing = kept
+        failing.logo = later
+        tune(failing)
+        updateNowPlaying()
+        guard await until({ lockScreenLogoFailures[later] == 1 }), stationArtwork?.logo == nil else { return false }
+        RadioLogos.remember(logo, for: later)
+        return await until({ stationArtwork?.logo == later && shown() === stationArtwork?.art })
+    }
+
     /// Asking again about a song caught before another: A, then B, then rewound to A. It's
     /// A's capture, not a second one; and only on that station, within the airing.
     static func dedupeProbe() -> Bool {
@@ -1114,15 +1173,12 @@ public final class RadioModel: ObservableObject {
     }
 
     /// The station's tile as a picture, drawn as it is on screen: its logo once that has
-    /// loaded (it's loaded here if it hasn't), else its name.
+    /// loaded (it's loaded here if it hasn't), else its name. Once drawn with its logo it
+    /// stays so, though the logo has since left memory.
     private func stationLockScreenArt(_ station: RadioStation) -> MPMediaItemArtwork? {
+        if let drawn = stationArtwork, drawn.url == station.url, drawn.logo != nil, drawn.logo == station.logo { return drawn.art }
         let loaded = station.logo.flatMap { RadioLogos.cached($0) == nil ? nil : $0 }
-        if let logo = station.logo, loaded == nil, lockScreenLogosAsked.insert(logo).inserted {
-            Task {
-                // Drawn again once it's there.
-                if await RadioLogos.image(logo) != nil, currentStation?.logo == logo { updateNowPlaying() }
-            }
-        }
+        if let logo = station.logo, loaded == nil { loadLockScreenLogo(logo) }
         if let drawn = stationArtwork, drawn.url == station.url, drawn.logo == loaded { return drawn.art }
         let renderer = ImageRenderer(content: StationTile(name: station.name, logo: loaded, on: true, size: 320))
         renderer.scale = 2
@@ -1130,6 +1186,26 @@ public final class RadioModel: ObservableObject {
         let art = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
         stationArtwork = (station.url, loaded, art)
         return art
+    }
+
+    /// Loads a logo for the lock screen, which is drawn again once it's there, while it's
+    /// the station on's. A try that fails is made again later, a few times.
+    private func loadLockScreenLogo(_ logo: String) {
+        guard lockScreenLogoFailures[logo, default: 0] < Self.lockScreenLogoTries,
+              lockScreenLogoLoading.insert(logo).inserted else { return }
+        Task {
+            if await RadioLogos.image(logo) != nil {
+                lockScreenLogoFailures[logo] = nil
+            } else {
+                let failures = lockScreenLogoFailures[logo, default: 0] + 1
+                lockScreenLogoFailures[logo] = failures
+                if failures < Self.lockScreenLogoTries {
+                    try? await Task.sleep(for: lockScreenLogoRetry * (1 << (failures - 1)))
+                }
+            }
+            lockScreenLogoLoading.remove(logo)
+            if currentStation?.logo == logo { updateNowPlaying() }
+        }
     }
 }
 
@@ -1239,6 +1315,20 @@ enum RadioLogos {
             images.totalCostLimit = 32 << 20
         }
     }
+
+    #if DEBUG
+    /// For the probes: `image` in memory as the logo at `address`, or none there.
+    @MainActor static func remember(_ image: UIImage, for address: String) {
+        Memory.shared.images.setObject(image, forKey: address as NSString)
+    }
+
+    @MainActor static func forget(_ address: String) {
+        let memory = Memory.shared
+        memory.images.removeObject(forKey: address as NSString)
+        memory.failed[address] = nil
+        memory.gone.remove(address)
+    }
+    #endif
 
     /// The logo at `address`, if it's in memory.
     @MainActor static func cached(_ address: String) -> UIImage? {
