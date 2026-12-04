@@ -194,17 +194,19 @@ pub unsafe extern "C" fn ytm_core_radio_stations_json(handle: *const YtmCoreHand
 pub unsafe extern "C" fn ytm_core_radio_logos_wanted_json(handle: *const YtmCoreHandle) -> *mut c_char {
     ffi_or(null_mut(), || {
         let Some(h) = (unsafe { handle.as_ref() }) else { return null_mut() };
-        let Ok(added) = h.db.radio_stations() else { return null_mut() };
-        json_c_string(&added.into_iter().filter(|s| s.logo.is_none()).collect::<Vec<_>>())
+        h.db.radio_logos_wanted().map_or(null_mut(), |wanted| json_c_string(&wanted))
     })
 }
 
-/// What looking for a station's logo found: its address, or empty for none.
+/// What looking for a station's logo found: its address, or empty for none. `generation`
+/// is the one `ytm_core_radio_logos_wanted_json` gave: true only if the station is still
+/// that one, and the logo was kept.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ytm_core_radio_set_logo(handle: *const YtmCoreHandle, url: *const c_char, logo: *const c_char) -> bool {
+pub unsafe extern "C" fn ytm_core_radio_set_logo(handle: *const YtmCoreHandle, url: *const c_char, generation: i64, logo: *const c_char) -> bool {
     ffi_or(false, || {
         let (Some(h), Some(url), Some(logo)) = (unsafe { handle.as_ref() }, cstr_to_str(url), cstr_to_str(logo)) else { return false };
-        h.db.set_radio_station_logo(url, logo).is_ok()
+        let wanted = crate::library_db::RadioLogoWanted { url: url.to_owned(), name: String::new(), generation };
+        h.db.set_radio_station_logo(&wanted, logo).unwrap_or(false)
     })
 }
 
@@ -236,6 +238,33 @@ pub unsafe extern "C" fn ytm_radio_logo_candidates_json(homepage: *const c_char,
 #[unsafe(no_mangle)]
 pub extern "C" fn ytm_radio_logo_usable(width: u32, height: u32) -> bool {
     radio::logo::usable(width, height)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_logo_gone(status: u16) -> bool {
+    radio::logo::gone(status)
+}
+
+/// Seconds to wait before looking again, or 0 for not this run.
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_logo_retry_secs(attempt: u32) -> u64 {
+    radio::logo::retry_after(attempt).unwrap_or(0)
+}
+
+/// What a download for a logo may take (see `radio::logo`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_logo_limits_json() -> *mut c_char {
+    ffi_or(null_mut(), || {
+        use radio::logo::*;
+        json_c_string(&serde_json::json!({
+            "max_bytes": MAX_BYTES,
+            "max_page_bytes": MAX_PAGE_BYTES,
+            "max_answer_bytes": MAX_ANSWER_BYTES,
+            "max_redirects": MAX_REDIRECTS,
+            "deadline_secs": DEADLINE_SECS,
+            "kept_side": KEPT_SIDE,
+        }))
+    })
 }
 
 #[unsafe(no_mangle)]

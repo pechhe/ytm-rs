@@ -1,8 +1,12 @@
 //! Station logos: which picture stands for a station, for one the user added. The
 //! station directory (radio-browser.info) knows most stations' websites and often a
-//! picture; the website's own icons are usually better. Nothing here goes online: each app
-//! fetches what [`lookups`] and [`candidates`] name, and keeps the first picture
-//! [`usable`] says is good enough. The presets come with theirs (see `presets`).
+//! picture, which is the one the station chose for listings, so it's tried first; then the
+//! website's own icons. Nothing here goes online: each app fetches what [`lookups`] and
+//! [`candidates`] name within [`MAX_BYTES`], [`MAX_REDIRECTS`] and [`DEADLINE_SECS`], and
+//! keeps the first picture [`usable`] says is good enough, at most [`KEPT_SIDE`] a side.
+//! Only definite misses ([`gone`], or a picture that isn't a logo) settle on none; a
+//! failure that may pass is asked again after [`retry_after`]. The presets come with
+//! theirs (see `presets`).
 
 use url::Url;
 
@@ -10,13 +14,42 @@ use url::Url;
 pub const MIN_SIDE: u32 = 64;
 /// Wider (or taller) than this is a banner or a photo, not a logo.
 const MAX_ASPECT: f32 = 1.6;
+/// A picture bigger than this on either side isn't decoded: 64 MB of pixels at this size.
+pub const MAX_SIDE: u32 = 4096;
+/// A logo is kept (on disk, and decoded) at most this big a side: sharp on the biggest
+/// tile, a phone's Now Playing at 3x.
+pub const KEPT_SIDE: u32 = 1024;
+/// A picture's download stops here, and the picture is no logo: they're a few hundred KB.
+pub const MAX_BYTES: usize = 2 << 20;
+/// A web page is read this far: only its `<head>` matters, which comes first.
+pub const MAX_PAGE_BYTES: usize = 1 << 20;
+/// A directory answer is read this far.
+pub const MAX_ANSWER_BYTES: usize = 4 << 20;
+/// Redirects followed for one download, each only to `http` or `https`.
+pub const MAX_REDIRECTS: usize = 5;
+/// The longest one download may take, from asking to its last byte.
+pub const DEADLINE_SECS: u64 = 15;
 /// How many pictures are worth trying before giving up.
 const MAX_CANDIDATES: usize = 5;
 
-/// Whether a picture `width` × `height` px is good enough to be a station's logo.
+/// Whether a picture `width` × `height` px is good enough to be a station's logo, and
+/// small enough to decode.
 pub fn usable(width: u32, height: u32) -> bool {
     let (short, long) = (width.min(height), width.max(height));
-    short >= MIN_SIDE && long as f32 <= short as f32 * MAX_ASPECT
+    short >= MIN_SIDE && long <= MAX_SIDE && long as f32 <= short as f32 * MAX_ASPECT
+}
+
+/// Whether an HTTP `status` says the picture (or page) isn't there to be had, so asking
+/// again won't help: a client error, apart from those that mean "not now".
+pub fn gone(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 408 | 425 | 429)
+}
+
+/// How long to wait, in seconds, before looking again for a logo whose last look failed in
+/// a way that may pass (offline, a timeout, a server error), after `attempt` such looks
+/// (from 1): none once a run has tried enough, and the next launch tries again.
+pub fn retry_after(attempt: u32) -> Option<u64> {
+    [60, 10 * 60, 60 * 60].get(attempt.checked_sub(1)? as usize).copied()
 }
 
 /// The directory questions to ask, in turn, until [`lead`] finds the station in an
@@ -85,10 +118,10 @@ fn same_stream(url: &str) -> String {
 /// Where a picture came from, best first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
+    /// The directory's picture for the station, the one it chose to be listed with.
+    Directory,
     /// The website's own icon for home screens and tabs, at least [`MIN_SIDE`].
     Icon,
-    /// The directory's picture for the station.
-    Directory,
     /// `/apple-touch-icon.png`, which sites often keep without saying.
     Guess,
     /// The picture a website shows when shared: sometimes the logo, often a photo.
@@ -102,8 +135,8 @@ struct Candidate {
     side: Option<u32>,
 }
 
-/// The pictures to try for a station, best first: the website's own icons (the biggest
-/// first), the directory's picture, the usual home-screen icon's address, then the
+/// The pictures to try for a station, best first: the directory's picture, the website's
+/// own icons (the biggest first), the usual home-screen icon's address, then the
 /// website's share picture. `html` is the `homepage` page, if it could be had. Pictures
 /// the apps can't draw (SVG, ICO) and ones the page says are small are left out.
 pub fn candidates(homepage: Option<&str>, html: Option<&str>, favicon: Option<&str>) -> Vec<String> {
@@ -308,6 +341,37 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_picture_comes_before_the_websites_icons() {
+        let got = candidates(Some("https://www.rinse.fm/"), Some(RINSE), Some("https://img.example/rinse.png"));
+        assert_eq!(
+            got,
+            [
+                "https://img.example/rinse.png",
+                "https://www.rinse.fm/favicon/android-chrome-512x512.png",
+                "https://www.rinse.fm/favicon/apple-touch-icon.png",
+                "https://www.rinse.fm/apple-touch-icon.png",
+            ]
+        );
+        // One the apps can't draw is passed over, for the website's.
+        let ico = candidates(Some("https://www.rinse.fm/"), Some(RINSE), Some("https://www.rinse.fm/favicon.ico"));
+        assert_eq!(ico[0], "https://www.rinse.fm/favicon/android-chrome-512x512.png");
+    }
+
+    #[test]
+    fn only_client_errors_that_wont_pass_are_misses() {
+        assert!(gone(404) && gone(403) && gone(410) && gone(400));
+        assert!(!gone(408) && !gone(429), "not now");
+        assert!(!gone(500) && !gone(503) && !gone(200) && !gone(302));
+    }
+
+    #[test]
+    fn looks_again_later_then_next_launch() {
+        assert_eq!(retry_after(0), None);
+        assert_eq!([1, 2, 3].map(retry_after), [Some(60), Some(600), Some(3600)]);
+        assert_eq!(retry_after(4), None, "enough for one run");
+    }
+
+    #[test]
     fn a_page_that_fails_still_offers_the_usual_icon() {
         assert_eq!(candidates(Some("https://www.nts.live/schedule"), None, None), ["https://www.nts.live/apple-touch-icon.png"]);
     }
@@ -318,6 +382,8 @@ mod tests {
         assert!(usable(600, 400));
         assert!(!usable(32, 32), "a tab's favicon");
         assert!(!usable(1200, 630), "a banner");
+        assert!(usable(4096, 4096));
+        assert!(!usable(8000, 8000), "too big to decode");
         assert!(!usable(0, 0));
     }
 

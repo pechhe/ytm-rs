@@ -163,6 +163,15 @@ pub struct RadioStation {
     pub logo: Option<String>,
 }
 
+/// A station whose logo is yet to be looked for, and which time it was added: what's found
+/// is kept only while that's still the station (see `set_radio_station_logo`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RadioLogoWanted {
+    pub url: String,
+    pub name: String,
+    pub generation: i64,
+}
+
 /// Summary of a Google Takeout import run.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TakeoutImportStats {
@@ -422,6 +431,11 @@ impl LibraryDb {
         }
         if !has_column("radio_stations", "logo")? {
             tx.execute_batch("ALTER TABLE radio_stations ADD COLUMN logo TEXT;")?;
+        }
+        // Which time a station was added: removed and added again, it's another one, whose
+        // logo a look begun for the old one mustn't set. Random, as SQLite reuses row ids.
+        if !has_column("radio_stations", "generation")? {
+            tx.execute_batch("ALTER TABLE radio_stations ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;")?;
         }
         let now = now_unix();
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('play_events_v1')", [])? != 0 {
@@ -1537,10 +1551,12 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Saved again, a station keeps its logo, and any look for it still in hand.
     pub fn add_radio_station(&self, url: &str, name: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO radio_stations (url, name, added_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO radio_stations (url, name, added_at, generation) VALUES (?1, ?2, ?3, random())
+             ON CONFLICT(url) DO UPDATE SET name = excluded.name, added_at = excluded.added_at",
             params![url, name, now_unix()],
         )?;
         Ok(())
@@ -1555,11 +1571,26 @@ impl LibraryDb {
         Ok(rows)
     }
 
-    /// What looking for a station's logo found: its address, or empty for none.
-    pub fn set_radio_station_logo(&self, url: &str, logo: &str) -> Result<()> {
+    /// The user's stations whose logo is yet to be looked for.
+    pub fn radio_logos_wanted(&self) -> Result<Vec<RadioLogoWanted>> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE radio_stations SET logo = ?2 WHERE url = ?1", params![url, logo])?;
-        Ok(())
+        let mut stmt = conn.prepare("SELECT url, name, generation FROM radio_stations WHERE logo IS NULL ORDER BY added_at ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok(RadioLogoWanted { url: r.get(0)?, name: r.get(1)?, generation: r.get(2)? }))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// What looking for a station's logo found: its address, or empty for none. Kept only
+    /// if it's still the station looked for (`wanted.generation`) and still without one;
+    /// whether it was.
+    pub fn set_radio_station_logo(&self, wanted: &RadioLogoWanted, logo: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE radio_stations SET logo = ?3 WHERE url = ?1 AND generation = ?2 AND logo IS NULL",
+            params![wanted.url, wanted.generation, logo],
+        )?;
+        Ok(n != 0)
     }
 
     pub fn remove_radio_station(&self, url: &str) -> Result<()> {
@@ -1851,7 +1882,7 @@ impl LibraryDb {
             }
             for s in &snap.radio_stations {
                 tx.execute(
-                    "INSERT INTO radio_stations (url, name, added_at) VALUES (?1, ?2, ?3)
+                    "INSERT INTO radio_stations (url, name, added_at, generation) VALUES (?1, ?2, ?3, random())
                      ON CONFLICT(url) DO UPDATE SET name = excluded.name, added_at = excluded.added_at
                      WHERE excluded.added_at > radio_stations.added_at",
                     params![s.url, s.name, s.added_at],
@@ -2182,7 +2213,8 @@ mod tests {
         };
         from.add_radio_capture(&capture).unwrap();
         from.add_radio_station("https://example.test/stream", "Station").unwrap();
-        from.set_radio_station_logo("https://example.test/stream", "https://example.test/logo.png").unwrap();
+        let wanted = from.radio_logos_wanted().unwrap().remove(0);
+        assert!(from.set_radio_station_logo(&wanted, "https://example.test/logo.png").unwrap());
 
         let json = serde_json::to_string(&from.export_sync_snapshot().unwrap()).unwrap();
         let snapshot = serde_json::from_str(&json).unwrap();
@@ -2536,11 +2568,45 @@ mod tests {
 
         db.add_radio_station("https://a/stream", "A").unwrap();
         assert_eq!(db.radio_stations().unwrap()[0].logo, None, "yet to be looked for");
-        db.set_radio_station_logo("https://a/stream", "").unwrap();
+        let wanted = db.radio_logos_wanted().unwrap().remove(0);
+        assert!(db.set_radio_station_logo(&wanted, "").unwrap());
         assert_eq!(db.radio_stations().unwrap()[0].logo.as_deref(), Some(""), "looked for, none found");
+        assert!(db.radio_logos_wanted().unwrap().is_empty());
         db.add_radio_station("https://a/stream", "A renamed").unwrap();
         assert_eq!(db.radio_stations().unwrap()[0].name, "A renamed");
         db.remove_radio_station("https://a/stream").unwrap();
         assert!(db.radio_stations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saving_a_station_again_keeps_its_logo_and_the_look_for_it() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_radio_station("https://a/stream", "A").unwrap();
+        let wanted = db.radio_logos_wanted().unwrap().remove(0);
+        db.add_radio_station("https://a/stream", "A again").unwrap();
+        assert_eq!(db.radio_logos_wanted().unwrap(), [RadioLogoWanted { name: "A again".into(), ..wanted.clone() }], "the same station");
+        assert!(db.set_radio_station_logo(&wanted, "https://a/logo.png").unwrap(), "the look begun before still counts");
+        db.add_radio_station("https://a/stream", "A once more").unwrap();
+        let saved = db.radio_stations().unwrap().remove(0);
+        assert_eq!((saved.name.as_str(), saved.logo.as_deref()), ("A once more", Some("https://a/logo.png")));
+        assert!(db.radio_logos_wanted().unwrap().is_empty(), "nothing to look for again");
+        assert!(!db.set_radio_station_logo(&wanted, "").unwrap(), "a second answer doesn't replace the first");
+        assert_eq!(db.radio_stations().unwrap()[0].logo.as_deref(), Some("https://a/logo.png"));
+    }
+
+    #[test]
+    fn a_look_for_a_removed_station_doesnt_reach_it_added_again() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_radio_station("https://a/stream", "A").unwrap();
+        let old = db.radio_logos_wanted().unwrap().remove(0);
+        db.remove_radio_station("https://a/stream").unwrap();
+        assert!(!db.set_radio_station_logo(&old, "https://a/old.png").unwrap(), "removed");
+        db.add_radio_station("https://a/stream", "A").unwrap();
+        let new = db.radio_logos_wanted().unwrap().remove(0);
+        assert_ne!(old.generation, new.generation);
+        assert!(!db.set_radio_station_logo(&old, "").unwrap(), "the old look ends after it's added again");
+        assert_eq!(db.radio_stations().unwrap()[0].logo, None, "still to be looked for");
+        assert!(db.set_radio_station_logo(&new, "https://a/new.png").unwrap());
+        assert_eq!(db.radio_stations().unwrap()[0].logo.as_deref(), Some("https://a/new.png"));
     }
 }
