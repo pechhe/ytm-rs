@@ -43,6 +43,8 @@ if [ "$identity" != - ] && ! security find-identity -v -p codesigning | grep -qF
   exit 1
 fi
 
+[ -x /usr/bin/perl ] || { echo "No /usr/bin/perl, which the install's renames use." >&2; exit 1; }
+
 version=$(grep -m1 '^version' "$root/Cargo.toml" | cut -d'"' -f2)
 
 # The credentials, through to the build that compiles them in, run untraced: `sh -x` would
@@ -85,28 +87,28 @@ fi
 unset url token
 [ "$xtrace" = no ] || set -x
 
-# The swap. The old app is moved aside into a fresh stage folder beside it, and the new one
-# renamed into its place. A rename keeps a bundle's device and inode, so after each move the
-# exact path is checked to hold the very bundle that was moved, not one nested in it. The
-# old app is deleted only once the new one is confirmed in place; if that never happens, it
-# goes back if its place is free, and otherwise stays in the stage, with how to restore it.
-out='' stage='' aside='' installed=no
-# Renames $1 to exactly $2, which must not exist: never over it, never into it. $3 is $1's
-# device:inode. BSD mv has no -T, and its -n still moves into an existing folder, so if
-# something took $2 in the meantime, $1 is taken back out of it.
+# The swap. The old app is renamed aside into a fresh stage folder beside it, and the new
+# one renamed into its place. Each move is one rename(2) to an exact path that must not
+# exist: it is atomic, and it never moves into a folder (onto a non-empty one it fails, onto
+# a file too). The old app is deleted only once the new one is in place; if that never
+# happens, it goes back if its place is free, and otherwise stays in the stage, with how to
+# restore it printed. A lock beside the destination lets one install at a time do this, and
+# a signal during the swap waits until what has been moved is recorded.
+lock="$(dirname "$dest")/.$(basename "$dest" .app).install-lock"
+out='' stage='' aside='' installed=no locked=no pending=
+# Renames $1 to exactly $2, refusing a $2 that exists, even an empty folder. Not mv: BSD mv
+# has no -T, and even -n moves into a folder that appears at $2. YTM_INSTALL_RENAME, if set,
+# is a command the rename runs under (the tests use it to inject faults).
 rename_exact() {
   if [ -e "$2" ] || [ -L "$2" ]; then
     echo "$2 is taken: something else put it there." >&2
     return 1
   fi
-  mv -n "$1" "$2" || return 1
-  [ "$(stat -f %d:%i "$2" 2>/dev/null)" != "$3" ] || return 0
-  echo "$2 is taken: something else put it there." >&2
-  nested="$2/$(basename "$1")"
-  if [ "$(stat -f %d:%i "$nested" 2>/dev/null)" = "$3" ]; then
-    mv -n "$nested" "$1" || echo "Couldn't take $nested back out." >&2
-  fi
-  return 1
+  # Perl ignores signals once it starts, so its exit status always says whether it renamed.
+  # shellcheck disable=SC2016 # Perl's variables, not the shell's.
+  ${YTM_INSTALL_RENAME:+"$YTM_INSTALL_RENAME"} /usr/bin/perl -e '
+    $SIG{INT} = $SIG{TERM} = $SIG{HUP} = "IGNORE";
+    rename($ARGV[0], $ARGV[1]) or die "Cannot rename $ARGV[0] to $ARGV[1]: $!\n";' "$1" "$2"
 }
 # Single-quoted for the shell, so a printed command can be pasted as it is.
 quote() {
@@ -114,24 +116,45 @@ quote() {
 }
 cleanup() {
   status=$?
+  [ -z "$pending" ] || status=$pending
+  # Finish cleaning up even if interrupted again.
+  trap '' INT TERM HUP
   [ -z "$out" ] || rm -rf "$out" || true
   if [ "$installed" = no ] && [ -n "$aside" ] && { [ -e "$aside" ] || [ -L "$aside" ]; }; then
-    if rename_exact "$aside" "$dest" "$(stat -f %d:%i "$aside")"; then
+    if rename_exact "$aside" "$dest"; then
       echo "Put the old $dest back." >&2
     else
       rm -rf "$stage/new.app" 2>/dev/null || true
       printf '\n\033[1;31m!!! The old app could not be put back. It is kept at:\n    %s\nTo put it back, first move away anything now at %s, then run:\n    mv %s %s\033[0m\n\n' \
         "$aside" "$dest" "$(quote "$aside")" "$(quote "$dest")" >&2
+      stage=''
       [ "$status" -ne 0 ] || status=1
-      exit "$status"
     fi
   fi
   [ -z "$stage" ] || rm -rf "$stage" || true
+  if [ "$locked" = yes ] && ! rm -rf "$lock"; then
+    echo "Couldn't remove the install lock $lock: remove it before installing again." >&2
+  fi
   exit "$status"
 }
+# A signal exits at once, through cleanup, except during the swap, which defers it.
+on_signals() {
+  if [ "$1" = exit ]; then
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  else
+    trap 'pending=129' HUP; trap 'pending=130' INT; trap 'pending=143' TERM
+  fi
+}
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+on_signals exit
+
+if ! mkdir "$lock" 2>/dev/null; then
+  echo "Another install holds $lock (pid $(cat "$lock/pid" 2>/dev/null || echo unknown))." >&2
+  echo "If none is running, remove it and try again: rm -r $(quote "$lock")" >&2
+  exit 1
+fi
+locked=yes
+echo $$ > "$lock/pid"
 
 out=$(mktemp -d "${TMPDIR:-/tmp}/peach-install.XXXXXX")
 YTM_CODESIGN_IDENTITY=$identity sh "$here/bundle.sh" "$target/release/ytm-rs" "$version" "$out"
@@ -145,12 +168,14 @@ fi
 stage=$(mktemp -d "$(dirname "$dest")/.Peach Music.install.XXXXXX")
 ditto "$out/Peach Music.app" "$stage/new.app"
 xattr -dr com.apple.quarantine "$stage/new.app" 2>/dev/null || true
-new_id=$(stat -f %d:%i "$stage/new.app")
+on_signals defer
 if [ -e "$dest" ] || [ -L "$dest" ]; then
+  rename_exact "$dest" "$stage/old.app"
   aside="$stage/old.app"
-  rename_exact "$dest" "$aside" "$(stat -f %d:%i "$dest")"
 fi
-if ! rename_exact "$stage/new.app" "$dest" "$new_id"; then
+# Interrupted before the new app went in: cleanup puts the old one back.
+[ -z "$pending" ] || exit "$pending"
+if ! rename_exact "$stage/new.app" "$dest"; then
   echo "Couldn't move the new app into $dest." >&2
   exit 1
 fi
@@ -158,7 +183,10 @@ installed=yes
 # Confirmed: now the old app can go.
 rm -rf "$stage" || warn "Couldn't remove $stage, which holds the old app."
 stage='' aside=''
-
 echo "Installed $dest ($version, relay: $relay)"
+# A signal that came during the swap exits now, with the new app installed.
+on_signals exit
+[ -z "$pending" ] || exit "$pending"
+
 codesign -dvv "$dest" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier)=' | head -3
 [ "$relay" = yes ] || warn "Installed WITHOUT the handoff relay."

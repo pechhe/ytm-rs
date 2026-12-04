@@ -18,8 +18,8 @@ missing, signs with a stable Apple Development identity so the Keychain's
 "Always Allow" survives updates, and swaps the new app into
 `/Applications/Peach Music.app`, deleting the old one only once the new one is in
 place. If the swap fails, it puts the old app back or, when it can't, keeps it and
-prints where it is and how to restore it. To override them at runtime, use a
-macOS generic-password item with service **Peach Music Handoff**, account
+prints where it is and how to restore it. Only one install runs at a time.
+To override them at runtime, use a macOS generic-password item with service **Peach Music Handoff**, account
 **relay-override**, and the `RelayConfig` JSON (`url`, `access_token`) as the
 password. Manage that item in Keychain Access rather than passing secrets on a
 command line. Restart after changing the item and pair again to provision the
