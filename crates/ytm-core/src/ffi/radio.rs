@@ -392,14 +392,16 @@ pub unsafe extern "C" fn ytm_core_radio_follow_json(handle: *const YtmCoreHandle
         let (Some(h), Some(url), Some(name), Some(show)) = (unsafe { handle.as_ref() }, cstr_to_str(station_url), cstr_to_str(station_name), cstr_to_str(show)) else { return null_mut() };
         let Ok(show) = serde_json::from_str::<radio::shows::Show>(show) else { return null_mut() };
         let Some(mut follow) = radio::follow::Follow::new(url, name, &show, now_ms) else { return null_mut() };
-        // After what's kept for it (an unfollow), so the change wins in a sync.
-        if let Some(old) = h.db.radio_follows().ok().and_then(|all| all.into_iter().find(|o| o.id == follow.id)) {
-            follow.updated_at_ms = follow.updated_at_ms.max(old.updated_at_ms + 1);
+        // After what's kept for its show (an unfollow), so the change wins in a sync.
+        if let Some(last) = h.db.radio_follows().unwrap_or_default().iter().filter(|o| o.same_series(&follow)).map(|o| o.updated_at_ms).max() {
+            follow.updated_at_ms = follow.updated_at_ms.max(last + 1);
         }
         if h.db.set_radio_follow(&follow).is_err() {
             return null_mut();
         }
-        json_c_string(&follow)
+        // As kept: one with any other follow of its show, known by the longer title.
+        let kept = h.db.radio_follows().ok().and_then(|all| all.into_iter().find(|o| o.same_series(&follow)));
+        json_c_string(&kept.unwrap_or(follow))
     })
 }
 
@@ -617,6 +619,17 @@ mod tests {
             assert_eq!(again["updated_at_ms"], 21);
             assert_eq!(take(ytm_core_radio_follows_json(&handle))[0]["following"], true);
             assert!(ytm_core_radio_follow_json(&handle, c"https://example.com/x".as_ptr(), c"X".as_ptr(), cs(&show("A", "a", 0)).as_ptr(), 0).is_null());
+            // One show by two titles under its one ID: followed by each, it's one follow,
+            // and unfollowing that row ends it.
+            let long = take(ytm_core_radio_follow_json(&handle, nts.as_ptr(), c"NTS 1".as_ptr(), cs(&show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", "rhythmsection", 0)).as_ptr(), 40));
+            assert_eq!(long["id"], "nts:title:bradley zero presents: rhythm section");
+            let short = take(ytm_core_radio_follow_json(&handle, nts.as_ptr(), c"NTS 1".as_ptr(), cs(&show("Rhythm Section w/ Bradley Zero", "rhythmsection", 0)).as_ptr(), 50));
+            assert_eq!(short["id"], long["id"]);
+            let all = take(ytm_core_radio_follows_json(&handle));
+            let rhythm: Vec<&serde_json::Value> = all.as_array().unwrap().iter().filter(|f| f["title"].as_str().unwrap().to_lowercase().contains("rhythm")).collect();
+            assert_eq!(rhythm.len(), 1);
+            assert!(ytm_core_radio_unfollow(&handle, c"nts:title:bradley zero presents: rhythm section".as_ptr(), 60));
+            assert!(take(ytm_core_radio_follows_json(&handle)).as_array().unwrap().iter().all(|f| !f["title"].as_str().unwrap().contains("RHYTHM") || f["following"] == false));
             assert!(ytm_radio_alert_plan_json(c"nope".as_ptr()).is_null());
             // The schedule ahead read: complete with its one request answered, not without.
             let body = include_str!("../radio/testdata/shows-nts-schedule-1-ahead.json");

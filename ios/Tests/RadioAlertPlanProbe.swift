@@ -284,6 +284,41 @@ struct RadioAlertPlanProbe {
         check(lastIn?.shows.contains { $0.start_ms == pageMiche?.start_ms } == false, "an empty range read later still says nothing's on, the earlier read taken in after it")
     }
 
+    /// The third review's counterexamples, kept: each now as it should be.
+    static func thirdReviewCounterexamples() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-r3-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mac = try openCore(dir, "mac"), phone = try openCore(dir, "phone")
+        defer { ytm_core_close(mac); ytm_core_close(phone) }
+        func sync(_ from: OpaquePointer, into to: OpaquePointer) {
+            let exported = ytm_core_export_sync_json(from).map { p in defer { ytm_core_free_string(p) }; return String(cString: p) } ?? ""
+            _ = exported.withCString { ytm_core_merge_sync_json(to, $0) }
+        }
+
+        // 20. Rhythm Section followed by its long title on the Mac and its short one on the
+        // phone: one Following row on each once synced, alerting for both titles; unfollowed
+        // by that row, nothing of it alerts on either.
+        let long = show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", nil, now + day, key: "rhythmsection")
+        let short = show("Rhythm Section w/ Bradley Zero", nil, now + 8 * day, key: "rhythmsection")
+        _ = follow(mac, long, nts2, "NTS 2", at: now)
+        _ = follow(phone, short, nts2, "NTS 2", at: now + 1)
+        sync(phone, into: mac)
+        sync(mac, into: phone)
+        let stations = whole([(nts2, "NTS 2", [long, short])])
+        func plan(_ core: OpaquePointer, _ pending: [String] = []) -> RadioAlertPlan? {
+            RadioAlertPlan.make(follows: follows(core), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: pending)
+        }
+        let rows = [mac, phone].map { follows($0).filter(\.following) }
+        let queued = plan(phone)?.add.map(\.id) ?? []
+        check(rows.allSatisfy { $0.count == 1 } && rows[0].first?.id == rows[1].first?.id
+              && [mac, phone].allSatisfy { plan($0)?.add.map(\.start_ms) == [long.start_ms, short.start_ms] },
+              "Rhythm Section by its long title on the Mac and short on the phone: one row each, both airings")
+        _ = rows[0].first.map { f in f.id.withCString { ytm_core_radio_unfollow(mac, $0, now + 2) } }
+        sync(mac, into: phone)
+        check(queued.count == 2 && [mac, phone].allSatisfy { follows($0).filter(\.following).isEmpty && Set(plan($0, queued)?.remove ?? []) == Set(queued) },
+              "that one row unfollowed: every Rhythm Section request cancelled on both")
+    }
+
     static func main() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-plan-probe-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -369,6 +404,7 @@ struct RadioAlertPlanProbe {
 
         try reviewCounterexamples()
         try secondReviewCounterexamples()
+        try thirdReviewCounterexamples()
 
         print(failures == 0 ? "PASS: radio alert plan probe" : "FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)

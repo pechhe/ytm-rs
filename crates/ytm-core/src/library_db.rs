@@ -469,9 +469,10 @@ impl LibraryDb {
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('spotify_match_flags_v1')", [])? != 0 {
             Self::repair_spotify_matches(&tx)?;
         }
-        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('radio_follow_series_v2')", [])? != 0 {
-            // Follows kept by their host's NTS ID, their Radiocult slot's or a title with
-            // what's in brackets after it before: one per series, by its ID as made now.
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('radio_follow_series_v3')", [])? != 0 {
+            // Follows kept by their host's NTS ID, their Radiocult slot's, a title with
+            // what's in brackets after it, or one show's two titles apart before: one per
+            // show, by its ID as made now.
             let follows = Self::read_radio_follows(&tx)?;
             tx.execute("DELETE FROM radio_follows", [])?;
             for f in &follows {
@@ -1630,21 +1631,36 @@ impl LibraryDb {
         Ok(crate::radio::follow::canonical(rows.iter().filter_map(|j| serde_json::from_str(j).ok())))
     }
 
-    /// Keeps `follow` (a follow or an unfollow), unless a later change to the same show is
-    /// kept already. Whether it was kept.
+    /// Keeps `follow` (a follow or an unfollow) as one with whatever's kept for its show
+    /// (`Follow::same_series`, see `follow::combine`): its change wins unless a later one is
+    /// kept already. Whether it won.
     pub fn set_radio_follow(&self, follow: &crate::radio::follow::Follow) -> Result<bool> {
         Self::write_radio_follow(&self.conn.lock().unwrap(), follow)
     }
 
     fn write_radio_follow(conn: &Connection, f: &crate::radio::follow::Follow) -> Result<bool> {
-        let f = &f.clone().canonical();
-        let n = conn.execute(
-            "INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET follow_json = excluded.follow_json, updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.updated_at_ms >= radio_follows.updated_at_ms",
-            params![f.id, serde_json::to_string(f)?, f.updated_at_ms],
+        use crate::radio::follow::{Follow, combine, later};
+        let f = f.clone().canonical();
+        let mut stmt = conn.prepare("SELECT id, follow_json FROM radio_follows ORDER BY updated_at_ms ASC, id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let kept: Vec<(String, Follow)> =
+            rows.into_iter().filter_map(|(id, j)| Some((id, serde_json::from_str::<Follow>(&j).ok()?.canonical()))).filter(|(_, k)| k.same_series(&f)).collect();
+        let won = kept.iter().all(|(_, k)| !later(k, &f));
+        let one = kept.iter().fold(f.clone(), |one, (_, k)| combine(k.clone(), one));
+        if let [(id, k)] = kept.as_slice()
+            && *id == one.id
+            && *k == one
+        {
+            return Ok(won);
+        }
+        for (id, _) in &kept {
+            conn.execute("DELETE FROM radio_follows WHERE id = ?1", params![id])?;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+            params![one.id, serde_json::to_string(&one)?, one.updated_at_ms],
         )?;
-        Ok(n != 0)
+        Ok(won)
     }
 
     pub fn set_liked_at(&self, video_id: &str, liked_at: i64) -> Result<()> {
@@ -1919,14 +1935,10 @@ impl LibraryDb {
         if !snap.radio_follows.is_empty() {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
-            // One per series, whatever ID the other device's version kept it by.
+            // One per show, whatever ID or title the other device kept it by; only a later
+            // change wins (an older follow doesn't undo an unfollow made since).
             for f in crate::radio::follow::canonical(snap.radio_follows.iter().cloned()) {
-                // Only a later change: an older follow doesn't undo an unfollow made since.
-                let kept: Option<String> = tx.query_row("SELECT follow_json FROM radio_follows WHERE id = ?1", params![f.id], |r| r.get(0)).optional()?;
-                let kept = kept.and_then(|j| serde_json::from_str::<crate::radio::follow::Follow>(&j).ok());
-                if kept.is_none_or(|k| crate::radio::follow::later(&f, &k)) {
-                    Self::write_radio_follow(&tx, &f)?;
-                }
+                Self::write_radio_follow(&tx, &f)?;
             }
             tx.commit()?;
         }
@@ -2348,6 +2360,50 @@ mod tests {
         assert_eq!(phone.radio_follows().unwrap().len(), 1);
     }
 
+    /// The review's case: Rhythm Section followed by its long title on the Mac and its
+    /// short one on the phone. Synced either way, it's one follow; unfollowed by it on
+    /// either, neither title's airings alert on either.
+    #[test]
+    fn one_show_followed_by_two_titles_syncs_as_one_follow() {
+        use crate::radio::follow::{Ahead, Follow, Schedule, plan};
+        use crate::radio::shows::{Lineup, Show};
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let h = 3_600_000;
+        let airing = |title: &str, start: i64| Show { title: title.into(), key: Some("rhythmsection".into()), start_ms: start, end_ms: start + h, ..Default::default() };
+        let (long, short) = (airing("BRADLEY ZERO PRESENTS: RHYTHM SECTION", 10 * h), airing("Rhythm Section w/ Bradley Zero", 178 * h));
+        let schedule = Schedule { lineup: Lineup { shows: vec![long.clone(), short.clone()], ..Default::default() }, complete: true, ..Default::default() };
+        let alerts = |db: &LibraryDb| plan(&db.radio_follows().unwrap(), &[Ahead { url: nts, name: "NTS 1", schedule: &schedule }], 0, false, 64);
+
+        let mac = LibraryDb::open_in_memory().unwrap();
+        let phone = LibraryDb::open_in_memory().unwrap();
+        mac.set_radio_follow(&Follow::new(nts, "NTS 1", &long, 100).unwrap()).unwrap();
+        phone.set_radio_follow(&Follow::new(nts, "NTS 1", &short, 150).unwrap()).unwrap();
+        mac.merge_sync_snapshot(&phone.export_sync_snapshot().unwrap()).unwrap();
+        phone.merge_sync_snapshot(&mac.export_sync_snapshot().unwrap()).unwrap();
+        for db in [&mac, &phone] {
+            let follows = db.radio_follows().unwrap();
+            assert_eq!(follows.len(), 1);
+            let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM radio_follows", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 1);
+            assert_eq!(alerts(db).alerts.iter().map(|a| a.start_ms).collect::<Vec<_>>(), [long.start_ms, short.start_ms]);
+        }
+        let pending: Vec<String> = alerts(&phone).alerts.iter().map(|a| a.id.clone()).collect();
+
+        // Unfollowed on the Mac, by its one row: no alert for either title, there or on the
+        // phone once synced.
+        let one = mac.radio_follows().unwrap().remove(0);
+        assert!(mac.set_radio_follow(&Follow { following: false, updated_at_ms: 200, ..one }).unwrap());
+        phone.merge_sync_snapshot(&mac.export_sync_snapshot().unwrap()).unwrap();
+        for db in [&mac, &phone] {
+            assert!(alerts(db).alerts.is_empty());
+            assert_eq!(alerts(db).reconcile(&pending).remove, pending);
+            assert_eq!(db.radio_follows().unwrap().len(), 1);
+        }
+        // The Mac's older follow of the long title, synced again, doesn't bring it back.
+        phone.set_radio_follow(&Follow::new(nts, "NTS 1", &long, 100).unwrap()).unwrap();
+        assert!(alerts(&phone).alerts.is_empty());
+    }
+
     #[test]
     fn follows_kept_by_host_open_as_one_per_series() {
         let dir = std::env::temp_dir().join(format!("ytm-follows-{}", uuid::Uuid::new_v4()));
@@ -2364,6 +2420,7 @@ mod tests {
                 ("nts:early-bird-show-maria-somerville", Some("early-bird-show-maria-somerville"), "THE EARLY BIRD SHOW", "the early bird show", 100, true),
                 ("nts:early-bird-show-jack-rollo", Some("early-bird-show-jack-rollo"), "The Early Bird Show", "the early bird show", 300, false),
                 ("nts:rhythmsection", Some("rhythmsection"), "Rhythm Section", "rhythm section", 50, true),
+                ("nts:title:bradley zero presents: rhythm section", Some("rhythmsection"), "BRADLEY ZERO PRESENTS: RHYTHM SECTION", "bradley zero presents: rhythm section", 40, true),
                 ("radiocult:worldwide-fm:slot-miche", Some("slot-miche"), "Miche", "miche", 60, true),
                 ("radiocult:worldwide-fm:title:miche (live from djoon)", None, "Miche (Live From DJOON)", "miche (live from djoon)", 70, true),
             ] {
@@ -2372,13 +2429,14 @@ mod tests {
                     "title": title, "station_url": url, "station_name": "Radio", "updated_at_ms": at, "following": following});
                 conn.execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)", params![id, json.to_string(), at]).unwrap();
             }
-            conn.execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v2'", []).unwrap();
+            conn.execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v3'", []).unwrap();
         }
         let db = LibraryDb::open(&dir).unwrap();
         let follows = db.radio_follows().unwrap();
         let ids: Vec<(&str, bool)> = follows.iter().map(|f| (f.id.as_str(), f.following)).collect();
-        assert_eq!(ids, [("nts:title:rhythm section", true), ("radiocult:worldwide-fm:title:miche", true), ("nts:title:the early bird show", false)]);
-        // Each keeps the ID it was followed from, and its latest change.
+        assert_eq!(ids, [("nts:title:bradley zero presents: rhythm section", true), ("radiocult:worldwide-fm:title:miche", true), ("nts:title:the early bird show", false)]);
+        // Each keeps the ID it was followed from, and its latest change; Rhythm Section's
+        // two titles are one follow.
         assert_eq!(follows[1].updated_at_ms, 70);
         assert_eq!(follows[0].key.as_deref(), Some("rhythmsection"));
         let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM radio_follows", [], |r| r.get(0)).unwrap();

@@ -183,6 +183,8 @@ impl Alerts {
         mac::ask();
     }
 
+    /// Unfollows the show followed as `id`: every follow of it (see `follow::canonical`),
+    /// whichever airing or title each was made from.
     pub fn unfollow(&self, id: &str) {
         let now = now_ms();
         let Some(f) = self.state.lock().unwrap().follows.iter().find(|f| f.id == id && f.following).cloned() else { return };
@@ -190,9 +192,10 @@ impl Alerts {
     }
 
     fn keep(&self, mut f: Follow) {
-        // After what's kept for it, so the change wins in a sync.
-        if let Some(old) = self.state.lock().unwrap().follows.iter().find(|o| o.id == f.id) {
-            f.updated_at_ms = f.updated_at_ms.max(old.updated_at_ms + 1);
+        // After what's kept for its show, so the change wins in a sync.
+        let last = self.state.lock().unwrap().follows.iter().filter(|o| o.same_series(&f)).map(|o| o.updated_at_ms).max();
+        if let Some(last) = last {
+            f.updated_at_ms = f.updated_at_ms.max(last + 1);
         }
         if let Err(e) = self.db.set_radio_follow(&f) {
             log::warn!("radio follows: {e:#}");
