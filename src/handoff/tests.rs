@@ -1,8 +1,13 @@
 use super::*;
 use std::{sync::mpsc as sync, time::Duration};
-use ytm_core::handoff::{CodeJoiner, Command};
+use ytm_core::handoff::{CodeJoiner, Command, PairingMessage};
 
 fn paired() -> (Device, Paired, FrameCodec) {
+    let (device, pair, phone, _) = paired_with_accepted();
+    (device, pair, phone)
+}
+
+fn paired_with_accepted() -> (Device, Paired, FrameCodec, PairingMessage) {
     let mac = Device {
         id: "mac".into(),
         name: "Mac".into(),
@@ -18,9 +23,10 @@ fn paired() -> (Device, Paired, FrameCodec) {
     let offer = holder.receive(join, 100).unwrap().outbound.unwrap();
     let proof = joiner.receive(offer, 100).unwrap().outbound.unwrap();
     let pair_mac = holder.receive(proof, 100).unwrap();
-    let pair_phone = joiner.receive(pair_mac.outbound.unwrap(), 100).unwrap();
+    let accepted = pair_mac.outbound.unwrap();
+    let pair_phone = joiner.receive(accepted.clone(), 100).unwrap();
     let pair = Paired::open(&mac, Uuid::new_v4(), pair_mac.pairing.unwrap(), pair_mac.initial_checkpoint.unwrap()).unwrap();
-    (mac, pair, FrameCodec::new(&phone, &pair_phone.pairing.unwrap(), pair_phone.initial_checkpoint.unwrap()).unwrap())
+    (mac, pair, FrameCodec::new(&phone, &pair_phone.pairing.unwrap(), pair_phone.initial_checkpoint.unwrap()).unwrap(), accepted)
 }
 
 fn acknowledge(mac: &mut Mac) -> Vec<Effect> {
@@ -45,7 +51,7 @@ fn a_blocked_store_does_not_block_frames_or_release_uncommitted_output() {
         entered.send(checkpoint).unwrap();
         if blocked.recv_timeout(Duration::from_secs(3))? { Ok(()) } else { anyhow::bail!("test store failure") }
     }, ctx.clone()).unwrap();
-    let mut mac = Mac::with_store(device, store, PathBuf::new(), &ctx);
+    let mut mac = Mac::with_store(device, store, || Ok(()), &ctx);
     let original = pair.codec.checkpoint();
     mac.paired = Some(pair);
     let mut wire = mac.frames.subscribe();
@@ -93,7 +99,7 @@ fn outbound_storage_failure_never_reaches_the_wire() {
     let (device, pair, _) = paired();
     let ctx = egui::Context::default();
     let store = Worker::spawn(|_| anyhow::bail!("test store failure"), ctx.clone()).unwrap();
-    let mut mac = Mac::with_store(device, store, PathBuf::new(), &ctx);
+    let mut mac = Mac::with_store(device, store, || Ok(()), &ctx);
     mac.paired = Some(pair);
     let mut wire = mac.frames.subscribe();
 
@@ -119,7 +125,7 @@ fn quit_commits_bye_before_flushing_both_links_without_clearing_the_pair() {
         committing.recv_timeout(Duration::from_secs(3))?;
         Ok(())
     }, ctx.clone()).unwrap();
-    let mut mac = Mac::with_store(device, store, PathBuf::new(), &ctx);
+    let mut mac = Mac::with_store(device, store, || Ok(()), &ctx);
     mac.paired = Some(pair);
     mac.lan = Some(lan);
     mac.relay = Some(relay);
@@ -156,7 +162,7 @@ fn quit_with_a_blocked_store_does_not_send_uncommitted_bye_or_hang() {
         blocked.recv_timeout(Duration::from_secs(3))?;
         Ok(())
     }, ctx.clone()).unwrap();
-    let mut mac = Mac::with_store(device, store, PathBuf::new(), &ctx);
+    let mut mac = Mac::with_store(device, store, || Ok(()), &ctx);
     mac.paired = Some(pair);
     let (task, stop, _done) = LinkTask::channel();
     mac.lan = Some(task);
@@ -175,7 +181,7 @@ fn forget_then_quit_cannot_restore_a_checkpoint_written_by_the_stalled_worker() 
     let (device, pair, _) = paired();
     let ctx = egui::Context::default();
     let profile = std::env::temp_dir().join(format!("handoff-forget-{}-scratch", Uuid::new_v4()));
-    let disk = Store::open(&profile).unwrap();
+    let disk = Arc::new(Store::open(&profile).unwrap());
     let pair_record = profile.join("handoff/pair.json");
     let path = pair_record.clone();
     let (unblock, blocked) = sync::channel();
@@ -194,12 +200,12 @@ fn forget_then_quit_cannot_restore_a_checkpoint_written_by_the_stalled_worker() 
         }
         _ => panic!("unexpected write"),
     }, ctx.clone()).unwrap();
-    let mut mac = Mac::with_store(device, store, disk.forget_marker(), &ctx);
+    let marker = Arc::clone(&disk);
+    let mut mac = Mac::with_store(device, store, move || marker.mark_forgotten(), &ctx);
     mac.paired = Some(pair);
     let _wire = mac.frames.subscribe();
     mac.apply(Event::SendCommand(Command::Pause));
     mac.forget();
-    assert!(mac.peer().is_none());
     mac.shutdown(Instant::now() + Duration::from_millis(100));
     unblock.send(()).unwrap();
     writes.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -210,7 +216,119 @@ fn forget_then_quit_cannot_restore_a_checkpoint_written_by_the_stalled_worker() 
     assert!(restarted.load().unwrap().is_none());
     restarted.clear().unwrap();
     assert!(!pair_record.exists());
-    assert!(!restarted.forget_marker().exists());
+    assert!(!restarted.is_forgotten().unwrap());
     drop(restarted);
     std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
+fn forget_leaves_the_peer_visible_and_frames_running_until_the_marker_is_durable() {
+    let (device, pair, _) = paired();
+    let ctx = egui::Context::default();
+    let (entered, writing) = sync::channel();
+    let (unblock, blocked) = sync::channel();
+    let blocked = std::sync::Mutex::new(blocked);
+    let store = Worker::spawn(|_| panic!("Forget must not clear before its marker is durable"), ctx.clone()).unwrap();
+    let mut mac = Mac::with_store(device, store, move || {
+        entered.send(())?;
+        blocked.lock().unwrap().recv_timeout(Duration::from_secs(3))?;
+        Ok(())
+    }, &ctx);
+    mac.paired = Some(pair);
+    mac.forget();
+    writing.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut frames = 0;
+    for _ in 0..3 {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(mac.tick().is_empty());
+            assert!(mac.poll_forget().is_none());
+            assert!(mac.peer().is_some());
+            frames += 1;
+        });
+        frame.textures_delta.clear();
+    }
+    assert_eq!(frames, 3);
+    unblock.send(()).unwrap();
+    let limit = Instant::now() + Duration::from_secs(3);
+    while mac.poll_forget().is_none() {
+        assert!(Instant::now() < limit, "Forget marker acknowledgement timed out");
+        std::thread::yield_now();
+    }
+    assert!(mac.peer().is_none());
+}
+
+#[test]
+fn quit_before_accepted_cannot_restore_a_late_provisional_commit_even_if_clear_fails() {
+    let (device, pair, _, message) = paired_with_accepted();
+    let ctx = egui::Context::default();
+    let profile = std::env::temp_dir().join(format!("handoff-provisional-{}-scratch", Uuid::new_v4()));
+    let disk = Store::open(&profile).unwrap();
+    let record_path = profile.join("handoff/pair.json");
+    let path = record_path.clone();
+    let (commit, blocked) = sync::channel();
+    let (clearing, clear_attempted) = sync::channel();
+    let store = Worker::spawn(move |request| match request {
+        WriteRequest::Checkpoint { credential, pairing, checkpoint, initial: true } => {
+            blocked.recv_timeout(Duration::from_secs(3))?;
+            // The late write uses the on-disk schema; no Keychain item is needed
+            // because startup must discard it before it even tries the Keychain.
+            let record = serde_json::json!({
+                "credential": credential, "provisional": true, "checkpoint": checkpoint,
+                "peer_device_id": pairing.peer_device_id, "peer_name": pairing.peer_name, "peer_kind": pairing.peer_kind,
+            });
+            std::fs::write(&path, serde_json::to_vec(&record)?)?;
+            Ok(())
+        }
+        WriteRequest::Clear => {
+            clearing.send(())?;
+            anyhow::bail!("test clear failed")
+        }
+        _ => panic!("must not confirm after quit"),
+    }, ctx.clone()).unwrap();
+    let mut mac = Mac::with_store(device, store, || Ok(()), &ctx);
+    let (reply, accepted) = oneshot::channel();
+    mac.holder = Some(CodeHolder::new(mac.local.clone(), None, now_ms()).unwrap());
+    mac.submit(pair.write_request(true), Release::Pair(Box::new(pair), Some(message), reply));
+    mac.shutdown(Instant::now());
+    assert!(accepted.blocking_recv().is_err());
+    commit.send(()).unwrap();
+    clear_attempted.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(record_path.exists());
+    drop(disk);
+
+    let restarted = Store::open(&profile).unwrap();
+    assert!(restarted.load().unwrap().is_none());
+    drop(restarted);
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
+fn only_a_flushed_accepted_confirms_the_pairing() {
+    for flushed in [false, true] {
+        let (device, pair, _, message) = paired_with_accepted();
+        let credential = pair.credential;
+        let ctx = egui::Context::default();
+        let (confirmed, confirming) = sync::channel();
+        let store = Worker::spawn(move |request| match request {
+            WriteRequest::Checkpoint { initial: true, .. } => Ok(()),
+            WriteRequest::ConfirmPair(id) => Ok(confirmed.send(id)?),
+            _ => panic!("unexpected store request"),
+        }, ctx.clone()).unwrap();
+        let mut mac = Mac::with_store(device, store, || Ok(()), &ctx);
+        mac.holder = Some(CodeHolder::new(mac.local.clone(), None, now_ms()).unwrap());
+        let (reply, accepted) = oneshot::channel();
+        mac.submit(pair.write_request(true), Release::Pair(Box::new(pair), Some(message), reply));
+        acknowledge(&mut mac);
+        let reply = accepted.blocking_recv().unwrap();
+        assert!(mac.peer().is_none());
+        assert!(matches!(confirming.try_recv(), Err(sync::TryRecvError::Empty)));
+        if flushed {
+            reply.after_send.unwrap()();
+            assert_eq!(confirming.recv_timeout(Duration::from_secs(3)).unwrap(), credential);
+        } else {
+            drop(reply);
+        }
+        acknowledge(&mut mac);
+        assert_eq!(mac.peer().is_some(), flushed);
+    }
 }

@@ -27,7 +27,10 @@ configuration and a checkpoint witness. A dedicated worker commits Keychain
 first, then the profile record. The UI continues running but holds the
 corresponding frame or playback effect until the worker acknowledges success. A crash
 between the two durable writes or a profile-only restore requires pairing again;
-neither can roll back accepted counters. “Forget” removes both records.
+neither can roll back accepted counters. The first record is provisional until
+`Accepted` is flushed to the pairing socket and the worker confirms it on disk.
+Startup never loads a provisional record. “Forget” first writes a restart fence
+without blocking the UI, then removes both records.
 
 For a development-only relay check, first pair normally, then restart the Mac
 app with `YTM_HANDOFF_NO_LAN=1` and switch the existing peer to `relay`. The

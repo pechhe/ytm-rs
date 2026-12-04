@@ -50,9 +50,20 @@ pub enum NetEvent {
     Connected(Transport),
     Disconnected(Transport, u64),
     Frame(Transport, u64, Frame),
-    Pair(u64, PairingMessage, oneshot::Sender<PairingMessage>),
+    Pair(u64, PairingMessage, oneshot::Sender<PairReply>),
     LanReady,
     LanUnavailable,
+}
+
+pub struct PairReply {
+    pub message: PairingMessage,
+    pub after_send: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl From<PairingMessage> for PairReply {
+    fn from(message: PairingMessage) -> Self {
+        Self { message, after_send: None }
+    }
 }
 
 #[derive(Clone)]
@@ -169,33 +180,49 @@ async fn serve(stream: TcpStream, connection: u64, pairing_epoch: Arc<AtomicU64>
         Some(Route::Pair(epoch)) => {
             let pair = async {
                 // One ordered exchange on this socket, using the single holder on the UI owner.
-                for proof in [false, true] {
-                    let step_timeout = if proof { Duration::from_secs(30) } else { IO_TIMEOUT };
-                    let Ok(Some(Ok(Message::Text(json)))) = timeout(step_timeout, socket.next()).await else {
-                        break;
-                    };
-                if json.len() > PAIRING_BYTES {
-                    break;
-                }
-                let Ok(msg) = serde_json::from_str::<PairingMessage>(&json) else { break };
                 use ytm_core::handoff::PairingStep;
-                if !matches!((&msg.body, proof), (PairingStep::Join { .. }, false) | (PairingStep::Proof { .. }, true)) {
-                    break;
+                for proof in [false, true] {
+                    let step = if proof { "Proof" } else { "Join" };
+                    let step_timeout = if proof { Duration::from_secs(30) } else { IO_TIMEOUT };
+                    let result = async {
+                        let json = match timeout(step_timeout, socket.next()).await {
+                            Ok(Some(Ok(Message::Text(json)))) => json,
+                            Err(_) => return Err("timed out reading message"),
+                            _ => return Err("missing text message"),
+                        };
+                        if json.len() > PAIRING_BYTES {
+                            return Err("message too large");
+                        }
+                        let msg = serde_json::from_str::<PairingMessage>(&json).map_err(|_| "invalid message")?;
+                        if !matches!((&msg.body, proof), (PairingStep::Join { .. }, false) | (PairingStep::Proof { .. }, true)) {
+                            return Err("unexpected message type");
+                        }
+                        let (tx, rx) = oneshot::channel();
+                        if !inbox.send(NetEvent::Pair(epoch, msg, tx)) {
+                            return Err("pairing owner unavailable");
+                        }
+                        let reply = timeout(IO_TIMEOUT, rx).await.map_err(|_| "timed out waiting for owner")?.map_err(|_| "owner did not release reply")?;
+                        let rejected = matches!(reply.message.body, PairingStep::Rejected { .. });
+                        let json = serde_json::to_string(&reply.message).map_err(|_| "reply serialization failed")?;
+                        if !matches!(timeout(IO_TIMEOUT, socket.send(Message::Text(json.into()))).await, Ok(Ok(()))) {
+                            return Err("reply send failed");
+                        }
+                        if let Some(after_send) = reply.after_send {
+                            after_send();
+                        }
+                        if rejected { Err("attempt rejected") } else { Ok(()) }
+                    }.await;
+                    if let Err(reason) = result {
+                        log::debug!("Handoff pairing closed at {step}: {reason}");
+                        break;
+                    }
                 }
-                let (tx, rx) = oneshot::channel();
-                if !inbox.send(NetEvent::Pair(epoch, msg, tx)) {
-                    break;
-                }
-                let Ok(Ok(reply)) = timeout(IO_TIMEOUT, rx).await else { break };
-                let rejected = matches!(reply.body, PairingStep::Rejected { .. });
-                let Ok(json) = serde_json::to_string(&reply) else { break };
-                if !matches!(timeout(IO_TIMEOUT, socket.send(Message::Text(json.into()))).await, Ok(Ok(()))) || rejected {
-                    break;
-                }
-            }
-            let _ = timeout(IO_TIMEOUT, socket.close(None)).await;
+                let _ = timeout(IO_TIMEOUT, socket.close(None)).await;
             };
-            tokio::select! { _ = stopping(&mut stop) => (), _ = pair => () }
+            tokio::select! {
+                _ = stopping(&mut stop) => log::debug!("Handoff pairing socket stopped"),
+                _ = pair => (),
+            }
         }
         Some(Route::Link) => {
             link(socket, Transport::Lan, connection, &inbox, frames, &mut stop).await;

@@ -8,7 +8,6 @@ mod tests;
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -25,13 +24,14 @@ use ytm_core::handoff::{
 
 use crate::backend::Backend;
 use store::{Store, Worker, WriteRequest};
-use transport::{Frame, Inbox, NetEvent, Shutdown, Stop};
+use transport::{Frame, Inbox, NetEvent, PairReply, Shutdown, Stop};
 pub use wire::now_ms;
 
 pub struct Mac {
     pub local: Device,
     store: Worker,
-    forget_marker: PathBuf,
+    mark_forgotten: Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>,
+    forget_ack: Option<sync::Receiver<bool>>,
     pending: Option<PendingWrite>,
     ready_inbound: Option<Box<Incoming>>,
     events: VecDeque<Event>,
@@ -124,7 +124,8 @@ struct Incoming {
 enum Release {
     Inbound(Box<Incoming>),
     Outbound { frames: Vec<Frame>, effects: Vec<Effect>, bye: bool },
-    Pair(Box<Paired>, Option<ytm_core::handoff::PairingMessage>, oneshot::Sender<ytm_core::handoff::PairingMessage>),
+    Pair(Box<Paired>, Option<ytm_core::handoff::PairingMessage>, oneshot::Sender<PairReply>),
+    ConfirmPair(Box<Paired>),
     Relay(bool),
     Clear,
 }
@@ -158,10 +159,11 @@ impl Mac {
         let pair_again = pair.is_err();
         let fault = pair_again && store.clear().is_err();
         let use_relay = store.use_relay().unwrap_or(false);
-        let forget_marker = store.forget_marker();
-        let forgetting = forget_marker.try_exists().unwrap_or(false);
-        let store = Worker::spawn(move |request| store.write(request), ctx.clone())?;
-        let mut mac = Self::with_store(local, store, forget_marker, ctx);
+        let forgetting = store.is_forgotten().unwrap_or(false);
+        let disk = Arc::new(store);
+        let writer = Arc::clone(&disk);
+        let store = Worker::spawn(move |request| writer.write(request), ctx.clone())?;
+        let mut mac = Self::with_store(local, store, move || disk.mark_forgotten(), ctx);
         mac.forgetting = forgetting;
         mac.configured_relay = configured_relay;
         mac.use_relay = use_relay;
@@ -175,13 +177,14 @@ impl Mac {
         Ok(mac)
     }
 
-    fn with_store(local: Device, store: Worker, forget_marker: PathBuf, ctx: &egui::Context) -> Self {
+    fn with_store(local: Device, store: Worker, mark_forgotten: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static, ctx: &egui::Context) -> Self {
         let (tx, rx) = mpsc::channel(96);
         let (frames, _) = broadcast::channel(48);
         Self {
             local,
             store,
-            forget_marker,
+            mark_forgotten: Arc::new(mark_forgotten),
+            forget_ack: None,
             pending: None,
             ready_inbound: None,
             events: VecDeque::new(),
@@ -325,21 +328,47 @@ impl Mac {
     }
 
     pub fn forget(&mut self) {
-        if self.forgetting {
+        if self.forgetting || self.forget_ack.is_some() || self.paired.is_none() {
             return;
         }
-        if Store::mark_forgotten(&self.forget_marker).is_err() {
+        let mark = Arc::clone(&self.mark_forgotten);
+        let wake = self.inbox.wake.clone();
+        let (send, ack) = sync::channel();
+        // The fence must not queue behind a possibly stalled Keychain write.
+        // Clear still runs on that worker, and only after this write is durable.
+        match std::thread::Builder::new().name("handoff-forget".into()).spawn(move || {
+            let _ = send.send(mark().is_ok());
+            if let Some(wake) = wake {
+                wake.request_repaint();
+            }
+        }) {
+            Ok(_) => self.forget_ack = Some(ack),
+            Err(_) => self.fault = true,
+        }
+    }
+
+    fn poll_forget(&mut self) -> Option<Vec<Effect>> {
+        let ok = match self.forget_ack.as_ref()?.try_recv() {
+            Ok(ok) => ok,
+            Err(sync::TryRecvError::Empty) => return None,
+            Err(sync::TryRecvError::Disconnected) => false,
+        };
+        self.forget_ack = None;
+        if ok {
+            self.forgetting = true;
+            self.events.clear();
+        } else {
             self.fault = true;
-            return;
         }
-        self.forgetting = true;
-        self.events.clear();
+        Some(vec![])
     }
 
     pub fn shutdown(mut self, deadline: Instant) {
         self.pairing_epoch.store(0, Ordering::Relaxed);
         let mut bye = None;
-        let mut clear = self.forgetting;
+        let mut clear = self.forgetting || self.forget_ack.take().is_some_and(|ack| {
+            ack.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Ok(true)
+        });
         let mut can_send_bye = self.paired.is_some();
         // Drain the single outstanding commit, but do not dispatch playback or
         // send queued UI events now that the app is exiting.
@@ -351,7 +380,11 @@ impl Mac {
                     clear = false;
                     can_send_bye = false;
                 }
-                Release::Pair(..) => clear = true, // Accepted was never released.
+                Release::Pair(..) => clear = true, // Best effort: the provisional record is already fenced.
+                Release::ConfirmPair(pair) if ok => {
+                    self.paired = Some(*pair);
+                    can_send_bye = true;
+                }
                 Release::Outbound { frames, bye: true, .. } => {
                     can_send_bye = false;
                     if ok {
@@ -375,8 +408,8 @@ impl Mac {
             link.stop.send_replace(Some(signal.clone()));
         }
         if clear {
-            // The tombstone already prevents resurrection even if the worker
-            // never finishes deleting the old Keychain item during this quit.
+            // The provisional record or Forget marker prevents resurrection
+            // even if the worker cannot delete the old Keychain item now.
             let _ = self.store.submit(WriteRequest::Clear).recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
         for link in links.into_iter().flatten() {
@@ -411,7 +444,7 @@ impl Mac {
     }
 
     pub fn publish(&mut self, mut state: State, generation: u64) -> Vec<Effect> {
-        if self.paired.is_none() || self.pending.is_some() || self.forgetting {
+        if self.paired.is_none() || self.pending.is_some() || self.forgetting || self.forget_ack.is_some() {
             return vec![];
         }
         let now = now_ms();
@@ -440,7 +473,7 @@ impl Mac {
     }
 
     pub fn event(&mut self, event: Event) {
-        if self.peer().is_some() && self.events.len() < 96 {
+        if self.peer().is_some() && self.forget_ack.is_none() && self.events.len() < 96 {
             self.events.push_back(event);
         }
     }
@@ -469,7 +502,7 @@ impl Mac {
         if self.holder.is_some() && now >= self.pair_until {
             self.cancel_pair();
         }
-        if self.pending.is_none() && self.ready_inbound.is_none() && self.events.is_empty() && !self.forgetting {
+        if self.pending.is_none() && self.ready_inbound.is_none() && self.events.is_empty() && !self.forgetting && self.forget_ack.is_none() {
             self.apply(Event::Tick)
         } else {
             vec![]
@@ -483,6 +516,9 @@ impl Mac {
     /// Process one item so the playback owner can apply effects and publish again
     /// before the next inbound message (especially an acknowledgment) is opened.
     pub fn poll(&mut self, backend: &Backend) -> Option<Vec<Effect>> {
+        if self.forget_ack.is_some() {
+            return self.poll_forget();
+        }
         if self.pending.is_some() {
             return self.release_write(Some(backend));
         }
@@ -552,7 +588,7 @@ impl Mac {
                                     self.storage_failure();
                                 }
                             } else if let Some(message) = update.outbound {
-                                let _ = reply.send(message);
+                                let _ = reply.send(message.into());
                             }
                         }
                         Err(Error::PairingExpired | Error::PairingLocked) => self.cancel_pair(),
@@ -614,19 +650,34 @@ impl Mac {
                 vec![]
             }
             _ if !ok => {
+                match release {
+                    Release::Pair(..) => log::debug!("Handoff pairing initial commit failed"),
+                    Release::ConfirmPair(..) => log::debug!("Handoff pairing reply delivery or confirmation commit failed"),
+                    _ => (),
+                }
                 self.cancel_pair();
                 self.storage_failure();
                 vec![]
             }
             Release::Pair(pair, message, reply) => {
-                if self.holder.take().is_some() && message.is_some_and(|message| reply.send(message).is_ok()) {
-                    self.paired = Some(*pair);
-                    self.pair_again = false;
-                    if let Some(backend) = backend {
-                        self.start_relay(backend);
+                if self.holder.take().is_some() && let Some(message) = message {
+                    // Queue confirmation only after Accepted is flushed to the
+                    // socket. Merely queueing the reply could race a disconnect.
+                    let (after_send, ack) = self.store.after_delivery(WriteRequest::ConfirmPair(pair.credential));
+                    if reply.send(PairReply { message, after_send: Some(after_send) }).is_ok() {
+                        self.pending = Some(PendingWrite { ack, release: Release::ConfirmPair(pair) });
+                        return Some(vec![]);
                     }
-                } else {
-                    self.clear_pairing();
+                }
+                log::debug!("Handoff pairing canceled before Accepted was released");
+                self.clear_pairing();
+                vec![]
+            }
+            Release::ConfirmPair(pair) => {
+                self.paired = Some(*pair);
+                self.pair_again = false;
+                if !self.forgetting && let Some(backend) = backend {
+                    self.start_relay(backend);
                 }
                 vec![]
             }

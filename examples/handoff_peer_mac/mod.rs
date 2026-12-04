@@ -66,7 +66,7 @@ pub async fn run() -> Result<()> {
                             }
                             epoch.store(0, Ordering::Relaxed);
                         }
-                        if let Some(outbound) = update.outbound { let _ = reply.send(outbound); }
+                        if let Some(outbound) = update.outbound { let _ = reply.send(outbound.into()); }
                     }
                     if peer.is_some() { holder = None; }
                     None

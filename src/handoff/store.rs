@@ -15,6 +15,7 @@ const RELAY_OVERRIDE: &str = "relay-override";
 
 pub(super) enum WriteRequest {
     Checkpoint { credential: Uuid, pairing: std::sync::Arc<Pairing>, checkpoint: SequenceCheckpoint, initial: bool },
+    ConfirmPair(Uuid),
     Relay(bool),
     Clear,
 }
@@ -40,12 +41,23 @@ impl Worker {
         let _ = self.0.send((request, tx));
         rx
     }
+
+    pub fn after_delivery(&self, request: WriteRequest) -> (Box<dyn FnOnce() + Send>, mpsc::Receiver<bool>) {
+        let worker = self.0.clone();
+        let (tx, rx) = mpsc::channel();
+        let submit = move || {
+            let _ = worker.send((request, tx));
+        };
+        (Box::new(submit), rx)
+    }
 }
 
 
 #[derive(Deserialize, Serialize)]
 struct Record {
     credential: Uuid,
+    #[serde(default)]
+    provisional: bool,
     peer_device_id: String,
     peer_name: String,
     peer_kind: DeviceKind,
@@ -91,22 +103,31 @@ impl Store {
         replace(&self.dir.join("use-relay.json"), &on)
     }
 
-    pub(super) fn forget_marker(&self) -> PathBuf {
+    fn forget_marker(&self) -> PathBuf {
         self.dir.join("forgotten.json")
     }
 
-    pub(super) fn mark_forgotten(marker: &Path) -> Result<()> {
-        replace(marker, &true)
+    pub(super) fn is_forgotten(&self) -> Result<bool> {
+        Ok(self.forget_marker().try_exists()?)
+    }
+
+    pub(super) fn mark_forgotten(&self) -> Result<()> {
+        replace(&self.forget_marker(), &true)
     }
 
     pub fn load(&self) -> Result<Option<(Uuid, Pairing, SequenceCheckpoint)>> {
         // An in-flight checkpoint may still replace pair.json after Forget.
-        if self.forget_marker().try_exists()? {
+        if self.is_forgotten()? {
             return Ok(None);
         }
         let Some(record): Option<Record> = read(&self.dir.join("pair.json"))? else {
             return Ok(None);
         };
+        // Quit may abandon the initial commit before handing Accepted to the
+        // transport. Even a late successful write must not restore that link.
+        if record.provisional {
+            return Ok(None);
+        }
         let entry = entry(record.credential)?;
         let secret: Secret = serde_json::from_slice(&entry.get_secret().context("pairing credential unavailable")?).context("invalid pairing credential")?;
         // The keychain witnesses the last checkpoint: restoring only a data-directory
@@ -124,9 +145,10 @@ impl Store {
         Ok(Some((record.credential, pairing, record.checkpoint)))
     }
 
-    pub fn save(&self, credential: Uuid, pairing: &Pairing, checkpoint: SequenceCheckpoint) -> Result<()> {
+    fn save(&self, credential: Uuid, pairing: &Pairing, checkpoint: SequenceCheckpoint, provisional: bool) -> Result<()> {
         let record = Record {
             credential,
+            provisional,
             peer_device_id: pairing.peer_device_id.clone(),
             peer_name: pairing.peer_name.clone(),
             peer_kind: pairing.peer_kind,
@@ -147,14 +169,24 @@ impl Store {
     pub(super) fn write(&self, request: WriteRequest) -> Result<()> {
         match request {
             WriteRequest::Checkpoint { credential, pairing, checkpoint, initial } => {
-                if initial && self.forget_marker().try_exists()? {
+                if initial {
+                    // Remove any fenced record left over from an interrupted pair or Forget.
                     self.clear()?;
                 }
-                let result = self.save(credential, &pairing, checkpoint);
+                let result = self.save(credential, &pairing, checkpoint, initial);
                 if initial && result.is_err() {
                     let _ = remove_credential(credential);
                 }
                 result
+            }
+            WriteRequest::ConfirmPair(credential) => {
+                let path = self.dir.join("pair.json");
+                let mut record: Record = read(&path)?.context("missing provisional pairing")?;
+                if record.credential != credential || !record.provisional {
+                    bail!("wrong provisional pairing");
+                }
+                record.provisional = false;
+                replace(&path, &record)
             }
             WriteRequest::Relay(on) => self.set_use_relay(on),
             WriteRequest::Clear => self.clear(),
