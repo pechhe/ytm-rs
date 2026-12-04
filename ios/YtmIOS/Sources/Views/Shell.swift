@@ -62,6 +62,8 @@ struct AreaSwitch {
 
 extension EnvironmentValues {
     @Entry var areaSwitch: AreaSwitch?
+    /// Only the shell that honors the layout preference opts in.
+    @Entry var supportsShellStyles = false
     /// Told whether an area's list is scrolled away from its top (layout C).
     @Entry var reportScrolled: ((Bool) -> Void)?
     /// The height of the player B and C draw over an area. A bar outside the area's
@@ -175,13 +177,18 @@ struct RootView: View {
 
     @ViewBuilder private var shell: some View {
         if #available(iOS 26.1, *) {
-            switch style {
-            case .apple: AppleShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
-            case .pill: PillShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
-            case .card: CardShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
-            }
+            modernShell.environment(\.supportsShellStyles, true)
         } else {
             ClassicShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
+        }
+    }
+
+    @available(iOS 26.1, *)
+    @ViewBuilder private var modernShell: some View {
+        switch style {
+        case .apple: AppleShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
+        case .pill: PillShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
+        case .card: CardShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
         }
     }
 }

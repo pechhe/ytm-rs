@@ -219,7 +219,7 @@ struct NowPlayingView: View {
                     .font(.body)
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
-                if let problem = player.statusBanner {
+                if let problem = player.playbackError {
                     ProblemText(text: problem)
                         .font(.subheadline)
                         .lineLimit(2)

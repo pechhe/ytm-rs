@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 /// Settings, as a sheet from Library's account button: Apple Music has no Settings tab.
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.supportsShellStyles) private var supportsShellStyles
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
 
@@ -67,19 +68,20 @@ struct SettingsView: View {
                     LabeledContent("Playlist Folders", value: "\(store.folders.count)")
                 }
 
-                // In every build while the layouts are tried on a phone; the ones not kept go.
-                Section {
-                    Picker("Layout (preview)", selection: $shellStyle) {
-                        ForEach(ShellStyle.allCases) { style in
-                            Text(String(localized: style.name)).tag(style.rawValue)
+                if supportsShellStyles {
+                    Section {
+                        Picker("Layout (preview)", selection: $shellStyle) {
+                            ForEach(ShellStyle.allCases) { style in
+                                Text(String(localized: style.name)).tag(style.rawValue)
+                            }
                         }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    } header: {
+                        Text("Layout (preview)")
+                    } footer: {
+                        Text("Layouts to try before one is kept.")
                     }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                } header: {
-                    Text("Layout (preview)")
-                } footer: {
-                    Text("Layouts to try before one is kept.")
                 }
             }
             .navigationTitle("Settings")

@@ -14,7 +14,7 @@ enum Playing: Equatable {
             let problem = radio.streamProblem
             return .radio(station, line: problem == nil ? radio.onAirLine : nil, problem: problem)
         }
-        return player.currentTrack.map { .song($0, problem: player.statusBanner) }
+        return player.currentTrack.map { .song($0, problem: player.playbackError) }
     }
 
     var title: String {

@@ -39,7 +39,7 @@ public final class DjAudioEngine: ObservableObject {
     @Published public var djMixEnabled: Bool = true
     @Published public var djPreset: DjPreset = .blend
     @Published public var activeTransitionPlan: DjTransitionPlanDTO?
-    @Published public var statusBanner: String?
+    @Published public private(set) var playbackError: String?
     /// Where the queue came from (a playlist's name), for Now Playing's top bar.
     @Published public var contextName: String?
     @Published public private(set) var repeatMode: RepeatMode = .off
@@ -93,7 +93,7 @@ public final class DjAudioEngine: ObservableObject {
     private func acquireAudio() -> Bool {
         do { try PlaybackSession.shared.activate(.music); return true }
         catch {
-            statusBanner = error.localizedDescription
+            playbackError = error.localizedDescription
             return false
         }
     }
@@ -313,7 +313,6 @@ public final class DjAudioEngine: ObservableObject {
         let placed = Set(reordered.map(\.id))
         queue = prefix + reordered + upcoming.filter { !placed.contains($0.id) }
         recomputeTransitionPlan()
-        statusBanner = "Queue reordered for harmonic DJ mixing"
     }
 
     public func recomputeTransitionPlan() {
@@ -360,7 +359,7 @@ public final class DjAudioEngine: ObservableObject {
         playToken += 1
         let token = playToken
         fadingToken = nil
-        statusBanner = nil
+        playbackError = nil
         store?.recordPlay(track.toInput())
         recomputeTransitionPlan()
         positionSecs = 0
@@ -391,12 +390,12 @@ public final class DjAudioEngine: ObservableObject {
             do {
                 let streamURL = try await client.streamURL(videoId: track.video_id)
                 guard token == playToken else { return }
-                statusBanner = nil
+                playbackError = nil
                 attachAndPlay(url: streamURL, token: token)
             } catch {
                 guard token == playToken else { return }
                 // Shown under the song's title, which it needn't repeat.
-                statusBanner = String(localized: "Couldn't play this song: \(error.localizedDescription)")
+                playbackError = String(localized: "Couldn't play this song: \(error.localizedDescription)")
                 isPlaying = false
             }
         }
