@@ -612,6 +612,7 @@ mod tests {
             };
             assert_eq!(near("Rinse FM", "song a", t + 30_000).as_deref(), Some("a"));
             assert_eq!(near("Rinse FM", "élan", t + 30_000).as_deref(), Some("é"), "in any case beyond ASCII too");
+            assert_eq!(near("Rinse FM", "E\u{301}LAN", t + 30_000).as_deref(), Some("é"), "and in another normal form (NFD)");
             assert_eq!(near("NTS 1", "Song A", t + 30_000), None, "only on its station");
             assert_eq!(near("Rinse FM", "Song A", t + 16 * 60_000), None, "only within the airing");
             crate::ffi::ytm_core_close(h);
