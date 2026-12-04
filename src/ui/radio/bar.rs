@@ -34,10 +34,13 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     let inner = transport_inner(&chrome);
     let pos = app.radio_ui.scrub.or(snap.position_ms);
     let behind = pos.map_or(0, |p| behind_ms(snap, p));
-    let (held, state) = labels(ui, snap, behind, accent);
+    let badge = playback_badge(snap, behind);
+    let (held, state) = labels(ui, snap, behind, badge, accent);
     // Room for the widest the labels get, so the middle keeps its width as they change.
     let widest = |text: &str, font| widgets::galley(ui, text, font, theme::text(), f32::INFINITY).size().x;
-    let held_w = widest(&crate::tr!("radio-held-short", length = length(HOLDS_MS - 60_000)), theme::regular(12.0));
+    let held_w = [59_000, HOLDS_MS - 60_000].into_iter()
+        .map(|ms| widest(&crate::tr!("radio-held-short", length = length(ms)), theme::regular(12.0)))
+        .fold(0.0, f32::max);
     // Live has its dot before it.
     let state_w = widest(&crate::tr!("radio-behind-short", time = "00:00"), theme::semibold(12.0)).max(widest(crate::tr!("radio-live"), theme::semibold(12.0)) + 12.0);
 
@@ -105,7 +108,7 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     }
     if plan.state && let Some(state) = state {
         let right = pos2(line.right() - state.size().x, ty - state.size().y / 2.0);
-        if !is_behind {
+        if badge == Some(PlaybackBadge::Live) {
             ui.painter().circle_filled(pos2(right.x - 9.0, ty), 3.5, accent);
         }
         ui.painter().galley(right, state, accent);
@@ -254,12 +257,17 @@ impl Plan {
 
 /// Over the rewind's ends: how much is held, and live or how far behind it. Neither while
 /// nothing is held.
-fn labels(ui: &Ui, snap: &Snapshot, behind: i64, accent: egui::Color32) -> (Option<Arc<egui::Galley>>, Option<Arc<egui::Galley>>) {
+fn labels(ui: &Ui, snap: &Snapshot, behind: i64, badge: Option<PlaybackBadge>, accent: egui::Color32) -> (Option<Arc<egui::Galley>>, Option<Arc<egui::Galley>>) {
     let Some((from, live)) = snap.span else { return (None, None) };
     let held = crate::tr!("radio-held-short", length = length(live - from));
-    let state = if behind < LIVE_MS { crate::tr!("radio-live").to_owned() } else { crate::tr!("radio-behind-short", time = mmss(behind)) };
-    let ink = if behind < LIVE_MS { accent } else { theme::text_dim() };
-    (Some(widgets::galley(ui, &held, theme::regular(12.0), theme::text_dim(), f32::INFINITY)), Some(widgets::galley(ui, &state, theme::semibold(12.0), ink, f32::INFINITY)))
+    let state = badge.map(|badge| {
+        let (text, ink) = match badge {
+            PlaybackBadge::Live => (crate::tr!("radio-live").to_owned(), accent),
+            PlaybackBadge::Behind => (behind_label(snap, behind, None), theme::text_dim()),
+        };
+        widgets::galley(ui, &text, theme::semibold(12.0), ink, f32::INFINITY)
+    });
+    (Some(widgets::galley(ui, &held, theme::regular(12.0), theme::text_dim(), f32::INFINITY)), state)
 }
 
 /// The held buffer as a line to drag along: played up to where it's heard, the songs

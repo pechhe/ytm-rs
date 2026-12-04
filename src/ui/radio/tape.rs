@@ -186,10 +186,12 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         }
         t += quarter;
     }
-    // Live, at the right end.
-    live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, playing(snap) && pos >= live - LIVE_MS);
-    let g = widgets::galley(ui, crate::tr!("radio-live"), theme::semibold(12.0), accent, f32::INFINITY);
-    p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
+    // Live, at the right end, until the stream gives up.
+    if !stream_failed(snap) {
+        live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, playing(snap) && pos >= live - LIVE_MS);
+        let g = widgets::galley(ui, crate::tr!("radio-live"), theme::semibold(12.0), accent, f32::INFINITY);
+        p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
+    }
 
     // Pins: each song's cover on a stem down to the band, staggered where they'd touch.
     let size = 46.0;
@@ -294,9 +296,14 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
             go_live(app);
         }
-        ui.add_space(8.0);
-        let text = if behind >= LIVE_MS { crate::tr!("radio-behind-at", time = mmss(behind), at = clock(pos)) } else { crate::tr!("radio-live").to_owned() };
-        ui.label(RichText::new(text).font(theme::semibold(13.5)).color(if behind >= LIVE_MS { theme::text() } else { accent }));
+        if let Some(badge) = playback_badge(snap, behind) {
+            ui.add_space(8.0);
+            let (text, ink) = match badge {
+                PlaybackBadge::Live => (crate::tr!("radio-live").to_owned(), accent),
+                PlaybackBadge::Behind => (behind_label(snap, behind, Some(pos)), theme::text()),
+            };
+            ui.label(RichText::new(text).font(theme::semibold(13.5)).color(ink));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let held = crate::tr!("radio-held", time = clock(from), length = length(live - from));
             ui.label(RichText::new(held).font(theme::regular(12.5)).color(theme::text_dim()));

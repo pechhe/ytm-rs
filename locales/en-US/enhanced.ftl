@@ -251,4 +251,5 @@ radio-not-held = Not recorded yet
 radio-save = Save station
 radio-hours = { $h } h { $m } min
 radio-minutes = { $m } min
+radio-seconds = { $s } s
 radio-pick = Pick a station to start listening. You can rewind up to three hours once it's on.

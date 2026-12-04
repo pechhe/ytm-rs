@@ -74,7 +74,7 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let about = snap.station.as_ref().map(|s| s.about.as_str()).unwrap_or_default();
     let on = on_air(snap);
     // Failed, the station stays the title, with what went wrong under it.
-    let down = matches!(snap.live.health, Health::Failed(_));
+    let down = stream_failed(snap);
     let title = if on == about || down { &name } else { &on };
     if title != &name {
         widgets::text_at(ui, pos2(lx, rect.top() + 6.0), &name, theme::semibold(14.5), theme::text_dim(), tw);
@@ -149,9 +149,11 @@ fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     ui.horizontal(|ui| {
         let held = crate::tr!("radio-held", time = clock(from), length = length(live - from));
         ui.label(RichText::new(held).font(theme::regular(12.5)).color(theme::text_dim()));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(crate::tr!("radio-live-at", time = clock(live))).font(theme::semibold(12.5)).color(theme::text_dim()));
-        });
+        if !stream_failed(snap) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(crate::tr!("radio-live-at", time = clock(live))).font(theme::semibold(12.5)).color(theme::text_dim()));
+            });
+        }
     });
     ui.add_space(10.0);
     ui.horizontal(|ui| {
@@ -160,12 +162,12 @@ fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
             rewind_30(app, snap);
         }
         let behind = behind_ms(snap, pos);
-        if behind >= LIVE_MS {
-            if pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
-                go_live(app);
-            }
+        if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
+            go_live(app);
+        }
+        if playback_badge(snap, behind) == Some(PlaybackBadge::Behind) {
             ui.add_space(8.0);
-            ui.label(RichText::new(crate::tr!("radio-behind-at", time = mmss(behind), at = clock(pos))).font(theme::semibold(13.5)).color(theme::text()));
+            ui.label(RichText::new(behind_label(snap, behind, Some(pos))).font(theme::semibold(13.5)).color(theme::text()));
         }
     });
 }

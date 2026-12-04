@@ -286,7 +286,38 @@ fn playing(snap: &Snapshot) -> bool {
 /// reached the end of what was. Play tries again. Until then what's held plays on, paused
 /// and played as ever, with what went wrong under the station's name.
 fn failed(snap: &Snapshot) -> bool {
-    matches!(snap.live.health, Health::Failed(_)) && (snap.span.is_none() || snap.played_out)
+    stream_failed(snap) && (snap.span.is_none() || snap.played_out)
+}
+
+fn stream_failed(snap: &Snapshot) -> bool {
+    matches!(snap.live.health, Health::Failed(_))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackBadge {
+    Live,
+    Behind,
+}
+
+/// At the end of a failed stream there's no live edge to catch up to.
+fn playback_badge(snap: &Snapshot, behind: i64) -> Option<PlaybackBadge> {
+    snap.span?;
+    if failed(snap) {
+        None
+    } else if behind >= LIVE_MS {
+        Some(PlaybackBadge::Behind)
+    } else if stream_failed(snap) {
+        None
+    } else {
+        Some(PlaybackBadge::Live)
+    }
+}
+
+fn behind_label(snap: &Snapshot, behind: i64, pos: Option<i64>) -> String {
+    match pos {
+        Some(pos) if !stream_failed(snap) => crate::tr!("radio-behind-at", time = mmss(behind), at = clock(pos)),
+        _ => crate::tr!("radio-behind-short", time = mmss(behind)),
+    }
 }
 
 /// The OS's line under the station's name: the song captured at what's being heard, or
@@ -294,7 +325,7 @@ fn failed(snap: &Snapshot) -> bool {
 fn media_line(app: &App, snap: &Snapshot) -> String {
     match (heard_now(app, snap), snap.position_ms) {
         (Some(song), _) => song,
-        (None, Some(pos)) if behind_ms(snap, pos) < LIVE_MS => crate::tr!("radio-live").to_owned(),
+        (None, Some(pos)) if playback_badge(snap, behind_ms(snap, pos)) == Some(PlaybackBadge::Live) => crate::tr!("radio-live").to_owned(),
         _ => on_air(snap),
     }
 }
@@ -1069,16 +1100,46 @@ fn dim(ui: &mut Ui, text: &str, size: f32) {
     ui.label(RichText::new(text).font(theme::regular(size)).color(theme::text_dim()));
 }
 
-/// A length of the buffer, as "1 h 47 min".
+/// A length of the buffer, as "21 s", "7 min", or "1 h 47 min".
 fn length(ms: i64) -> String {
-    let m = ms.max(0) / 60_000;
-    if m >= 60 { crate::tr!("radio-hours", h = m / 60, m = m % 60) } else { crate::tr!("radio-minutes", m = m) }
+    let s = ms.max(0) / 1_000;
+    let m = s / 60;
+    if s < 60 {
+        crate::tr!("radio-seconds", s = s)
+    } else if m < 60 {
+        crate::tr!("radio-minutes", m = m)
+    } else {
+        crate::tr!("radio-hours", h = m / 60, m = m % 60)
+    }
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_stream_never_has_a_live_badge() {
+        let mut snap = Snapshot { span: Some((0, 10_000)), ..Snapshot::default() };
+        snap.live.health = Health::Live;
+        assert_eq!(playback_badge(&snap, LIVE_MS - 1), Some(PlaybackBadge::Live));
+        assert_eq!(playback_badge(&snap, LIVE_MS), Some(PlaybackBadge::Behind));
+
+        snap.live.health = Health::Failed("ended".into());
+        assert_eq!(playback_badge(&snap, LIVE_MS), Some(PlaybackBadge::Behind));
+        assert_eq!(behind_label(&snap, LIVE_MS, Some(2_000)), crate::tr!("radio-behind-short", time = mmss(LIVE_MS)));
+        assert_eq!(playback_badge(&snap, LIVE_MS - 1), None);
+        snap.played_out = true;
+        assert_eq!(playback_badge(&snap, 0), None);
+        assert_eq!(playback_badge(&snap, LIVE_MS), None);
+    }
+
+    #[test]
+    fn held_time_uses_seconds_until_a_full_minute() {
+        assert_eq!(length(21_900), crate::tr!("radio-seconds", s = 21));
+        assert_eq!(length(59_999), crate::tr!("radio-seconds", s = 59));
+        assert_eq!(length(60_000), crate::tr!("radio-minutes", m = 1));
+    }
 
     #[test]
     fn media_keys_play_the_station_go_live_and_go_back() {
