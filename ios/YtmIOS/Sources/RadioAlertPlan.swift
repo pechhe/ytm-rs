@@ -55,11 +55,43 @@ extension RadioAlert {
     }
 }
 
+/// A station's shows ahead as read: the Rust `radio::follow::Schedule`. `complete` only if
+/// every request for them was answered and read; otherwise only where its shows run on
+/// unbroken does it say an airing missing from it isn't on, so a failed request never
+/// cancels a notification.
+struct RadioSchedule: Codable, Equatable {
+    var shows: [RadioShow]
+    var complete: Bool
+
+    private struct Response: Encodable {
+        let url: String
+        let body: String
+    }
+
+    /// From the responses (address, body) to `ytm_radio_ahead_requests_json(url, now_ms)`,
+    /// those that failed left out. Nil if none could be read.
+    static func read(url: String, responses: [(url: String, body: String)], now_ms: Int64) -> RadioSchedule? {
+        guard let json = try? JSONEncoder().encode(responses.map { Response(url: $0.url, body: $0.body) }) else { return nil }
+        return url.withCString { u in String(decoding: json, as: UTF8.self).withCString { radioJSON(RadioSchedule.self, ytm_radio_ahead_read_json(u, $0, now_ms)) } }
+    }
+
+    /// With `fresh`, a later read of the same station's shows, taken in: all of it if it's
+    /// complete, else in place of what this had where its shows run unbroken (a line-up
+    /// read for what's on now), the rest kept.
+    func overlaid(with fresh: RadioSchedule) -> RadioSchedule {
+        guard let a = try? JSONEncoder().encode(self), let b = try? JSONEncoder().encode(fresh) else { return self }
+        return String(decoding: a, as: UTF8.self).withCString { a in
+            String(decoding: b, as: UTF8.self).withCString { radioJSON(RadioSchedule.self, ytm_radio_ahead_overlay_json(a, $0)) }
+        } ?? self
+    }
+}
+
 extension RadioAlertPlan {
     private struct Station: Encodable {
         let url: String
         let name: String
         let shows: [RadioShow]
+        let complete: Bool
     }
 
     private struct Request: Encodable {
@@ -72,10 +104,12 @@ extension RadioAlertPlan {
     }
 
     /// The notifications to remove from `pending` (their identifiers) and to add, soonest
-    /// first and at most `cap` in all, for `follows` and each station's shows ahead.
-    static func make(follows: [RadioFollow], stations: [(url: String, name: String, shows: [RadioShow])],
+    /// first and at most `cap` in all, for `follows` and each station's shows ahead as read.
+    /// A station left out keeps its notifications, but for a show no longer followed.
+    static func make(follows: [RadioFollow], stations: [(url: String, name: String, schedule: RadioSchedule)],
                      now_ms: Int64, headsUp: Bool, cap: Int, pending: [String]) -> RadioAlertPlan? {
-        let request = Request(follows: follows, stations: stations.map { Station(url: $0.url, name: $0.name, shows: $0.shows) },
+        let request = Request(follows: follows,
+                              stations: stations.map { Station(url: $0.url, name: $0.name, shows: $0.schedule.shows, complete: $0.schedule.complete) },
                               now_ms: now_ms, heads_up: headsUp, cap: cap, pending: pending)
         guard let json = try? JSONEncoder().encode(request) else { return nil }
         return String(decoding: json, as: UTF8.self).withCString { radioJSON(RadioAlertPlan.self, ytm_radio_alert_plan_json($0)) }

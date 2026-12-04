@@ -72,6 +72,11 @@ struct RadioAlertPlanProbe {
     /// The repository, from this file's place in it.
     static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
+    /// Each station's shows as a complete read of its schedule ahead.
+    static func whole(_ stations: [(url: String, name: String, shows: [RadioShow])]) -> [(url: String, name: String, schedule: RadioSchedule)] {
+        stations.map { (url: $0.url, name: $0.name, schedule: RadioSchedule(shows: $0.shows, complete: true)) }
+    }
+
     static func openCore(_ dir: URL, _ name: String) throws -> OpaquePointer {
         let path = dir.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
@@ -107,7 +112,7 @@ struct RadioAlertPlanProbe {
         let early = captured.filter { $0.title.uppercased().hasPrefix("THE EARLY BIRD SHOW") }
         check(early.contains { $0.key == "the-breakfast-show-flo" }, "the capture has an Early Bird under Flo's ID")
         let floFollow = flo.flatMap { follow(mac, $0, nts1, "NTS 1") }
-        let floPlan = RadioAlertPlan.make(follows: floFollow.map { [$0] } ?? [], stations: [(nts1, "NTS 1", captured)], now_ms: monday, headsUp: false, cap: 64, pending: [])
+        let floPlan = RadioAlertPlan.make(follows: floFollow.map { [$0] } ?? [], stations: whole([(nts1, "NTS 1", captured)]), now_ms: monday, headsUp: false, cap: 64, pending: [])
         check(floPlan.map { !$0.add.isEmpty && !$0.add.contains { $0.title.uppercased().contains("EARLY BIRD") } } == true,
               "following Flo's Breakfast Show schedules none of the Early Bird's airings")
         _ = floFollow.map { f in f.id.withCString { ytm_core_radio_unfollow(mac, $0, now + 1) } }
@@ -128,8 +133,47 @@ struct RadioAlertPlanProbe {
         let house = show("Night Shift - House", nil, now + hour, hours: 1, key: "b0011111")
         let jazz = show("Night Shift - Jazz", nil, now + 2 * hour, hours: 1, key: "b0022222")
         let brand = follow(mac, house, bbc, "BBC 6 Music")
-        let brandPlan = RadioAlertPlan.make(follows: brand.map { [$0] } ?? [], stations: [(bbc, "BBC 6 Music", [house, jazz])], now_ms: now, headsUp: false, cap: 64, pending: [])
+        let brandPlan = RadioAlertPlan.make(follows: brand.map { [$0] } ?? [], stations: whole([(bbc, "BBC 6 Music", [house, jazz])]), now_ms: now, headsUp: false, cap: 64, pending: [])
         check(brandPlan?.add.map(\.title) == ["Night Shift - House"], "a BBC programme's own PID only, not another sharing its title's start")
+
+        // 10. BBC 6 Music's week read with one day's request failing: what was read is
+        // scheduled, but that day's pending requests stay.
+        let dec4 = "https://rms.api.bbc.co.uk/v2/experience/inline/schedules/bbc_6music/2026-12-04"
+        let dec5 = "https://rms.api.bbc.co.uk/v2/experience/inline/schedules/bbc_6music/2026-12-05"
+        let bbcDay = try String(contentsOf: repo.appendingPathComponent("crates/ytm-core/src/radio/testdata/shows-bbc-6music-2026-12-04.json"), encoding: .utf8)
+        let bbcNext = bbcDay.replacingOccurrences(of: "2026-12-04", with: "2026-12-05").replacingOccurrences(of: "2026-12-05T00:00", with: "2026-12-06T00:00")
+        let readAt: Int64 = 1_796_381_100_000 // 4 December 2026, 10:45 UTC
+        let full = RadioSchedule.read(url: bbc, responses: [(dec4, bbcDay), (dec5, bbcNext)], now_ms: readAt)
+        let part = RadioSchedule.read(url: bbc, responses: [(dec4, bbcDay)], now_ms: readAt)
+        check(full?.complete == false && part?.complete == false, "two of the week's eight days read: not complete")
+        let tomorrow = full?.shows.first { s in s.start_ms > readAt && !(part?.shows.contains { $0.start_ms == s.start_ms } ?? true) && s.key != nil }
+        let tomorrowFollow = tomorrow.flatMap { follow(mac, $0, bbc, "BBC 6 Music") }
+        let follows6 = tomorrowFollow.map { [$0] } ?? []
+        let queued = full.flatMap { RadioAlertPlan.make(follows: follows6, stations: [(bbc, "BBC 6 Music", $0)], now_ms: readAt, headsUp: false, cap: 64, pending: []) }?.add.map(\.id) ?? []
+        let partly = part.flatMap { RadioAlertPlan.make(follows: follows6, stations: [(bbc, "BBC 6 Music", $0)], now_ms: readAt, headsUp: false, cap: 64, pending: queued) }
+        check(!queued.isEmpty && partly?.remove.isEmpty == true, "a day not read cancels none of its \(queued.count) requests")
+
+        // 11. A cold background refresh that read no station: nothing it didn't read goes;
+        // an unfollow's do all the same.
+        let cold = RadioAlertPlan.make(follows: follows6, stations: [], now_ms: readAt, headsUp: false, cap: 64, pending: queued)
+        check(cold?.remove.isEmpty == true && cold?.add.isEmpty == true, "nothing read: every request kept")
+        _ = tomorrowFollow.map { f in f.id.withCString { ytm_core_radio_unfollow(mac, $0, now + 3) } }
+        let unfollowed = RadioAlertPlan.make(follows: follows(mac), stations: [], now_ms: readAt, headsUp: false, cap: 64, pending: queued)
+        check(Set(unfollowed?.remove ?? []) == Set(queued) && !queued.isEmpty, "unfollowed, nothing read: its requests cancelled")
+
+        // 12. The schedule ahead read in full; then the station's line-up, read for what's on
+        // now, has the followed airing an hour later. The old request goes, the new one comes.
+        let mover = RadioFollow(id: "nts:title:followed", network: "nts", key: nil, title_key: "followed", title: "Followed", station_url: nts1, station_name: "NTS 1", updated_at_ms: 0, following: true)
+        let onNow = show("Breakfast", nil, now, hours: 3)
+        var schedule = RadioSchedule(shows: [onNow, show("Followed", nil, now + 3 * hour, hours: 1), show("After", nil, now + 4 * hour)], complete: true)
+        func movePlan(_ pending: [String]) -> RadioAlertPlan? {
+            RadioAlertPlan.make(follows: [mover], stations: [(nts1, "NTS 1", schedule)], now_ms: now, headsUp: false, cap: 64, pending: pending)
+        }
+        let before = movePlan([])?.add.map(\.id) ?? []
+        schedule = schedule.overlaid(with: RadioSchedule(shows: [show("Breakfast", nil, now, hours: 4), show("Followed", nil, now + 4 * hour, hours: 1)], complete: false))
+        let moved = movePlan(before)
+        check(before.count == 1 && moved?.remove == before && moved?.add.map(\.start_ms) == [now + 4 * hour],
+              "a line-up read moves the airing: its old request removed, the new one added")
     }
 
     static func main() throws {
@@ -155,7 +199,7 @@ struct RadioAlertPlanProbe {
         ]
 
         // 1. From nothing pending.
-        guard let plan = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: []) else {
+        guard let plan = RadioAlertPlan.make(follows: follows(), stations: whole(stations), now_ms: now, headsUp: false, cap: 64, pending: []) else {
             fatalError("no plan")
         }
         let weekdays = (0..<twoWeeks).filter { $0 % 7 < 5 }.count
@@ -182,37 +226,37 @@ struct RadioAlertPlanProbe {
         let ids = plan.add.map(\.id)
         let foreign = "someone-elses-request"
         let stale = "radio-alert:1796000000000:on:0123456789abcdef"
-        let again = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: ids + [foreign, stale])
+        let again = RadioAlertPlan.make(follows: follows(), stations: whole(stations), now_ms: now, headsUp: false, cap: 64, pending: ids + [foreign, stale])
         check(again?.add.isEmpty == true, "already pending: nothing added")
         check(again?.remove == [stale], "only the app's stale request removed, another's left")
 
         // 3. A show moved: its old request goes, the new one comes.
         var moved = stations
         moved[0].shows = moved[0].shows.map { $0.start_ms == monday + 8 * day + 7 * hour ? show("The Early Bird Show", "PAM", $0.start_ms + hour, hours: 3, key: "early-bird-8") : $0 }
-        let shifted = RadioAlertPlan.make(follows: follows(), stations: moved, now_ms: now, headsUp: false, cap: 64, pending: ids)
+        let shifted = RadioAlertPlan.make(follows: follows(), stations: whole(moved), now_ms: now, headsUp: false, cap: 64, pending: ids)
         check(shifted?.remove.count == 1 && shifted?.add.count == 1 && shifted?.add.first?.start_ms == monday + 8 * day + 8 * hour,
               "moved an hour: one removed, one added at the new time")
 
         // 4. Heads-up: one 5 minutes before each, before its start.
-        let heads = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: true, cap: 64, pending: ids)
+        let heads = RadioAlertPlan.make(follows: follows(), stations: whole(stations), now_ms: now, headsUp: true, cap: 64, pending: ids)
         let soon = heads?.add.filter(\.heads_up) ?? []
         check(soon.count == plan.add.count && soon.allSatisfy { $0.fire_at_ms == $0.start_ms - 5 * 60_000 } && heads?.remove.isEmpty == true,
               "heads-up on: \(soon.count) added, 5 minutes before each start, the rest kept")
 
         // 5. The cap: six weeks of mornings with the heads-up, the soonest 64.
         let long: [(url: String, name: String, shows: [RadioShow])] = [(nts1, "NTS 1", nts1Shows(days: 42)), (nts2, "NTS 2", nts2Shows(days: 42))]
-        let all = RadioAlertPlan.make(follows: follows(), stations: long, now_ms: now, headsUp: true, cap: 1_000, pending: [])?.add ?? []
-        let capped = RadioAlertPlan.make(follows: follows(), stations: long, now_ms: now, headsUp: true, cap: 64, pending: [])?.add ?? []
+        let all = RadioAlertPlan.make(follows: follows(), stations: whole(long), now_ms: now, headsUp: true, cap: 1_000, pending: [])?.add ?? []
+        let capped = RadioAlertPlan.make(follows: follows(), stations: whole(long), now_ms: now, headsUp: true, cap: 64, pending: [])?.add ?? []
         check(all.count > 64 && capped.count == 64, "capped at 64 (\(all.count) wanted)")
         check(capped.map(\.id) == Array(all.prefix(64)).map(\.id), "the 64 soonest")
-        let full = RadioAlertPlan.make(follows: follows(), stations: long, now_ms: now + 2 * day, headsUp: true, cap: 64, pending: capped.map(\.id))
+        let full = RadioAlertPlan.make(follows: follows(), stations: whole(long), now_ms: now + 2 * day, headsUp: true, cap: 64, pending: capped.map(\.id))
         let gone = capped.filter { $0.fire_at_ms <= now + 2 * day }.count
         check(full?.add.count == gone && full?.remove.count == gone, "two days on, \(gone) past ones replaced by as many later ones")
 
         // 6. Unfollowed: its requests all go; the other's stay.
         _ = rhythm.map { r in r.id.withCString { ytm_core_radio_unfollow(core, $0, now + 1) } }
         check(follows().filter { $0.following }.count == 1, "Rhythm Section unfollowed")
-        let after = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: ids)
+        let after = RadioAlertPlan.make(follows: follows(), stations: whole(stations), now_ms: now, headsUp: false, cap: 64, pending: ids)
         check(Set(after?.remove ?? []) == Set(rhythms.map(\.id)) && after?.add.isEmpty == true, "unfollowed: its 2 removed, nothing else")
 
         try reviewCounterexamples()

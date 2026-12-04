@@ -45,8 +45,8 @@ final class RadioAlerts: ObservableObject {
     private weak var radio: RadioModel?
     /// Every follow and unfollow, as kept.
     private var all: [RadioFollow] = []
-    /// Each station's shows ahead, by address.
-    private var ahead: [String: [RadioShow]] = [:]
+    /// Each station's shows ahead as read, by address.
+    private var ahead: [String: RadioSchedule] = [:]
     private var readAt: Date?
     private var work: Task<Void, Never>?
     /// A notification tapped before the app was ready to tune in.
@@ -123,12 +123,12 @@ final class RadioAlerts: ObservableObject {
     }
 
     /// The station on read its line-up: what's followed on it is planned from that too.
+    /// The line-up covers less time than the schedule ahead, and may be part read: it
+    /// replaces the schedule's shows only where its own run unbroken, so an airing moved
+    /// there is cancelled, and nothing else is.
     func lineupRead(_ shows: [RadioShow], url: String) {
-        guard ahead[url] != nil, !shows.isEmpty else { return }
-        // Only to add to: the line-up covers less time than the schedule ahead.
-        var byStart = Dictionary(ahead[url, default: []].map { ($0.start_ms, $0) }, uniquingKeysWith: { a, _ in a })
-        for s in shows { byStart[s.start_ms] = s }
-        ahead[url] = byStart.values.sorted { $0.start_ms < $1.start_ms }
+        guard let schedule = ahead[url], !shows.isEmpty else { return }
+        ahead[url] = schedule.overlaid(with: RadioSchedule(shows: shows, complete: false))
         reschedule()
     }
 
@@ -141,20 +141,27 @@ final class RadioAlerts: ObservableObject {
             let read = await Self.readAhead(stations.map(\.url))
             reading = false
             guard !Task.isCancelled else { return }
-            // One that failed keeps what it had.
-            ahead.merge(read) { _, new in new }
-            readAt = .now
+            // One that failed keeps what it had; one part read keeps it where it didn't read.
+            for (url, fresh) in read {
+                ahead[url] = ahead[url].map { $0.overlaid(with: fresh) } ?? fresh
+            }
+            // Read again in a few hours, or soon if any of them wasn't read in full.
+            let whole = stations.allSatisfy { read[$0.url]?.complete == true }
+            readAt = whole ? .now : Date(timeIntervalSinceNow: Self.retryIn - Self.readEvery)
         }
-        // Not until every station with a show followed has been read: planning without
-        // one would take its notifications away.
-        guard stations.allSatisfy({ ahead[$0.url] != nil }) else { return }
+        // With whatever has been read: a station not read (yet, or since its read failed)
+        // keeps its notifications, but an unfollow takes its show's away all the same.
         await apply(stations)
     }
 
-    /// The stations with a show followed on their network: the user's, and those the
-    /// follows were made on.
+    /// After a read that wasn't whole, how soon to try again.
+    private static let retryIn: TimeInterval = 10 * 60
+
+    /// The stations with a show followed on their network: the presets and the user's (as
+    /// the library has them, so a background refresh without the app's window reads the
+    /// same ones), and those the follows were made on.
     private func stationsToRead() -> [RadioStation] {
-        var known = radio?.stations ?? []
+        var known = store?.radioStations() ?? radio?.stations ?? []
         for f in all where !known.contains(where: { $0.url == f.station_url }) {
             known.append(RadioStation(name: f.station_name, url: f.station_url, about: "", added: false))
         }
@@ -172,8 +179,8 @@ final class RadioAlerts: ObservableObject {
         let pending = await center.pendingNotificationRequests().map(\.identifier)
         guard !Task.isCancelled else { return }
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
-        guard let plan = RadioAlertPlan.make(follows: all, stations: stations.map { ($0.url, $0.name, ahead[$0.url] ?? []) },
-                                             now_ms: now, headsUp: headsUp, cap: Self.cap, pending: pending) else { return }
+        let read = stations.compactMap { s in ahead[s.url].map { (url: s.url, name: s.name, schedule: $0) } }
+        guard let plan = RadioAlertPlan.make(follows: all, stations: read, now_ms: now, headsUp: headsUp, cap: Self.cap, pending: pending) else { return }
         next = Dictionary(plan.next.map { ($0.follow_id, $0) }, uniquingKeysWith: { a, _ in a })
         // Without permission there's nothing to schedule; the plan is made again once
         // it's given.
@@ -193,30 +200,26 @@ final class RadioAlerts: ObservableObject {
         }
     }
 
-    private struct Response: Encodable {
-        let url: String
-        let body: String
-    }
-
-    /// Each station's shows ahead, as far as its schedule goes; those that fail are left out.
-    private nonisolated static func readAhead(_ urls: [String]) async -> [String: [RadioShow]] {
-        var out: [String: [RadioShow]] = [:]
+    /// Each station's shows ahead, as far as its schedule goes, and whether read in full;
+    /// those that fail are left out.
+    private nonisolated static func readAhead(_ urls: [String]) async -> [String: RadioSchedule] {
+        var out: [String: RadioSchedule] = [:]
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
         for url in urls {
             guard let requests = url.withCString({ radioJSON([String].self, ytm_radio_ahead_requests_json($0, now)) }) else { continue }
-            var responses: [Response] = []
-            for address in requests {
-                guard let address = URL(string: address) else { continue }
+            var responses: [(url: String, body: String)] = []
+            for asked in requests {
+                guard let address = URL(string: asked) else { continue }
                 var request = URLRequest(url: address, timeoutInterval: 20)
                 request.setValue(RadioStream.agent, forHTTPHeaderField: "User-Agent")
                 guard let (data, response) = try? await URLSession.shared.data(for: request),
                       (try? RadioStream.checked(response)) != nil else { continue }
-                responses.append(Response(url: address.absoluteString, body: String(decoding: data, as: UTF8.self)))
+                // By the address as asked for: the core matches each response to its request.
+                responses.append((url: asked, body: String(decoding: data, as: UTF8.self)))
             }
-            guard let json = try? JSONEncoder().encode(responses),
-                  let lineup = url.withCString({ u in String(decoding: json, as: UTF8.self).withCString { radioJSON(RadioLineup.self, ytm_radio_lineup_json(u, $0, now)) } })
-            else { continue }
-            out[url] = RadioFake.added(to: lineup.shows, on: url)
+            guard var schedule = RadioSchedule.read(url: url, responses: responses, now_ms: now) else { continue }
+            schedule.shows = RadioFake.added(to: schedule.shows, on: url)
+            out[url] = schedule
         }
         return out
     }

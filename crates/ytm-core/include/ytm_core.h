@@ -143,9 +143,18 @@ char *ytm_radio_ahead_requests_json(const char *station_url, int64_t now_ms);
 char *ytm_radio_stations_to_read_json(const char *follows, const char *stations);
 // [follow ID or null] for each of shows ([Show]) on the station, from follows ([Follow]).
 char *ytm_radio_followed_json(const char *follows, const char *station_url, const char *shows);
-// {"follows", "stations": [{"url", "name", "shows"}], "now_ms", "heads_up", "cap", "pending"}
-// -> {"remove": [id], "add": [Alert], "next": [{follow_id, station_url, station_name, title,
-// hosts, start_ms, end_ms}]}.
+// The responses ([{"url", "body"}]) to ytm_radio_ahead_requests_json's, those that failed
+// left out, read: {"shows": [Show], "complete"}, complete only if every one was answered and
+// read. NULL if none could be.
+char *ytm_radio_ahead_read_json(const char *station_url, const char *responses, int64_t now_ms);
+// schedule ({"shows", "complete"}) with fresh (a later read of the station's shows, the same
+// shape) taken in: all of it if complete, else where its shows run unbroken.
+char *ytm_radio_ahead_overlay_json(const char *schedule, const char *fresh);
+// {"follows", "stations": [{"url", "name", "shows", "complete"}], "now_ms", "heads_up", "cap",
+// "pending"} -> {"remove": [id], "add": [Alert], "next": [{follow_id, station_url,
+// station_name, title, hosts, start_ms, end_ms}]}. A pending alert is cancelled only where a
+// station's read says its airing is gone (complete, or where its shows run unbroken), or
+// for a show unfollowed or a heads-up switched off.
 char *ytm_radio_alert_plan_json(const char *request);
 
 char *ytm_core_radio_stations_json(const YtmCoreHandle *handle);
