@@ -1245,6 +1245,13 @@ impl PlayIntent {
                     None => None,
                 }
             }
+            AudioCmd::Pause | AudioCmd::Resume => {
+                // Local controls (including toggles resolved by the UI) use the same
+                // play state for B's delayed Start as they do for the audible deck.
+                let incoming = playback.preroll.and_then(|(out, _)| playback.heard(out).flatten());
+                self.hold(incoming, matches!(command, AudioCmd::Resume));
+                Some(command)
+            }
             command => Some(command),
         }
     }
@@ -3508,6 +3515,33 @@ mod tests {
         // Skipped past the mix: neither song is asked for any more.
         let skipped = Playback { current: 13, wanted: 14, preroll: Some((12, 13)) };
         assert!(owner.dispatch(AudioCmd::PauseFor(12), skipped).is_none());
+    }
+
+    fn local_resume_during_preroll(pause: AudioCmd) {
+        let mut owner = PlayIntent::default();
+        let prerolling = Playback { current: 0, wanted: 13, preroll: Some((12, 13)) };
+        assert!(matches!(owner.dispatch(pause, prerolling), Some(AudioCmd::Pause)));
+        assert!(matches!(owner.dispatch(AudioCmd::Resume, prerolling), Some(AudioCmd::Resume)));
+        assert!(!owner.start_paused(13, true), "the mix starts playing even if Start carried the old pause");
+    }
+
+    #[test]
+    fn local_resume_supersedes_a_remote_pause_during_preroll() {
+        local_resume_during_preroll(AudioCmd::SetPlayingFor { generation: 12, playing: false });
+    }
+
+    #[test]
+    fn local_resume_supersedes_a_transfer_pause_during_preroll() {
+        local_resume_during_preroll(AudioCmd::PauseFor(12));
+    }
+
+    #[test]
+    fn local_pause_supersedes_a_remote_resume_during_preroll() {
+        let mut owner = PlayIntent::default();
+        let prerolling = Playback { current: 0, wanted: 13, preroll: Some((12, 13)) };
+        assert!(matches!(owner.dispatch(AudioCmd::SetPlayingFor { generation: 12, playing: true }, prerolling), Some(AudioCmd::Resume)));
+        assert!(matches!(owner.dispatch(AudioCmd::Pause, prerolling), Some(AudioCmd::Pause)));
+        assert!(owner.start_paused(13, false));
     }
 
     #[test]

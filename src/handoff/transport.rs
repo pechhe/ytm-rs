@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -68,13 +68,23 @@ impl From<PairingMessage> for PairReply {
 
 #[derive(Clone)]
 pub struct Inbox {
-    pub tx: mpsc::Sender<NetEvent>,
+    tx: mpsc::Sender<NetEvent>,
     pub wake: Option<egui::Context>,
+    // Orders enqueue against the UI's check-and-claim for a capture retry.
+    pub(super) arrival: Arc<Mutex<()>>,
 }
 
 impl Inbox {
-    fn send(&self, event: NetEvent) -> bool {
-        match self.tx.try_send(event) {
+    pub(super) fn new(tx: mpsc::Sender<NetEvent>, wake: Option<egui::Context>) -> Self {
+        Self { tx, wake, arrival: Arc::default() }
+    }
+
+    pub(super) fn send(&self, event: NetEvent) -> bool {
+        let sent = {
+            let _arrival = self.arrival.lock().unwrap();
+            self.tx.try_send(event)
+        };
+        match sent {
             Ok(()) => {
                 if let Some(wake) = &self.wake {
                     wake.request_repaint();
@@ -328,7 +338,7 @@ mod tests {
             let listener = dual_stack_listener().unwrap();
             let port = listener.local_addr().unwrap().port();
             let (tx, mut rx) = mpsc::channel(8);
-            let inbox = Inbox { tx, wake: None };
+            let inbox = Inbox::new(tx, None);
             let epoch = Arc::new(AtomicU64::new(0));
             let (frames, _) = broadcast::channel(8);
             let send = frames.clone();

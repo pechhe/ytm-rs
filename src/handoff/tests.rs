@@ -94,40 +94,95 @@ fn a_blocked_store_does_not_block_frames_or_release_uncommitted_output() {
     assert!(mac.pair_again);
 }
 
-/// As a media key does, a command from the paired device claims playback as it's opened,
-/// before its checkpoint commits and the window applies it; presence and replays don't.
-#[test]
-fn an_opened_command_or_transfer_claims_playback_on_arrival() {
+fn pause_arriving_before_capture_retry(heartbeat: bool, commit_pause: bool) {
+    use crate::{audio::AudioHandle, ytmapi::Api};
+
     let (device, pair, mut phone) = paired();
     let ctx = egui::Context::default();
-    let store = Worker::spawn(|_| Ok(()), ctx.clone()).unwrap();
+    let (entered, writes) = sync::channel();
+    let (unblock, blocked) = sync::channel();
+    let store = Worker::spawn(move |request| {
+        assert!(matches!(request, WriteRequest::Checkpoint { initial: false, .. }));
+        entered.send(()).unwrap();
+        if blocked.recv_timeout(Duration::from_secs(3))? { Ok(()) } else { anyhow::bail!("test store failure") }
+    }, ctx.clone()).unwrap();
     let mut mac = Mac::with_store(device, store, || Ok(()), &ctx);
-    let claims = Arc::new(AtomicU64::new(0));
-    let counted = claims.clone();
-    mac.claim_playback = Arc::new(move || {
-        counted.fetch_add(1, Ordering::SeqCst);
-    });
     mac.paired = Some(pair);
-    let mut open = |message: Message, claimed: u64| {
-        let frame: Frame = phone.seal(message.clone(), now_ms()).unwrap().into();
-        assert!(mac.receive(Transport::Lan, 1, frame.clone(), now_ms()).is_empty());
-        assert_eq!(claims.load(Ordering::SeqCst), claimed, "{message:?}");
-        assert!(mac.pending.is_some(), "claimed before the commit releases it");
-        acknowledge(&mut mac);
-        mac.ready_inbound = None;
-        // The same frame again (from the relay, say) is a replay.
-        assert!(mac.receive(Transport::Relay, 2, frame, now_ms()).is_empty());
-        assert_eq!(claims.load(Ordering::SeqCst), claimed);
+    let audio = AudioHandle::disconnected();
+    let backend = Backend::mocked(Api::mocked(|_, _, _| panic!("unexpected API request")), "/dev/null".into());
+    let remote = audio.clone();
+    mac.claim_playback = Arc::new(move || { remote.claim_playback(); });
+
+    // The capture resume was refused by the engine and is ready to retry in the UI.
+    let epoch = audio.claim_playback();
+    let retry = || Some(audio.claim_playback_from(epoch));
+    let _wire = mac.frames.subscribe();
+    if heartbeat {
+        assert!(mac.tick().is_empty());
+        writes.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    let frame: Frame = phone.seal(Message::Command(Command::Pause), now_ms()).unwrap().into();
+    assert!(mac.inbox.send(NetEvent::Frame(Transport::Lan, 1, frame.clone())));
+    // Even a frame enqueued after this UI frame's last poll beats the retry.
+    assert_eq!(mac.with_capture_retry(retry), None);
+
+    let poll_ready = |mac: &mut Mac| {
+        let limit = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(effects) = mac.poll(&backend) {
+                return effects;
+            }
+            assert!(Instant::now() < limit, "poll timed out");
+            std::thread::yield_now();
+        }
     };
-    open(Message::Hello(phone_device()), 0);
-    open(Message::Command(Command::Next), 1);
-    open(Message::Command(Command::SeekTo(5_000)), 2);
-    open(Message::PullRequest { transfer_id: "pull".into(), deadline_ms: now_ms() + 5_000 }, 2);
-    open(Message::Command(Command::Pause), 3);
+    if heartbeat {
+        assert!(mac.poll(&backend).is_none());
+        assert_eq!(mac.with_capture_retry(retry), None);
+        assert!(audio.owns_playback(epoch));
+        unblock.send(true).unwrap();
+        assert!(poll_ready(&mut mac).is_empty());
+        assert_eq!(mac.with_capture_retry(retry), None, "the Pause is still in the inbox");
+    }
+
+    assert!(poll_ready(&mut mac).is_empty());
+    writes.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(mac.poll(&backend).is_none());
+    assert_eq!(mac.with_capture_retry(retry), None, "the inbound checkpoint has not committed");
+    assert!(audio.owns_playback(epoch), "pending is not a playback claim");
+    unblock.send(commit_pause).unwrap();
+    assert!(poll_ready(&mut mac).is_empty());
+    if commit_pause {
+        assert_eq!(mac.with_capture_retry(retry), None, "the durable effect has not been released yet");
+        assert!(audio.owns_playback(epoch));
+        assert_eq!(poll_ready(&mut mac), vec![Effect::ApplyCommand(Command::Pause)]);
+        assert_eq!(mac.with_capture_retry(retry), Some(false), "the released Pause owns playback");
+
+        let newer_epoch = audio.claim_playback();
+        assert!(mac.inbox.send(NetEvent::Frame(Transport::Lan, 1, frame)));
+        assert!(poll_ready(&mut mac).is_empty());
+        assert!(mac.pending.is_none(), "a replay does not write a checkpoint");
+        assert!(audio.owns_playback(newer_epoch), "a replay does not claim playback");
+    } else {
+        assert!(mac.poll(&backend).is_none());
+        assert!(mac.pair_again);
+        assert_eq!(mac.with_capture_retry(retry), Some(true), "storage failure leaves the capture retry valid");
+    }
 }
 
-fn phone_device() -> Device {
-    Device { id: "phone".into(), name: "Phone".into(), kind: DeviceKind::Iphone }
+#[test]
+fn accepted_pause_beats_capture_retry_with_no_pending_checkpoint() {
+    pause_arriving_before_capture_retry(false, true);
+}
+
+#[test]
+fn accepted_pause_beats_capture_retry_behind_a_heartbeat_checkpoint() {
+    pause_arriving_before_capture_retry(true, true);
+}
+
+#[test]
+fn failed_pause_does_not_cancel_capture_retry_behind_a_heartbeat_checkpoint() {
+    pause_arriving_before_capture_retry(true, false);
 }
 
 #[test]

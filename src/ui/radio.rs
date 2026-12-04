@@ -851,7 +851,16 @@ pub(super) fn open_capture(app: &mut App, track: Track) {
 
 /// Whether it loaded the capture again, the engine having refused to resume it.
 pub(super) fn finish_capture_resume(app: &mut App) -> bool {
-    let Some(track) = PendingCapture::take_retry(&mut app.radio_ui.pending_capture, &app.audio) else { return false };
+    let pending = &mut app.radio_ui.pending_capture;
+    if pending.is_none() {
+        return false;
+    }
+    let mut retry = || PendingCapture::take_retry(pending, &app.audio);
+    let track = match &app.device_handoff {
+        Some(mac) => mac.with_capture_retry(retry),
+        None => retry(),
+    };
+    let Some(track) = track else { return false };
     app.play_list(vec![track], 0);
     true
 }

@@ -28,7 +28,7 @@ pub async fn run() -> Result<()> {
     let (tx, mut rx) = mpsc::channel(64);
     let (frames, _) = broadcast::channel(32);
     let (_stop, stopped) = watch::channel(None);
-    let inbox = Inbox { tx, wake: None };
+    let inbox = Inbox::new(tx, None);
     tokio::spawn(transport::lan(local.clone(), epoch.clone(), inbox.clone(), frames.clone(), stopped));
     let (_relay_stop, relay_stopped) = watch::channel(None);
     let mut relay_stopped = Some(relay_stopped);

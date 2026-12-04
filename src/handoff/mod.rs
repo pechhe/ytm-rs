@@ -19,7 +19,7 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use uuid::Uuid;
 use ytm_core::handoff::{
-    CODE_LIFETIME_MS, CodeHolder, Command, Device, DeviceKind, Effect, Error, Event, FrameCodec, Message, Pairing, RelayConfig, SequenceCheckpoint, Session, State, Transport,
+    CODE_LIFETIME_MS, CodeHolder, Device, DeviceKind, Effect, Error, Event, FrameCodec, Message, Pairing, RelayConfig, SequenceCheckpoint, Session, State, Transport,
 };
 
 use crate::backend::Backend;
@@ -31,8 +31,7 @@ pub struct Mac {
     pub local: Device,
     store: Worker,
     mark_forgotten: Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>,
-    /// Claims playback for a command or transfer from the paired device as it's opened
-    /// (`AudioHandle::claim_playback`), as the media keys do.
+    /// Claims playback when a durable effect from the paired device is released.
     claim_playback: Arc<dyn Fn() + Send + Sync>,
     forget_ack: Option<sync::Receiver<bool>>,
     pending: Option<PendingWrite>,
@@ -205,7 +204,7 @@ impl Mac {
             pairing_epoch: Arc::new(AtomicU64::new(0)),
             last_epoch: 0,
             paired: None,
-            inbox: Inbox { tx, wake: Some(ctx.clone()) },
+            inbox: Inbox::new(tx, Some(ctx.clone())),
             rx,
             frames,
             lan: None,
@@ -499,7 +498,32 @@ impl Mac {
                 return vec![];
             }
         }
-        update.effects
+        self.release_effects(update.effects)
+    }
+
+    fn release_effects(&self, effects: Vec<Effect>) -> Vec<Effect> {
+        if effects.iter().any(moves_playback) {
+            (self.claim_playback)();
+        }
+        effects
+    }
+
+    /// A queued frame could take playback, but must not claim it until durable.
+    /// Leave the retry intact while that decision is pending, even if the inbox
+    /// hasn't been polled yet because an unrelated checkpoint is in flight.
+    pub fn with_capture_retry<T>(&self, retry: impl FnOnce() -> Option<T>) -> Option<T> {
+        let _arrival = self.inbox.arrival.lock().unwrap();
+        if self.paired.is_some() && !self.forgetting
+            && (!self.rx.is_empty() || self.ready_inbound.is_some()
+                || self.pending.as_ref().is_some_and(|write| match &write.release {
+                    Release::Inbound(_) => true,
+                    Release::Outbound { effects, .. } => effects.iter().any(moves_playback),
+                    _ => false,
+                }))
+        {
+            return None;
+        }
+        retry()
     }
 
     pub fn tick(&mut self) -> Vec<Effect> {
@@ -612,11 +636,6 @@ impl Mac {
             return vec![];
         };
         if let Ok(message) = pair.codec.open(&bytes, now) {
-            // It moves playback from the moment it's opened, before the window's frame
-            // that applies it: a capture resume the window would retry first loses to it.
-            if moves_playback(&message) {
-                (self.claim_playback)();
-            }
             let request = pair.write_request(false);
             self.submit(request, Release::Inbound(Box::new(Incoming { transport, id, bytes, message, received: now })));
         } else if let Some((last, at)) = &self.latest_presence
@@ -708,7 +727,7 @@ impl Mac {
             }
             _ => vec![],
         };
-        Some(effects)
+        Some(self.release_effects(effects))
     }
 
     fn dispatch_inbound(&mut self) -> Option<Vec<Effect>> {
@@ -729,12 +748,9 @@ impl Mac {
     }
 }
 
-/// A command that plays, pauses, skips or seeks, or playback handed over to this Mac.
-fn moves_playback(message: &Message) -> bool {
-    matches!(
-        message,
-        Message::Command(Command::Pause | Command::Resume | Command::Next | Command::Prev | Command::SeekTo(_)) | Message::Handoff { .. }
-    )
+/// Only effects that actually move playback take ownership from a capture retry.
+fn moves_playback(effect: &Effect) -> bool {
+    matches!(effect, Effect::ApplyCommand(_) | Effect::StartFromSnapshot { .. } | Effect::PauseLocal { .. })
 }
 
 fn path(transport: Transport) -> usize {
