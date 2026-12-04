@@ -1918,7 +1918,8 @@ fn transport_extent(chrome: &crate::preset::Chrome, tight: bool) -> f32 {
 }
 
 fn right_button_count(edit_transition: bool, tempo: bool) -> f32 {
-    // Now playing, mini player, queue, DJ, lyrics, and output; then the optional buttons.
+    // Now playing, mini player, queue, DJ, lyrics, and output (on macOS, Devices: the paired
+    // iPhone, in the same slot); then the optional buttons.
     (6 + u8::from(edit_transition) + u8::from(tempo)) as f32
 }
 
@@ -2670,6 +2671,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         tempo_button(app, ui, button_rect(rx), size, bar_rest, accent, dot_floor);
         rx -= right_step;
     }
+    // Every button drawn (Devices, on macOS, in the output's slot) is one the budget made room for.
+    debug_assert!((row.right() - rx - right_step * right_count).abs() < 0.5, "song bar drew buttons right_button_count doesn't budget for");
     // Volume: a slider beside its icon, or in a narrow window the icon alone with the
     // slider in a small popup above it while the pointer is over either. A theme that
     // hides the volume hides only the slider in the bar: the icon and its popup stay.
