@@ -1,7 +1,7 @@
 //! Radio's shared state and actions. The three views arrange the same station, buffer,
 //! capture history, and directory search without owning any playback state.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod bar;
 mod on_air;
@@ -53,6 +53,39 @@ pub struct RadioUi {
     /// The search / add-stream panel is open.
     finding: bool,
     sample: Option<Sample>,
+    pending_capture: Option<PendingCapture>,
+}
+
+struct PendingCapture {
+    track: Track,
+    epoch: u64,
+    // One reply slot per click: completion of an older request can't affect this one.
+    resumed: Arc<OnceLock<bool>>,
+}
+
+impl PendingCapture {
+    fn take_retry(pending: &mut Option<Self>, audio: &crate::audio::AudioHandle) -> Option<Track> {
+        Self::drop_superseded(pending, audio);
+        Self::take_refused(pending)?.claim_retry(audio)
+    }
+
+    /// Forgets a request something newer has claimed playback from, without waiting for
+    /// the engine's answer. Only a shortcut: [`Self::claim_retry`] decides.
+    fn drop_superseded(pending: &mut Option<Self>, audio: &crate::audio::AudioHandle) {
+        pending.take_if(|p| !audio.owns_playback(p.epoch));
+    }
+
+    /// The request, once the engine has answered it: only if it refused. The engine's
+    /// answer is read before ownership, so a claim made meanwhile is still seen.
+    fn take_refused(pending: &mut Option<Self>) -> Option<Self> {
+        pending.take_if(|p| p.resumed.get().is_some()).filter(|p| p.resumed.get() == Some(&false))
+    }
+
+    /// The capture to load again, claiming playback for it in the same step as checking
+    /// that nothing newer (a click, a media key, the tray) has claimed it since the request.
+    fn claim_retry(self, audio: &crate::audio::AudioHandle) -> Option<Track> {
+        audio.claim_playback_from(self.epoch).then_some(self.track)
+    }
 }
 
 /// Every frame, wherever the app is: the radio and the song player take turns, and the
@@ -105,6 +138,16 @@ impl RadioUi {
     pub(super) fn enter(&mut self) {
         self.view = View::default();
         self.scrub = None;
+    }
+
+    pub(super) fn cancel_capture_resume(&mut self, audio: &crate::audio::AudioHandle) -> u64 {
+        let epoch = audio.claim_playback();
+        self.pending_capture = None;
+        epoch
+    }
+
+    pub(super) fn capture_resume_pending(&self) -> bool {
+        self.pending_capture.is_some()
     }
 }
 
@@ -382,6 +425,9 @@ fn refresh(app: &mut App) {
 /// The radio takes over from the song player.
 fn hush_songs(app: &mut App) {
     if app.playing() {
+        // A resume can have committed just before this takeover but not reached
+        // logic() yet. Don't mistake it for a new play after tuning the station.
+        app.radio_ui.song_playing = true;
         app.audio.send(crate::audio::AudioCmd::Pause);
     }
 }
@@ -547,6 +593,7 @@ impl Sample {
 // ---- What the options do, to the radio or the sample -----------------------------------
 
 fn seek(app: &mut App, at: i64) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
     if let Some(s) = &mut app.radio_ui.sample {
         s.seek(at, now_ms());
         return;
@@ -556,6 +603,7 @@ fn seek(app: &mut App, at: i64) {
 }
 
 fn go_live(app: &mut App) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
     if let Some(s) = &mut app.radio_ui.sample {
         s.behind_ms = 0;
         s.paused_at = None;
@@ -566,6 +614,7 @@ fn go_live(app: &mut App) {
 }
 
 fn toggle_pause(app: &mut App, snap: &Snapshot) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
     if failed(snap) {
         // Tuned in afresh: what was held ended with the stream.
         if let Some(station) = snap.station.clone() {
@@ -623,6 +672,7 @@ fn identify(app: &mut App) {
 }
 
 fn tune(app: &mut App, station: Station) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
         s.show = station.about.clone();
@@ -647,6 +697,7 @@ fn pick_station(app: &mut App, snap: &Snapshot, s: Station) {
 }
 
 fn stop(app: &mut App) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
     if let Some(s) = &mut app.radio_ui.sample {
         s.stopped = true;
         return;
@@ -695,12 +746,28 @@ fn pause_station(app: &mut App) {
 
 pub(super) fn open_capture(app: &mut App, track: Track) {
     pause_station(app);
+    let epoch = app.drop_pending_play();
     // A failed load leaves its song in the queue but nothing in the player to resume.
-    if app.audio.status.paused(app.generation) && app.playing_song().is(&track.id) {
-        app.toggle();
+    let generation = app.generation;
+    if app.audio.status.paused_and_resumable(generation) && app.playing_song().is(&track.id) {
+        // Media keys must come through the UI while a fallback can still be superseded.
+        if let Some(m) = &app.media {
+            m.set_direct(false);
+        }
+        let resumed = Arc::new(OnceLock::new());
+        let reply = Arc::downgrade(&resumed);
+        app.radio_ui.pending_capture = Some(PendingCapture { track, epoch, resumed });
+        app.audio.send(crate::audio::AudioCmd::ResumeGeneration { generation, epoch, reply });
     } else {
         app.play_list(vec![track], 0);
     }
+}
+
+/// Whether it loaded the capture again, the engine having refused to resume it.
+pub(super) fn finish_capture_resume(app: &mut App) -> bool {
+    let Some(track) = PendingCapture::take_retry(&mut app.radio_ui.pending_capture, &app.audio) else { return false };
+    app.play_list(vec![track], 0);
+    true
 }
 
 fn apply(app: &mut App, act: Act) {
@@ -1231,6 +1298,137 @@ mod tests {
             front = in_front(front, started, song, station);
             assert_eq!(front, want, "frame {i}");
         }
+    }
+
+    #[test]
+    fn capture_resume_failure_retries_only_the_current_request() {
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        let request = |id: &str| PendingCapture {
+            track: Track { id: id.into(), ..Default::default() },
+            epoch: audio.claim_playback(),
+            resumed: Arc::new(OnceLock::new()),
+        };
+        let first = request("a");
+        let late_reply = first.resumed.clone(); // The engine took it before a newer click.
+        ui.pending_capture = Some(first);
+        ui.cancel_capture_resume(&audio);
+        ui.pending_capture = Some(request("b"));
+        late_reply.set(false).unwrap();
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        ui.pending_capture.as_ref().unwrap().resumed.set(false).unwrap();
+        assert_eq!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).unwrap().id, "b");
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+
+        let resumed = request("a");
+        resumed.resumed.set(true).unwrap();
+        ui.pending_capture = Some(resumed);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        assert!(!ui.capture_resume_pending());
+
+        let superseded = request("b");
+        audio.claim_playback(); // An action routed straight to the audio handle.
+        superseded.resumed.set(false).unwrap();
+        ui.pending_capture = Some(superseded);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        assert!(!ui.capture_resume_pending());
+    }
+
+    /// A capture whose resume the engine refused (A drained while the output reopened),
+    /// so the window would load it again.
+    fn refused_capture(ui: &mut RadioUi, audio: &crate::audio::AudioHandle) {
+        let resumed = Arc::new(OnceLock::new());
+        resumed.set(false).unwrap();
+        ui.pending_capture = Some(PendingCapture { track: Track { id: "a".into(), ..Default::default() }, epoch: audio.claim_playback(), resumed });
+    }
+
+    #[test]
+    fn a_tray_skip_picked_before_the_capture_retry_keeps_its_queue() {
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        refused_capture(&mut ui, &audio);
+        // Picked on the tray's thread, applied later in the frame than the retry runs.
+        let claim = || {
+            audio.claim_playback();
+        };
+        crate::tray::push(crate::tray::Cmd::Next, &|| {}, &claim);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none(), "the retry would replace the queue Next skips in");
+        assert!(!ui.capture_resume_pending());
+        assert!(crate::tray::take().contains(&crate::tray::Cmd::Next));
+    }
+
+    #[test]
+    fn a_media_stop_after_the_event_drain_cancels_the_capture_retry() {
+        use souvlaki::MediaControlEvent;
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        // While a capture is pending, the window takes the media keys (not the player).
+        let direct = crate::media::Direct::new(audio.clone());
+        refused_capture(&mut ui, &audio);
+        assert!(!direct.handle(&MediaControlEvent::SetVolume(0.5)));
+        assert!(audio.owns_playback(ui.pending_capture.as_ref().unwrap().epoch), "the volume isn't playback");
+        // Comes in on the OS's thread after this frame's `pump`: loading A again would
+        // start it after the newer Stop.
+        assert!(!direct.handle(&MediaControlEvent::Stop));
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        assert!(!ui.capture_resume_pending());
+    }
+
+    /// The steps of `take_retry`, with a media Stop and the engine's answer landing in
+    /// between: whichever step it falls before, A isn't loaded again over the newer Stop.
+    #[test]
+    fn a_media_stop_inside_the_retry_check_still_cancels_the_capture_retry() {
+        use souvlaki::MediaControlEvent;
+        let audio = crate::audio::AudioHandle::disconnected();
+        let direct = crate::media::Direct::new(audio.clone());
+        let request = || PendingCapture { track: Track { id: "a".into(), ..Default::default() }, epoch: audio.claim_playback(), resumed: Arc::new(OnceLock::new()) };
+
+        // The window sees the old epoch, then a Stop claims playback, then the engine
+        // refuses the resume, then the window reads the refusal.
+        let mut pending = Some(request());
+        let reply = pending.as_ref().unwrap().resumed.clone();
+        PendingCapture::drop_superseded(&mut pending, &audio);
+        assert!(pending.is_some(), "nothing newer yet");
+        assert!(!direct.handle(&MediaControlEvent::Stop));
+        reply.set(false).unwrap();
+        let refused = PendingCapture::take_refused(&mut pending).expect("the engine refused");
+        assert!(refused.claim_retry(&audio).is_none(), "the retry's Start would lift the newer Stop");
+
+        // The window has read the refusal when the Stop comes in.
+        let mut pending = Some(request());
+        pending.as_ref().unwrap().resumed.set(false).unwrap();
+        PendingCapture::drop_superseded(&mut pending, &audio);
+        let refused = PendingCapture::take_refused(&mut pending).unwrap();
+        assert!(!direct.handle(&MediaControlEvent::Stop));
+        assert!(refused.claim_retry(&audio).is_none());
+
+        // With nothing newer, the retry claims playback: a Stop after it supersedes it.
+        let mut pending = Some(request());
+        let epoch = pending.as_ref().unwrap().epoch;
+        pending.as_ref().unwrap().resumed.set(false).unwrap();
+        assert_eq!(PendingCapture::take_retry(&mut pending, &audio).unwrap().id, "a");
+        assert!(!audio.owns_playback(epoch));
+    }
+
+    #[test]
+    fn a_websocket_next_after_the_drain_keeps_its_queue() {
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        refused_capture(&mut ui, &audio);
+        let claimer = audio.clone();
+        let hooks = crate::remote::Hooks {
+            wake: Arc::new(|| {}),
+            claim: Arc::new(move || {
+                claimer.claim_playback();
+            }),
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // Comes in on the server's thread after this frame's `remote.drain`, so the
+        // window applies it after the retry would have replaced the queue.
+        hooks.arrived(crate::remote::Cmd::Next, &tx);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none(), "the retry would replace the queue Next skips in");
+        assert!(!ui.capture_resume_pending());
+        assert_eq!(rx.try_recv().unwrap(), crate::remote::Cmd::Next);
     }
 
     #[test]

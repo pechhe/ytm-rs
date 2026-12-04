@@ -80,6 +80,26 @@ pub struct DownloadFailure {
     pub offer_backup: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct DownloadCancelled;
+
+impl std::fmt::Display for DownloadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("download cancelled")
+    }
+}
+
+impl std::error::Error for DownloadCancelled {}
+
+impl DownloadCancelled {
+    pub(crate) fn in_open_error(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause.is::<Self>()
+                || cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|inner| inner.is::<Self>())
+        })
+    }
+}
+
 struct Inner {
     blocks: Vec<Option<Bytes>>,
     in_flight: Vec<bool>,
@@ -222,6 +242,23 @@ impl Shared {
         shared
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_windowed_last_reader() -> (Arc<Self>, StreamReader) {
+        let data = include_bytes!("testdata/opus.webm");
+        let s = Self::new(WINDOWED_FROM + BLOCK, 1_000, None, true, false);
+        let last = block_count(s.total) - 1;
+        s.put(0, Bytes::from_static(data));
+        s.put(last, Bytes::from_static(b"tail"));
+        let mut reader = StreamReader::new(s.clone());
+        assert_eq!(reader.block_at(0).unwrap(), &data[..]);
+        // Move the last reader to the end, so the next put evicts the head.
+        assert_eq!(reader.block_at(last).unwrap(), &b"tail"[..]);
+        s.put(last, Bytes::from_static(b"tail"));
+        assert!(s.inner.lock().unwrap().blocks[0].is_none());
+        assert!(!s.seek_needs_fresh_stream());
+        (s, reader)
+    }
+
     /// The whole file, once every block has arrived (a download nobody's reading).
     pub fn bytes(&self) -> Option<Vec<u8>> {
         let inner = self.inner.lock().unwrap();
@@ -235,6 +272,12 @@ impl Shared {
     /// Every block is in memory: readers never wait and the buffer can be replayed.
     pub fn is_complete(&self) -> bool {
         self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
+    }
+
+    /// A windowed buffer whose workers stopped can't refill evicted blocks.
+    fn seek_needs_fresh_stream(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.cancelled && inner.windowed && inner.blocks.iter().any(Option::is_none)
     }
 
     /// How much of the song's start is in memory, unbroken: reading that far won't wait
@@ -785,7 +828,7 @@ impl StreamReader {
                 return Err(io::Error::other(e.clone()));
             }
             if inner.cancelled {
-                return Err(io::Error::other("download cancelled"));
+                return Err(io::Error::other(DownloadCancelled));
             }
             inner = self.shared.ready.wait(inner).unwrap();
         }
@@ -827,26 +870,45 @@ impl Seek for StreamReader {
 /// fragment; seekable ones index every fragment first (i.e. effectively wait for the
 /// download). Opus ones are always seekable: WebM's index is at the start.
 pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
+    open_decoder(StreamReader::new(shared), seekable)
+}
+
+pub(crate) fn seek_decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
+    // Register our reader first so the outgoing decoder can't stop the workers
+    // between checking the window and opening its replacement.
+    let reader = StreamReader::new(shared);
+    if reader.shared.seek_needs_fresh_stream() {
+        return Err(DownloadCancelled.into());
+    }
+    open_decoder(reader, seekable)
+}
+
+fn open_decoder(mut reader: StreamReader, seekable: bool) -> anyhow::Result<TrackDecoder> {
+    let shared = &reader.shared;
+    let duration_ms = shared.duration_ms;
     if let Some(starts) = shared.segments.clone() {
-        let duration_ms = shared.duration_ms;
-        return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(StreamReader::new(shared), starts, duration_ms)?)));
+        return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(reader, starts, duration_ms)?)));
     }
     let size = shared.total;
     if shared.opus {
-        let duration_ms = shared.duration_ms;
-        return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(StreamReader::new(shared), size, duration_ms)?)));
+        return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(reader, size, duration_ms)?)));
     }
     let feed = shared.feed;
     // A feed's file is probed for what it is: MP3, or AAC in an MP4 whose index may
     // follow the audio (only a seekable reader gets to it). Without a VBR header, an
     // MP3's length is guessed from its first frames, and gapless trimming would cut
     // whatever runs past the guess.
-    let mut reader = StreamReader::new(shared);
     // Symphonia's ISO-MP4 demuxer ignores the `elst` edit list, leaving ~36 ms of leading
     // AAC priming silence and ~5-20 ms of trailing padding on YouTube's fragmented MP4s
     // (itag 140/141, including uploads and downloads). Read `elst` from `moov` so `Mp4Trim`
     // trims both ends to exact sample boundaries.
-    let elst = if feed { None } else { reader.block_at(0).ok().and_then(|b| parse_mp4_elst(&b)) };
+    // Check the header before probing so a canceled download isn't masked by a probe error.
+    let elst = if size == 0 {
+        None
+    } else {
+        let head = reader.block_at(0)?;
+        if feed { None } else { parse_mp4_elst(&head) }
+    };
     let builder = rodio::Decoder::builder().with_data(reader).with_byte_len(size).with_seekable(seekable || feed);
     let builder = if feed { builder.with_coarse_seek(true).with_gapless(false) } else { builder.with_mime_type("audio/mp4").with_hint("m4a") };
     let dec = builder.build()?;

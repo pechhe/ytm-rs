@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::audio::AudioCmd;
+use crate::audio::{AudioCmd, DjMode};
 use crate::backend::{self, Req};
 use crate::link::Link;
 use crate::lyrics::Lyrics;
@@ -13,7 +13,7 @@ use crate::library_db::LibraryDbDesktopExt;
 use crate::model::Track;
 
 use super::queue::QueueFill;
-use super::{App, PlayingAs, Repeat, Session, Sleep, StagedNext, jam, lyric_prefs, widgets};
+use super::{App, MixingIn, PlayingAs, Repeat, Session, Sleep, StagedNext, jam, lyric_prefs, widgets};
 
 enum Start {
     Usual,
@@ -194,6 +194,7 @@ impl App {
         if self.explicit_hidden(&t) {
             return;
         }
+        self.radio_ui.cancel_capture_resume(&self.audio);
         // Radio from the song playing: it goes on playing, and the radio replaces what
         // was to come, as YouTube Music's Start radio does. Clicking its card (which
         // starts a song's radio) does the same rather than starting it over.
@@ -260,10 +261,12 @@ impl App {
     }
 
     /// Whatever was about to play doesn't: something else does.
-    pub(super) fn drop_pending_play(&mut self) {
+    pub(super) fn drop_pending_play(&mut self) -> u64 {
+        let epoch = self.radio_ui.cancel_capture_resume(&self.audio);
         self.play_pending = None;
         self.offline_play_pending = None;
         self.link_pending.take_if(|l| matches!(l, Link::Song { .. }));
+        epoch
     }
 
     /// Put last session's queue back, paused at the saved position, without loading audio.
@@ -535,6 +538,7 @@ impl App {
 
     /// `Swap`: the same play going on as its song version or its music video, from `at`.
     fn start_current(&mut self, at: Duration, report: bool, start: Start) {
+        self.radio_ui.cancel_capture_resume(&self.audio);
         let kept = matches!(start, Start::Kept);
         let swap = (std::mem::take(&mut self.resume_as_song) && !kept) || matches!(start, Start::Swap);
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
@@ -556,6 +560,8 @@ impl App {
         let from = linked.unwrap_or(at);
         self.queue.started();
         self.clear_staged();
+        // Any other play: the song that was to be mixed into isn't.
+        self.mixing_in = None;
         self.resume_at = None;
         self.resume_counts = false;
         self.ended = false;
@@ -571,20 +577,13 @@ impl App {
         }
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         let shown = carried.clone().unwrap_or_else(|| track.clone());
-        let _ = self.library_db.record_play(&shown);
-        let cur_dj = self.library_db.get_dj_analysis(&shown.id).ok().flatten();
-        self.audio.set_dj_meta(cur_dj.as_ref().map(|a| a.bpm), cur_dj.as_ref().map(|a| a.musical_key.clone()));
-        if self.dj_mix {
-            let next_dj = self.queue.index.and_then(|i| self.queue.entries.get(i + 1)).and_then(|e| self.library_db.get_dj_analysis(&e.track.id).ok().flatten());
-            let plan = crate::audio::dj::plan_transition(cur_dj.as_ref(), next_dj.as_ref(), self.dj_preset, self.crossfade_secs * 1000);
-            log::debug!("dj transition plan: {}", plan.summary());
-            self.audio.set_dj_mix(true, plan.preset);
-            self.audio.set_dj_transition_ms(plan.transition_ms);
-        }
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
-        // on); going back or picking a song cuts over.
-        self.audio.send(if self.handoff && from.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
+        // on); going back or picking a song cuts over. Mixing, it runs into the next as
+        // the transition armed for them says.
+        let handoff = self.handoff && from.is_zero();
+        self.dj_incoming(before, &track, self.generation, handoff);
+        self.audio.send(if handoff { AudioCmd::Handoff } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -593,6 +592,16 @@ impl App {
         let song_of = if carried.is_none() && (at.is_zero() || swap || kept) { self.song_of(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried.map(Box::new) });
+        self.show_playing(shown, from);
+        if let Some(at) = resumed {
+            self.toast(crate::tr!("status-resumed-at", time = super::fmt_time(at.as_secs() as u32)));
+        }
+    }
+
+    /// `shown` is what plays now, from `from`: its play is noted, and the media controls,
+    /// background art, lyrics and the queue's top-up follow it.
+    fn show_playing(&mut self, shown: Track, from: Duration) {
+        let _ = self.library_db.record_play(&shown);
         self.show_in_media(&shown);
         if let Some(m) = &mut self.media {
             m.start(from);
@@ -601,9 +610,52 @@ impl App {
         self.request_art();
         self.refresh_lyrics(shown);
         self.top_up();
-        if let Some(at) = resumed {
-            self.toast(crate::tr!("status-resumed-at", time = super::fmt_time(at.as_secs() as u32)));
+    }
+
+    /// Mixing into the next queue entry: it's asked for now, to start under the song
+    /// playing, which hands off to it. Until it's heard (see `mixed_in`), the song playing
+    /// is still the one shown, and the queue stays on it.
+    fn mix_into(&mut self, entry: super::queue::Entry) {
+        let track = &entry.track;
+        let generation = self.alloc_generation();
+        self.start_dj_handoff(track, generation);
+        self.clear_staged();
+        self.audio.send(AudioCmd::Warm);
+        let song_of = self.song_of(track);
+        self.backend.request(Req::Play { video_id: track.id.clone(), generation, at: Duration::ZERO, report: true, song_of, song: None });
+        self.mixing_in = Some(MixingIn { generation, entry, playing_as: None, cancel: None });
+    }
+
+    /// The disc or a queue edit can still call off a mix that hasn't been heard.
+    pub(super) fn sync_dj_preroll(&mut self) {
+        super::dj::sync_mode(self);
+        if let Some(cmd) = self.mixing_in.as_mut().and_then(|m| m.cancel_if_replaced(&self.queue)) {
+            self.audio.send(cmd);
         }
+    }
+
+    /// The song mixed into as `generation` is heard: it's the one playing now.
+    pub(super) fn mixed_in(&mut self, generation: u64) {
+        let Some(m) = self.mixing_in.take_if(|m| m.generation == generation) else { return };
+        self.note_where_left();
+        self.left_from = None;
+        let track = m.entry.track.clone();
+        self.queue.heard_mix(m.entry);
+        self.queue.started();
+        self.resume_at = None;
+        self.resume_counts = false;
+        self.ended = false;
+        self.generation = generation;
+        // Started already: the hook for a song that's begun runs (the next one's prefetched).
+        self.buffering = true;
+        self.seek_drag = None;
+        // The engine gave its stream's length as it was heard; with none, the listed one.
+        if self.audio.status.stream_duration(generation).is_none() {
+            self.audio.status.duration_ms.store(track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
+        }
+        let song = m.playing_as.flatten().map(|song| as_listed(song, &track));
+        self.playing_as = song.clone().map(|song| PlayingAs { generation, listed: track.id.clone(), song });
+        self.show_playing(song.unwrap_or(track), Duration::ZERO);
     }
 
     /// Where the track playing was left, for a long one to pick up from there next time.
@@ -876,7 +928,7 @@ impl App {
         let track = self.current().cloned().unwrap_or(staged.track);
         let shown = match staged.song {
             Some(song) => {
-                let song = Track { album: song.album.or(track.album.clone()), thumbs: if song.thumbs.is_empty() { track.thumbs.clone() } else { song.thumbs }, ..song };
+                let song = as_listed(song, &track);
                 self.playing_as = Some(PlayingAs { generation, listed: track.id.clone(), song: song.clone() });
                 song
             }
@@ -1017,7 +1069,7 @@ impl App {
                     self.next();
                 }
             }
-            _ => self.audio.send(AudioCmd::Seek(Duration::from_secs_f64(seg.end))),
+            _ => self.seek_heard(Duration::from_secs_f64(seg.end)),
         }
     }
 
@@ -1026,11 +1078,12 @@ impl App {
         if let Some(t) = self.queue.upcoming()
             && self.staged.as_ref().is_none_or(|s| s.track.id != t.id)
         {
-            self.backend.request(Req::Prefetch { video_id: t.id.clone(), song_of: self.song_of(t) });
+            self.backend.request(Req::Prefetch { video_id: t.id.clone(), song_of: self.song_of(t), analyze: false });
         }
     }
 
     pub(super) fn next(&mut self) {
+        self.radio_ui.cancel_capture_resume(&self.audio);
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
         }
@@ -1044,6 +1097,17 @@ impl App {
                 let _ = self.library_db.record_skip(&cur);
                 self.smart_ui.mark_dirty();
             }
+        }
+        // In DJ mode, even a cut waits for the next deck to render before adoption.
+        if self.mixing_in.is_some() {
+            return;
+        }
+        if self.dj_mode() == DjMode::Mix && self.audio.status.has_started(self.generation)
+            && let Some(next) = self.queue.upcoming_entry().cloned()
+        {
+            self.mix_into(next);
+            self.recoveries = 0;
+            return;
         }
         if !self.queue.advance() {
             return;
@@ -1063,7 +1127,8 @@ impl App {
         if self.queue.repeat != Repeat::All || self.queue.entries.len() > 1 || self.queue.fill.is_some() {
             self.next();
         }
-        if self.generation == generation {
+        if self.generation == generation && self.mixing_in.is_none() {
+            self.radio_ui.cancel_capture_resume(&self.audio);
             // Nothing to advance to yet. Cancel a buffered play too, and carry on
             // if more of the playlist or an autoplay queue arrives.
             self.note_where_left();
@@ -1082,6 +1147,7 @@ impl App {
     }
 
     pub(super) fn prev(&mut self) {
+        self.radio_ui.cancel_capture_resume(&self.audio);
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Prev);
         }
@@ -1095,17 +1161,27 @@ impl App {
     }
 
     pub(super) fn seek_to(&mut self, at: Duration) {
+        self.radio_ui.cancel_capture_resume(&self.audio);
         self.seek_wheel_seeked(at.as_secs_f32());
         if self.resume_at.is_some() {
             // Restored but not loaded yet (nothing for the player to seek): move the start point instead.
             self.resume_at = Some(at);
             self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
         } else {
-            self.audio.send(AudioCmd::Seek(at));
+            self.seek_heard(at);
         }
     }
 
+    /// The engine seeks the audible deck, canceling any unheard incoming deck.
+    pub(super) fn seek_heard(&mut self, at: Duration) {
+        if let Some(m) = &mut self.mixing_in {
+            m.mark_cancel_requested();
+        }
+        self.audio.send(AudioCmd::Seek(at));
+    }
+
     pub(super) fn toggle(&mut self) {
+        self.radio_ui.cancel_capture_resume(&self.audio);
         self.offline_play_pending = None;
         if self.queue.index.is_none() {
             return;
@@ -1147,4 +1223,9 @@ impl App {
 /// `at` moved by `ms`, not before the start.
 fn shifted(at: Duration, ms: i64) -> Duration {
     Duration::from_millis((at.as_millis() as i64).saturating_add(ms).max(0) as u64)
+}
+
+/// The song version playing for `listed`, with the listed track's album and art when it has none.
+pub(super) fn as_listed(song: Track, listed: &Track) -> Track {
+    Track { album: song.album.or(listed.album.clone()), thumbs: if song.thumbs.is_empty() { listed.thumbs.clone() } else { song.thumbs }, ..song }
 }

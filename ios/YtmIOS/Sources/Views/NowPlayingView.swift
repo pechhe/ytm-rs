@@ -405,11 +405,10 @@ struct DjSheet: View {
 
     private static func describe(_ plan: DjTransitionPlanDTO, preset: DjPreset) -> String {
         let secs = Int(plan.transition_ms / 1000)
-        switch (plan.beat_matched, plan.harmonic_match) {
-        case (true, true): return String(localized: "Beat-matched · \(secs)s phrase · Harmonic")
-        case (true, false): return String(localized: "Beat-matched · \(secs)s phrase")
-        default: return String(localized: "Smooth \(secs)s \(preset.shortLabel) transition")
+        if plan.beat_matched {
+            return String(localized: "Beat-matched · \(secs)s phrase")
         }
+        return String(localized: "Smooth \(secs)s \(preset.shortLabel) transition")
     }
 
     private func deck(_ track: TrackRecordDTO) -> some View {

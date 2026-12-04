@@ -364,7 +364,14 @@ pub enum Req {
     /// The animated cover standing in for a song's cover, if it has one.
     Canvas(Track),
     /// Resolve and download a track ahead of time so skipping to it is instant.
-    Prefetch { video_id: String, song_of: Option<Track> },
+    /// `analyze`: all of it, and analysed for mixing into it (`Resp::DjAnalyzed`).
+    Prefetch { video_id: String, song_of: Option<Track>, analyze: bool },
+    /// Download a song that isn't next and analyse it for mixing (`Resp::DjAnalyzed`).
+    DjAnalyze { video_id: String, song_of: Option<Track> },
+    /// Render a transition to hear it ahead: `plan` from the outgoing song
+    /// (`out`) into the incoming one, from `from_ms` on the outgoing to `after_ms` past
+    /// the transition's end (`Resp::DjPreview`).
+    DjPreview { ask: u64, out: (String, Option<Track>), inn: (String, Option<Track>), plan: Box<crate::audio::dj::Plan>, from_ms: f64, after_ms: f64 },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
     StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64 },
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
@@ -445,7 +452,7 @@ impl Req {
             Req::Link { .. } => crate::tr!("link-open"),
             Req::PlayCollection { .. } => crate::tr!("settings-playback"),
             Req::Play { .. } => crate::tr!("settings-playback"),
-            Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
+            Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::DjAnalyze { .. } | Req::DjPreview { .. } => crate::tr!("settings-playback"),
             Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } | Req::EnsureLiked { .. } => crate::tr!("ui-like"),
@@ -473,7 +480,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Playlist { quiet: true, .. } | Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. } | Req::EnsureLiked { .. })
+        matches!(self, Req::Playlist { quiet: true, .. } | Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::DjAnalyze { .. } | Req::DjPreview { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::SyncSmartMirrors { .. } | Req::EnsureLiked { .. })
     }
 }
 
@@ -860,6 +867,10 @@ pub enum Resp {
     PlayingAs { generation: u64, listed: String, song: Option<Track> },
     /// A staged gapless track resolved to its song version before transitioning.
     StagedSong { generation: u64, listed: String, song: Track },
+    /// A song's mixing analysis, by the ID it was asked for by; None if it couldn't be.
+    DjAnalyzed { video_id: String, analysis: Option<Box<crate::audio::dj::TrackAnalysis>> },
+    /// A transition rendered to hear ahead (`Req::DjPreview`): interleaved samples.
+    DjPreview { ask: u64, mix: Option<(Vec<f32>, u16, u32)> },
     /// The song `song`'s music video (`None`: it has none, or none was sure).
     MusicVideo { song: String, video: Option<ytm::MusicVideo> },
     LoggedIn(bool),
@@ -2126,9 +2137,31 @@ impl Backend {
                 }
                 Req::MusicVideo(song) => Resp::MusicVideo { video: self.music_video(&song).await?, song: song.id },
                 Req::Canvas(track) => Resp::Canvas { clip: crate::canvas::find(&self.http(), &self.data_dir, &track).await, video_id: track.id },
-                Req::Prefetch { video_id, song_of } => {
-                    self.prefetch(video_id, song_of).await?;
+                Req::Prefetch { video_id, song_of, analyze } => {
+                    let started = self.prefetch(video_id.clone(), song_of.clone()).await;
+                    if analyze {
+                        // Not prefetched after all (the queue changed, say): fetched for this alone.
+                        let shared = match &started {
+                            Ok(Some(s)) => Some(s.clone()),
+                            _ => self.dj_stream(&video_id, song_of.as_ref()).await,
+                        };
+                        self.dj_analyze(video_id, shared);
+                    }
+                    started?;
                     return Ok(None);
+                }
+                Req::DjAnalyze { video_id, song_of } => {
+                    let shared = self.dj_stream(&video_id, song_of.as_ref()).await;
+                    self.dj_analyze(video_id, shared);
+                    return Ok(None);
+                }
+                Req::DjPreview { ask, out, inn, plan, from_ms, after_ms } => {
+                    let (a, b) = tokio::join!(self.dj_stream(&out.0, out.1.as_ref()), self.dj_stream(&inn.0, inn.1.as_ref()));
+                    let mix = match (a, b) {
+                        (Some(a), Some(b)) => tokio::task::spawn_blocking(move || crate::audio::dj::preview(a, b, &plan, from_ms, after_ms)).await.ok().flatten(),
+                        _ => None,
+                    };
+                    Resp::DjPreview { ask, mix }
                 }
                 Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms } => {
                     self.stage_next(&video_id, after, generation, song_of.as_ref(), fallback_duration_ms).await?;
@@ -2470,7 +2503,8 @@ impl Backend {
 
     /// Open the next song's stream ahead of time, once the playing one has downloaded.
     /// `song_of`: the music video it stands for, whose song version is what will play.
-    async fn prefetch(&self, video_id: String, song_of: Option<Track>) -> anyhow::Result<()> {
+    /// Its stream, if it's prefetched (or was already); None if that's moot.
+    async fn prefetch(&self, video_id: String, song_of: Option<Track>) -> anyhow::Result<Option<Arc<Shared>>> {
         // For the play it was asked during: a skip in the meantime makes it moot, and so
         // does a later prefetch (the queue changed: another song is next now).
         static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2481,13 +2515,17 @@ impl Backend {
             Some(song) => song.id,
             None => video_id,
         };
+        let already = self.prefetched.lock().unwrap().as_ref().filter(|(id, _)| *id == video_id).map(|(_, s)| s.clone());
+        if already.is_some() {
+            return Ok(already);
+        }
         let moot = || {
             self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
                 || LATEST.load(Ordering::Relaxed) != ticket
                 || self.prefetched.lock().unwrap().as_ref().is_some_and(|(id, _)| *id == video_id)
         };
         if moot() {
-            return Ok(());
+            return Ok(None);
         }
         // The URL is looked up meanwhile, but the playing song finishes downloading
         // first: it gets the whole bandwidth.
@@ -2499,18 +2537,53 @@ impl Backend {
             }
         });
         if moot() {
-            return Ok(());
+            return Ok(None);
         }
         let mut prefetched = self.prefetched.lock().unwrap();
         if self.backup_stream.load(Ordering::Relaxed) != backup_stream {
-            return Ok(());
+            return Ok(None);
         }
         log::debug!("prefetch {video_id}");
         let shared = self.start_stream(&video_id, found?, true);
-        if let Some((_, old)) = prefetched.replace((video_id, shared)) {
+        if let Some((_, old)) = prefetched.replace((video_id, shared.clone())) {
             old.cancel();
         }
-        Ok(())
+        Ok(Some(shared))
+    }
+
+    /// A song's stream for mixing: the one playing or prefetched if it's that one (by
+    /// its song version, as they're kept), else opened and downloaded in full.
+    async fn dj_stream(&self, listed: &str, song_of: Option<&Track>) -> Option<Arc<Shared>> {
+        let id = self.song_version(listed, song_of, PREFETCH_SONG_WAIT).await.map_or_else(|| listed.to_owned(), |s| s.id);
+        for slot in [&self.current, &self.prefetched] {
+            if let Some((_, s)) = slot.lock().unwrap().as_ref().filter(|(i, s)| *i == id && s.error().is_none()) {
+                return Some(s.clone());
+            }
+        }
+        match self.find_stream(&id).await {
+            Ok(found) => Some(self.start_stream(&id, found, false)),
+            Err(e) => {
+                log::warn!("dj: no stream for {id}: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// Analyses `shared`'s song for mixing once it's downloaded (reading it downloads
+    /// all of it), and sends it back as `listed`'s.
+    fn dj_analyze(&self, listed: String, shared: Option<Arc<Shared>>) {
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        self.rt.spawn(async move {
+            // Long mixes aren't kept whole, so they aren't read through.
+            let shared = shared.filter(|s| s.duration_ms < 20 * 60 * 1000);
+            let analysis = match shared {
+                Some(s) => tokio::task::spawn_blocking(move || crate::audio::dj::analyze_shared(s)).await.ok().flatten(),
+                None => None,
+            };
+            log::info!("dj: analysed {listed}: {:?}", analysis.as_ref().map(|a| (a.bpm, a.key.clone(), a.grid_confidence)));
+            let _ = tx.send(Resp::DjAnalyzed { video_id: listed, analysis: analysis.map(Box::new) });
+            wake();
+        });
     }
 
     /// A song's lyrics. A downloaded song's are kept: shown at once from what was saved

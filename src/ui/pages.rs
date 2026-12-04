@@ -1199,6 +1199,8 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let run = app.download_runs.iter().find(|r| r.key == id).map(|r| (r.done, r.total, r.cancelled));
     // A playlist can be kept downloaded, signed in; an album doesn't change, so its Download is enough.
     let kept = app.lists.get(id).filter(|o| app.logged_in && !o.c.is_album).map(|_| app.wants_downloaded(id));
+    // A playlist's DJ switch: its songs mix into each other when it plays.
+    let dj = app.lists.get(id).is_some_and(|o| !o.c.is_album && !o.c.is_show()).then(|| app.dj_playlist(id));
     let Some(o) = app.lists.get(id) else { return };
     // Sorted once all of it is here: until then it plays as it arrives.
     app.find.hold(&app.page, !o.complete);
@@ -1333,6 +1335,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     } else if !tracks.is_empty() && pill(ui, crate::tr!("settings-download"), Some(icon::DOWNLOAD), false).clicked() {
                         // A whole list goes as it is; a partial one is fetched in full by the backend.
                         acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
+                    }
+                    if let Some(on) = dj
+                        && pill(ui, crate::tr!("dj-playlist-switch"), Some(icon::DISC_3), on).on_hover_text(crate::tr!("dj-playlist-switch-tip")).clicked()
+                    {
+                        acts.push(Action::DjPlaylist(id.to_owned(), !on));
                     }
                     // Only your own playlists can be edited or deleted (mixes and others' playlists can't).
                     let own = app.logged_in && !auto && !is_album && c.owned;

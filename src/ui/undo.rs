@@ -41,7 +41,7 @@ impl Undo {
 }
 
 enum UnlikeWrite {
-    Now(Req),
+    Now(Box<Req>),
     AfterNotice(PendingUnlike),
 }
 
@@ -127,7 +127,7 @@ impl LikeState<'_> {
             // Snapshot the old edits before replacing the toast or changing the lists.
             UnlikeWrite::AfterNotice(self.snapshot(tracks, send, epoch)?)
         } else {
-            UnlikeWrite::Now(send)
+            UnlikeWrite::Now(Box::new(send))
         };
         Ok((write, self.unlike(tracks)?))
     }
@@ -364,7 +364,7 @@ impl App {
             UnlikeWrite::AfterNotice(pending) => self.toast_undo(pending.notice(), Undo::Unlike(pending)),
             UnlikeWrite::Now(send) => {
                 self.confirm_unliked(&tracks.into_iter().map(|t| t.id).collect::<Vec<_>>());
-                self.backend.request_at(send, epoch);
+                self.backend.request_at(*send, epoch);
             }
         }
     }
@@ -628,7 +628,7 @@ mod tests {
                     self.settle();
                     self.undo = Some(Undo::Unlike(pending));
                 }
-                UnlikeWrite::Now(req) => self.sent.push(req),
+                UnlikeWrite::Now(req) => self.sent.push(*req),
             }
         }
 

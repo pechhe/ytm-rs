@@ -58,8 +58,14 @@ impl Direct {
     }
 
     /// Handles `ev` if it's play or pause and those are the player's: whether it did.
-    fn handle(&self, ev: &MediaControlEvent) -> bool {
+    /// Either way, one that moves playback claims it as it comes in, on the OS's thread
+    /// (`AudioHandle::claim_playback`), before the window's next frame applies it: a
+    /// capture resume the window would otherwise retry first loses to it.
+    pub(crate) fn handle(&self, ev: &MediaControlEvent) -> bool {
         use crate::audio::AudioCmd;
+        if moves_playback(ev) {
+            self.audio.claim_playback();
+        }
         if !self.open.load(Ordering::Relaxed) {
             return false;
         }
@@ -74,6 +80,11 @@ impl Direct {
         self.audio.send(cmd);
         true
     }
+}
+
+fn moves_playback(ev: &MediaControlEvent) -> bool {
+    use MediaControlEvent::*;
+    matches!(ev, Play | Pause | Toggle | Next | Previous | Stop | Seek(_) | SeekBy(..) | SetPosition(_))
 }
 
 pub struct Media {
