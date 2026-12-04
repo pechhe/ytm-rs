@@ -9,8 +9,8 @@ use crate::model::{Link, Thumb, Track};
 
 pub use ytm_core::library_db::*;
 
-/// Convert a desktop `model::Track` into a platform-independent `TrackInput`.
-pub fn track_input(track: &Track, is_upload: bool) -> TrackInput {
+/// Convert a desktop track, an upload where [`Track::is_upload`] says so.
+pub fn track_input(track: &Track) -> TrackInput {
     TrackInput {
         video_id: track.id.clone(),
         title: track.title.clone(),
@@ -18,7 +18,7 @@ pub fn track_input(track: &Track, is_upload: bool) -> TrackInput {
         album: track.album.as_ref().map(|a| a.name.clone()),
         duration_secs: track.duration,
         art_url: crate::model::pick(&track.thumbs, 226).map(str::to_owned),
-        is_upload,
+        is_upload: track.is_upload(),
         album_id: track.album.as_ref().and_then(|a| a.id.clone()),
         artist_id: track.artists.first().and_then(|a| a.id.clone()),
         first_artist: track.first_artist_name().map(str::to_owned).filter(|n| !n.is_empty()),
@@ -73,25 +73,48 @@ pub trait LibraryDbDesktopExt {
 
 impl LibraryDbDesktopExt for LibraryDb {
     fn upsert_ytm_track(&self, track: &Track, is_upload: bool, liked: Option<bool>) -> Result<()> {
-        self.upsert_track(&track_input(track, is_upload), liked)
+        let input = track_input(track);
+        self.upsert_track(&TrackInput { is_upload: is_upload || input.is_upload, ..input }, liked)
     }
 
     fn record_play(&self, track: &Track) -> Result<()> {
-        self.record_play_input(&track_input(track, crate::ytm::uploaded(&track.id)))
+        self.record_play_input(&track_input(track))
     }
 
     fn record_skip(&self, track: &Track) -> Result<()> {
-        self.record_skip_input(&track_input(track, crate::ytm::uploaded(&track.id)))
+        self.record_skip_input(&track_input(track))
     }
 
     fn record_like_state(&self, track: &Track, liked: bool) -> Result<()> {
-        self.record_like_input(&track_input(track, crate::ytm::uploaded(&track.id)), liked)
+        self.record_like_input(&track_input(track), liked)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn liking_a_song_with_a_private_album_link_preserves_its_upload_source() {
+        let dir = std::env::temp_dir().join(format!("ytm-upload-rating-{}-scratch", uuid::Uuid::new_v4()));
+        let db = LibraryDb::open(&dir).unwrap();
+        let track = Track {
+            id: "testVideo02".into(),
+            title: "Private song".into(),
+            album: Some(Link { name: "Private album".into(), id: Some("FEmusic_library_privately_owned_release_detailfixture".into()) }),
+            ..Default::default()
+        };
+
+        db.record_like_state(&track, true).unwrap();
+
+        let saved = db.all_tracks().unwrap().pop().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(saved.video_id, track.id);
+        assert_eq!(saved.source, "upload");
+        assert!(saved.is_upload);
+    }
 
     /// A kept song opens its artist by the id it was kept with, its credit whole; one kept
     /// without names each of its artists.

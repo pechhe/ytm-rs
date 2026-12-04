@@ -97,14 +97,17 @@ impl Track {
         kept.or_else(|| self.artists.iter().any(|a| a.id.is_some()).then(|| self.artists[0].name.as_str()))
     }
 
+    /// One of the account's uploads: marked so where it was read, or with its artist or
+    /// album linked to an uploads page. The library keeps it as one, and it has no YouTube
+    /// Music artist page to find.
+    pub fn is_upload(&self) -> bool {
+        self.upload || self.artists.iter().chain(&self.album).filter_map(|l| l.id.as_deref()).any(crate::ytm::uploaded)
+    }
+
     /// One of the account's uploads, or a file here: neither has a YouTube Music artist page
     /// to look for by name.
     pub fn uploaded_or_local(&self) -> bool {
-        let uploads_page = |l: &Link| l.id.as_deref().is_some_and(crate::ytm::uploaded);
-        self.upload
-            || !crate::jam::is_video_id(&self.id)
-            || self.artists.iter().chain(&self.album).any(uploads_page)
-            || crate::ytm::upload_entity(&self.id).is_some()
+        self.is_upload() || !crate::jam::is_video_id(&self.id)
     }
 }
 

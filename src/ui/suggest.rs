@@ -368,7 +368,7 @@ fn track_of(l: &Liked) -> Track {
 
 fn keep_membership(db: ytm_core::suggest::SortStore<'_>, list: &super::lists::Opened) -> anyhow::Result<()> {
     // Confirmed edits can change storage between reads, even if both reads get the same songs.
-    let songs: Vec<_> = list.confirmed_tracks().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
+    let songs: Vec<_> = list.confirmed_tracks().map(track_input).collect();
     db.set_sort_target_songs(&list.c.id, &songs)
 }
 
@@ -437,7 +437,7 @@ impl App {
         let now = crate::library_db::now_unix();
         for t in tracks {
             let json = serde_json::to_string(t).ok();
-            if let Err(e) = self.library_db.sorting(&self.suggest.owner).record_sort_like(&track_input(t, crate::ytm::uploaded(&t.id)), json.as_deref(), now) {
+            if let Err(e) = self.library_db.sorting(&self.suggest.owner).record_sort_like(&track_input(t), json.as_deref(), now) {
                 log::warn!("like to sort {}: {e:#}", t.id);
             }
         }
@@ -449,7 +449,7 @@ impl App {
         if self.account_epoch != self.backend.api().epoch() || self.suggest.targets.is_empty() {
             return;
         }
-        let input = track_input(track, crate::ytm::uploaded(&track.id));
+        let input = track_input(track);
         let facts = self.library_db.song_facts(&input).unwrap_or_else(|_| SongFacts { video_id: input.video_id.clone(), title: input.title.clone(), artist: input.artist.clone(), album: input.album.clone(), ..Default::default() });
         let suggestions = suggest::suggest(self.suggest.profiles(&self.library_db), &facts);
         self.suggest.prompt = (!suggestions.is_empty()).then(|| Prompt { track: track.clone(), suggestions, shown: -1.0, generation: self.generation, added: None });
@@ -478,7 +478,7 @@ impl App {
         if !self.suggest.is_target(playlist_id) {
             return;
         }
-        let songs: Vec<_> = tracks.iter().map(|t| track_input(t, crate::ytm::uploaded(&t.id))).collect();
+        let songs: Vec<_> = tracks.iter().map(track_input).collect();
         if let Err(e) = self.library_db.sorting(&self.suggest.owner).add_sort_target_songs(playlist_id, &songs) {
             log::warn!("sorting target {playlist_id}: {e:#}");
         }
@@ -972,7 +972,7 @@ mod tests {
         {
             let db = crate::library_db::LibraryDb::open(&dir).unwrap();
             db.sorting("").set_sort_target(id, "Late Night", true).unwrap();
-            db.sorting("").record_sort_like(&track_input(&track, false), None, crate::library_db::now_unix()).unwrap();
+            db.sorting("").record_sort_like(&track_input(&track), None, crate::library_db::now_unix()).unwrap();
             lists.added(id, std::slice::from_ref(&track));
             assert_eq!(lists.get(id).unwrap().c.tracks.len(), 1);
             keep_membership(db.sorting(""), lists.get(id).unwrap()).unwrap();
@@ -1001,7 +1001,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ytm-sort-{}", uuid::Uuid::new_v4()));
         let db = crate::library_db::LibraryDb::open(&dir).unwrap();
         let store = db.sorting("");
-        let song = track_input(&Track { id: "v".into(), title: "Song".into(), ..Default::default() }, false);
+        let song = track_input(&Track { id: "v".into(), title: "Song".into(), ..Default::default() });
         let id = "PL1";
         store.set_sort_target(id, "Late Night", true).unwrap();
         store.record_sort_like(&song, None, crate::library_db::now_unix()).unwrap();
@@ -1042,7 +1042,7 @@ mod tests {
         let db = crate::library_db::LibraryDb::open(&dir).unwrap();
         db.sorting("").set_sort_target("PL1", "Late Night", true).unwrap();
         let track = Track { id: "v".into(), title: "Song".into(), ..Default::default() };
-        let song = track_input(&track, false);
+        let song = track_input(&track);
         db.sorting("").record_sort_like(&song, None, crate::library_db::now_unix()).unwrap();
         let mut s = Suggest::new(&db, None);
         s.update_rows(&db, 100.0);

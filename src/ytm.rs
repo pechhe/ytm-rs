@@ -3475,6 +3475,10 @@ mod tests {
         assert_eq!((listed.artists[0].name.as_str(), listed.artists[0].id.as_deref()), ("Coldplay", None));
         assert!(go_to_artist(&listed).is_none(), "from the uploads page");
         assert!(go_to_artist(&list_item(&row(&unlinked)).unwrap()).is_none(), "from a list, by its album's uploads page");
+        // The library keeps both as uploads by the same rule.
+        let from_list = list_item(&row(&unlinked)).unwrap();
+        assert!(!from_list.upload && from_list.is_upload() && crate::library_db::track_input(&from_list).is_upload, "by its album's uploads page");
+        assert!(listed.upload && crate::library_db::track_input(&listed).is_upload, "marked where it was read");
         let kept: ytm_core::library_db::TrackRecord = serde_json::from_value(json!({
             "video_id": listed.id, "title": "A Sky Full Of Stars", "artist": "Coldplay", "album": null, "duration_secs": null, "art_url": null,
             "is_upload": true, "liked_at": null, "first_seen_at": 0, "play_count": 0, "skip_count": 0, "last_played_at": null, "release_year": null,
@@ -3663,7 +3667,7 @@ mod tests {
             {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": credit}}}]});
         let t = list_item(&row).unwrap();
         assert_eq!(pairs(&t), want);
-        assert_eq!(crate::library_db::track_input(&t, false).artist_id, None);
+        assert_eq!(crate::library_db::track_input(&t).artist_id, None);
         let panel = json!({"videoId": "v", "title": {"runs": [{"text": "Earthquake"}]}, "longBylineText": {"runs": credit}});
         assert_eq!(pairs(&panel_item(&panel).unwrap()), want);
         let card = json!({"title": {"runs": [{"text": "Earthquake"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "v"}},
@@ -3672,7 +3676,7 @@ mod tests {
         // Linked first, its id is the song's.
         let linked = json!([artist("DJ Fresh", "UCfresh"), {"text": " & "}, artist("Diplo", "UCdiplo")]);
         let panel = json!({"videoId": "v", "title": {"runs": [{"text": "Earthquake"}]}, "longBylineText": {"runs": linked}});
-        assert_eq!(crate::library_db::track_input(&panel_item(&panel).unwrap(), false).artist_id.as_deref(), Some("UCfresh"));
+        assert_eq!(crate::library_db::track_input(&panel_item(&panel).unwrap()).artist_id.as_deref(), Some("UCfresh"));
     }
 
     #[test]
