@@ -1,0 +1,224 @@
+//! What's on, from the station's schedule: the show being heard and the next under the
+//! station on On air, today's line-up beside the stations, the shows along the tape, and
+//! the show on now under each station's name. Stations without a schedule show what they
+//! did before.
+
+use egui::{Rect, Sense, Ui, pos2, vec2};
+
+use super::*;
+use crate::radio::Show;
+
+/// Reads the line-ups of these stations when they're due.
+pub(super) fn want<'a>(app: &App, urls: impl IntoIterator<Item = &'a str>) {
+    app.radio.shows.want(&app.backend, urls);
+}
+
+/// The moment being heard: where playback is, or live.
+fn heard_at(snap: &Snapshot) -> i64 {
+    snap.position_ms.or(snap.span.map(|(_, live)| live)).unwrap_or_else(now_ms)
+}
+
+/// The show being heard.
+pub(super) fn heard(snap: &Snapshot) -> Option<&Show> {
+    snap.shows.as_ref()?.on_at(heard_at(snap))
+}
+
+/// The show after the one being heard.
+fn next(snap: &Snapshot) -> Option<&Show> {
+    snap.shows.as_ref()?.next_after(heard_at(snap))
+}
+
+/// "Show with Hosts", or the show.
+pub(super) fn title(show: &Show) -> String {
+    match &show.hosts {
+        Some(hosts) => crate::tr!("radio-show-with", show = show.title.as_str(), hosts = hosts.as_str()),
+        None => show.title.clone(),
+    }
+}
+
+/// What's on now on the station streaming from `url`, for its row.
+pub(super) fn on_now(app: &App, url: &str) -> Option<String> {
+    app.radio.shows.lineup(url)?.on_at(now_ms()).map(title)
+}
+
+fn hours(show: &Show) -> String {
+    crate::tr!("radio-show-hours", from = clock(show.start_ms), to = clock(show.end_ms))
+}
+
+/// The line under the show's name: who presents it and its hours, and, while it's still
+/// on, until when.
+fn when(show: &Show) -> String {
+    let mut parts = Vec::new();
+    if let Some(hosts) = &show.hosts {
+        parts.push(crate::tr!("radio-show-hosts", hosts = hosts.as_str()));
+    }
+    parts.push(hours(show));
+    if show.end_ms > now_ms() {
+        parts.push(crate::tr!("radio-show-until", time = clock(show.end_ms)));
+    }
+    parts.join("  ·  ")
+}
+
+/// The hero's height with the show's lines under its title.
+pub(super) const HERO_MIN: f32 = 193.0;
+
+/// Under the hero's title, for `show`: who and when (at `top`), a line about it, and the
+/// next show.
+pub(super) fn hero_lines(ui: &Ui, x: f32, top: f32, width: f32, snap: &Snapshot, show: &Show) {
+    widgets::text_at(ui, pos2(x, top), &when(show), theme::regular(14.5), theme::text_dim(), width);
+    if let Some(about) = &show.about {
+        widgets::text_at(ui, pos2(x, top + 24.0), about, theme::regular(13.5), theme::text_dim(), width);
+    }
+    if let Some(n) = next(snap) {
+        let line = crate::tr!("radio-show-next", show = title(n).as_str(), time = clock(n.start_ms));
+        widgets::text_at(ui, pos2(x, top + 46.0), &line, theme::semibold(13.0), theme::text(), width);
+    }
+}
+
+/// Where "Start of this show" goes from `pos`: the start of the show being heard, if the
+/// tape holds it and playback has got a little way into it.
+pub(super) fn start_of_show(snap: &Snapshot, pos: i64) -> Option<(i64, &Show)> {
+    let (from, _) = snap.span?;
+    let show = snap.shows.as_ref()?.on_at(pos)?;
+    (show.start_ms >= from && pos - show.start_ms > 15_000).then_some((show.start_ms, show))
+}
+
+/// "Start of this show", while there's one to go back to.
+pub(super) fn start_pill(app: &mut App, ui: &mut Ui, snap: &Snapshot, pos: i64) {
+    let Some((at, show)) = start_of_show(snap, pos) else { return };
+    let tip = crate::tr!("radio-show-start-tip", show = show.title.as_str());
+    if pill(ui, crate::tr!("radio-show-start"), Some(icon::SKIP_BACK), false).on_hover_text(tip).clicked() {
+        seek(app, at);
+    }
+}
+
+/// Whether the tape from `start` to `live` has any shows to put under it.
+pub(super) fn on_tape(snap: &Snapshot, start: i64, live: i64) -> bool {
+    snap.shows.as_ref().is_some_and(|l| l.between(start, live).next().is_some())
+}
+
+/// The shows under the tape, each a block from where it began (marked through the `band`
+/// too) to where it ended, the one heard lit. A press goes to its start, or as far back as
+/// the tape holds.
+pub(super) fn tape_lane(ui: &Ui, lane: Rect, band: Rect, snap: &Snapshot, (start, live, from, pos): (i64, i64, i64, i64), x_of: impl Fn(i64) -> f32) -> Option<i64> {
+    let lineup = snap.shows.as_ref()?;
+    let p = ui.painter();
+    let mut go = None;
+    for s in lineup.between(start, live) {
+        let (x0, x1) = (x_of(s.start_ms.max(start)), x_of(s.end_ms.min(live)));
+        if s.start_ms > start {
+            p.line_segment([pos2(x0, band.top() + 4.0), pos2(x0, band.bottom() - 4.0)], egui::Stroke::new(1.0, theme::glass(0.28)));
+        }
+        let block = Rect::from_min_max(pos2(x0 + 1.5, lane.top()), pos2(x1 - 1.5, lane.bottom()));
+        if block.width() < 6.0 {
+            continue;
+        }
+        let heard = s.on_at(pos);
+        let resp = ui.interact(block, ui.scope_id().with(("radio-show", s.start_ms)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+        p.rect_filled(block, 8.0, theme::glass(if heard { 0.13 } else { 0.06 } + 0.06 * h));
+        let label = format!("{}  {}", clock(s.start_ms), s.title);
+        let ink = if heard { theme::text() } else { theme::text_dim() };
+        let g = widgets::galley(ui, &label, theme::semibold(12.0), ink, block.width() - 16.0);
+        if block.width() > 28.0 {
+            p.galley(pos2(block.left() + 8.0, block.center().y - g.size().y / 2.0), g, ink);
+        }
+        let tip = if s.start_ms >= from { crate::tr!("radio-show-start-tip", show = title(s).as_str()) } else { crate::tr!("radio-show-held-tip", show = title(s).as_str()) };
+        if resp.on_hover_text(format!("{}  ·  {}\n{tip}", title(s), hours(s))).clicked() {
+            go = Some(s.start_ms.max(from));
+        }
+    }
+    go
+}
+
+/// The most of today's line-up shown, so the stations under it stay near.
+const SCHEDULE_ROWS: usize = 6;
+
+/// Today's line-up on the station on, from the show on now (or the next few, late at
+/// night), with each show's picture.
+pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
+    let (Some(lineup), Some(station)) = (&snap.shows, &snap.station) else { return };
+    let now = now_ms();
+    let midnight = {
+        use chrono::TimeZone;
+        let tomorrow = chrono::Local::now().date_naive() + chrono::Days::new(1);
+        tomorrow.and_hms_opt(0, 0, 0).and_then(|t| chrono::Local.from_local_datetime(&t).earliest()).map_or(now, |t| t.timestamp_millis())
+    };
+    let mut list: Vec<&Show> = lineup.between(now, midnight).take(SCHEDULE_ROWS).collect();
+    if list.len() < 3 {
+        list = lineup.shows.iter().filter(|s| s.end_ms > now).take(3).collect();
+    }
+    if list.is_empty() {
+        return;
+    }
+    heading(ui, &crate::tr!("radio-schedule", station = station.name.as_str()));
+    ui.add_space(8.0);
+    let pictures = list.iter().any(|s| s.image.is_some());
+    for s in list {
+        let on = s.on_at(now);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+        if on {
+            ui.painter().rect_filled(rect, 10.0, theme::glass(0.06));
+        }
+        let x = rect.left() + 10.0;
+        if on {
+            live_dot(ui, pos2(x + 4.0, rect.top() + 17.0), accent, false);
+            widgets::text_at(ui, pos2(x + 14.0, rect.top() + 8.0), &clock(s.start_ms), theme::semibold(13.0), accent, 48.0);
+        } else {
+            widgets::text_at(ui, pos2(x, rect.top() + 8.0), &clock(s.start_ms), theme::semibold(13.0), theme::text_dim(), 60.0);
+        }
+        // Its picture, where the schedule has pictures: a blank in its place without one.
+        let thumb = Rect::from_min_size(pos2(x + 62.0, rect.center().y - 19.0), vec2(38.0, 38.0));
+        if pictures {
+            widgets::fill_rounded(ui, thumb, art_radius(thumb), theme::glass(0.07));
+        }
+        if let Some(url) = &s.image {
+            show_picture(ui, thumb, url);
+        }
+        let tx = if pictures { thumb.right() + 12.0 } else { x + 64.0 };
+        let tw = rect.right() - tx - 10.0;
+        widgets::text_at(ui, pos2(tx, rect.top() + 7.0), &title(s), theme::semibold(14.0), theme::text(), tw);
+        let line = s.about.clone().unwrap_or_else(|| hours(s));
+        widgets::text_at(ui, pos2(tx, rect.top() + 27.0), &line, theme::regular(12.5), theme::text_dim(), tw);
+    }
+    ui.add_space(18.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::radio::Lineup;
+
+    fn snap_at(pos: i64, from: i64) -> Snapshot {
+        let h = 3_600_000;
+        let lineup = Lineup::new([
+            Show { title: "Early".into(), start_ms: 0, end_ms: h, ..Default::default() },
+            Show { title: "Breakfast".into(), hosts: Some("Eros".into()), start_ms: h, end_ms: 3 * h, ..Default::default() },
+            Show { title: "Lunch".into(), start_ms: 3 * h, end_ms: 4 * h, ..Default::default() },
+        ]);
+        Snapshot { span: Some((from, 3 * h)), position_ms: Some(pos), shows: Some(Arc::new(lineup)), ..Default::default() }
+    }
+
+    #[test]
+    fn the_show_heard_follows_playback() {
+        let h = 3_600_000;
+        let snap = snap_at(h / 2, 0);
+        assert_eq!(heard(&snap).unwrap().title, "Early");
+        assert_eq!(next(&snap).unwrap().title, "Breakfast");
+        let snap = snap_at(2 * h, 0);
+        assert_eq!(title(heard(&snap).unwrap()), crate::tr!("radio-show-with", show = "Breakfast", hosts = "Eros"));
+        assert_eq!(next(&snap).unwrap().title, "Lunch");
+    }
+
+    #[test]
+    fn start_of_show_only_while_the_tape_holds_it() {
+        let h = 3_600_000;
+        assert_eq!(start_of_show(&snap_at(2 * h, 0), 2 * h).map(|(at, _)| at), Some(h));
+        // Its start has gone from the tape.
+        assert!(start_of_show(&snap_at(2 * h, h + 1), 2 * h).is_none());
+        // Already at its start.
+        assert!(start_of_show(&snap_at(h + 5_000, 0), h + 5_000).is_none());
+        assert!(on_tape(&snap_at(0, 0), 2 * h, 3 * h));
+        assert!(!on_tape(&Snapshot::default(), 0, h));
+    }
+}

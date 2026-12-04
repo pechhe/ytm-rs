@@ -100,6 +100,17 @@ enum RadioFormat {
         return Calendar.current.isDateInToday(d) ? clock(ms) : d.formatted(.dateTime.weekday(.abbreviated)) + " " + clock(ms)
     }
 
+    /// "Show with Hosts", or the show.
+    static func title(_ show: RadioShow) -> String {
+        guard let hosts = show.hosts else { return show.title }
+        return String(localized: "\(show.title) with \(hosts)")
+    }
+
+    /// A show's hours, "10:00–13:00".
+    static func hours(_ show: RadioShow) -> String {
+        "\(clock(show.start_ms))–\(clock(show.end_ms))"
+    }
+
     /// Stations put placeholders in their stream titles ("-", "Now Playing info goes here").
     static func worthShowing(_ title: String?) -> String? {
         guard let title, title.contains(where: { $0.isLetter || $0.isNumber }),
@@ -112,7 +123,8 @@ extension RadioModel {
     /// What's on, as the station says, or how the stream is doing.
     var onAirLine: String? {
         if let streamProblem { return streamProblem }
-        return health == .connecting ? String(localized: "Connecting…") : RadioFormat.worthShowing(nowPlaying)
+        if health == .connecting { return String(localized: "Connecting…") }
+        return heardShow.map(RadioFormat.title) ?? RadioFormat.worthShowing(nowPlaying)
     }
 
     /// Why the station isn't playing: its stream failed, dropped or ended.
@@ -321,6 +333,48 @@ struct StationTile: View {
                     .padding(.horizontal, size * 0.1)
                     .foregroundStyle(on ? Color.black : .primary)
             }
+    }
+}
+
+/// The art for the station on: the picture of the show being heard over the station's own
+/// art (its tile), which shows while the picture loads and if it can't be had.
+struct StationArt: View {
+    let name: String
+    var image: String?
+    var size: CGFloat
+
+    var body: some View {
+        StationTile(name: name, on: true, size: size)
+            .overlay {
+                if let url = image.flatMap(URL.init(string:)) {
+                    ShowPicture(url: url)
+                        .clipShape(RoundedRectangle(cornerRadius: size * 0.16, style: .continuous))
+                }
+            }
+    }
+}
+
+/// A show's picture once it has loaded (through the covers' loader): nothing until then.
+struct ShowPicture: View {
+    let url: URL
+    @State private var loaded: (url: URL, image: UIImage)?
+
+    var body: some View {
+        ZStack {
+            if let loaded, loaded.url == url {
+                Image(uiImage: loaded.image).resizable().scaledToFill().transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: url) {
+            if let hit = ArtworkLoader.shared.cached(url) {
+                loaded = (url, hit)
+                return
+            }
+            let image = await ArtworkLoader.shared.image(url)
+            guard !Task.isCancelled, let image else { return }
+            withAnimation(.easeOut(duration: 0.2)) { loaded = (url, image) }
+        }
     }
 }
 

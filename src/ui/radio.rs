@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 mod bar;
 mod on_air;
+mod shows;
 mod stations;
 mod tape;
 
@@ -56,6 +57,9 @@ pub struct RadioUi {
     finding: bool,
     sample: Option<Sample>,
     pending_capture: Option<PendingCapture>,
+    /// The show picture fetched for the OS's media controls, where the OS can't fetch it
+    /// itself: its address, and the file once there.
+    media_cover: Option<(String, Option<String>)>,
 }
 
 struct PendingCapture {
@@ -97,6 +101,9 @@ pub(super) fn logic(app: &mut App) {
     let started = song && !app.radio_ui.song_playing;
     app.radio_ui.song_playing = song;
     let snap = snapshot(app);
+    if let Some(station) = &snap.station {
+        shows::want(app, [station.url.as_str()]);
+    }
     let station_playing = snap.station.is_some() && !snap.paused;
     if started && station_playing {
         // A song was started: the radio pauses, keeping its place (and its recording).
@@ -191,6 +198,8 @@ fn centered(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
 
 pub(super) fn prepare(app: &mut App, ui: &Ui) -> Snapshot {
     refresh(app);
+    let stations = all_stations(app);
+    shows::want(app, stations.iter().map(|s| s.url.as_str()));
     let snap = snapshot(app);
     if snap.station.is_some() || app.radio_ui.searching {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -332,12 +341,42 @@ pub(super) fn media_owner(app: &mut App) -> crate::media::Owner {
 pub(super) fn sync_media(app: &mut App) {
     let Some(snap) = on_bar(app) else { return };
     let (name, line) = (station_name(&snap), media_line(app, &snap));
+    let cover = media_cover(app, shows::heard(&snap).and_then(|s| s.image.as_deref()));
     let Some(m) = &mut app.media else { return };
-    m.set_station(&name, &line);
+    m.set_station(&name, &line, cover.as_deref());
     // Play and pause come here, for the station, rather than straight to the song player.
     m.set_direct(false);
     let into = snap.position_ms.zip(snap.span).map_or(0, |(p, (from, _))| (p - from).max(0));
     m.sync(playing(&snap), false, Duration::from_millis(into as u64));
+}
+
+/// The picture for the OS's media controls: the show's address, or where the OS fetches
+/// only through its own proxy setting (as for a song, see `show_in_media`), the file it's
+/// downloaded to, once it is.
+fn media_cover(app: &mut App, image: Option<&str>) -> Option<String> {
+    let url = image?;
+    if matches!(crate::proxy::active(), crate::proxy::Setting::System) {
+        return Some(url.to_owned());
+    }
+    match &app.radio_ui.media_cover {
+        Some((asked, file)) if asked == url => file.clone(),
+        _ => {
+            app.radio_ui.media_cover = Some((url.to_owned(), None));
+            app.fetch_media_cover(url.to_owned(), url.to_owned());
+            None
+        }
+    }
+}
+
+/// A picture `media_cover` asked for has been downloaded to `file`: whether it was its.
+pub(super) fn media_cover_fetched(app: &mut App, url: &str, file: &str) -> bool {
+    match &mut app.radio_ui.media_cover {
+        Some((asked, got)) if asked == url => {
+            *got = Some(file.to_owned());
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The station is to be heard: it's not paused, and there's still something to play.
@@ -384,11 +423,16 @@ fn behind_label(snap: &Snapshot, behind: i64, pos: Option<i64>) -> String {
 }
 
 /// The OS's line under the station's name: the song captured at what's being heard, or
-/// live, or what's on.
+/// the show being heard, or live, or what's on.
 fn media_line(app: &App, snap: &Snapshot) -> String {
-    match (heard_now(app, snap), snap.position_ms) {
-        (Some(song), _) => song,
-        (None, Some(pos)) if playback_badge(snap, behind_ms(snap, pos)) == Some(PlaybackBadge::Live) => crate::tr!("radio-live").to_owned(),
+    if let Some(song) = heard_now(app, snap) {
+        return song;
+    }
+    if let Some(show) = shows::heard(snap) {
+        return shows::title(show);
+    }
+    match snap.position_ms {
+        Some(pos) if playback_badge(snap, behind_ms(snap, pos)) == Some(PlaybackBadge::Live) => crate::tr!("radio-live").to_owned(),
         _ => on_air(snap),
     }
 }
@@ -421,7 +465,9 @@ fn snapshot(app: &mut App) -> Snapshot {
             radio.history.index_pins();
         }
         radio.added.clone_from(&s.added);
-        s.snapshot(now)
+        let mut snap = s.snapshot(now);
+        snap.shows = snap.station.as_ref().and_then(|st| app.radio.shows.lineup(&st.url));
+        snap
     } else {
         app.radio.snapshot()
     }
@@ -591,6 +637,7 @@ impl Sample {
             identified: self.identified.clone(),
             asking: self.asking_since.is_some(),
             problem: None,
+            shows: None,
         }
     }
 
@@ -954,7 +1001,7 @@ fn on_air(snap: &Snapshot) -> String {
         Health::Connecting => crate::tr!("radio-connecting").to_owned(),
         Health::Reconnecting => crate::tr!("radio-reconnecting").to_owned(),
         Health::Failed(why) => crate::tr!("radio-failed", why = why.as_str()),
-        Health::Live => snap.live.on_air.clone().filter(|t| on_air_worth_showing(t)).unwrap_or_else(|| station.about.clone()),
+        Health::Live => snap.live.on_air.clone().filter(|t| on_air_worth_showing(t)).or_else(|| shows::heard(snap).map(shows::title)).unwrap_or_else(|| station.about.clone()),
     }
 }
 
@@ -998,7 +1045,7 @@ fn result_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
 /// The station's mark, for stations with no art of their own: its short name on a tile,
 /// `lit` in the station's colour (see `station_color`) while it's the one on.
 fn station_art(ui: &Ui, rect: Rect, name: &str, lit: Option<Color32>) {
-    let radius = (rect.width() * 0.14).clamp(6.0, 22.0);
+    let radius = art_radius(rect);
     widgets::fill_rounded(ui, rect, radius, lit.unwrap_or(theme::glass(0.09)));
     let mark = name.trim_start_matches("BBC Radio ").trim_end_matches(" FM").trim_end_matches(" Radio");
     let ink = lit.map_or(theme::text(), theme::on_fill);
@@ -1009,6 +1056,32 @@ fn station_art(ui: &Ui, rect: Rect, name: &str, lit: Option<Color32>) {
         g = widgets::galley(ui, mark, theme::bold(size), ink, f32::INFINITY);
     }
     ui.painter().galley(rect.center() - g.size() / 2.0, g, ink);
+}
+
+fn art_radius(rect: Rect) -> f32 {
+    (rect.width() * 0.14).clamp(6.0, 22.0)
+}
+
+/// The art for the station on: the picture of the show being heard, over the station's
+/// own art, which shows while it loads and if it can't be had. Whether the show's picture
+/// is the one shown, so the station's goes beside it (`station_badge`).
+fn on_air_art(ui: &Ui, rect: Rect, snap: &Snapshot, show: Option<&crate::radio::Show>) -> bool {
+    station_art(ui, rect, &station_name(snap), mark_of(snap));
+    show.and_then(|s| s.image.as_deref()).is_some_and(|url| show_picture(ui, rect, url))
+}
+
+/// The station's own art, small, beside a show's picture that has taken its place.
+fn station_badge(ui: &Ui, rect: Rect, snap: &Snapshot) {
+    station_art(ui, rect, &station_name(snap), mark_of(snap));
+}
+
+/// A show's picture, square, with the corners of the station art it goes over: false if
+/// it can't be had.
+fn show_picture(ui: &Ui, rect: Rect, url: &str) -> bool {
+    let failed = egui::Image::new(url).load_for_size(ui.ctx(), rect.size()).is_err();
+    let whole = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    widgets::paint_remote(ui, url, rect, art_radius(rect), whole, Color32::WHITE);
+    !failed
 }
 
 /// A station's own colour, for its mark: the same every time, whatever song played last

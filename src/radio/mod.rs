@@ -7,6 +7,7 @@
 mod decode;
 mod ingest;
 mod output;
+pub mod shows;
 pub mod stations;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 pub use stations::Station;
 pub use ytm_core::radio::MAX_AGE as BUFFER_MAX_AGE;
+pub use ytm_core::radio::shows::{Lineup, Show};
 use ytm_core::radio::Timeshift;
 
 use crate::library_db::{LibraryDb, RadioCapture};
@@ -99,6 +101,8 @@ pub struct Snapshot {
     pub asking: bool,
     pub problem: Option<CaptureProblem>,
     pub identified: Option<String>,
+    /// The station's line-up, where it has one.
+    pub shows: Option<Arc<Lineup>>,
 }
 
 impl Snapshot {
@@ -124,6 +128,8 @@ pub struct Radio {
     capture: Mutex<Capture>,
     /// Bumped when a capture is saved, so the page reloads its list.
     pub captures_changed: std::sync::atomic::AtomicU64,
+    /// The stations' line-ups.
+    pub shows: shows::Shows,
 }
 
 impl Radio {
@@ -135,6 +141,7 @@ impl Radio {
             session: Mutex::new(None),
             capture: Mutex::new(Capture::default()),
             captures_changed: 0.into(),
+            shows: shows::Shows::default(),
         })
     }
 
@@ -203,6 +210,7 @@ impl Radio {
             asking: c.asking,
             problem: c.problem.clone(),
             identified: c.identified.clone(),
+            shows: self.shows.lineup(&s.station.url),
         }
     }
 

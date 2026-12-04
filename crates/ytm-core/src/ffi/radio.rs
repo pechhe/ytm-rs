@@ -171,6 +171,35 @@ pub unsafe extern "C" fn ytm_radio_directory_json(body: *const c_char) -> *mut c
     })
 }
 
+/// What to fetch for the shows on the station streaming from `station_url`, as a JSON
+/// array of addresses; null for a station with no schedule to read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_show_requests_json(station_url: *const c_char, now_ms: i64) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let Some(source) = cstr_to_str(station_url).and_then(radio::shows::source) else { return null_mut() };
+        json_c_string(&source.requests(now_ms))
+    })
+}
+
+/// The station's line-up from the fetched requests (`[{"url": …, "body": …}]`), as
+/// `{"shows": [Show], "refresh_at_ms": …, "more_requests": [url]}`; null if none of them
+/// could be read. `more_requests` (pictures the listings left out) are fetched next, and
+/// read with the rest by calling this again with all the responses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_lineup_json(station_url: *const c_char, responses: *const c_char, now_ms: i64) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            url: String,
+            body: String,
+        }
+        let (Some(source), Some(responses)) = (cstr_to_str(station_url).and_then(radio::shows::source), cstr_to_str(responses)) else { return null_mut() };
+        let Ok(responses) = serde_json::from_str::<Vec<Response>>(responses) else { return null_mut() };
+        let Ok(lineup) = radio::shows::Lineup::from_responses(&source, responses.iter().map(|r| (r.url.as_str(), r.body.as_str()))) else { return null_mut() };
+        json_c_string(&serde_json::json!({"more_requests": lineup.more_requests(now_ms), "refresh_at_ms": lineup.refresh_at(now_ms), "shows": lineup.shows}))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_radio_stations_json(handle: *const YtmCoreHandle) -> *mut c_char {
     ffi_or(null_mut(), || {
@@ -251,6 +280,30 @@ mod tests {
             assert_eq!((block.sequence, block.codec), (0, 1));
             assert_eq!(ytm_radio_read(handle, 0, null_mut(), 0, null_mut()), bytes.len());
             ytm_radio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn radio_ffi_reads_a_line_up() {
+        let take = |p: *mut c_char| {
+            assert!(!p.is_null());
+            let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+            unsafe { crate::ffi::ytm_core_free_string(p) };
+            serde_json::from_str::<serde_json::Value>(&s).unwrap()
+        };
+        let url = c"https://worldwide-fm.radiocult.fm/stream";
+        unsafe {
+            let reqs = take(ytm_radio_show_requests_json(url.as_ptr(), 1_796_381_100_000));
+            // Radiocult's schedule, and Worldwide FM's page for its pictures.
+            assert_eq!(reqs.as_array().unwrap().len(), 2);
+            assert!(ytm_radio_show_requests_json(c"https://example.com/stream".as_ptr(), 0).is_null());
+            let body = include_str!("../radio/testdata/shows-radiocult-worldwide-fm.json");
+            let responses = std::ffi::CString::new(serde_json::json!([{"url": reqs[0], "body": body}]).to_string()).unwrap();
+            let lineup = take(ytm_radio_lineup_json(url.as_ptr(), responses.as_ptr(), 1_796_381_100_000));
+            assert!(lineup["shows"].as_array().unwrap().iter().any(|s| s["title"] == "Miche"));
+            assert!(lineup["refresh_at_ms"].as_i64().unwrap() > 1_796_381_100_000);
+            assert_eq!(lineup["more_requests"], serde_json::json!([]));
+            assert!(ytm_radio_lineup_json(url.as_ptr(), c"[{\"url\":\"x\",\"body\":\"nope\"}]".as_ptr(), 0).is_null());
         }
     }
 

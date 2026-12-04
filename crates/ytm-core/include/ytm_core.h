@@ -130,6 +130,12 @@ size_t ytm_radio_read(const YtmRadioSession *handle, uint64_t sequence, uint8_t 
 char *ytm_radio_fingerprint_json(const float *mono_16k, size_t frames);
 char *ytm_radio_playlist_json(const char *base, const char *body);
 char *ytm_radio_directory_json(const char *body);
+// What to fetch for a station's shows: a JSON array of URLs; NULL with no schedule source.
+char *ytm_radio_show_requests_json(const char *station_url, int64_t now_ms);
+// responses: [{"url": ..., "body": ...}]. Returns {"shows": [...], "refresh_at_ms": ...,
+// "more_requests": [...]}: fetch those next and call again with every response. NULL if
+// none could be read.
+char *ytm_radio_lineup_json(const char *station_url, const char *responses, int64_t now_ms);
 
 char *ytm_core_radio_stations_json(const YtmCoreHandle *handle);
 bool ytm_core_radio_save_station(const YtmCoreHandle *handle, const char *url, const char *name);

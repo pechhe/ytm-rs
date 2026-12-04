@@ -31,6 +31,11 @@ public final class RadioModel: ObservableObject {
     @Published public private(set) var position: Int64?
     @Published public private(set) var captures: [RadioCapture] = []
     @Published public private(set) var captureState: CaptureState = .idle
+    /// The station's shows, earliest first, from its own schedule: none for a station
+    /// without one, or until it's read.
+    @Published public private(set) var lineup: [RadioShow] = [] {
+        didSet { if lineup != oldValue { updateNowPlaying() } }
+    }
     /// The radio has the playback session: the mini player, Now Playing and the lock
     /// screen are its, until a song takes over.
     @Published public private(set) var ownsPlayback = false
@@ -45,6 +50,12 @@ public final class RadioModel: ObservableObject {
     private var network: Task<Void, Never>?
     private var poll: Task<Void, Never>?
     private var capture: Task<Void, Never>?
+    private var showsReader: Task<Void, Never>?
+    /// The show heard when the lock screen was last told, by its start.
+    private var shownShow: Int64?
+    /// The show's picture for the lock screen, once loaded.
+    private var lockScreenArt: (url: String, art: MPMediaItemArtwork)?
+    private var lockScreenArtLoading: String?
     private var ring: RadioRing?
     private var output: RadioOutput?
     private var interrupted = false
@@ -70,7 +81,7 @@ public final class RadioModel: ObservableObject {
         ownership = PlaybackSession.shared.$owner.sink { [weak self] in self?.ownsPlayback = $0 == .radio }
     }
 
-    deinit { network?.cancel(); poll?.cancel(); capture?.cancel() }
+    deinit { network?.cancel(); poll?.cancel(); capture?.cancel(); showsReader?.cancel() }
 
     public func bind(store: YtmCoreStore) {
         self.store = store
@@ -123,6 +134,7 @@ public final class RadioModel: ObservableObject {
     public func tune(_ station: RadioStation) {
         stop()
         currentStation = station
+        showsReader = Task { [weak self] in await self?.readShows(station.url) }
         do {
             // The radio is the player from here, whether or not the station plays: a song
             // gives way, and the mini player and Now Playing say why it won't.
@@ -195,9 +207,12 @@ public final class RadioModel: ObservableObject {
         network?.cancel(); network = nil
         poll?.cancel(); poll = nil
         capture?.cancel(); capture = nil
+        showsReader?.cancel(); showsReader = nil
         output = nil
         ring = nil
         currentStation = nil
+        lineup = []
+        shownShow = nil
         nowPlaying = nil
         health = .idle
         isPaused = false
@@ -419,7 +434,90 @@ public final class RadioModel: ObservableObject {
         hasAudioLeft = seeking.map { latest.live_ms - $0.to >= Self.endSlackMs }
             ?? Self.audioLeft(behindMs: current == nil ? nil : span.behind_ms,
                               queued: output.buffered, decodable: output.failure == nil)
-        if changedTitle || isLive != oldLive { updateNowPlaying() }
+        let show = heardShow?.start_ms
+        let changedShow = show != shownShow
+        shownShow = show
+        if changedTitle || changedShow || isLive != oldLive { updateNowPlaying() }
+    }
+
+    // MARK: - Shows
+
+    /// Reads the station's line-up while it's on (see the Rust `radio::shows`): again just
+    /// after a show ends or every few minutes; a failed read keeps what was there and tries
+    /// again sooner. A station without a schedule is never asked.
+    private func readShows(_ url: String) async {
+        var failures = 0
+        while !Task.isCancelled {
+            let now = Int64(Date().timeIntervalSince1970 * 1_000)
+            guard let requests = url.withCString({ radioJSON([String].self, ytm_radio_show_requests_json($0, now)) }) else { return }
+            var responses = await Self.fetch(requests)
+            var read = Self.lineup(url, responses, now)
+            // Then what the listings left out (their later shows' pictures), read with them.
+            if let more = read?.more_requests, !more.isEmpty {
+                responses += await Self.fetch(more)
+                read = Self.lineup(url, responses, now) ?? read
+            }
+            guard !Task.isCancelled, currentStation?.url == url else { return }
+            let wait: Int64
+            if let read {
+                lineup = read.shows
+                failures = 0
+                wait = read.refresh_at_ms - now
+            } else {
+                // The Rust `retry_in_ms`: a minute, doubling, at most ten.
+                failures += 1
+                wait = min(60_000 << Int64(min(failures - 1, 4)), 600_000)
+            }
+            do { try await Task.sleep(for: .milliseconds(max(30_000, wait))) } catch { return }
+        }
+    }
+
+    private struct ShowResponse: Encodable {
+        let url: String
+        let body: String
+    }
+
+    /// Each of `urls`, together; those that fail are left out.
+    private nonisolated static func fetch(_ urls: [String]) async -> [ShowResponse] {
+        await withTaskGroup(of: ShowResponse?.self) { group in
+            for url in urls {
+                group.addTask {
+                    guard let address = URL(string: url) else { return nil }
+                    var request = URLRequest(url: address, timeoutInterval: 15)
+                    request.setValue(RadioStream.agent, forHTTPHeaderField: "User-Agent")
+                    guard let (data, response) = try? await URLSession.shared.data(for: request),
+                          (try? RadioStream.checked(response)) != nil else { return nil }
+                    return ShowResponse(url: url, body: String(decoding: data, as: UTF8.self))
+                }
+            }
+            var out: [ShowResponse] = []
+            for await r in group { if let r { out.append(r) } }
+            return out
+        }
+    }
+
+    private static func lineup(_ url: String, _ responses: [ShowResponse], _ now: Int64) -> RadioLineup? {
+        guard let json = try? JSONEncoder().encode(responses) else { return nil }
+        let text = String(decoding: json, as: UTF8.self)
+        return url.withCString { u in text.withCString { r in radioJSON(RadioLineup.self, ytm_radio_lineup_json(u, r, now)) } }
+    }
+
+    /// The moment being heard: where playback is, or live.
+    private var heardAt: Int64 {
+        position ?? bufferRange?.upperBound ?? Int64(Date().timeIntervalSince1970 * 1_000)
+    }
+
+    /// The show being heard.
+    public var heardShow: RadioShow? {
+        let at = heardAt
+        return lineup.last { $0.isOn(at: at) }
+    }
+
+    /// The show after the one being heard (or the next to start, between shows).
+    public var nextShow: RadioShow? {
+        let at = heardAt
+        let from = heardShow?.end_ms ?? at
+        return lineup.first { $0.start_ms >= from && $0.start_ms > at }
     }
 
     private var lastFailedChunk: UInt64?
@@ -524,11 +622,33 @@ public final class RadioModel: ObservableObject {
 
     private func updateNowPlaying() {
         guard PlaybackSession.shared.owner == .radio, let station = currentStation else { return }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: nowPlaying ?? station.name,
+        let show = heardShow
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: show.map(RadioFormat.title) ?? nowPlaying ?? station.name,
             MPMediaItemPropertyArtist: station.name,
             MPNowPlayingInfoPropertyIsLiveStream: isLive,
             MPNowPlayingInfoPropertyPlaybackRate: isPaused || needsRetry ? 0.0 : 1.0
         ]
+        // The show's picture while one with a picture is on; none otherwise, as before.
+        if let url = show?.image {
+            if lockScreenArt?.url == url {
+                info[MPMediaItemPropertyArtwork] = lockScreenArt?.art
+            } else {
+                loadLockScreenArt(url)
+            }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func loadLockScreenArt(_ url: String) {
+        guard lockScreenArtLoading != url, let address = URL(string: url) else { return }
+        lockScreenArtLoading = url
+        Task {
+            let image = await ArtworkLoader.shared.image(address)
+            if lockScreenArtLoading == url { lockScreenArtLoading = nil }
+            guard let image, heardShow?.image == url else { return }
+            lockScreenArt = (url, MPMediaItemArtwork(boundsSize: image.size) { _ in image })
+            updateNowPlaying()
+        }
     }
 }
