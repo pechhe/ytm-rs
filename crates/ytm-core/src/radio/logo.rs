@@ -4,8 +4,9 @@
 //! website's own icons. Nothing here goes online: each app fetches what [`lookups`] and
 //! [`candidates`] name within [`MAX_BYTES`], [`MAX_REDIRECTS`] and [`DEADLINE_SECS`], and
 //! keeps the first picture [`usable`] says is good enough, at most [`KEPT_SIDE`] a side.
-//! Only definite misses ([`gone`], or a picture that isn't a logo) settle on none; a
-//! failure that may pass is asked again after [`retry_after`]. The presets come with
+//! Only definite misses ([`gone`], [`no_picture_gone`], or a picture that isn't a logo)
+//! settle on none; a failure that may pass is asked again after [`retry_after`]. A Wi-Fi
+//! sign-in page put in the way (by a redirect, or a proxy) is one that may pass. The presets come with
 //! theirs (see `presets`).
 
 use url::Url;
@@ -39,10 +40,25 @@ pub fn usable(width: u32, height: u32) -> bool {
     short >= MIN_SIDE && long <= MAX_SIDE && long as f32 <= short as f32 * MAX_ASPECT
 }
 
-/// Whether an HTTP `status` says the picture (or page) isn't there to be had, so asking
-/// again won't help: a client error, apart from those that mean "not now".
-pub fn gone(status: u16) -> bool {
-    (400..500).contains(&status) && !matches!(status, 408 | 425 | 429)
+/// Whether an answer with HTTP `status` says the picture (or page) asked for at `asked`
+/// isn't there to be had, so asking again won't help: a client error from `asked`'s own
+/// site (`answered` is where its redirects ended), apart from those that mean "sign in"
+/// (401, 407) or "not now" (408, 425, 429). One from another site, a sign-in page's or a
+/// proxy's, may pass once signed in.
+pub fn gone(status: u16, asked: &str, answered: &str) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 407 | 408 | 425 | 429) && same_site(asked, answered)
+}
+
+/// Whether an answer that's no picture at all (a page, say) says for sure that there's no
+/// logo at `asked`: only when it came from there, not by way of a redirect, which may
+/// have led to a sign-in page. A picture that isn't a logo (too small, say) is a miss
+/// wherever it came from: a sign-in page isn't a picture.
+pub fn no_picture_gone(asked: &str, answered: &str) -> bool {
+    matches!((Url::parse(asked), Url::parse(answered)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn same_site(a: &str, b: &str) -> bool {
+    matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if a.origin() == b.origin())
 }
 
 /// How long to wait, in seconds, before looking again for a logo whose last look failed in
@@ -359,9 +375,25 @@ mod tests {
 
     #[test]
     fn only_client_errors_that_wont_pass_are_misses() {
+        let at = "https://kexp.org/favicon.png";
+        let gone = |status| gone(status, at, at);
         assert!(gone(404) && gone(403) && gone(410) && gone(400));
         assert!(!gone(408) && !gone(429), "not now");
+        assert!(!gone(401) && !gone(407), "sign in first");
         assert!(!gone(500) && !gone(503) && !gone(200) && !gone(302));
+        assert!(super::gone(404, at, "https://kexp.org/icons/logo.png"), "moved on its own site");
+    }
+
+    #[test]
+    fn a_sign_in_page_in_the_way_is_no_miss() {
+        let at = "https://kexp.org/favicon.png";
+        // A Wi-Fi network's sign-in page, reached by a redirect.
+        let portal = "http://login.hotspot.example/?from=kexp";
+        assert!(!gone(403, at, portal) && !gone(404, at, portal), "its errors aren't the site's");
+        assert!(!no_picture_gone(at, portal), "its page isn't the site's answer");
+        assert!(!no_picture_gone(at, "https://kexp.org/welcome"), "nor any page a redirect led to");
+        assert!(no_picture_gone(at, at), "the site's own page where its picture should be");
+        assert!(!no_picture_gone(at, "not an address"));
     }
 
     #[test]

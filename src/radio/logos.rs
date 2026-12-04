@@ -1,11 +1,14 @@
 //! Station logos on the Mac: looking for one for a station the user added, and the pictures
 //! themselves. Each is downloaded once, within `ytm_core::radio::logo`'s limits, checked to
 //! be a logo, kept on disk under a budget, and drawn from there: egui loads it by [`URI`]
-//! and the picture's own address, never from the web directly.
+//! and the picture's own address, never from the web directly. A kept logo is written
+//! whole or not at all, sealed with its digest, and checked again when it's read; one that
+//! can't be kept on disk is kept in memory for the run instead.
 
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,7 +52,7 @@ async fn look(http: &reqwest::Client, dir: &Path, lookups: &[String], url: &str,
     let mut lead = None;
     for q in lookups {
         match fetch(http, q, logo::MAX_ANSWER_BYTES, true).await {
-            Ok(body) => {
+            Ok((body, _)) => {
                 let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).map_err(|_| Miss::Unsure)?;
                 lead = logo::lead(&rows, url, name);
                 if lead.is_some() {
@@ -64,7 +67,7 @@ async fn look(http: &reqwest::Client, dir: &Path, lookups: &[String], url: &str,
     let mut unsure = false;
     let html = match &lead.homepage {
         Some(page) => match fetch(http, page, logo::MAX_PAGE_BYTES, false).await {
-            Ok(body) => Some(String::from_utf8_lossy(&body).into_owned()),
+            Ok((body, _)) => Some(String::from_utf8_lossy(&body).into_owned()),
             Err(miss) => {
                 // Its icons weren't asked about.
                 unsure |= miss == Miss::Unsure;
@@ -82,30 +85,135 @@ async fn look(http: &reqwest::Client, dir: &Path, lookups: &[String], url: &str,
     if unsure { Err(Miss::Unsure) } else { Ok(None) }
 }
 
-/// The logo at `url`, from the disk if it's been kept, else downloaded, checked and kept.
+/// The logo at `url`: kept in memory or on disk, else downloaded, checked and kept.
 async fn picture(http: &reqwest::Client, dir: &Path, url: &str) -> Result<Arc<[u8]>, Miss> {
+    if let Some(bytes) = Unkept::get(url) {
+        return Ok(bytes);
+    }
     let file = crate::images::disk_path(dir, url);
-    if let Ok(bytes) = std::fs::read(&file) {
-        // Touch it, so trimming drops logos that aren't drawn any more.
-        let _ = std::fs::File::options().write(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-        return Ok(Arc::from(bytes));
+    let on_disk = file.clone();
+    if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || read_kept(&on_disk)).await {
+        return Ok(bytes);
     }
-    let bytes = fetch(http, url, logo::MAX_BYTES, true).await?;
-    let kept = tokio::task::spawn_blocking(move || kept(bytes)).await.map_err(|_| Miss::Unsure)??;
-    let _ = std::fs::create_dir_all(dir);
-    if std::fs::write(&file, &kept).is_ok() {
-        crate::images::trim(dir, DISK_BUDGET);
+    let (bytes, answered) = fetch(http, url, logo::MAX_BYTES, true).await?;
+    let kept = tokio::task::spawn_blocking(move || kept(bytes)).await.map_err(|_| Miss::Unsure)?.map_err(|bad| match bad {
+        Bad::NoLogo => Miss::Gone,
+        // A page where a picture should be, unless a redirect led there: it may be a
+        // Wi-Fi sign-in page in the way.
+        Bad::NoPicture if logo::no_picture_gone(url, answered.as_str()) => Miss::Gone,
+        Bad::NoPicture => Miss::Unsure,
+    })?;
+    let kept: Arc<[u8]> = Arc::from(kept);
+    let (dir, to_keep) = (dir.to_owned(), kept.clone());
+    let on_disk = tokio::task::spawn_blocking(move || keep(&dir, &file, &to_keep).map(|()| crate::images::trim(&dir, DISK_BUDGET))).await;
+    if !matches!(on_disk, Ok(Ok(()))) {
+        Unkept::put(url, kept.clone());
     }
-    Ok(Arc::from(kept))
+    Ok(kept)
+}
+
+/// The kept logo in `file`, checked to be whole and a logo still; one that isn't (cut
+/// short, say, or kept by a build before seals) is removed, to be downloaded again.
+fn read_kept(file: &Path) -> Option<Arc<[u8]>> {
+    let sealed = std::fs::read(file).ok()?;
+    match unsealed(&sealed).ok_or(Bad::NoPicture).and_then(|bytes| kept(bytes.to_vec())) {
+        Ok(bytes) => {
+            // Touch it, so trimming drops logos that aren't drawn any more.
+            let _ = std::fs::File::options().write(true).open(file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            Some(Arc::from(bytes))
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(file);
+            None
+        }
+    }
+}
+
+/// What a half-written logo is called, until it's whole: never a kept logo's name.
+const PART: &str = ".part";
+/// What a kept logo's file starts with: this, then the picture's SHA-256, then the
+/// picture. A picture cut short can still read as one, so its digest says it's whole.
+const SEAL: &[u8; 8] = b"ytmlogo1";
+
+fn sealed(bytes: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    [&SEAL[..], &Sha256::digest(bytes), bytes].concat()
+}
+
+/// The picture in a kept logo's file, if it's whole.
+fn unsealed(file: &[u8]) -> Option<&[u8]> {
+    use sha2::{Digest, Sha256};
+    let rest = file.strip_prefix(&SEAL[..])?;
+    let (digest, bytes) = rest.split_at_checked(32)?;
+    (!bytes.is_empty() && Sha256::digest(bytes)[..] == *digest).then_some(bytes)
+}
+
+/// Keeps `bytes` in `file`, whole or not at all: sealed, written beside it, flushed to the
+/// disk, then put in its place in one step, so a write cut short (or two at once) never
+/// leaves part of a logo there.
+fn keep(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let part = dir.join(format!("{name}.{}.{}{PART}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let written = std::fs::File::create(&part).and_then(|mut f| {
+        f.write_all(&sealed(bytes))?;
+        f.sync_all()?;
+        std::fs::rename(&part, file)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
+/// Clears out the half-written logos a run that ended mid-write left, and keeps the rest
+/// under their budget. At launch, before any is written.
+fn tidy(dir: &Path) {
+    for part in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(PART)) {
+        let _ = std::fs::remove_file(part.path());
+    }
+    crate::images::trim(dir, DISK_BUDGET);
+}
+
+/// Logos that couldn't be kept on disk (it's full, or can't be written to), kept here for
+/// the run instead, up to [`DISK_BUDGET`], so they aren't downloaded again.
+struct Unkept;
+
+static UNKEPT: Mutex<Vec<(String, Arc<[u8]>)>> = Mutex::new(Vec::new());
+
+impl Unkept {
+    fn get(url: &str) -> Option<Arc<[u8]>> {
+        UNKEPT.lock().unwrap().iter().find(|(u, _)| u == url).map(|(_, b)| b.clone())
+    }
+
+    fn put(url: &str, bytes: Arc<[u8]>) {
+        let mut unkept = UNKEPT.lock().unwrap();
+        unkept.retain(|(u, _)| u != url);
+        unkept.push((url.to_owned(), bytes));
+        // The oldest go first.
+        while unkept.iter().map(|(_, b)| b.len() as u64).sum::<u64>() > DISK_BUDGET && unkept.len() > 1 {
+            unkept.remove(0);
+        }
+    }
+}
+
+/// Why a download isn't a logo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bad {
+    /// It's no picture at all: a page, or broken.
+    NoPicture,
+    /// It's a picture, but not a logo: too small, say.
+    NoLogo,
 }
 
 /// The picture to keep for a logo, if `bytes` is one: as it came if it's small enough, else
 /// made [`logo::KEPT_SIDE`] a side. Its size is read before it's decoded, so a huge one never is.
-fn kept(bytes: Vec<u8>) -> Result<Vec<u8>, Miss> {
-    let reader = || image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|_| Miss::Gone);
-    let (w, h) = reader()?.into_dimensions().map_err(|_| Miss::Gone)?;
+fn kept(bytes: Vec<u8>) -> Result<Vec<u8>, Bad> {
+    let reader = || image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|_| Bad::NoPicture);
+    let (w, h) = reader()?.into_dimensions().map_err(|_| Bad::NoPicture)?;
     if !logo::usable(w, h) {
-        return Err(Miss::Gone);
+        return Err(Bad::NoLogo);
     }
     let mut decode = reader()?;
     let mut limits = image::Limits::default();
@@ -113,13 +221,13 @@ fn kept(bytes: Vec<u8>) -> Result<Vec<u8>, Miss> {
     limits.max_image_height = Some(logo::MAX_SIDE);
     decode.limits(limits);
     // Decoded whole, so one that's cut short or broken is no logo, rather than a blank tile.
-    let picture = decode.decode().map_err(|_| Miss::Gone)?;
+    let picture = decode.decode().map_err(|_| Bad::NoPicture)?;
     if w.max(h) <= logo::KEPT_SIDE {
         return Ok(bytes);
     }
     let smaller = picture.resize(logo::KEPT_SIDE, logo::KEPT_SIDE, image::imageops::FilterType::Lanczos3);
     let mut out = Cursor::new(Vec::new());
-    smaller.write_to(&mut out, image::ImageFormat::Png).map_err(|_| Miss::Gone)?;
+    smaller.write_to(&mut out, image::ImageFormat::Png).map_err(|_| Bad::NoLogo)?;
     Ok(out.into_inner())
 }
 
@@ -142,17 +250,20 @@ fn client() -> Result<reqwest::Client, Miss> {
         .map_err(|_| Miss::Unsure)
 }
 
-/// `url`'s body, read as it comes, within [`logo::DEADLINE_SECS`] all told. One longer than
-/// `cap` is a miss if it has to be `whole`, else its first `cap` bytes.
-async fn fetch(http: &reqwest::Client, url: &str, cap: usize, whole: bool) -> Result<Vec<u8>, Miss> {
+/// `url`'s body, read as it comes, within [`logo::DEADLINE_SECS`] all told, and where it
+/// came from (where its redirects ended). One longer than `cap` is a miss if it has to be
+/// `whole`, else its first `cap` bytes.
+async fn fetch(http: &reqwest::Client, url: &str, cap: usize, whole: bool) -> Result<(Vec<u8>, reqwest::Url), Miss> {
+    let asked = url;
     let url = reqwest::Url::parse(url).map_err(|_| Miss::Gone)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(Miss::Gone);
     }
     let get = async {
         let mut res = http.get(url).send().await.map_err(miss)?;
+        let answered = res.url().clone();
         if !res.status().is_success() {
-            return Err(if logo::gone(res.status().as_u16()) { Miss::Gone } else { Miss::Unsure });
+            return Err(if logo::gone(res.status().as_u16(), asked, answered.as_str()) { Miss::Gone } else { Miss::Unsure });
         }
         if whole && res.content_length().is_some_and(|n| n > cap as u64) {
             return Err(Miss::Gone);
@@ -168,7 +279,7 @@ async fn fetch(http: &reqwest::Client, url: &str, cap: usize, whole: bool) -> Re
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(body)
+        Ok((body, answered))
     };
     tokio::time::timeout(Duration::from_secs(logo::DEADLINE_SECS), get).await.unwrap_or(Err(Miss::Unsure))
 }
@@ -196,7 +307,7 @@ pub struct Loader {
 impl Loader {
     pub fn new(backend: Backend) -> Self {
         let dir = dir(&backend);
-        crate::images::trim(&dir, DISK_BUDGET);
+        tidy(&dir);
         Self { backend, dir, cache: Default::default() }
     }
 }
@@ -326,7 +437,7 @@ mod tests {
         .await;
         let get = |p: &str, cap, whole| {
             let url = format!("{web}{p}");
-            async move { fetch(&http(), &url, cap, whole).await }
+            async move { fetch(&http(), &url, cap, whole).await.map(|(body, _)| body) }
         };
         assert_eq!(get("/ok", 100, true).await, Ok(b"hello".to_vec()));
         assert_eq!(get("/hop", 100, true).await, Ok(b"hello".to_vec()), "a redirect on the web is followed");
@@ -340,6 +451,8 @@ mod tests {
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
         assert_eq!(fetch(&http(), &format!("http://{closed}/"), 100, true).await, Err(Miss::Unsure), "offline");
         assert_eq!(fetch(&http(), "file:///etc/hosts", 100, true).await, Err(Miss::Gone));
+        let (_, answered) = fetch(&http(), &format!("{web}/hop"), 100, true).await.unwrap();
+        assert_eq!(answered.as_str(), format!("{web}/ok"), "where it came from");
     }
 
     #[tokio::test]
@@ -357,6 +470,16 @@ mod tests {
                 "/banner.png" => (200, png(1200, 630)),
                 "/page.png" => (200, b"<html>".to_vec()),
                 "/broken.png" => (500, Vec::new()),
+                "/proxy.png" => (407, Vec::new()),
+                "/locked.png" => (401, Vec::new()),
+                "/forbidden.png" => (403, Vec::new()),
+                // A Wi-Fi network's sign-in page in the way: another site (localhost isn't
+                // 127.0.0.1's), reached by a redirect, saying no, or serving its page.
+                "/portal.png" => return (302, web.replace("127.0.0.1", "localhost") + "/sign-in", Vec::new()),
+                "/portal-says-no.png" => return (302, web.replace("127.0.0.1", "localhost") + "/forbidden", Vec::new()),
+                "/moved.png" => return (302, format!("{web}/welcome"), Vec::new()),
+                "/sign-in" | "/welcome" => (200, b"<html>Sign in to use the Wi-Fi</html>".to_vec()),
+                "/forbidden" => (403, Vec::new()),
                 _ => (404, Vec::new()),
             };
             (status, String::new(), body)
@@ -375,20 +498,108 @@ mod tests {
         assert_eq!(find(&["banner.png"]).await, Ok(None), "its picture is no logo");
         assert_eq!(find(&["page.png"]).await, Ok(None), "its picture is no picture");
         assert_eq!(find(&["broken.png"]).await, Err(Miss::Unsure), "its picture's server failed");
+        assert_eq!(find(&["forbidden.png"]).await, Ok(None), "its site won't give it");
+        assert_eq!(find(&["proxy.png"]).await, Err(Miss::Unsure), "a proxy wants signing in to");
+        assert_eq!(find(&["locked.png"]).await, Err(Miss::Unsure), "signing in may give it");
+        let portal = web.replace("127.0.0.1", "localhost");
+        assert!(fetch(&http(), &format!("{portal}/sign-in"), 100, true).await.is_ok(), "the sign-in page is there");
+        assert_eq!(find(&["portal.png"]).await, Err(Miss::Unsure), "a sign-in page in the way");
+        assert_eq!(find(&["portal-says-no.png"]).await, Err(Miss::Unsure), "a sign-in page's site saying no");
+        assert_eq!(find(&["moved.png"]).await, Err(Miss::Unsure), "a page a redirect led to");
         let logo = format!("{web}/logo.png");
         assert_eq!(find(&["logo.png"]).await, Ok(Some(logo.clone())));
-        let kept = std::fs::read(crate::images::disk_path(&dir, &logo)).unwrap();
-        assert_eq!(kept, png(256, 256), "kept, to be drawn from the disk");
+        let kept = read_kept(&crate::images::disk_path(&dir, &logo)).unwrap();
+        assert_eq!(&*kept, &png(256, 256)[..], "kept, to be drawn from the disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn what_isnt_a_logo_is_a_miss_for_good() {
-        assert_eq!(kept(png(32, 32)), Err(Miss::Gone), "a tab's icon");
-        assert_eq!(kept(png(1200, 630)), Err(Miss::Gone), "a banner");
-        assert_eq!(kept(b"<html>".to_vec()), Err(Miss::Gone), "not a picture");
+        assert_eq!(kept(png(32, 32)), Err(Bad::NoLogo), "a tab's icon");
+        assert_eq!(kept(png(1200, 630)), Err(Bad::NoLogo), "a banner");
+        assert_eq!(kept(b"<html>".to_vec()), Err(Bad::NoPicture), "not a picture");
         let mut cut = png(256, 256);
         cut.truncate(cut.len() / 2);
-        assert_eq!(kept(cut), Err(Miss::Gone), "cut short");
+        assert_eq!(kept(cut), Err(Bad::NoPicture), "cut short");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ytm-station-logos-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_logo_is_kept_whole_or_not_at_all() {
+        let dir = scratch("whole");
+        let file = crate::images::disk_path(&dir, "https://kiosk.example/logo.png");
+        keep(&dir, &file, &png(256, 256)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), sealed(&png(256, 256)));
+        assert_eq!(read_kept(&file).as_deref(), Some(&png(256, 256)[..]));
+        let names = || std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names().len(), 1, "nothing half-written left beside it");
+        // A run that ended mid-write left one: cleared at the next launch.
+        std::fs::write(dir.join(format!("abc.1.0{PART}")), b"half").unwrap();
+        tidy(&dir);
+        assert_eq!(names(), [file.file_name().unwrap().to_string_lossy()]);
+        // Where it can't be written, nothing is left either.
+        let blocked = dir.join("a-file");
+        std::fs::write(&blocked, b"").unwrap();
+        assert!(keep(&blocked, &blocked.join("logo"), &png(256, 256)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_kept_logo_thats_broken_is_downloaded_again() {
+        let web = server(|path, _| match path {
+            "/logo.png" => (200, String::new(), png(256, 256)),
+            _ => (404, String::new(), Vec::new()),
+        })
+        .await;
+        let dir = scratch("broken");
+        let url = format!("{web}/logo.png");
+        let file = crate::images::disk_path(&dir, &url);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cut = sealed(&png(256, 256));
+        cut.truncate(cut.len() * 3 / 4);
+        let broken = [
+            ("cut short", cut),
+            ("empty", Vec::new()),
+            ("sealed but empty", sealed(b"")),
+            ("not a picture", sealed(b"<html>")),
+            ("kept before seals", png(256, 256)),
+        ];
+        for (what, broken) in broken {
+            std::fs::write(&file, &broken).unwrap();
+            assert_eq!(read_kept(&file), None, "{what}");
+            assert!(!file.exists(), "{what}: removed");
+            std::fs::write(&file, &broken).unwrap();
+            assert_eq!(&*picture(&http(), &dir, &url).await.unwrap(), &png(256, 256)[..], "{what}");
+            assert_eq!(std::fs::read(&file).unwrap(), sealed(&png(256, 256)), "{what}: kept whole again");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_logo_that_cant_be_kept_on_disk_is_kept_in_memory() {
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let web = server(|path, _| match path {
+            "/unkept.png" => {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                (200, String::new(), png(200, 200))
+            }
+            _ => (404, String::new(), Vec::new()),
+        })
+        .await;
+        // The logos' folder is a file, so nothing can be written there.
+        let dir = scratch("unwritable");
+        std::fs::write(&dir, b"").unwrap();
+        let url = format!("{web}/unkept.png");
+        for _ in 0..2 {
+            assert_eq!(&*picture(&http(), &dir, &url).await.unwrap(), &png(200, 200)[..]);
+        }
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "downloaded once");
+        let _ = std::fs::remove_file(&dir);
     }
 }

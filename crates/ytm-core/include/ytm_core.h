@@ -132,15 +132,18 @@ char *ytm_radio_playlist_json(const char *base, const char *body);
 char *ytm_radio_directory_json(const char *body);
 // Station logos (radio::logo): the directory questions to ask in turn, what an answer
 // knows ({"favicon","homepage"}, or NULL), the pictures to try best first (any argument
-// may be NULL), whether a picture's size makes a logo, whether an HTTP status is a miss
-// that won't pass, how long to wait before looking again (0: not this run), and the limits
+// may be NULL), whether a picture's size makes a logo, whether an HTTP status (asked of
+// `asked`, answered from `answered`, where its redirects ended) is a miss that won't pass,
+// whether an answer that's no picture at all is, how long to wait before looking again
+// (0: not this run), and the limits
 // on each download ({"max_bytes","max_page_bytes","max_answer_bytes","max_redirects",
 // "deadline_secs","kept_side"}).
 char *ytm_radio_logo_lookups_json(const char *stream_url, const char *name);
 char *ytm_radio_logo_lead_json(const char *body, const char *stream_url, const char *name);
 char *ytm_radio_logo_candidates_json(const char *homepage, const char *html, const char *favicon);
 bool ytm_radio_logo_usable(uint32_t width, uint32_t height);
-bool ytm_radio_logo_gone(uint16_t status);
+bool ytm_radio_logo_gone(uint16_t status, const char *asked, const char *answered);
+bool ytm_radio_logo_no_picture_gone(const char *asked, const char *answered);
 uint64_t ytm_radio_logo_retry_secs(uint32_t attempt);
 char *ytm_radio_logo_limits_json(void);
 

@@ -240,9 +240,21 @@ pub extern "C" fn ytm_radio_logo_usable(width: u32, height: u32) -> bool {
     radio::logo::usable(width, height)
 }
 
+/// `answered`: where the download's redirects ended (`asked` if there were none).
 #[unsafe(no_mangle)]
-pub extern "C" fn ytm_radio_logo_gone(status: u16) -> bool {
-    radio::logo::gone(status)
+pub unsafe extern "C" fn ytm_radio_logo_gone(status: u16, asked: *const c_char, answered: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(asked), Some(answered)) = (cstr_to_str(asked), cstr_to_str(answered)) else { return false };
+        radio::logo::gone(status, asked, answered)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_no_picture_gone(asked: *const c_char, answered: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(asked), Some(answered)) = (cstr_to_str(asked), cstr_to_str(answered)) else { return false };
+        radio::logo::no_picture_gone(asked, answered)
+    })
 }
 
 /// Seconds to wait before looking again, or 0 for not this run.

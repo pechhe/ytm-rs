@@ -619,7 +619,7 @@ enum RadioLogos {
         var lead: Lead?
         for lookup in lookups {
             let body: Data
-            do { body = try await fetch(lookup, cap: limits.max_answer_bytes, whole: true) } catch Miss.gone { continue }
+            do { body = try await fetch(lookup, cap: limits.max_answer_bytes, whole: true).body } catch Miss.gone { continue }
             // Not the directory's answer (a Wi-Fi sign-in page, say): it couldn't say.
             guard (try? JSONSerialization.jsonObject(with: body)) is [Any] else { throw Miss.unsure }
             let text = String(decoding: body, as: UTF8.self)
@@ -630,7 +630,7 @@ enum RadioLogos {
         var unsure = false
         var html: String?
         if let page = lead.homepage {
-            do { html = String(decoding: try await fetch(page, cap: limits.max_page_bytes, whole: false), as: UTF8.self) } catch {
+            do { html = String(decoding: try await fetch(page, cap: limits.max_page_bytes, whole: false).body, as: UTF8.self) } catch {
                 // Its icons weren't asked about.
                 unsure = unsure || error as? Miss != .gone
             }
@@ -706,18 +706,84 @@ enum RadioLogos {
 
     // MARK: Pictures
 
-    /// The logo at `address`, from the disk if it's been kept, else downloaded, checked and kept.
+    /// The logo at `address`: kept in memory or on disk, else downloaded, checked and kept.
+    /// A kept one is sealed with its digest and written whole or not at all (beside its
+    /// place, then moved there), and checked again when it's read: one that isn't whole or
+    /// a logo any more (cut short, say) is removed and downloaded again. One that can't be
+    /// kept on disk is kept in memory.
     private static func picture(_ address: String) async throws -> Data {
+        if let data = unkept.get(address) { return data }
         let file = directory.appendingPathComponent(SHA256.hash(data: Data(address.utf8)).map { String(format: "%02x", $0) }.joined())
         if let data = try? Data(contentsOf: file) {
-            // Touched, so trimming drops logos that aren't drawn any more.
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
-            return data
+            if let picture = unsealed(data), let checked = try? kept(picture) {
+                // Touched, so trimming drops logos that aren't drawn any more.
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+                return checked
+            }
+            try? FileManager.default.removeItem(at: file)
         }
-        let kept = try kept(await fetch(address, cap: limits.max_bytes, whole: true))
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        if (try? kept.write(to: file, options: .atomic)) != nil { trim() }
+        let (body, answered) = try await fetch(address, cap: limits.max_bytes, whole: true)
+        let kept: Data
+        do { kept = try self.kept(body) } catch Bad.noLogo { throw Miss.gone } catch {
+            // A page where a picture should be, unless a redirect led there: it may be a
+            // Wi-Fi sign-in page in the way.
+            let gone = address.withCString { a in answered.withCString { ytm_radio_logo_no_picture_gone(a, $0) } }
+            throw gone ? Miss.gone : Miss.unsure
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try sealed(kept).write(to: file, options: .atomic)
+            trim()
+        } catch {
+            unkept.put(address, kept)
+        }
         return kept
+    }
+
+    /// What a kept logo's file starts with: this, then the picture's SHA-256, then the
+    /// picture. A picture cut short can still read as one (ImageIO draws what's there), so
+    /// its digest says it's whole.
+    private static let seal = Data("ytmlogo1".utf8)
+
+    private static func sealed(_ picture: Data) -> Data {
+        seal + Data(SHA256.hash(data: picture)) + picture
+    }
+
+    /// The picture in a kept logo's file, if it's whole.
+    private static func unsealed(_ file: Data) -> Data? {
+        guard file.count > seal.count + 32, file.prefix(seal.count) == seal else { return nil }
+        let digest = file.dropFirst(seal.count).prefix(32), picture = Data(file.dropFirst(seal.count + 32))
+        return Data(SHA256.hash(data: picture)) == digest ? picture : nil
+    }
+
+    /// Logos that couldn't be kept on disk (it's full, or can't be written to), kept here
+    /// for the run instead, up to `diskBudget`, so they aren't downloaded again.
+    private final class Unkept: @unchecked Sendable {
+        private let lock = NSLock()
+        private var logos: [(address: String, data: Data)] = []
+
+        func get(_ address: String) -> Data? {
+            lock.withLock { logos.first { $0.address == address }?.data }
+        }
+
+        func put(_ address: String, _ data: Data) {
+            lock.withLock {
+                logos.removeAll { $0.address == address }
+                logos.append((address, data))
+                // The oldest go first.
+                while logos.count > 1, logos.reduce(0, { $0 + $1.data.count }) > RadioLogos.diskBudget { logos.removeFirst() }
+            }
+        }
+    }
+
+    private static let unkept = Unkept()
+
+    /// Why a download isn't a logo.
+    private enum Bad: Error {
+        /// It's no picture at all: a page, or broken.
+        case noPicture
+        /// It's a picture, but not a logo: too small, say.
+        case noLogo
     }
 
     /// Keeps the kept logos under their budget, the least recently drawn going first.
@@ -738,12 +804,13 @@ enum RadioLogos {
     /// else made `kept_side` a side. Its size is read before it's decoded, so a huge one
     /// never is.
     private static func kept(_ data: Data) throws -> Data {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
-              ytm_radio_logo_usable(UInt32(clamping: width), UInt32(clamping: height))
-        else { throw Miss.gone }
+              let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int
+        else { throw Bad.noPicture }
+        guard ytm_radio_logo_usable(UInt32(clamping: width), UInt32(clamping: height)) else { throw Bad.noLogo }
         // Decoded whole (made smaller, if it's big), so one that's broken is no logo.
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -751,9 +818,9 @@ enum RadioLogos {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: min(max(width, height), limits.kept_side),
         ]
-        guard let picture = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw Miss.gone }
+        guard let picture = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw Bad.noPicture }
         if max(width, height) <= limits.kept_side { return data }
-        guard let png = UIImage(cgImage: picture).pngData() else { throw Miss.gone }
+        guard let png = UIImage(cgImage: picture).pngData() else { throw Bad.noLogo }
         return png
     }
 
@@ -785,17 +852,20 @@ enum RadioLogos {
         }
     }
 
-    /// `address`'s body, read as it comes. One longer than `cap` is a miss if it has to be
-    /// `whole`, else its first `cap` bytes.
-    private static func fetch(_ address: String, cap: Int, whole: Bool) async throws -> Data {
+    /// `address`'s body, read as it comes, and where it came from (where its redirects
+    /// ended). One longer than `cap` is a miss if it has to be `whole`, else its first
+    /// `cap` bytes.
+    private static func fetch(_ address: String, cap: Int, whole: Bool) async throws -> (body: Data, answered: String) {
         guard let url = URL(string: address), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { throw Miss.gone }
         let bytes: URLSession.AsyncBytes, response: URLResponse
         do { (bytes, response) = try await session.bytes(from: url, delegate: Redirects()) } catch { throw miss(error) }
         defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else { throw Miss.gone }
+        let answered = http.url?.absoluteString ?? address
         guard (200..<300).contains(http.statusCode) else {
             // A redirect left unfollowed (off the web, or one too many) is a miss for good.
-            let gone = (300..<400).contains(http.statusCode) || ytm_radio_logo_gone(UInt16(clamping: http.statusCode))
+            let gone = (300..<400).contains(http.statusCode)
+                || address.withCString { a in answered.withCString { ytm_radio_logo_gone(UInt16(clamping: http.statusCode), a, $0) } }
             throw gone ? Miss.gone : Miss.unsure
         }
         if whole, http.expectedContentLength > cap { throw Miss.gone }
@@ -814,7 +884,7 @@ enum RadioLogos {
         } catch {
             throw miss(error)
         }
-        return data
+        return (data, answered)
     }
 
     private static func miss(_ error: Error) -> Miss {
