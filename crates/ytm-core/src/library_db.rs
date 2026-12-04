@@ -1621,10 +1621,15 @@ impl LibraryDb {
     }
 
     fn read_radio_follows(conn: &Connection) -> Result<Vec<crate::radio::follow::Follow>> {
-        let mut stmt = conn.prepare("SELECT follow_json FROM radio_follows ORDER BY updated_at_ms ASC, id ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
-        // A row a later version wrote differently is skipped rather than failing the rest.
-        Ok(crate::radio::follow::canonical(rows.iter().filter_map(|j| serde_json::from_str(j).ok())))
+        Ok(crate::radio::follow::canonical(Self::radio_follow_rows(conn)?.into_iter().map(|(_, f)| f)))
+    }
+
+    /// Each row kept that this version can read, by its ID; one a later version wrote
+    /// differently is skipped rather than failing the rest.
+    fn radio_follow_rows(conn: &Connection) -> Result<Vec<(String, crate::radio::follow::Follow)>> {
+        let mut stmt = conn.prepare("SELECT id, follow_json FROM radio_follows ORDER BY updated_at_ms ASC, id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|(id, j)| Some((id, serde_json::from_str(&j).ok()?))).collect())
     }
 
     /// Keeps `follow` (a follow or an unfollow) as one with whatever's kept for its show
@@ -1641,16 +1646,20 @@ impl LibraryDb {
     }
 
     /// Keeps `incoming` with what's kept, made again as a whole (`follow::canonical`): one
-    /// per show, the same whatever order they came in. Within `conn`'s transaction, so a
-    /// failure leaves what was kept as it was. What's kept now.
+    /// per show, the same whatever order they came in. Only the rows read are made again: one
+    /// this version can't read (a later one's) stays as it is, unless a follow made here is
+    /// kept by its ID, which the change made here has the say over. Within `conn`'s
+    /// transaction, so a failure leaves what was kept as it was. What's kept now.
     fn keep_radio_follows(conn: &Connection, incoming: &[crate::radio::follow::Follow]) -> Result<Vec<crate::radio::follow::Follow>> {
         debug_assert!(!conn.is_autocommit(), "follows are rewritten within a transaction");
-        let kept = Self::read_radio_follows(conn)?;
+        let (read, kept): (Vec<String>, Vec<crate::radio::follow::Follow>) = Self::radio_follow_rows(conn)?.into_iter().unzip();
         let all = crate::radio::follow::canonical(kept.into_iter().chain(incoming.iter().cloned()));
-        conn.execute("DELETE FROM radio_follows", [])?;
+        for id in &read {
+            conn.execute("DELETE FROM radio_follows WHERE id = ?1", params![id])?;
+        }
         for f in &all {
             conn.execute(
-                "INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)",
                 params![f.id, serde_json::to_string(f)?, f.updated_at_ms],
             )?;
         }
@@ -2500,6 +2509,44 @@ mod tests {
         db.conn.lock().unwrap().execute_batch("DROP TRIGGER fail_follow;").unwrap();
         assert!(db.set_radio_follow(&Follow { following: false, updated_at_ms: 200, ..f }).unwrap());
         assert!(db.radio_follows().unwrap().iter().all(|f| !f.following));
+    }
+
+    /// The fifth review's case: a row this version can't read (a later one's) stays as it
+    /// is through an unrelated follow, unfollow, import and the migration.
+    #[test]
+    fn a_follow_row_not_read_is_left_as_it_is() {
+        use crate::radio::follow::Follow;
+        use crate::radio::shows::Show;
+        let dir = std::env::temp_dir().join(format!("ytm-follows-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let show = |title: &str, key: &str| Show { title: title.into(), key: Some(key.into()), ..Default::default() };
+        let unknown = ("nts:future-show".to_owned(), r#"{"id":"nts:future-show","shape":"a later version's"}"#.to_owned(), 50_i64);
+        let row = |db: &LibraryDb| {
+            db.conn.lock().unwrap().query_row("SELECT id, follow_json, updated_at_ms FROM radio_follows WHERE id = ?1", params![unknown.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
+        };
+        {
+            let db = LibraryDb::open(&dir).unwrap();
+            db.conn.lock().unwrap().execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)", params![unknown.0, unknown.1, unknown.2]).unwrap();
+            // An unrelated follow imported, then one followed and unfollowed here.
+            let other = LibraryDb::open_in_memory().unwrap();
+            other.set_radio_follow(&Follow::new(nts, "NTS 1", &show("The Early Bird Show", "ebs"), 100).unwrap()).unwrap();
+            db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
+            assert_eq!(row(&db), Some(unknown.clone()));
+            let f = Follow::new(nts, "NTS 1", &show("Rhythm Section", "rhythmsection"), 200).unwrap();
+            assert!(db.set_radio_follow(&f).unwrap());
+            assert!(db.set_radio_follow(&Follow { following: false, updated_at_ms: 300, ..f }).unwrap());
+            assert_eq!(row(&db), Some(unknown.clone()));
+            assert_eq!(db.radio_follows().unwrap().len(), 2);
+            db.conn.lock().unwrap().execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v4'", []).unwrap();
+        }
+        // The migration, again.
+        let db = LibraryDb::open(&dir).unwrap();
+        assert_eq!(row(&db), Some(unknown.clone()));
+        let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM radio_follows", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 3);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
