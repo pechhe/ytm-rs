@@ -558,7 +558,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 pub struct Plan {
     /// Soonest first, at most the cap.
     pub alerts: Vec<Alert>,
-    /// The follows followed, hashed.
+    /// The follows followed, hashed: each by its ID and every ID it's known by
+    /// ([`Follow::also`]), so an alert made for a follow before it was kept as one with
+    /// another is still followed.
     following: Vec<u64>,
     heads_up: bool,
     /// Each station read's address, hashed, and where its schedule says what's on.
@@ -587,7 +589,7 @@ pub fn plan(follows: &[Follow], stations: &[Ahead], now_ms: i64, heads_up: bool,
     out.truncate(cap);
     Plan {
         alerts: out,
-        following: follows.iter().filter(|f| f.following).map(|f| fnv1a(f.id.as_bytes())).collect(),
+        following: follows.iter().filter(|f| f.following).flat_map(Follow::known).map(|k| fnv1a(k.id.as_bytes())).collect(),
         heads_up,
         covered: stations.iter().map(|st| (fnv1a(st.url.as_bytes()), st.schedule.spans())).collect(),
         cap,
@@ -863,6 +865,50 @@ mod tests {
         let elsewhere = show("Rhythm Section w/ Someone Else", Some("rhythm-section-other"), 0);
         assert!(phone.matches("nts", &elsewhere) && !mac.matches("nts", &elsewhere));
         assert!(mine[0].matches("nts", &elsewhere));
+    }
+
+    /// The fifth review's case: the other "Rhythm Section"'s alert pending, its follow then
+    /// kept as one with Bradley Zero's (a sync): still followed, so with no schedule read
+    /// it stays; a read in full replaces it; unfollowed, every member's alert goes.
+    #[test]
+    fn alerts_pending_for_a_follow_kept_as_one_stay_followed() {
+        let long = show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", Some("rhythmsection"), 10 * H);
+        let short = show("Rhythm Section w/ Bradley Zero", Some("rhythmsection"), 34 * H);
+        let separate = show("Rhythm Section", Some("rhythm-section-other"), 58 * H);
+        let follows = [Follow::new(NTS1, "NTS 1", &long, 100).unwrap(), Follow::new(NTS1, "NTS 1", &short, 200).unwrap(), Follow::new(NTS1, "NTS 1", &separate, 150).unwrap()];
+        let schedule = lineup(vec![long.clone(), short.clone(), separate.clone()]);
+        let stations = [Ahead { url: NTS1, name: "NTS 1", schedule: &schedule }];
+        // Each one's alerts, pending from when it was followed alone.
+        let mut pending: Vec<String> = Vec::new();
+        for f in &follows {
+            pending.extend(plan(std::slice::from_ref(f), &stations, 0, false, 64).alerts.into_iter().map(|a| a.id));
+        }
+        let separate_alert = plan(&follows[2..], &stations, 0, false, 64).alerts[0].id.clone();
+        assert!(pending.contains(&separate_alert));
+
+        let one = canonical(follows.clone());
+        assert_eq!(one.len(), 1);
+        assert_ne!(one[0].id, follows[2].id);
+        // No schedule read: every alert pending stays.
+        assert_eq!(plan(&one, &[], 0, false, 64).reconcile(&pending), Changes::default());
+        // A read failing partway (nothing said where the shows are): the same.
+        let gap = Schedule { lineup: Lineup::new(vec![show("Elsewhere", None, 90 * H)]), complete: false, known: None };
+        assert!(plan(&one, &[Ahead { url: NTS1, name: "NTS 1", schedule: &gap }], 0, false, 64).reconcile(&pending).remove.is_empty());
+        // Read in full: what's pending becomes the one's own, for the same three airings.
+        let read = plan(&one, &stations, 0, false, 64);
+        let c = read.reconcile(&pending);
+        assert!(!c.remove.is_empty());
+        let mut after: Vec<String> = pending.iter().filter(|p| !c.remove.contains(p)).cloned().chain(c.add.iter().map(|a| a.id.clone())).collect();
+        after.sort();
+        after.dedup();
+        let mut want: Vec<String> = read.alerts.iter().map(|a| a.id.clone()).collect();
+        want.sort();
+        assert_eq!(after, want);
+        assert_eq!(read.alerts.iter().map(|a| a.start_ms).collect::<Vec<_>>(), [long.start_ms, short.start_ms, separate.start_ms]);
+        // Unfollowed, as one: every member's alert goes, read or not.
+        let off = [Follow { following: false, updated_at_ms: 300, ..one[0].clone() }];
+        assert_eq!(plan(&off, &[], 0, false, 64).reconcile(&pending).remove, pending);
+        assert_eq!(plan(&off, &stations, 0, false, 64).reconcile(&pending).remove, pending);
     }
 
     /// The fourth review's case: Bradley Zero's long and short titles under

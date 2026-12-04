@@ -402,6 +402,36 @@ struct RadioAlertPlanProbe {
               "unfollowed by its row: every request cancelled on every device, the older follows synced after")
     }
 
+    /// The fifth review's counterexample, kept: as it should be.
+    static func fifthReviewCounterexamples() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-r5-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let phone = try openCore(dir, "phone"), mac = try openCore(dir, "mac")
+        defer { ytm_core_close(phone); ytm_core_close(mac) }
+
+        // 24. The other "Rhythm Section" followed on the phone, its request pending; Bradley
+        // Zero's two titles followed on the Mac, synced in: one follow now, under another
+        // ID. With no schedule read, the request stays; unfollowed, it goes.
+        let long = show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", nil, now + day, key: "rhythmsection")
+        let short = show("Rhythm Section w/ Bradley Zero", nil, now + 2 * day, key: "rhythmsection")
+        let separate = show("Rhythm Section", nil, now + 3 * day, key: "rhythm-section-other")
+        let mine = follow(phone, separate, nts1, "NTS 1", at: now)
+        let stations = whole([(nts1, "NTS 1", [long, short, separate])])
+        let queued = RadioAlertPlan.make(follows: follows(phone), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: [])?.add.map(\.id) ?? []
+        _ = follow(mac, long, nts1, "NTS 1", at: now + 1)
+        _ = follow(mac, short, nts1, "NTS 1", at: now + 2)
+        let exported = ytm_core_export_sync_json(mac).map { p in defer { ytm_core_free_string(p) }; return String(cString: p) } ?? ""
+        _ = exported.withCString { ytm_core_merge_sync_json(phone, $0) }
+        let merged = follows(phone)
+        let unread = RadioAlertPlan.make(follows: merged, stations: [], now_ms: now, headsUp: false, cap: 64, pending: queued)
+        // Its title's airings, its own and Bradley Zero's short title's.
+        check(queued.count == 2 && merged.count == 1 && merged[0].id != mine?.id && unread?.remove.isEmpty == true && unread?.add.isEmpty == true,
+              "a follow kept as one with others by a sync: its pending requests stay, no schedule read")
+        _ = merged[0].id.withCString { ytm_core_radio_unfollow(phone, $0, now + 10) }
+        let off = RadioAlertPlan.make(follows: follows(phone), stations: [], now_ms: now, headsUp: false, cap: 64, pending: queued)
+        check(Set(off?.remove ?? []) == Set(queued) && !queued.isEmpty, "the one unfollowed: every member's pending request cancelled")
+    }
+
     static func main() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-plan-probe-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -489,6 +519,7 @@ struct RadioAlertPlanProbe {
         try secondReviewCounterexamples()
         try thirdReviewCounterexamples()
         try fourthReviewCounterexamples()
+        try fifthReviewCounterexamples()
 
         print(failures == 0 ? "PASS: radio alert plan probe" : "FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)
