@@ -79,7 +79,7 @@ fn toggle(app: &mut App, url: &str, name: &str, show: &Show, id: Option<String>)
 
 /// When a followed show is next on, with its day even if that's today, in the app's
 /// language (`radio-following-when`).
-fn when(start_ms: i64) -> String {
+pub(in crate::ui) fn when(start_ms: i64) -> String {
     use chrono::{Datelike, TimeZone};
     let Some(t) = chrono::Local.timestamp_millis_opt(start_ms).single() else { return String::new() };
     const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];

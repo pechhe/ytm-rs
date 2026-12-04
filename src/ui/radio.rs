@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 mod bar;
 mod follow;
+pub(super) use follow::when as show_when;
 mod on_air;
 mod shows;
 mod stations;
@@ -73,6 +74,9 @@ pub struct RadioUi {
     media_cover: Option<MediaCover>,
     /// A followed show's notification 5 minutes before it starts, as well as at its start.
     pub(super) heads_up: bool,
+    /// The stations picked in the welcome, by address, in the order picked: they come
+    /// first wherever stations are listed (see `picked_first`). Kept on this device only.
+    pub(super) picked: Vec<String>,
 }
 
 struct PendingCapture {
@@ -158,8 +162,15 @@ pub(super) enum View {
 }
 
 impl RadioUi {
-    pub(super) fn new(heads_up: bool) -> Self {
-        Self { heads_up, ..Default::default() }
+    /// With the settings as saved: `picked` is [`RadioUi::picked_saved`]'s, or none.
+    pub(super) fn new(heads_up: bool, picked: Option<&str>) -> Self {
+        let picked = picked.and_then(|p| serde_json::from_str(p).ok()).unwrap_or_default();
+        Self { heads_up, picked, ..Default::default() }
+    }
+
+    /// The picked stations, as saved in the settings.
+    pub(super) fn picked_saved(&self) -> String {
+        serde_json::to_string(&self.picked).unwrap_or_default()
     }
 
     pub(super) fn enter(&mut self) {
@@ -1202,8 +1213,14 @@ impl CaptureHistory {
     }
 }
 
-/// Every station to pick from: the presets, then the user's own.
-fn all_stations(app: &App) -> Vec<Station> {
+/// Every station to pick from: those picked in the welcome first, then the presets and
+/// the user's own.
+pub(super) fn all_stations(app: &App) -> Vec<Station> {
+    picked_first(listed_stations(app), &app.radio_ui.picked)
+}
+
+/// Every station, presets then those added, without the picks put first.
+pub(super) fn listed_stations(app: &App) -> Vec<Station> {
     let mut all = crate::radio::stations::presets();
     all.extend(app.radio_ui.added.iter().map(|a| Station {
         name: a.name.clone(),
@@ -1212,6 +1229,14 @@ fn all_stations(app: &App) -> Vec<Station> {
         added: true,
         logo: a.logo.clone().filter(|l| !l.is_empty()),
     }));
+    all
+}
+
+/// The stations picked (by address) first, in the order picked, then the rest as they
+/// were. A pick that's no longer a station is passed over; none picked changes nothing.
+fn picked_first(mut all: Vec<Station>, picked: &[String]) -> Vec<Station> {
+    // Stable, so the stations not picked keep their order.
+    all.sort_by_key(|s| picked.iter().position(|p| *p == s.url).unwrap_or(usize::MAX));
     all
 }
 
@@ -1272,7 +1297,7 @@ fn result_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
 /// The station's art, at any size, a badge's to the hero's: its logo, once that has loaded
 /// and proved big enough (see [`logo_shown`]), else its short name on a tile, lit in the
 /// station's colour while it's the one on. True when it's the logo.
-fn station_art(ui: &Ui, rect: Rect, name: &str, Art { logo, lit }: Art) -> bool {
+pub(super) fn station_art(ui: &Ui, rect: Rect, name: &str, Art { logo, lit }: Art) -> bool {
     let radius = art_radius(rect);
     match logo.map(|url| logo_shown(ui, rect, radius, url)) {
         Some(Some(true)) => return true,
@@ -1359,14 +1384,14 @@ fn mark_of(snap: &Snapshot) -> Art<'_> {
 /// What a station's tile shows besides its name: its logo, if it has one, and its colour
 /// while it's the one on (see `station_color`).
 #[derive(Clone, Copy, Default)]
-struct Art<'a> {
+pub(super) struct Art<'a> {
     logo: Option<&'a str>,
     lit: Option<Color32>,
 }
 
 impl<'a> Art<'a> {
     /// A station's, lit while it's `on`.
-    fn of(station: &'a Station, on: bool) -> Self {
+    pub(super) fn of(station: &'a Station, on: bool) -> Self {
         Self { logo: station.logo.as_deref(), lit: on.then(|| station_color(station)) }
     }
 }
@@ -1651,6 +1676,40 @@ fn length(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn urls(stations: &[Station]) -> Vec<&str> {
+        stations.iter().map(|s| s.url.as_str()).collect()
+    }
+
+    #[test]
+    fn picked_stations_come_first_in_the_order_picked() {
+        let all = crate::radio::stations::presets();
+        let (a, b) = (all[3].url.clone(), all[1].url.clone());
+        let got = picked_first(all.clone(), &[a.clone(), b.clone()]);
+        assert_eq!(urls(&got)[..2], [a.as_str(), b.as_str()]);
+        // The rest after them, as they were, and none hidden.
+        let rest: Vec<&str> = urls(&all).into_iter().filter(|u| *u != a && *u != b).collect();
+        assert_eq!(urls(&got)[2..], rest[..]);
+    }
+
+    #[test]
+    fn no_pick_and_a_stale_pick_change_nothing() {
+        let all = crate::radio::stations::presets();
+        assert_eq!(urls(&picked_first(all.clone(), &[])), urls(&all));
+        let gone = "https://example.com/removed-station".to_owned();
+        assert_eq!(urls(&picked_first(all.clone(), &[gone])), urls(&all));
+    }
+
+    #[test]
+    fn picks_are_kept_in_the_settings_and_old_settings_still_load() {
+        let mut radio = RadioUi::new(false, None);
+        assert!(radio.picked.is_empty());
+        radio.picked = vec!["https://a/stream".into(), "https://b/stream".into()];
+        let back = RadioUi::new(false, Some(&radio.picked_saved()));
+        assert_eq!(back.picked, radio.picked);
+        // Something unreadable is nothing picked, not a failure.
+        assert!(RadioUi::new(true, Some("not json")).picked.is_empty());
+    }
 
     /// The bar draws "Live" ahead of its buttons: a pass whose Back 30 s takes it out of
     /// live is drawn again (without acting twice) before it's shown; one that moves nothing

@@ -2459,6 +2459,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
             settings_language(app, ui);
             settings_song_info(app, ui);
             settings_window(app, ui);
+            settings_welcome(app, ui);
         }
         SettingsTab::Downloads => settings_downloads(app, ui),
         SettingsTab::Shortcuts => {
@@ -2880,6 +2881,18 @@ fn settings_videos(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-skip-non-music-parts"), Some(tr!("settings-skip-non-music-parts-desc")), |ui| {
             if toggle(ui, &mut app.sponsorblock, tr!("settings-skip-non-music-parts")).changed() {
                 app.request_segments();
+            }
+        });
+    });
+}
+
+/// Settings › General › Setup: the welcome's steps again.
+fn settings_welcome(app: &mut App, ui: &mut Ui) {
+    settings_section(ui, tr!("settings-setup"), None, None, |ui| {
+        setting_row(ui, tr!("settings-setup-again"), Some(tr!("settings-setup-again-desc")), |ui| {
+            if pill(ui, tr!("settings-setup-again-button"), None, false).clicked() {
+                app.welcome.restart();
+                app.settings_open = false;
             }
         });
     });
