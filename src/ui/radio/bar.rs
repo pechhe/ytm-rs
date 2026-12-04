@@ -15,6 +15,9 @@ const BUTTON_STEP: f32 = 40.0;
 const LABEL_GAP: f32 = 12.0;
 /// Between the middle and what's either side of it.
 const CLEAR: f32 = 16.0;
+/// The least room the station's name and the line under it keep before Live or how far
+/// behind it would have to go: they're cut short first.
+const TEXT_MIN: f32 = 96.0;
 
 pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) {
     refresh(app);
@@ -28,7 +31,7 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     // The middle: the transport on a row of its own, the rewind under it.
     let line_y = full.bottom() - (full.height() * 0.17).clamp(11.0, 15.0);
     let ty = (row.top() + line_y - 9.0) / 2.0;
-    let inner = 50.0 * chrome.transport_gap.clamp(0.7, 1.5);
+    let inner = transport_inner(&chrome);
     let pos = app.radio_ui.scrub.or(snap.position_ms);
     let behind = pos.map_or(0, |p| behind_ms(snap, p));
     let (held, state) = labels(ui, snap, behind, accent);
@@ -49,16 +52,8 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     let byline_font = theme::regular(chrome.bar_byline_px);
     let text_need = [(&name, &title_font), (&byline, &byline_font)].iter().map(|(t, f)| ui.painter().layout_no_wrap((*t).clone(), (*f).clone(), egui::Color32::PLACEHOLDER).size().x).fold(0.0, f32::max);
 
-    let sizes = Sizes {
-        transport_half: inner + 18.0,
-        held: held_w,
-        state: state_w,
-        ask: widgets::pill_width(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL)),
-        text: text_need,
-        art: grid.art_side,
-    };
-    let want = (sizes.transport_half + LABEL_GAP + held_w.max(state_w)).max((full.width() * 0.14).clamp(150.0, 230.0));
-    let plan = Plan::new(row.x_range(), grid.song_middle, grid.transport.x, &sizes, want);
+    let ask_w = widgets::pill_width(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL));
+    let plan = layout(&chrome, full, held_w, state_w, ask_w, text_need);
     let cx = plan.cx;
     // Failed with nothing held: no rewind, and Try again alone in the middle, so what went
     // wrong has the room up to it.
@@ -157,6 +152,21 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
     }
 }
 
+/// From the transport's middle to the middle of its outer buttons.
+fn transport_inner(chrome: &crate::preset::Chrome) -> f32 {
+    50.0 * chrome.transport_gap.clamp(0.7, 1.5)
+}
+
+/// Where the bar's parts go in `full`, as the theme has it, from how wide its labels
+/// measure: the held time, Live or how far behind, "What's this song?" as a pill, and the
+/// station's name or the line under it, whichever is longer.
+fn layout(chrome: &crate::preset::Chrome, full: Rect, held: f32, state: f32, ask: f32, text: f32) -> Plan {
+    let grid = shell::bar_grid(chrome, full);
+    let sizes = Sizes { transport_half: transport_inner(chrome) + 18.0, held, state, ask, text, art: grid.art_side };
+    let want = (sizes.transport_half + LABEL_GAP + held.max(state)).max((full.width() * 0.14).clamp(150.0, 230.0));
+    Plan::new(grid.row.x_range(), grid.song_middle, grid.transport.x, &sizes, want)
+}
+
 /// How wide the bar's parts are.
 struct Sizes {
     /// From the transport's middle to the outside of its outer buttons.
@@ -173,8 +183,8 @@ struct Sizes {
 }
 
 /// Where the bar's parts go across it. As the room runs out the volume folds into its
-/// icon, then "What's this song?" into its own, then the held time goes; Live or how far
-/// behind it stays as long as anything over the rewind does.
+/// icon, then "What's this song?" into its own, then the held time goes, then the
+/// station's name and the line under it are cut shorter; Live or how far behind it stays.
 #[derive(Clone, Copy, Debug)]
 struct Plan {
     /// The transport's middle.
@@ -198,14 +208,18 @@ impl Plan {
     /// the left and the song in the middle, at `transport_x` (the song player's). `want`:
     /// how far either side of the transport the rewind goes, room allowing.
     fn new(span: egui::Rangef, song_middle: bool, transport_x: f32, s: &Sizes, want: f32) -> Self {
+        // The room the station's text keeps, from what it wants down to `TEXT_MIN`.
+        let most = s.text.min(if song_middle { 260.0 } else { 110.0 });
+        let rooms = std::iter::successors(Some(most), |&r| (r > TEXT_MIN).then(|| (r - 20.0).max(TEXT_MIN)));
         let stages = [(false, false), (true, false), (true, true)];
-        let plans = stages.map(|(compact_vol, ask_icon)| Self::at(span, song_middle, transport_x, s, want, compact_vol, ask_icon));
-        let pick = plans.iter().position(|p| p.held && p.state).or_else(|| plans.iter().position(|p| p.state));
-        plans[pick.unwrap_or(plans.len() - 1)]
+        let plans: Vec<Self> = rooms.flat_map(|room| stages.map(|(compact_vol, ask_icon)| Self::at(span, song_middle, transport_x, s, want, room, compact_vol, ask_icon))).collect();
+        let full_text = &plans[..stages.len()];
+        full_text.iter().find(|p| p.held && p.state).or_else(|| plans.iter().find(|p| p.state)).copied().unwrap_or(plans[plans.len() - 1])
     }
 
+    /// `room`: the most the station's text keeps from the rewind.
     #[allow(clippy::too_many_arguments)]
-    fn at(span: egui::Rangef, song_middle: bool, transport_x: f32, s: &Sizes, want: f32, compact_vol: bool, ask_icon: bool) -> Self {
+    fn at(span: egui::Rangef, song_middle: bool, transport_x: f32, s: &Sizes, want: f32, room: f32, compact_vol: bool, ask_icon: bool) -> Self {
         let cluster = BUTTON_STEP + if compact_vol { 36.0 } else { 136.0 } + GAP + 34.0 + GAP + if ask_icon { 34.0 } else { s.ask };
         let right_start = span.max - cluster;
         let th = s.transport_half;
@@ -214,7 +228,7 @@ impl Plan {
         let half_art = s.art / 2.0;
         let (cx, left, right, art_x) = if song_middle {
             // The station in the middle, as far right as the controls let it go to make room.
-            let block = s.art + 14.0 + s.text.min(260.0);
+            let block = s.art + 14.0 + room;
             let art_max = right_start - CLEAR - block + half_art;
             let reach = art_max - half_art - CLEAR;
             // Where the song player's transport is, or right of it, as far as the held time
@@ -228,7 +242,7 @@ impl Plan {
             let art_x = span.min + 30.0;
             let text_x = art_x + half_art + 14.0;
             // The station's name keeps some room, the rewind the rest.
-            let lo = text_x + s.text.min(110.0) + CLEAR;
+            let lo = text_x + room + CLEAR;
             let cx = transport_x;
             (cx, cx - (cx - lo).min(want).max(th), cx + (right_start - CLEAR - cx).min(want).max(th), art_x)
         };
@@ -331,5 +345,38 @@ mod tests {
         // With the station in the middle too.
         let wide = plan(1200.0, true);
         assert!(wide.state && wide.held && !wide.ask_icon, "{wide:?}");
+    }
+
+    /// In every theme, a line under the station's name too long to fit (an identified song's
+    /// "Title · Artist" can be any length) is cut short before Live or how far behind it
+    /// goes, down to the narrowest window, and nothing overlaps.
+    #[test]
+    fn the_longest_byline_leaves_live_in_every_theme() {
+        let s = sizes();
+        // Wider than any line is drawn: it's cut at the room it's given.
+        let longest = 2_000.0;
+        for theme in crate::preset::all() {
+            let c = &theme.chrome;
+            // Bold themes draw their labels wider.
+            let k = if theme.app.all_bold { 1.15 } else { 1.0 };
+            for window in [760.0, 900.0, 1200.0] {
+                let w = match c.player_bar {
+                    crate::preset::PlayerBar::Floating => (window - 2.0 * c.bar_margin[0]).min(c.bar_max_px.unwrap_or(f32::INFINITY)),
+                    _ => window,
+                };
+                let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, c.bar_height));
+                let p = layout(c, full, s.held * k, s.state * k, s.ask * k, longest);
+                let grid = shell::bar_grid(c, full);
+                let at = format!("{} at {window} px", theme.id);
+                assert!(p.state, "{at}: Live or how far behind shows ({p:?})");
+                assert!(p.text_w >= TEXT_MIN.min(70.0), "{at}: the station's name has room ({p:?})");
+                assert!(p.right <= p.right_start - CLEAR + 0.5, "{at}: the rewind clears the right-hand controls ({p:?})");
+                if grid.song_middle {
+                    assert!(p.right <= p.art_x - grid.art_side / 2.0 - CLEAR + 0.5, "{at}: the rewind clears the station ({p:?})");
+                } else {
+                    assert!(p.text_x + p.text_w <= p.left, "{at}: the station's text clears the rewind ({p:?})");
+                }
+            }
+        }
     }
 }

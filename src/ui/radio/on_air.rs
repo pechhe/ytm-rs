@@ -73,12 +73,14 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     }
     let about = snap.station.as_ref().map(|s| s.about.as_str()).unwrap_or_default();
     let on = on_air(snap);
-    let title = if on == about { &name } else { &on };
+    // Failed, the station stays the title, with what went wrong under it.
+    let down = matches!(snap.live.health, Health::Failed(_));
+    let title = if on == about || down { &name } else { &on };
     if title != &name {
         widgets::text_at(ui, pos2(lx, rect.top() + 6.0), &name, theme::semibold(14.5), theme::text_dim(), tw);
     }
     widgets::text_at(ui, pos2(x, rect.top() + 30.0), title, theme::bold(38.0), theme::text(), tw);
-    widgets::text_at(ui, pos2(x, rect.top() + 77.0), about, theme::regular(14.5), theme::text_dim(), tw);
+    widgets::text_at(ui, pos2(x, rect.top() + 77.0), if down { &on } else { about }, theme::regular(14.5), theme::text_dim(), tw);
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(x, rect.bottom() - 44.0), rect.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 10.0;
     ask(app, &mut row, snap);
@@ -96,7 +98,7 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
 /// in it, the songs captured in it, and live at the right.
 fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let Some((from, live)) = snap.span else {
-        dim(ui, crate::tr!("radio-connecting"), 13.0);
+        nothing_held(ui, snap);
         return;
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click_and_drag());

@@ -132,7 +132,7 @@ fn over_pin_card(pointer: egui::Pos2, cover: Rect, card: Rect) -> bool {
 /// The tape: three hours to live, what's held of them, the songs on it and where playback is.
 fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let Some((from, live)) = snap.span else {
-        dim(ui, crate::tr!("radio-connecting"), 13.0);
+        nothing_held(ui, snap);
         return;
     };
     let (panel, _) = ui.allocate_exact_size(vec2(ui.available_width(), 300.0), Sense::hover());

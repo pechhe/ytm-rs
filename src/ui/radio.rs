@@ -282,10 +282,11 @@ fn playing(snap: &Snapshot) -> bool {
     !snap.paused && !failed(snap)
 }
 
-/// The stream gave up, and there's nothing left to play: nothing was held, or what was is
-/// played to its end. Play tries again.
+/// The stream gave up, and there's nothing left to play: nothing was held, or playback has
+/// reached the end of what was. Play tries again. Until then what's held plays on, paused
+/// and played as ever, with what went wrong under the station's name.
 fn failed(snap: &Snapshot) -> bool {
-    matches!(snap.live.health, Health::Failed(_)) && snap.position_ms.is_none_or(|p| behind_ms(snap, p) < LIVE_MS)
+    matches!(snap.live.health, Health::Failed(_)) && (snap.span.is_none() || snap.played_out)
 }
 
 /// The OS's line under the station's name: the song captured at what's being heard, or
@@ -486,6 +487,7 @@ impl Sample {
             live: Live { health: Health::Live, station_name: None, on_air: Some(self.show.clone()) },
             position_ms: Some(self.position(now)),
             span: Some((self.from_ms, now)),
+            played_out: false,
             paused: self.paused_at.is_some(),
             capturing: self.capturing,
             identified: self.identified.clone(),
@@ -763,6 +765,15 @@ fn on_air(snap: &Snapshot) -> String {
         Health::Reconnecting => crate::tr!("radio-reconnecting").to_owned(),
         Health::Failed(why) => crate::tr!("radio-failed", why = why.as_str()),
         Health::Live => snap.live.on_air.clone().filter(|t| on_air_worth_showing(t)).unwrap_or_else(|| station.about.clone()),
+    }
+}
+
+/// Where the rewind goes while nothing's held: connecting, or, once the stream has failed,
+/// nothing. What went wrong is then under the station's name, and the play button says Try
+/// again, as on the player bar.
+fn nothing_held(ui: &mut Ui, snap: &Snapshot) {
+    if !failed(snap) {
+        dim(ui, crate::tr!("radio-connecting"), 13.0);
     }
 }
 
@@ -1116,11 +1127,17 @@ mod tests {
         assert_eq!(RadioKey::of(Transport::Play, playing(&none)), RadioKey::Toggle);
         assert_eq!(RadioKey::of(Transport::Pause, playing(&none)), RadioKey::Nothing);
         // Held, and played to its end: the same.
-        let at_end = failed_stream(Some((0, 600_000)), Some(599_000));
-        assert!(failed(&at_end));
-        // Held and behind: what's held still plays.
+        let at_end = Snapshot { played_out: true, ..failed_stream(Some((0, 600_000)), Some(600_000)) };
+        assert!(failed(&at_end) && !playing(&at_end));
+        // Held and behind: what's held still plays, and pauses.
         let behind = failed_stream(Some((0, 600_000)), Some(300_000));
         assert!(!failed(&behind) && playing(&behind));
+        assert_eq!(RadioKey::of(Transport::Toggle, playing(&behind)), RadioKey::Toggle);
+        // In its last few seconds (nearer the end than live is to live), the same: Space
+        // pauses rather than tuning in afresh and losing them.
+        let last_seconds = failed_stream(Some((0, 32_000)), Some(29_000));
+        assert!(!failed(&last_seconds) && playing(&last_seconds));
+        assert_eq!(RadioKey::of(Transport::Pause, playing(&last_seconds)), RadioKey::Toggle);
         // Reconnecting isn't failed.
         let reconnecting = Snapshot { live: Live { health: Health::Reconnecting, ..Default::default() }, ..none };
         assert!(!failed(&reconnecting));
