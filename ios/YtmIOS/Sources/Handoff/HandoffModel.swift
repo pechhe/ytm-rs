@@ -14,9 +14,9 @@ protocol HandoffPlayback: AnyObject {
     /// Begins playing `snapshot` here from `positionMs` (paused, if it was) and returns the
     /// generation that playback has, or nil if it can't start at all.
     func start(_ snapshot: HandoffState, positionMs: UInt64) -> UInt64?
-    /// Whether the start with `generation` has got there: its sound coming out at the
-    /// position it was moved from (or ready, when paused). Nil while it's on its way; false
-    /// if it failed or anything else has played since.
+    /// Whether the start with `generation` has got there: its sound decoded at the position
+    /// it was moved from, and coming out unless it's paused. Nil while it's on its way;
+    /// false if it failed (a seek there included) or anything else has played since.
     func started(_ generation: UInt64) -> Bool?
     /// Stops the start with `generation` if it's still what's here: one that didn't get
     /// there in time, or that the other device gave up on.
@@ -69,10 +69,11 @@ final class HandoffModel: ObservableObject {
     private var published: (state: HandoffState, generation: UInt64)?
     /// The Mac's last State.
     private var confirmed: HandoffState?
-    /// Play or pause last asked of the Mac, until a State shows it or it's been too long.
-    private var playIntent: (playing: Bool, at: UInt64)?
+    /// Play or pause last asked of the Mac, until the Mac has answered each of them or it's
+    /// been too long.
+    private var playIntent: PlayIntent?
     /// A start moved here, until it's acknowledged, fails or is called off.
-    private var pendingStart: (id: String, generation: UInt64, task: Task<Void, Never>)?
+    private var pendingStart: PendingStart?
     /// The Keychain couldn't be read yet (before the first unlock): try again when active.
     private var unread = false
     private var transferTimeout: Task<Void, Never>?
@@ -257,12 +258,31 @@ final class HandoffModel: ObservableObject {
     /// How long a play or pause asked of the Mac shows before its States win anyway.
     static let intentGrace: UInt64 = 3_000
 
+    /// Pause or Resume asked of the Mac and not yet answered.
+    ///
+    /// The wire can't prove that a State is newer than a command: States don't say which
+    /// commands the Mac had applied, and its heartbeats keep going out while ours are in
+    /// flight. So only a State whose play state differs from the one before it counts as
+    /// an answer, one command each. A State from before the commands repeats the old
+    /// value, so it settles nothing. A change the Mac made by itself may settle it early,
+    /// to the Mac's own value; commands are absolute, so that can't send a wrong one.
+    /// Follow-up (core, Mac and iPhone together): States echo the sequence of the last
+    /// Pause or Resume the Mac accepted, and the intent settles on that instead.
+    private struct PlayIntent {
+        /// What the last tap asked for.
+        var playing: Bool
+        /// When it was asked.
+        var at: UInt64
+        /// Commands sent that no State has answered yet.
+        var unanswered: Int
+    }
+
     /// Play or pause the Mac: the opposite of what shows, which is what was last asked of
-    /// it until its State answers. Taps in a row alternate whatever the States in flight say.
+    /// it until its States answer. Taps in a row alternate whatever the States in flight say.
     func remoteTogglePlay() {
         guard let shown = remote else { return }
         let playing = !shown.playing
-        playIntent = (playing, now())
+        playIntent = PlayIntent(playing: playing, at: now(), unanswered: (playIntent?.unanswered ?? 0) + 1)
         dispatch(HandoffEvent.send(playing ? .resume : .pause))
         showRemote()
     }
@@ -278,12 +298,19 @@ final class HandoffModel: ObservableObject {
         }
     }
 
-    /// A State from the Mac: it settles the play or pause asked of it once it shows it, or
-    /// once the ask is old enough that the Mac must have answered.
+    /// A State from the Mac: a change of play state answers one Pause or Resume asked of
+    /// it, and once all are answered (or the last is old enough that the Mac must have
+    /// answered) the Mac's own value shows.
     private func confirm(_ state: HandoffState?) {
+        let before = confirmed
         confirmed = state
-        if let intent = playIntent, state == nil || state?.playing == intent.playing || now() >= intent.at + Self.intentGrace {
-            playIntent = nil
+        if var intent = playIntent {
+            if let state, now() < intent.at + Self.intentGrace {
+                if let before, before.playing != state.playing { intent.unanswered -= 1 }
+                playIntent = intent.unanswered > 0 ? intent : nil
+            } else {
+                playIntent = nil
+            }
         }
         showRemote()
     }
@@ -303,6 +330,10 @@ final class HandoffModel: ObservableObject {
         refreshPlayer()
     }
 
+    /// Which of two paused devices is the player: the last one that played, or that a
+    /// transfer ended on.
+    private var macPlayedLast = false
+
     private func refreshPlayer() {
         var mac = false
         if let remote, !remote.idle {
@@ -311,8 +342,12 @@ final class HandoffModel: ObservableObject {
                 mac = true
             } else if here?.playing == true {
                 mac = false
+                macPlayedLast = false
+            } else if remote.playing {
+                mac = true
+                macPlayedLast = true
             } else {
-                mac = remote.playing || remoteIsThePlayer
+                mac = macPlayedLast
             }
         }
         if mac != remoteIsThePlayer { remoteIsThePlayer = mac }
@@ -417,8 +452,11 @@ final class HandoffModel: ObservableObject {
         case .pauseLocal(let generation):
             endTransfer()
             if let playback, playback.current().generation == generation {
+                // The Mac has taken it over, paused or playing.
+                macPlayedLast = true
                 playback.pause()
                 publishLocal()
+                refreshPlayer()
             }
         case .peerState(let state):
             confirm(state.idle ? nil : state)
@@ -438,6 +476,22 @@ final class HandoffModel: ObservableObject {
             }
         }
     }
+
+    /// A start moved here and not yet settled. It ends one way only: the ack goes out
+    /// before the deadline, or the start is undone (at the deadline, on failure, or when
+    /// the Mac calls it off). Both are decided on the main actor, so never neither.
+    private struct PendingStart {
+        let id: String
+        let generation: UInt64
+        let deadlineMs: UInt64
+        /// The ack is queued or being saved: it's there, and only the deadline or the
+        /// Mac can still undo it.
+        var acking = false
+        var watch: Task<Void, Never>?
+    }
+
+    /// How long before the deadline the ack has to leave, so it reaches the Mac in time.
+    static let ackMargin: UInt64 = 500
 
     /// Starts a snapshot moved here, then acknowledges it once it's actually playing (or
     /// ready, if paused). If it isn't by the deadline, or the Mac calls it off, it's undone.
@@ -460,38 +514,67 @@ final class HandoffModel: ObservableObject {
             return
         }
         transfer = .toHere
-        let task = Task { [weak self] in
-            var ok = false
-            while let self, !Task.isCancelled, self.now() < deadlineMs {
-                if let answer = playback.started(generation) {
-                    ok = answer
-                    break
-                }
-                try? await Task.sleep(for: .milliseconds(100))
+        pendingStart = PendingStart(id: transferID, generation: generation, deadlineMs: deadlineMs)
+        pendingStart?.watch = Task { [weak self] in await self?.watchStart(transferID) }
+    }
+
+    /// Waits for the start to get there, then queues its ack; gives up at the deadline,
+    /// even with the ack queued or being saved.
+    private func watchStart(_ id: String) async {
+        while !Task.isCancelled, let pending = pendingStart, pending.id == id {
+            guard now() + Self.ackMargin < pending.deadlineMs else { return giveUpStart(id) }
+            if !pending.acking, let there = playback?.started(pending.generation) {
+                guard there else { return giveUpStart(id) }
+                pendingStart?.acking = true
+                serially { [self] in await acknowledge(id) }
             }
-            // Called off meanwhile: whatever called it off has undone it.
-            guard let self, !Task.isCancelled, self.pendingStart?.id == transferID else { return }
-            self.pendingStart = nil
-            self.endTransfer()
-            if ok, self.now() < deadlineMs {
-                // The new playback goes out first, so the Mac sees it with the ack.
-                self.publishLocal()
-                self.dispatch(HandoffEvent.started(transferID))
-            } else {
-                playback.abandon(generation)
-                self.publishLocal()
-                self.dispatch(HandoffEvent.startFailed(transferID, reason: "start_failed"))
-                self.problem = String(localized: "Couldn't play here.")
-            }
+            try? await Task.sleep(for: .milliseconds(50))
         }
-        pendingStart = (transferID, generation, task)
+    }
+
+    /// The ack, in its turn among the jobs: sent only if, once its checkpoint is saved, the
+    /// start still stands and the deadline hasn't come. Otherwise the start is undone.
+    private func acknowledge(_ id: String) async {
+        guard let pending = pendingStart, pending.id == id else { return }
+        guard playback?.started(pending.generation) == true, now() + Self.ackMargin < pending.deadlineMs else {
+            return giveUpStart(id)
+        }
+        // The new playback goes out first, so the Mac sees it with the ack.
+        if let event = localStateEvent() { await dispatchNow(event) }
+        guard let session, let codec, pendingStart?.id == id,
+              let update = session.apply(HandoffEvent.started(id), nowMs: now()) else { return giveUpStart(id) }
+        let frames = update.outbound.compactMap { codec.seal($0, nowMs: now()) }
+        let saved = !frames.isEmpty ? await persistCheckpoint() : false
+        if saved, pendingStart?.id == id, now() + Self.ackMargin < pending.deadlineMs {
+            pendingStart = nil
+            pending.watch?.cancel()
+            for frame in frames { links.send(frame) }
+            // This iPhone has taken it over, paused or playing.
+            macPlayedLast = false
+            refreshPlayer()
+            endTransfer()
+        } else {
+            giveUpStart(id)
+        }
+        for effect in update.effects { handle(effect) }
+    }
+
+    /// Undoes a start that won't be acknowledged, and tells the Mac (which, with no ack,
+    /// never pauses).
+    private func giveUpStart(_ id: String) {
+        guard let pending = pendingStart, pending.id == id else { return }
+        cancelStart()
+        publishLocal()
+        dispatch(HandoffEvent.startFailed(id, reason: "start_failed"))
+        endTransfer()
+        problem = String(localized: "Couldn't play here.")
     }
 
     /// Calls off a start that hasn't been acknowledged, undoing it.
     private func cancelStart() {
         guard let pending = pendingStart else { return }
         pendingStart = nil
-        pending.task.cancel()
+        pending.watch?.cancel()
         playback?.abandon(pending.generation)
     }
 
@@ -510,7 +593,12 @@ final class HandoffModel: ObservableObject {
     /// Sends this device's playback when it changed: a different song, station, play state
     /// or generation, or a jump in position (a seek).
     func publishLocal() {
-        guard session != nil, let playback else { return }
+        if let event = localStateEvent() { dispatch(event) }
+    }
+
+    /// The LocalState to send, if playback changed in a way worth sending; marks it sent.
+    private func localStateEvent() -> Data? {
+        guard session != nil, let playback else { return nil }
         var (state, generation) = playback.current()
         state.device = local
         state = state.fitted()
@@ -518,11 +606,19 @@ final class HandoffModel: ObservableObject {
         if let last = published, last.generation == generation, Self.sameApartFromPosition(last.state, state) {
             let expected = last.state.position(at: nowMs)
             let drift = expected > state.position_ms ? expected - state.position_ms : state.position_ms - expected
-            if state.radio != nil || drift < 1_500 { return }
+            if state.radio != nil || drift < 1_500 { return nil }
         }
         state.sent_at_ms = nowMs
         published = (state, generation)
-        dispatch(HandoffEvent.localState(state, generation: generation))
+        return HandoffEvent.localState(state, generation: generation)
+    }
+
+    /// Waits until every job queued so far, and any it queued, has finished.
+    func drained() async {
+        while let last = jobs {
+            await last.value
+            if jobs == last { return }
+        }
     }
 
     private static func sameApartFromPosition(_ a: HandoffState, _ b: HandoffState) -> Bool {

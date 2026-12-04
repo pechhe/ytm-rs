@@ -101,7 +101,7 @@ final class HandoffAppPlayback: HandoffPlayback {
     }
 
     /// The start in progress: what it is and the generation it plays as.
-    private var starting: (generation: UInt64, playing: Bool, radio: Bool, from: Double)?
+    private var starting: (generation: UInt64, radio: Bool, from: Double)?
 
     func start(_ snapshot: HandoffState, positionMs: UInt64) -> UInt64? {
         let from = Double(positionMs) / 1_000
@@ -122,24 +122,25 @@ final class HandoffAppPlayback: HandoffPlayback {
             return nil
         }
         let generation = current().generation
-        starting = (generation, snapshot.playing, snapshot.radio != nil, from)
+        starting = (generation, snapshot.radio != nil, from)
         return generation
     }
 
+    /// There means sound decoded at the position moved to: coming out if it's to play
+    /// now, ready to if it's paused. Whichever was asked for last counts, a Resume or
+    /// Pause meanwhile included.
     func started(_ generation: UInt64) -> Bool? {
         guard let starting, starting.generation == generation, current().generation == generation else { return false }
         if starting.radio {
             if case .failed = radio.health { return false }
-            // Playing, its sound has to be coming out; paused, the stream has to be there.
-            let there = starting.playing ? radio.isRendering : radio.position != nil
+            let there = radio.isPaused ? radio.isPrimed : radio.isRendering
             return there ? true : nil
         }
-        if player.loadFailed || (player.statusBanner != nil && !player.isLoaded) { return false }
-        guard player.isReady else { return nil }
-        guard starting.playing else { return true }
-        // Playing, from where it was moved: the seek there has finished and it's moving.
-        guard player.isRendering, let at = player.playerSeconds, at >= starting.from - 1 else { return nil }
-        return true
+        if player.loadFailed || player.carryFailed || (player.statusBanner != nil && !player.isLoaded) { return false }
+        // From where it was moved: the seek there has finished.
+        guard player.isReady, let at = player.playerSeconds, at >= starting.from - 1 else { return nil }
+        let there = player.isPlaying ? player.isRendering : player.isPrimed
+        return there ? true : nil
     }
 
     func abandon(_ generation: UInt64) {

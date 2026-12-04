@@ -29,7 +29,7 @@ pub(crate) fn paired() -> (Pairing, Pairing) {
     (pair(phone()), pair(mac()))
 }
 
-pub(super) fn state() -> State {
+pub(crate) fn state() -> State {
     State {
         device: mac(),
         playing: true,

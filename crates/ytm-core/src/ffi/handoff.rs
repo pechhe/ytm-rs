@@ -5,7 +5,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use super::{cstr_to_str, json_c_string};
 use crate::handoff::{
-    CodeJoiner, Device, FrameCodec, MAX_FRAME_BYTES, Pairing, SequenceCheckpoint, Session,
+    CodeJoiner, Device, FrameCodec, MAX_FRAME_BYTES, Pairing, SequenceCheckpoint, Session, State,
 };
 
 pub struct YtmHandoffJoiner(CodeJoiner);
@@ -216,6 +216,16 @@ pub unsafe extern "C" fn ytm_core_handoff_room_id_json(pairing: *const c_char) -
     json_c_string(&pairing.room_id())
 }
 
+/// The size in bytes of the core's own JSON for a `State`, which is what is sealed;
+/// -1 if `state` isn't one. Callers trimming a State to fit a frame measure with this,
+/// not their own encoder: the core writes absent optional fields as `null`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_state_size_json(state: *const c_char) -> i64 {
+    parse::<State>(state)
+        .and_then(|state| serde_json::to_vec(&state).ok())
+        .map_or(-1, |json| json.len() as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
@@ -238,6 +248,30 @@ mod tests {
         let parsed = parse(ptr).expect("valid FFI response");
         unsafe { ytm_core_free_string(ptr) };
         parsed
+    }
+
+    #[test]
+    fn ffi_state_size_is_the_core_json_with_nulls() {
+        let mut state = crate::handoff::tests::state();
+        let mut track = state.track.clone().unwrap();
+        track.album = None;
+        track.artwork_url = None;
+        state.upcoming = vec![track; 200];
+        // Swift's encoder leaves out absent fields; the core writes them as null.
+        let mut swift = serde_json::to_value(&state).unwrap();
+        for track in swift["upcoming"].as_array_mut().unwrap() {
+            track.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        }
+        let core = serde_json::to_vec(&state).unwrap().len() as i64;
+        unsafe {
+            assert_eq!(
+                ytm_core_handoff_state_size_json(json(&swift).as_ptr()),
+                core
+            );
+            assert!(core > serde_json::to_vec(&swift).unwrap().len() as i64);
+            assert_eq!(ytm_core_handoff_state_size_json(c"{}".as_ptr()), -1);
+            assert_eq!(ytm_core_handoff_state_size_json(ptr::null()), -1);
+        }
     }
 
     #[test]

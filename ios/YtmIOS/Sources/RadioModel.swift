@@ -155,6 +155,8 @@ public final class RadioModel: ObservableObject {
 
     /// The station's sound is coming out: not just tuned or buffering.
     public var isRendering: Bool { !isPaused && output?.rendered == true }
+    /// Decoded sound is waiting at the playhead, so playing would sound at once.
+    public var isPrimed: Bool { output?.buffered == true }
 
     public func pause() {
         guard let output else { return }

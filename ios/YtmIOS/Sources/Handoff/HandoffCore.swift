@@ -58,33 +58,40 @@ struct HandoffState: Codable, Equatable {
 }
 
 extension HandoffState {
-    /// The JSON one State may take. A frame is at most 64 KiB, sealed with its header,
-    /// tag and envelope, and a State also travels inside a Handoff; this leaves 4 KiB for
-    /// those. Swift's JSON is never smaller than the core's (it also escapes "/").
+    /// The core's JSON one State may take. A frame is at most 64 KiB, sealed with its
+    /// header, tag and envelope, and a State also travels inside a Handoff; this leaves
+    /// over 5 KiB for those (they take under 400 bytes).
     static let maxJSONBytes = 60_000
 
-    /// This State within `budget` bytes of JSON: songs dropped from the end of `upcoming`
-    /// first, then, if the current song alone is too big, its text clipped.
+    /// The size of the JSON the core seals for this State. Not Swift's: the core writes
+    /// absent fields as null, so a queue of songs without albums is bigger there.
+    var coreJSONSize: Int {
+        guard let json = try? JSONEncoder().encode(self) else { return .max }
+        let size = withCJSON(json, ytm_core_handoff_state_size_json)
+        return size < 0 ? .max : Int(size)
+    }
+
+    /// This State within `budget` bytes of the core's JSON: songs dropped from the end of
+    /// `upcoming` first, then, if the current song alone is too big, its text clipped.
     func fitted(budget: Int = maxJSONBytes) -> HandoffState {
-        let encoder = JSONEncoder()
-        func size<T: Encodable>(_ value: T) -> Int { (try? encoder.encode(value).count) ?? .max }
         var out = self
         out.upcoming = []
-        if size(out) > budget, var track = out.track {
+        if out.coreJSONSize > budget, var track = out.track {
             track = HandoffTrack(video_id: track.video_id, title: Self.clip(track.title), artists: track.artists.prefix(3).map { Self.clip($0) },
                                  album: track.album.map { Self.clip($0) }, artwork_url: track.artwork_url.flatMap { $0.utf8.count <= 1_024 ? $0 : nil },
                                  duration_ms: track.duration_ms)
             out.track = track
             out.context_name = out.context_name.map { Self.clip($0) }
         }
-        var used = size(out)
-        for track in upcoming.prefix(200) {
-            // One more array element: the track and, after the first, a comma.
-            let more = size(track) + (out.upcoming.isEmpty ? 0 : 1)
-            guard used + more <= budget else { break }
-            used += more
-            out.upcoming.append(track)
+        // The most songs from the front of the queue that fit, measured whole each time.
+        let queue = Array(upcoming.prefix(200))
+        var fits = 0, over = queue.count + 1
+        while over - fits > 1 {
+            let middle = (fits + over) / 2
+            out.upcoming = Array(queue.prefix(middle))
+            if out.coreJSONSize <= budget { fits = middle } else { over = middle }
         }
+        out.upcoming = Array(queue.prefix(fits))
         return out
     }
 

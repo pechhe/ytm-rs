@@ -41,6 +41,8 @@ final class RadioOutput {
     var failure: String? { fifo.failure }
     /// Stream audio, not silence, has gone to the output since this started.
     var rendered: Bool { fifo.rendered }
+    /// Decoded audio from the playhead on is queued: not just a position chosen.
+    var buffered: Bool { fifo.count > 0 }
 
     private final class Feed: @unchecked Sendable {
         let ring: RadioRing

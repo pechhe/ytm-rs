@@ -61,16 +61,23 @@ public final class DjAudioEngine: ObservableObject {
     /// The play fading out into the next song.
     private var fadingToken: Int?
     private var attachedToken: Int?
-    /// Where play `token` starts, and whether paused: a song moved here from another device.
-    private var startOffset: (token: Int, seconds: Double, paused: Bool)?
+    /// Where play `token` starts: a song moved here from another device.
+    private var startOffset: (token: Int, seconds: Double)?
     /// The start `playList(_:startAt:context:from:paused:)` is asking for.
     private var carriedStart: (seconds: Double, paused: Bool)?
     /// The play whose stream is being looked up.
     private var lookupToken: Int?
-    /// A play paused before its audio arrived: it arrives paused.
+    /// A play to arrive paused: started paused, or paused before its audio arrived. The
+    /// latest pause or play asked for decides, whatever it started as.
     private var heldToken: Int?
     /// The play still seeking to where it was moved from: it plays once there.
     private var seekingToken: Int?
+    /// The play whose move here went wrong: its seek there, or its getting ready paused
+    /// there, didn't finish.
+    private var carryFailedToken: Int?
+    /// The play moved here paused whose sound is decoded and ready at where it was moved from.
+    private var primedToken: Int?
+    private var priming: NSKeyValueObservation?
 
     // Real-time Rust DJ filter DSP engine for local audio files & offline playback
     private let audioEngine = AVAudioEngine()
@@ -95,6 +102,10 @@ public final class DjAudioEngine: ObservableObject {
     public var isReady: Bool { isLoaded && seekingToken != playToken && activePlayer?.currentItem?.status == .readyToPlay }
     /// Ready, and its sound is coming out.
     public var isRendering: Bool { isReady && activePlayer?.timeControlStatus == .playing }
+    /// Ready paused, with its sound decoded at where it was moved from.
+    public var isPrimed: Bool { isReady && primedToken == playToken }
+    /// The current play was moved here and couldn't get to where it was moved from.
+    public var carryFailed: Bool { carryFailedToken == playToken }
     /// The current play's audio couldn't load.
     public var loadFailed: Bool { isLoaded && activePlayer?.currentItem?.status == .failed }
     /// Where the current play's player actually is.
@@ -409,16 +420,17 @@ public final class DjAudioEngine: ObservableObject {
         playbackInstance += 1
         let token = playToken
         fadingToken = nil
-        heldToken = nil
+        heldToken = carriedStart?.paused == true ? token : nil
         seekingToken = nil
-        startOffset = carriedStart.map { (token, $0.seconds, $0.paused) }
+        priming = nil
+        startOffset = carriedStart.map { (token, $0.seconds) }
         carriedStart = nil
         statusBanner = nil
         store?.recordPlay(track.toInput())
         recomputeTransitionPlan()
         positionSecs = startOffset?.seconds ?? 0
         durationSecs = Double(track.duration_secs ?? 0)
-        isPlaying = startOffset?.paused != true
+        isPlaying = heldToken != token
         updateNowPlayingInfo()
 
         if let obs = timeObserver {
@@ -465,18 +477,28 @@ public final class DjAudioEngine: ObservableObject {
         lookupToken = nil
         let start = startOffset?.token == token ? startOffset : nil
         startOffset = nil
-        let held = heldToken == token || start?.paused == true
+        // Whatever was asked last, a Resume while it loaded included.
+        let held = heldToken == token
         heldToken = nil
         isPlaying = !held
         if let start {
             // Play from the position it was moved from only once the seek there finishes.
             seekingToken = token
             positionSecs = start.seconds
-            player.seek(to: CMTime(seconds: start.seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+            player.seek(to: CMTime(seconds: start.seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                 Task { @MainActor [weak self] in
                     guard let self, token == self.playToken else { return }
                     self.seekingToken = nil
-                    if self.isPlaying { player.play() }
+                    let at = player.currentTime().seconds
+                    if !finished || !at.isFinite || abs(at - start.seconds) > 1 {
+                        // Not there: the move fails, rather than play from somewhere else.
+                        self.carryFailedToken = token
+                        self.isPlaying = false
+                    } else if self.isPlaying {
+                        player.play()
+                    } else {
+                        self.prime(player, token: token)
+                    }
                     self.updateNowPlayingInfo()
                 }
             }
@@ -504,6 +526,32 @@ public final class DjAudioEngine: ObservableObject {
                     self.checkDjTransition(remaining: dur - self.positionSecs, token: token)
                 }
                 self.updateNowPlayingInfo()
+            }
+        }
+    }
+
+    /// Gets play `token`, paused where it was moved to, ready to sound at once: its audio
+    /// there decoded, not just the item loaded.
+    private func prime(_ player: AVPlayer, token: Int) {
+        priming = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, token == self.playToken, self.priming != nil, item.status != .unknown else { return }
+                self.priming = nil
+                guard item.status == .readyToPlay else { return }
+                // Played meanwhile: playing is its own proof.
+                guard !self.isPlaying, player.rate == 0 else { return }
+                player.preroll(atRate: 1) { [weak self] done in
+                    Task { @MainActor [weak self] in
+                        guard let self, token == self.playToken else { return }
+                        if done {
+                            self.primedToken = token
+                        } else if !self.isPlaying {
+                            // Interrupted while still paused (by a seek): not there.
+                            self.carryFailedToken = token
+                        }
+                        self.objectWillChange.send()
+                    }
+                }
             }
         }
     }
