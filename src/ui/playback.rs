@@ -714,6 +714,7 @@ impl App {
                     first_played_at: None,
                     album_id: None,
                     artist_id: None,
+                    first_artist: None,
                 })
             })
             .collect();

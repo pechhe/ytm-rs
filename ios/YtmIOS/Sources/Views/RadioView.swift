@@ -282,7 +282,7 @@ extension RadioCapture {
         let artist = t.artists?.map(\.name).joined(separator: ", ")
         return TrackInputDTO(video_id: t.id, title: t.title, artist: artist?.isEmpty == false ? artist! : self.artist,
                              album: t.album?.name, duration_secs: t.duration, art_url: t.thumbs?.last?.url, is_upload: false,
-                             artist_id: t.artists?.first?.id)
+                             artist_id: t.artists?.first?.id, first_artist: t.artists?.first?.name)
     }
 
     /// Where "Go back" starts: a little before it was heard, since the song had begun.

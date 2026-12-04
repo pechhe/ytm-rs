@@ -864,6 +864,23 @@ enum Probe {
         check(sent.flatMap { try? JSONDecoder().decode(OldTrack.self, from: $0) } != nil, "old song: an older peer reads a song with an id")
         let none = try? JSONEncoder().encode(HandoffTrack(video_id: "v1", title: "T", artists: [], album: nil, artwork_url: nil, duration_ms: 0))
         check(none.map { !String(decoding: $0, as: UTF8.self).contains("artist_id") } == true, "old song: no id, no field")
+        // An id that isn't a string is ignored, not the song or its State lost.
+        for odd in ["42", "{\"id\":\"UCx\"}", "[\"UCx\"]", "true", "null"] {
+            let json = Data((#"{"video_id":"v1","title":"T","artists":["A"],"album":null,"artwork_url":null,"duration_ms":0,"artist_id":"# + odd + "}").utf8)
+            let read = try? JSONDecoder().decode(HandoffTrack.self, from: json)
+            check(read?.video_id == "v1" && read?.artist_id == nil, "odd id \(odd): the song reads, without an id")
+        }
+        var sentState = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(song(upcoming: [song().track!]))) as! [String: Any]
+        var current = sentState["track"] as! [String: Any], next = (sentState["upcoming"] as! [[String: Any]])[0]
+        current["artist_id"] = 42
+        next["artist_id"] = ["UCx"]
+        sentState["track"] = current
+        sentState["upcoming"] = [next]
+        let readState = try? JSONDecoder().decode(HandoffState.self, from: JSONSerialization.data(withJSONObject: sentState))
+        check(readState?.track?.video_id == "phonevideo1" && readState?.track?.artist_id == nil && readState?.upcoming.count == 1
+              && readState?.upcoming.first?.artist_id == nil, "odd id: the State reads, its songs without ids")
+        let good = Data(#"{"video_id":"v1","title":"T","artists":["A"],"album":null,"artwork_url":null,"duration_ms":0,"artist_id":"UCx"}"#.utf8)
+        check((try? JSONDecoder().decode(HandoffTrack.self, from: good))?.artistID == "UCx", "an id still reads")
     }
 
     static func queueWithNullsFitsInAFrame() async {

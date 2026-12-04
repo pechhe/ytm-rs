@@ -93,6 +93,7 @@ mod tests {
             first_played_at: None,
             album_id: None,
             artist_id: None,
+            first_artist: None,
         };
         let tracks = vec![mk("t1", 124.0, "8A"), mk("t2", 95.0, "2B"), mk("t3", 126.0, "9A")];
         let ordered = order_for_dj_mix(&tracks);

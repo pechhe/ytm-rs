@@ -182,7 +182,8 @@ public final class YTMClient: ObservableObject {
     }
 
     static func input(_ t: YtmTrack, upload: Bool = false) -> TrackInputDTO {
-        TrackInputDTO(video_id: t.videoId, title: t.title, artist: t.artist, album: t.album, duration_secs: t.durationSecs, art_url: t.artURL, is_upload: upload, artist_id: upload ? nil : t.artistId)
+        TrackInputDTO(video_id: t.videoId, title: t.title, artist: t.artist, album: t.album, duration_secs: t.durationSecs, art_url: t.artURL, is_upload: upload, artist_id: upload ? nil : t.artistId,
+                      first_artist: upload ? nil : t.firstArtist)
     }
 
     /// Reads the library's playlists and every song in them, Liked Music, Library ›

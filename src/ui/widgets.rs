@@ -8,14 +8,16 @@ use crate::model::{Card, CoverKind, Link, Target, Thumb, Track, pick_thumb, size
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
 
-/// Where Go to Artist goes: the first credited artist's page, or, when only a later one of
-/// them is linked ("DJ Fresh & Diplo" with Diplo's link alone), a search for the first one's
-/// name, never the other artist's page. A credit with no links has nowhere to go.
+/// Where Go to Artist goes: the first credited artist's page, or, without their link (only a
+/// later one of them linked, as "DJ Fresh & Diplo" with Diplo's alone, or none, as a song
+/// kept from before links were), a search for their name, never another artist's page. A
+/// song not from YouTube Music (a file, an upload) has nowhere to go.
 pub fn go_to_artist(t: &Track) -> Option<Action> {
     let first = t.artists.first()?;
     match &first.id {
         Some(id) => Some(Action::Open(Target::Artist(id.clone()))),
-        None => t.artists[1..].iter().any(|a| a.id.is_some()).then(|| Action::Go(super::Page::Search(first.name.clone()))),
+        None => (crate::jam::is_video_id(&t.id) && !crate::ytm::uploaded(&t.id) && !first.name.trim().is_empty())
+            .then(|| Action::Go(super::Page::Search(first.name.trim().to_owned()))),
     }
 }
 
@@ -2957,7 +2959,7 @@ mod go_to_artist_tests {
     use crate::ui::{Action, Page};
 
     fn credit(artists: &[(&str, Option<&str>)]) -> Track {
-        Track { artists: artists.iter().map(|(n, id)| Link { name: (*n).into(), id: id.map(Into::into) }).collect(), ..Default::default() }
+        Track { id: "dQw4w9WgXcQ".into(), artists: artists.iter().map(|(n, id)| Link { name: (*n).into(), id: id.map(Into::into) }).collect(), ..Default::default() }
     }
 
     #[test]
@@ -2968,7 +2970,11 @@ mod go_to_artist_tests {
         let partly = credit(&[("DJ Fresh", None), ("Diplo", Some("UCdiplo"))]);
         assert!(matches!(go_to_artist(&partly), Some(Action::Go(Page::Search(q))) if q == "DJ Fresh"));
         assert_eq!(partly.first_artist_id(), None);
-        assert!(go_to_artist(&credit(&[("A local file", None)])).is_none());
+        // None linked, as a song kept from before links were: the first one, by name.
+        let unlinked = credit(&[("Diplo", None), ("DJ Fresh", None)]);
+        assert!(matches!(go_to_artist(&unlinked), Some(Action::Go(Page::Search(q))) if q == "Diplo"));
+        // A file has no artist page to look for.
+        assert!(go_to_artist(&Track { id: "file:///Music/a.mp3".into(), ..credit(&[("A local file", None)]) }).is_none());
         assert!(go_to_artist(&credit(&[])).is_none());
     }
 }

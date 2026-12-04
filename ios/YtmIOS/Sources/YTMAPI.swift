@@ -26,6 +26,9 @@ public struct YtmTrack: Hashable, Codable {
     public let setVideoId: String?
     /// The first credited artist's page (`UC…`), from the row's runs.
     public var artistId: String? = nil
+    /// The first credited artist's name, from the row's runs: what to look them up by
+    /// without `artistId` ("Diplo & DJ Fresh" with only DJ Fresh linked: Diplo).
+    public var firstArtist: String? = nil
 }
 
 /// One entry of a playlist.
@@ -502,8 +505,9 @@ public final class YTMAPI: @unchecked Sendable {
         }
         let thumbs = ((((item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]) ?? []
         let setVideoId = (itemData?["playlistSetVideoId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let credit = credit(in: cols.indices.dropFirst().flatMap { col($0) })
         return YtmTrack(videoId: videoId, title: title, artist: artist, album: album, durationSecs: duration, artURL: thumbs.last?["url"] as? String,
-                        setVideoId: setVideoId, artistId: artistId(in: cols.indices.dropFirst().flatMap { col($0) }))
+                        setVideoId: setVideoId, artistId: credit.artistId, firstArtist: credit.names.first)
     }
 
     /// The first credited artist's page (`UC…`) in a row's runs, if they're linked.
@@ -680,9 +684,10 @@ extension YTMAPI {
         return Self.artists(in: json)
     }
 
-    /// The artist a song credits by `name` alone (a song kept from before its artist's id
-    /// was, a handed-off one): an artist of exactly that name ("Tyler, The Creator"), else
-    /// of its first name of several ("Doja Cat, The Weeknd": Doja Cat), else the best match.
+    /// The artist a song credits by `name` alone, its first artist's where the credit's runs
+    /// told it ("Diplo" of "Diplo & DJ Fresh"), else its whole credit (a song kept from
+    /// before either was): an artist of exactly that name ("Tyler, The Creator"), else of
+    /// its first name of several ("Doja Cat, The Weeknd": Doja Cat), else the best match.
     public func findArtist(named name: String) async throws -> YtmArtistSummary? {
         let found = try await searchArtists(name)
         if let exact = Self.named(name, in: found) { return exact }
@@ -707,7 +712,7 @@ extension YTMAPI {
             let credited = !t.artist.isEmpty
             return YtmTrack(videoId: t.videoId, title: t.title, artist: credited ? t.artist : artist, album: title,
                             durationSecs: t.durationSecs, artURL: t.artURL ?? artURL, setVideoId: nil,
-                            artistId: credited ? t.artistId : artistId)
+                            artistId: credited ? t.artistId : artistId, firstArtist: credited ? t.firstArtist : nil)
         }
     }
 
@@ -756,7 +761,7 @@ extension YTMAPI {
                     }
                     let album = runs.first { browse($0)?.type == "MUSIC_PAGE_TYPE_ALBUM" }?["text"] as? String
                     return YtmTrack(videoId: t.videoId, title: t.title, artist: t.artist, album: album, durationSecs: t.durationSecs, artURL: t.artURL,
-                                    setVideoId: nil, artistId: t.artistId)
+                                    setVideoId: nil, artistId: t.artistId, firstArtist: t.firstArtist)
                 }
                 topList = browse(dig(shelf, ["title", "runs", 0])) ?? browse(["navigationEndpoint": dig(shelf, ["bottomEndpoint"]) ?? [:]])
             } else if let shelf = section["musicCarouselShelfRenderer"] as? [String: Any] {
@@ -830,7 +835,7 @@ extension YTMAPI {
                 artist: artist.isEmpty ? (byline.first?["text"] as? String ?? "") : artist,
                 album: album, durationSecs: secs(runsText(v["lengthText"])),
                 artURL: (dig(v, ["thumbnail", "thumbnails"]) as? [[String: Any]])?.last?["url"] as? String, setVideoId: nil,
-                artistId: credit.artistId
+                artistId: credit.artistId, firstArtist: credit.names.first
             )
         }
     }

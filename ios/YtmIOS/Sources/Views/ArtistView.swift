@@ -1,24 +1,6 @@
 import SwiftUI
 import UIKit
 
-/// An artist page to open: by its id, or, for a song kept without one, by the name it
-/// credits, found by searching.
-struct ArtistRoute: Identifiable, Hashable {
-    let browseId: String?
-    let name: String
-
-    var id: String { browseId ?? "name:\(name)" }
-
-    /// The artist a song from YouTube Music credits first: by the id its credit carries
-    /// (two artists can share a name, and one can hold a comma), else by the name.
-    static func of(_ song: TrackInputDTO) -> ArtistRoute? {
-        if song.is_upload || song.video_id.hasPrefix("file://") { return nil }
-        if let id = song.artist_id, !id.isEmpty { return ArtistRoute(browseId: id, name: song.artist) }
-        let name = song.artist.trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? nil : ArtistRoute(browseId: nil, name: name)
-    }
-}
-
 private struct OpenArtistKey: EnvironmentKey {
     static let defaultValue: (@MainActor (ArtistRoute) -> Void)? = nil
 }

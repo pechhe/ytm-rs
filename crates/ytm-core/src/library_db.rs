@@ -58,6 +58,11 @@ pub struct TrackRecord {
     /// shared, and can hold commas (recorded from this version on).
     #[serde(default)]
     pub artist_id: Option<String>,
+    /// The first credited artist's name, to find their page by where `artist_id` isn't
+    /// known: the credit ("Diplo & DJ Fresh") can name several, and only the first
+    /// linked (recorded from this version on).
+    #[serde(default)]
+    pub first_artist: Option<String>,
 }
 
 /// Platform-independent track input for upserting/recording plays, skips, and likes.
@@ -74,6 +79,8 @@ pub struct TrackInput {
     pub album_id: Option<String>,
     #[serde(default)]
     pub artist_id: Option<String>,
+    #[serde(default)]
+    pub first_artist: Option<String>,
 }
 
 /// Cross-device sync snapshot (Mac <-> iOS via iCloud Drive or JSON file).
@@ -445,6 +452,9 @@ impl LibraryDb {
         if !has_column("tracks", "artist_id")? {
             tx.execute_batch("ALTER TABLE tracks ADD COLUMN artist_id TEXT;")?;
         }
+        if !has_column("tracks", "first_artist")? {
+            tx.execute_batch("ALTER TABLE tracks ADD COLUMN first_artist TEXT;")?;
+        }
         if !has_column("smart_playlists", "output_json")? {
             tx.execute_batch("ALTER TABLE smart_playlists ADD COLUMN output_json TEXT;")?;
         }
@@ -545,8 +555,8 @@ impl LibraryDb {
         conn.execute(
             "INSERT INTO tracks (
                 video_id, title, artist, album, duration_secs, art_url,
-                is_upload, liked_at, first_seen_at, source, album_id, artist_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12, ?13)
+                is_upload, liked_at, first_seen_at, source, album_id, artist_id, first_artist
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12, ?13, ?14)
             ON CONFLICT(video_id) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                 artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
@@ -557,6 +567,11 @@ impl LibraryDb {
                     WHEN excluded.artist_id IS NOT NULL THEN excluded.artist_id
                     WHEN excluded.artist != '' AND excluded.artist != tracks.artist THEN NULL
                     ELSE tracks.artist_id
+                END,
+                first_artist = CASE
+                    WHEN excluded.first_artist IS NOT NULL THEN excluded.first_artist
+                    WHEN excluded.artist != '' AND excluded.artist != tracks.artist THEN NULL
+                    ELSE tracks.first_artist
                 END,
                 duration_secs = COALESCE(excluded.duration_secs, tracks.duration_secs),
                 art_url = COALESCE(excluded.art_url, tracks.art_url),
@@ -586,6 +601,7 @@ impl LibraryDb {
                 },
                 track.album_id,
                 track.artist_id,
+                track.first_artist,
             ],
         )?;
         Ok(())
@@ -818,7 +834,7 @@ impl LibraryDb {
             "SELECT video_id, title, artist, album, duration_secs, art_url, is_upload,
                     liked_at, first_seen_at, play_count, skip_count, last_played_at,
                     release_year, bpm, musical_key, beat_offset_ms, outro_cue_ms,
-                    intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id
+                    intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id, first_artist
              FROM tracks",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -847,6 +863,7 @@ impl LibraryDb {
                 first_played_at: r.get(21)?,
                 album_id: r.get(22)?,
                 artist_id: r.get(23)?,
+                first_artist: r.get(24)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1949,8 +1966,8 @@ impl LibraryDb {
                         video_id, title, artist, album, duration_secs, art_url,
                         is_upload, liked_at, first_seen_at, play_count, skip_count,
                         last_played_at, release_year, bpm, musical_key, beat_offset_ms,
-                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id
-                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id, first_artist
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
                     ON CONFLICT(video_id) DO UPDATE SET
                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                         artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
@@ -1990,7 +2007,9 @@ impl LibraryDb {
                         END,
                         album_id = COALESCE(tracks.album_id, excluded.album_id),
                         artist_id = CASE WHEN excluded.artist != '' AND excluded.artist != tracks.artist
-                            THEN excluded.artist_id ELSE COALESCE(tracks.artist_id, excluded.artist_id) END",
+                            THEN excluded.artist_id ELSE COALESCE(tracks.artist_id, excluded.artist_id) END,
+                        first_artist = CASE WHEN excluded.artist != '' AND excluded.artist != tracks.artist
+                            THEN excluded.first_artist ELSE COALESCE(tracks.first_artist, excluded.first_artist) END",
                     params![
                         t.video_id,
                         t.title,
@@ -2016,6 +2035,7 @@ impl LibraryDb {
                         t.first_played_at,
                         t.album_id,
                         t.artist_id,
+                        t.first_artist,
                     ],
                 )?;
                 merged += 1;
@@ -2230,6 +2250,7 @@ fn capture_input(json: &str) -> Option<TrackInput> {
         is_upload: false,
         album_id: text(&v["album"]["id"]),
         artist_id: text(&v["artists"][0]["id"]),
+        first_artist: text(&v["artists"][0]["name"]),
     })
 }
 
@@ -2949,6 +2970,30 @@ mod tests {
         other.upsert_track(&song("Someone Else", Some("UCother")), None).unwrap();
         db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
         assert_eq!(id(&db).as_deref(), Some("UCother"));
+    }
+
+    /// A partly linked credit's first artist's name is kept beside it, follows the credit as
+    /// its id does, and goes across in a sync snapshot.
+    #[test]
+    fn a_songs_first_artist_follows_its_credit() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let first = |db: &LibraryDb| db.all_tracks().unwrap()[0].first_artist.clone();
+        let song = |artist: &str, first_artist: Option<&str>| TrackInput {
+            video_id: "v1".into(), title: "Earthquake".into(), artist: artist.into(), first_artist: first_artist.map(str::to_owned), ..Default::default()
+        };
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"));
+        db.upsert_track(&song("Diplo & DJ Fresh", None), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"), "kept while the credit is");
+        db.upsert_track(&song("Someone Else", None), None).unwrap();
+        assert_eq!(first(&db), None, "a new credit's first artist isn't the old one's");
+        let other = LibraryDb::open_in_memory().unwrap();
+        other.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
+        db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"));
+        // A capture's match names its first artist.
+        let input = capture_input(r#"{"id":"v2","title":"T","artists":[{"name":"Diplo"},{"name":"DJ Fresh","id":"UCfresh"}]}"#).unwrap();
+        assert_eq!((input.first_artist.as_deref(), input.artist_id), (Some("Diplo"), None));
     }
 
     #[test]

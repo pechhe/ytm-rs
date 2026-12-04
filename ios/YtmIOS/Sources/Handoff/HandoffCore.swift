@@ -30,6 +30,22 @@ struct HandoffTrack: Codable, Equatable {
     }
 }
 
+extension HandoffTrack {
+    private enum CodingKeys: String, CodingKey {
+        case video_id, title, artists, album, artwork_url, duration_ms, artist_id
+    }
+
+    /// As synthesized, but an `artist_id` that isn't a string (a number, say) reads as none
+    /// rather than losing the State, as the core reads it.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(video_id: try c.decode(String.self, forKey: .video_id), title: try c.decode(String.self, forKey: .title),
+                  artists: try c.decode([String].self, forKey: .artists), album: try c.decodeIfPresent(String.self, forKey: .album),
+                  artwork_url: try c.decodeIfPresent(String.self, forKey: .artwork_url), duration_ms: try c.decode(UInt64.self, forKey: .duration_ms),
+                  artist_id: (try? c.decodeIfPresent(String.self, forKey: .artist_id)) ?? nil)
+    }
+}
+
 struct HandoffRadio: Codable, Equatable {
     let station_id: String
     let station_name: String

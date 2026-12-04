@@ -85,7 +85,8 @@ pub struct Track {
     pub duration_ms: u64,
     /// The first credited artist's page (`UC…`), if the sender knows it: names can be
     /// shared. Added after the first release: an older peer neither sends nor reads it, and
-    /// one sent without it, or with something that isn't an id, reads as none.
+    /// one sent without it, or with something that isn't an id (a number, say), reads as
+    /// none rather than losing the State.
     #[serde(default, skip_serializing_if = "unsendable_id", deserialize_with = "artist_id")]
     pub artist_id: Option<String>,
 }
@@ -95,7 +96,16 @@ fn unsendable_id(id: &Option<String>) -> bool {
 }
 
 fn artist_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.filter(|id| valid_id(id)))
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Sent {
+        Id(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Sent>::deserialize(d)? {
+        Some(Sent::Id(id)) if valid_id(&id) => Some(id),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,7 +286,17 @@ mod wire {
         state.track.as_mut().unwrap().artist_id = Some("not an id/../".into());
         assert!(serde_json::to_value(&state).unwrap()["track"].get("artist_id").is_none(), "not sent");
         json["upcoming"][0]["artist_id"] = "../../".into();
-        assert_eq!(serde_json::from_value::<State>(json).unwrap().upcoming[0].artist_id, None, "not read");
+        assert_eq!(serde_json::from_value::<State>(json.clone()).unwrap().upcoming[0].artist_id, None, "not read");
+        // Not a string at all: ignored, the State read.
+        for odd in [serde_json::json!(42), serde_json::json!({"id": "UCx"}), serde_json::json!(["UCx"]), serde_json::json!(true)] {
+            json["track"]["artist_id"] = odd.clone();
+            let got = serde_json::from_value::<State>(json.clone()).unwrap_or_else(|e| panic!("{odd}: {e}"));
+            assert_eq!((got.track.unwrap().artist_id, got.upcoming[0].artist_id.is_none()), (None, true), "{odd}");
+        }
+        // And through the core's own parse of a whole message.
+        let mut message = serde_json::to_value(Message::State(tests::state())).unwrap();
+        message["data"]["track"]["artist_id"] = 42.into();
+        assert!(matches!(serde_json::from_value::<Message>(message).unwrap(), Message::State(s) if s.track.as_ref().unwrap().artist_id.is_none()));
     }
 
     /// A State from a peer from before artist ids, without the field, still reads; and an

@@ -1,13 +1,15 @@
 // Build the host Rust core with cargo build -p ytm-core --locked, then run:
 // mkdir -p /tmp/ytm-artist-probe-scratch
 // swiftc -I crates/ytm-core/include -L "$CARGO_TARGET_DIR/debug" -lytm_core \
-//   ios/YtmIOS/Sources/{YTMClient,YTMAPI,YtmCoreBridge,SmartPlaylistDTO,RadioStream,RadioAlertPlan,RadioRecognition,RadioDecoder,ArtistTint}.swift \
+//   ios/YtmIOS/Sources/{YTMClient,YTMAPI,YtmCoreBridge,SmartPlaylistDTO,RadioStream,RadioAlertPlan,RadioRecognition,RadioDecoder,ArtistTint,ArtistRoute}.swift \
+//   ios/YtmIOS/Sources/Handoff/{HandoffCore,HandoffQueue}.swift \
 //   ios/Tests/ArtistPageProbe.swift -o /tmp/ytm-artist-probe-scratch/probe
 // /tmp/ytm-artist-probe-scratch/probe
 //
 // Artist pages on iPhone, against responses saved from YouTube Music (signed out, trimmed to
 // a few rows each, in ios/Tests/ArtistFixtures): the ids parsed from them, a credit only partly
-// linked, a radio capture's, a subscription YouTube Music refuses, searches answered out of
+// linked and the first artist looked up by name, a song handed over from the Mac that's
+// kept here, a radio capture's, a subscription YouTube Music refuses, searches answered out of
 // order or replaced, and the page colours' contrast.
 import Foundation
 
@@ -82,6 +84,8 @@ struct ArtistPageProbe {
         partlyLinked()
         try captured()
         storedIds()
+        try firstArtistKept()
+        handedOver()
         tintContrast()
 
         let config = URLSessionConfiguration.ephemeral
@@ -216,6 +220,12 @@ struct ArtistPageProbe {
         let song = songs.first { $0.videoId == diplo?.videoId }
         check(song?.artist == "DJ Fresh & Diplo" && song?.artistId == nil, "partly linked search row: no id, not Diplo's (\(song?.artistId ?? "none"))")
         check(YTMClient.input(song!).artist_id == nil, "partly linked: the store keeps no id")
+        // Looked up by the first artist's name from the runs, not the credit as shown: live,
+        // the whole credit's search found the linked, later artist.
+        check(song?.firstArtist == "DJ Fresh" && YTMClient.input(song!).first_artist == "DJ Fresh", "partly linked: DJ Fresh's name kept")
+        let route = ArtistRoute.of(YTMClient.input(song!))
+        check(route?.browseId == nil && route?.name == "DJ Fresh", "partly linked: looked up as DJ Fresh (\(route?.name ?? "none"))")
+        check(ArtistRoute.of(YTMClient.input(diplo!))?.browseId == "UCetjJyVFhwFf6P8-NXDNHuQ", "both linked: opened by the first one's id")
         let fresh = ["text": "DJ Fresh"] as [String: Any]
         let diploRun: [String: Any] = ["text": "Diplo", "navigationEndpoint": ["browseEndpoint": ["browseId": "UCdiplo",
             "browseEndpointContextSupportedConfigs": ["browseEndpointContextMusicConfig": ["pageType": "MUSIC_PAGE_TYPE_ARTIST"]]]]]
@@ -228,6 +238,64 @@ struct ArtistPageProbe {
         queue = unlinked(queue, YTMAPI.panelTracks(in: queue).first?.artist ?? "") as! [String: Any]
         let first = YTMAPI.panelTracks(in: queue).first
         check(first?.artistId == nil && first?.artist.isEmpty == false, "queue (next) with the first credit unlinked: its name, no id")
+        check(ArtistRoute.of(YTMClient.input(first!))?.name == first?.firstArtist ?? first?.artist,
+              "queue (next) with the first credit unlinked: looked up by its first name where the runs say, else the credit")
+    }
+
+    /// The first artist's name goes into the library and comes back out with the song, so
+    /// a partly linked song kept here still looks up its first artist; and an older song,
+    /// kept before either, looks up its credit's first name.
+    @MainActor static func firstArtistKept() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("artist-probe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = YtmCoreStore(directory: dir)
+        store.upsertTrack(TrackInputDTO(video_id: "earthquake1", title: "Earthquake", artist: "Diplo & DJ Fresh", album: nil, duration_secs: nil,
+                                        art_url: nil, is_upload: false, first_artist: "Diplo"))
+        store.upsertTrack(TrackInputDTO(video_id: "olderkept01", title: "Old", artist: "Doja Cat, The Weeknd", album: nil, duration_secs: nil,
+                                        art_url: nil, is_upload: false))
+        let kept = store.tracks.first { $0.video_id == "earthquake1" }
+        check(kept?.first_artist == "Diplo" && kept.flatMap { ArtistRoute.of($0.toInput()) }?.name == "Diplo",
+              "kept: a partly linked song's first artist, looked up as Diplo")
+        let older = store.tracks.first { $0.video_id == "olderkept01" }
+        check(older?.first_artist == nil && older.flatMap { ArtistRoute.of($0.toInput()) }?.name == "Doja Cat, The Weeknd",
+              "kept before: the credit, which the lookup splits at its comma")
+    }
+
+    /// A song from the Mac that's kept here plays as kept, its plays and cues, with the
+    /// Mac's artist id where it has none, whether it's the song playing or one up next.
+    static func handedOver() {
+        func local(_ id: String, _ artist: String, artistID: String? = nil) -> TrackRecordDTO {
+            TrackRecordDTO(video_id: id, title: "Kept \(id)", artist: artist, album: nil, duration_secs: 200, art_url: nil, is_upload: false,
+                           liked_at: nil, first_seen_at: 1, play_count: 7, skip_count: 0, last_played_at: nil, release_year: nil, bpm: 120,
+                           musical_key: nil, beat_offset_ms: nil, outro_cue_ms: nil, intro_cue_ms: nil, source: "ytm", spotify_uri: nil, artist_id: artistID)
+        }
+        func sent(_ id: String, _ artists: [String], _ artistID: String?) -> HandoffTrack {
+            HandoffTrack(video_id: id, title: "Sent \(id)", artists: artists, album: nil, artwork_url: nil, duration_ms: 200_000, artist_id: artistID)
+        }
+        var state = HandoffState.idle(HandoffDevice(id: "", name: "", kind: "mac"))
+        state.track = sent("current0001", ["Diplo", "DJ Fresh"], "UCdiplo")
+        state.upcoming = [sent("upcoming001", ["Tyler, The Creator"], "UCtyler"), sent("uncached001", ["Phoenix"], "UCphoenix"),
+                          sent("otherartist", ["Diplo"], "UCdiplo"), sent("hasitsown01", ["Doja Cat"], "UCsent"),
+                          sent("longername1", ["Diplo"], "UCdiplo")]
+        let known = [local("current0001", "Diplo & DJ Fresh"), local("upcoming001", "Tyler, The Creator"),
+                     local("otherartist", "Someone Else"), local("hasitsown01", "Doja Cat", artistID: "UCkept"), local("longername1", "Diplomat")]
+        let items = HandoffQueue.records(state, known: known)
+        let by = Dictionary(uniqueKeysWithValues: items.map { ($0.video_id, $0) })
+        check(items.map(\.video_id) == ["current0001", "upcoming001", "uncached001", "otherartist", "hasitsown01", "longername1"], "handed over: the queue in order")
+        check(by["current0001"]?.artist_id == "UCdiplo" && by["current0001"]?.first_artist == "Diplo" && by["current0001"]?.play_count == 7,
+              "handed over: the song playing, kept here, takes the Mac's id and stays as kept")
+        check(by["upcoming001"]?.artist_id == "UCtyler" && by["upcoming001"]?.title == "Kept upcoming001", "handed over: a song up next, kept here, takes the Mac's id")
+        check(by["uncached001"]?.artist_id == "UCphoenix" && by["uncached001"]?.source == "handoff", "handed over: one not kept here, as sent")
+        check(by["otherartist"]?.artist_id == nil, "handed over: a credit that doesn't agree takes no id")
+        check(by["hasitsown01"]?.artist_id == "UCkept", "handed over: one with its own id keeps it")
+        check(by["longername1"]?.artist_id == nil, "handed over: Diplo isn't Diplomat")
+        // And sent from here: the first artist's name first, where it's known and the id isn't.
+        var partly = local("earthquake1", "Diplo & DJ Fresh")
+        partly.first_artist = "Diplo"
+        check(HandoffQueue.artists(of: partly) == ["Diplo", "DJ Fresh"], "sent: a partly linked song, its first artist first (\(HandoffQueue.artists(of: partly)))")
+        check(HandoffQueue.artists(of: local("t", "Tyler, The Creator", artistID: "UCtyler")) == ["Tyler, The Creator"], "sent: with its id, the credit whole")
+        check(HandoffQueue.artists(of: local("o", "Doja Cat, The Weeknd")) == ["Doja Cat, The Weeknd"], "sent: kept before, the credit whole")
     }
 
     /// A radio capture's song carries its first artist's id when the match has one, as the

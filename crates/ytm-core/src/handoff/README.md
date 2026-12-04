@@ -158,7 +158,9 @@ schema. `Device.kind` is `mac` or `iphone`.
 - `State`: device, playing/idle, position/duration/sender time, track (video ID,
   title, artists, album, artwork URL, duration, optional `artist_id`: the first credited
   artist's page, never a later one's; an older peer ignores it, one sent without it or
-  with something that isn't an ID reads as none), upcoming tracks, source queue
+  with something that isn't an ID, a number included, reads as none and the rest of the
+  State still reads; without it, `artists[0]` names the first credited artist on its
+  own where the sender knows it), upcoming tracks, source queue
   index, context name, repeat (`off`, `one`, `all`), shuffle, DJ flag, optional
   radio station (`station_id`, `station_name`, `live`, optional `logo`). `upcoming` excludes the
   current track and is in effective play order; `current_index` is the current
