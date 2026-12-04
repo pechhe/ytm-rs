@@ -51,6 +51,10 @@ struct RadioDebugView: View {
                 if passed { record("PASS: An interruption without resume preserved the rewind position.") }
                 else { record("FAIL: An interruption without resume did not preserve paused playback.") }
             }
+            if args.contains("--radio-failure-check") {
+                if radio.failureProbe() { record("PASS: A failed station took the player and offered Retry only with nothing left to play.") }
+                else { record("FAIL: A failed station didn't take the player, or offered Retry with audio left to play.") }
+            }
             if args.contains("--radio-live-check") { await liveProbe() }
         }
     }

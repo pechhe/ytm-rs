@@ -45,12 +45,12 @@ struct RadioOnAirView: View {
         HStack(alignment: .center, spacing: 16) {
             StationTile(name: station.name, on: true, size: 112)
             VStack(alignment: .leading, spacing: 4) {
-                let show = radio.onAirLine
+                let show = RadioFormat.worthShowing(radio.nowPlaying)
                 HStack(spacing: 6) {
                     if radio.isLive {
                         Circle().fill(.pink).frame(width: 7, height: 7)
                         Text("Live").foregroundStyle(.pink)
-                    } else if radio.isPaused {
+                    } else if radio.isPaused && !radio.needsRetry {
                         Text("Paused").foregroundStyle(.secondary)
                     }
                     if show != nil {
@@ -62,7 +62,11 @@ struct RadioOnAirView: View {
                     .font(.title.bold())
                     .lineLimit(2)
                     .minimumScaleFactor(0.7)
-                if !station.about.isEmpty {
+                if let problem = radio.streamProblem {
+                    ProblemText(text: problem).font(.subheadline).lineLimit(2)
+                } else if radio.health == .connecting {
+                    Text("Connecting…").font(.subheadline).foregroundStyle(.secondary)
+                } else if !station.about.isEmpty {
                     Text(verbatim: station.about).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -134,10 +138,11 @@ struct RadioTransport: View {
             .accessibilityLabel("Back 30 seconds")
             .disabled(radio.bufferRange == nil)
             Spacer()
-            Button { radio.isPaused ? radio.resume() : radio.pause() } label: {
-                Image(systemName: radio.isPaused ? "play.circle.fill" : "pause.circle.fill").font(.system(size: 56))
+            Button { radio.playPause() } label: {
+                Image(systemName: radio.needsRetry ? "arrow.clockwise.circle.fill" : radio.isPaused ? "play.circle.fill" : "pause.circle.fill")
+                    .font(.system(size: 56))
             }
-            .accessibilityLabel(radio.isPaused ? "Play" : "Pause")
+            .accessibilityLabel(radio.playPauseLabel)
             Spacer()
             Button { radio.goLive() } label: {
                 Label("Go live", systemImage: "forward.end.fill").font(.subheadline.weight(.semibold))

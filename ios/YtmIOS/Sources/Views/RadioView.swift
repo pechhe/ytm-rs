@@ -116,6 +116,11 @@ extension RadioModel {
         }
     }
 
+    /// The transport's middle button: Retry once the stream has given up with nothing left
+    /// to play, else play or pause.
+    var playPauseIcon: String { needsRetry ? "arrow.clockwise" : isPaused ? "play.fill" : "pause.fill" }
+    var playPauseLabel: LocalizedStringKey { needsRetry ? "Retry" : isPaused ? "Play" : "Pause" }
+
     /// The song "What's this song?" found last.
     var identified: RadioCapture? {
         guard case .saved(let found) = captureState else { return nil }
@@ -155,7 +160,7 @@ extension RadioModel {
     /// A station's tile was pressed: tune in, or pause and carry on if it's the one on.
     func pick(_ station: RadioStation) {
         guard currentStation?.url == station.url else { return tune(station) }
-        isPaused ? resume() : pause()
+        playPause()
     }
 }
 
@@ -433,7 +438,9 @@ struct BehindLabel: View {
     @EnvironmentObject private var radio: RadioModel
 
     var body: some View {
-        if radio.isLive {
+        if radio.needsRetry {
+            EmptyView()
+        } else if radio.isLive {
             Text("Live").foregroundStyle(.pink)
         } else {
             Text("\(RadioFormat.behind(radio.behindLive)) behind").foregroundStyle(.primary)
@@ -487,7 +494,8 @@ extension View {
 #if DEBUG
 /// Screenshot and check runs: `-YtmRadioSample YES` saves songs heard (real songs and
 /// covers, one not on YouTube Music) to this install's local library; adding
-/// `-YtmRadioSampleBroken YES` saves one more whose song won't load, to try retrying.
+/// `-YtmRadioSampleBroken YES` saves one more whose song won't load, to try retrying, and
+/// a station whose address isn't a stream, to try a station failing.
 enum RadioSample {
     static var isOn: Bool { UserDefaults.standard.bool(forKey: "YtmRadioSample") }
 
@@ -519,6 +527,7 @@ enum RadioSample {
         if UserDefaults.standard.bool(forKey: "YtmRadioSampleBroken") {
             all.append(RadioCapture(id: "sample-broken", station: "Rinse FM", heard_at_ms: now - 5 * 60_000,
                                     title: "Won't Load", artist: "Sample", track_json: track("zzzzzzzzzzz", "Won't Load", "Sample", nil), sure: true))
+            _ = store.saveRadioStation(url: "sample:not-a-stream", name: "Broken Station")
         }
         for capture in all where !have.contains(capture.id) { _ = store.saveRadioCapture(capture) }
     }

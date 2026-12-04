@@ -86,6 +86,7 @@
     "Exported sync snapshot": {},
     "FAIL %@: %@": {},
     "FAIL %@: Apple did not select HE-AAC (format %u)": {},
+    "FAIL: A failed station didn't take the player, or offered Retry with audio left to play.": {},
     "FAIL: An interruption without resume did not preserve paused playback.": {},
     "FAIL: Station not found: %@": {},
     "Field": {},
@@ -216,6 +217,7 @@
     "Opens Now Playing": {},
     "Operator": {},
     "PASS %@: seek #%llu, behind 1500 ms, fingerprint %u ms, stereo PCM %lld frames at 48 kHz": {},
+    "PASS: A failed station took the player and offered Retry only with nothing left to play.": {},
     "PASS: An interruption without resume preserved the rewind position.": {},
     "Pause": {},
     "Paused": {},
@@ -253,6 +255,7 @@
     "Repeat off": {},
     "Repeat one": {},
     "Repeating this song": {},
+    "Retry": {},
     "Rewind": {},
     "Rewinds to %@ · %@ held": {},
     "Rule group (%lld items)": {

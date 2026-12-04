@@ -117,10 +117,10 @@ private struct StationCell: View {
                 StationTile(name: station.name, on: on, size: g.size.width)
                     .overlay(alignment: .bottomLeading) {
                         if on {
-                            Image(systemName: radio.isPaused ? "pause.fill" : "waveform")
+                            Image(systemName: radio.needsRetry ? "exclamationmark.triangle.fill" : radio.isPaused ? "pause.fill" : "waveform")
                                 .font(.caption.bold())
                                 .foregroundStyle(.black)
-                                .symbolEffect(.variableColor.iterative, isActive: !radio.isPaused)
+                                .symbolEffect(.variableColor.iterative, isActive: !radio.isPaused && !radio.needsRetry)
                                 .padding(9)
                         }
                     }
