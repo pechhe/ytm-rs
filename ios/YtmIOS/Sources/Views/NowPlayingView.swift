@@ -3,7 +3,7 @@ import SwiftUI
 /// The playing song, full screen: its cover over a gradient of the cover's own colour,
 /// the transport, and the DJ and queue buttons. Sized to fit without scrolling. It zooms
 /// out of the player, and a drag down takes it back in. While the radio is the player,
-/// it's the station's instead.
+/// it's the station's instead, and while the Mac is, the Mac's.
 struct NowPlayingView: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
@@ -19,30 +19,15 @@ struct NowPlayingView: View {
     @State private var showQueue = false
 
     var body: some View {
-        ZStack {
-            Self.gradient(radio.isThePlayer(over: player) ? Self.radioBackdrop : backdrop)
-                .id(radio.isThePlayer(over: player) ? "radio" : backdrop.description)
-                .transition(.opacity)
-                .ignoresSafeArea()
-
-            if radio.isThePlayer(over: player), let station = radio.currentStation {
-                radioContent(station)
-            } else if let track = player.currentTrack {
-                content(track)
+        Group {
+            // Only one player's controls at a time: the Mac's replaces this iPhone's
+            // rather than covering it, so nothing under it can be tapped or read out.
+            if handoff.remoteIsThePlayer {
+                RemoteNowPlaying()
             } else {
-                VStack {
-                    topBar(context: String(localized: "Now Playing"))
-                    Spacer()
-                    Text("Nothing playing").foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
+                local
             }
         }
-        .animation(.easeInOut(duration: 0.8), value: backdrop.description)
-        .foregroundStyle(.white)
-        .accessibilityHidden(handoff.remoteIsThePlayer)
-        .overlay { if handoff.remoteIsThePlayer { RemoteNowPlaying() } }
         .devicePicker()
         .environment(\.colorScheme, .dark)
         .task(id: player.currentTrack?.art_url) {
@@ -76,6 +61,32 @@ struct NowPlayingView: View {
             }
         }
         #endif
+    }
+
+    /// This iPhone's player: its song, its station or nothing.
+    private var local: some View {
+        ZStack {
+            Self.gradient(radio.isThePlayer(over: player) ? Self.radioBackdrop : backdrop)
+                .id(radio.isThePlayer(over: player) ? "radio" : backdrop.description)
+                .transition(.opacity)
+                .ignoresSafeArea()
+
+            if radio.isThePlayer(over: player), let station = radio.currentStation {
+                radioContent(station)
+            } else if let track = player.currentTrack {
+                content(track)
+            } else {
+                VStack {
+                    topBar(context: String(localized: "Now Playing"))
+                    Spacer()
+                    Text("Nothing playing").foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+        .animation(.easeInOut(duration: 0.8), value: backdrop.description)
+        .foregroundStyle(.white)
     }
 
     /// The cover's colour at the top, darkening to near black at the bottom.
