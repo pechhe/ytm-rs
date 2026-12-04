@@ -77,10 +77,16 @@ fn toggle(app: &mut App, url: &str, name: &str, show: &Show, id: Option<String>)
     }
 }
 
-/// When a followed show is next on, with its day even if that's today.
+/// When a followed show is next on, with its day even if that's today, in the app's
+/// language (`radio-following-when`).
 fn when(start_ms: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Local.timestamp_millis_opt(start_ms).single().map(|t| t.format("%a %-d %b, %H:%M").to_string()).unwrap_or_default()
+    use chrono::{Datelike, TimeZone};
+    let Some(t) = chrono::Local.timestamp_millis_opt(start_ms).single() else { return String::new() };
+    const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let weekday = crate::tr!("radio-weekday-short", weekday = WEEKDAYS[t.weekday().num_days_from_monday() as usize]);
+    let month = crate::tr!("radio-month-short", month = MONTHS[t.month0() as usize]);
+    crate::tr!("radio-following-when", weekday = weekday, day = t.day(), month = month, time = t.format("%H:%M").to_string())
 }
 
 const ROW_H: f32 = 56.0;
@@ -156,5 +162,15 @@ mod tests {
         // Another station on, or none.
         assert!(!playing_healthily(&on(Health::Live), "https://stream-relay-geo.ntslive.net/stream2"));
         assert!(!playing_healthily(&Snapshot::default(), url));
+    }
+
+    #[test]
+    fn says_when_a_followed_show_is_next_on() {
+        use chrono::TimeZone;
+        // Each day of a week, and each month: in English, as it was.
+        for (y, m, d) in [(2026, 12, 7), (2026, 12, 8), (2026, 12, 9), (2026, 12, 10), (2026, 12, 11), (2026, 12, 12), (2026, 12, 13), (2026, 1, 31), (2026, 5, 4)] {
+            let t = chrono::Local.with_ymd_and_hms(y, m, d, 18, 30, 0).single().unwrap();
+            assert_eq!(when(t.timestamp_millis()), t.format("%a %-d %b, %H:%M").to_string());
+        }
     }
 }

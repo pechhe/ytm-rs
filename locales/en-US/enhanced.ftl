@@ -315,6 +315,35 @@ radio-unfollow-tip = Stop notifications for { $show }
 radio-following-title = Following
 radio-following-none = Follow a show from On air to get a notification when it starts.
 radio-following-next = Next: { $when } on { $station }
+# When a followed show is next on, in "Next: …": its day, date and time. $weekday is
+# radio-weekday-short's, $month radio-month-short's, $day the day of the month and $time
+# the time, as 18:30.
+radio-following-when = { $weekday } { $day } { $month }, { $time }
+# A day of the week, short. $weekday is one of mon, tue, wed, thu, fri, sat, sun.
+radio-weekday-short = { $weekday ->
+        [mon] Mon
+        [tue] Tue
+        [wed] Wed
+        [thu] Thu
+        [fri] Fri
+        [sat] Sat
+       *[sun] Sun
+    }
+# A month, short. $month is one of jan, feb, mar, apr, may, jun, jul, aug, sep, oct, nov, dec.
+radio-month-short = { $month ->
+        [jan] Jan
+        [feb] Feb
+        [mar] Mar
+        [apr] Apr
+        [may] May
+        [jun] Jun
+        [jul] Jul
+        [aug] Aug
+        [sep] Sep
+        [oct] Oct
+        [nov] Nov
+       *[dec] Dec
+    }
 radio-following-now = On now on { $station }
 radio-following-looking = Looking for its next airing
 radio-following-not-soon = Not on in the next two weeks
