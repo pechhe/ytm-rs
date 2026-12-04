@@ -32,7 +32,8 @@ enum Area: String, CaseIterable, Identifiable, Hashable {
     static var browsable: [Area] { allCases.filter { $0 != .search } }
 }
 
-/// The three shell layouts to compare, picked with `-YtmShell a|b|c` or in Settings (Debug).
+/// The three shell layouts to compare, picked with `-YtmShell a|b|c` or in Settings > Layout
+/// (preview), in every build.
 enum ShellStyle: String, CaseIterable, Identifiable {
     /// Tabs along the bottom, the player as the tab bar's accessory.
     case apple = "a"
@@ -63,6 +64,10 @@ extension EnvironmentValues {
     @Entry var areaSwitch: AreaSwitch?
     /// Told whether an area's list is scrolled away from its top (layout C).
     @Entry var reportScrolled: ((Bool) -> Void)?
+    /// The height of the player B and C draw over an area. A bar outside the area's
+    /// NavigationStack doesn't reach its lists' safe area, so they make room for it
+    /// themselves, or their last rows and footers end up under it.
+    @Entry var playerClearance: CGFloat = 0
 }
 
 extension View {
@@ -108,17 +113,19 @@ private struct AreaRoot: ViewModifier {
     }
 }
 
-/// An area's list: a hard edge under the bottom bars, so the player over it stays
-/// legible over busy rows (the default soft edge leaves rows showing through the
-/// accessory), and scroll reports for layout C.
+/// An area's list: room at the end for the player over it, a hard edge under the bottom
+/// bars, so the player stays legible over busy rows (the default soft edge leaves rows
+/// showing through the accessory), and scroll reports for layout C.
 private struct AreaScrollReport: ViewModifier {
     @Environment(\.reportScrolled) private var report
+    @Environment(\.playerClearance) private var clearance
 
     func body(content: Content) -> some View {
+        let cleared = content.safeAreaPadding(.bottom, clearance)
         if #available(iOS 26.0, *) {
-            reporting(content.scrollEdgeEffectStyle(.hard, for: .bottom))
+            reporting(cleared.scrollEdgeEffectStyle(.hard, for: .bottom))
         } else {
-            reporting(content)
+            reporting(cleared)
         }
     }
 
@@ -239,17 +246,20 @@ private struct PillShell: View {
     @Binding var query: String
     let space: Namespace.ID
     let open: () -> Void
+    @State private var barHeight: CGFloat = 0
 
     var body: some View {
         // One area at a time: switching is a choice from the title's menu, not a tab.
         AreaContent(area: area, query: $query)
             .id(area)
             .environment(\.areaSwitch, AreaSwitch(current: area) { next in area = next })
+            .environment(\.playerClearance, barHeight)
             .safeAreaBar(edge: .bottom) {
                 PlayerBar(playing: Playing.current(player, radio), open: open)
                     .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 2)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { barHeight = $0 }
             }
     }
 }
@@ -265,6 +275,7 @@ private struct CardShell: View {
     let space: Namespace.ID
     let open: () -> Void
     @State private var scrolled = false
+    @State private var cardHeight: CGFloat = 0
 
     var body: some View {
         TabView(selection: $area) {
@@ -285,14 +296,18 @@ private struct CardShell: View {
     }
 
     private func withCard(_ content: some View) -> some View {
-        content.safeAreaBar(edge: .bottom) {
-            if let playing = Playing.current(player, radio) {
-                PlayerCard(playing: playing, expanded: !scrolled, open: open)
-                    .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 6)
+        let playing = Playing.current(player, radio)
+        return content
+            .environment(\.playerClearance, playing == nil ? 0 : cardHeight)
+            .safeAreaBar(edge: .bottom) {
+                if let playing {
+                    PlayerCard(playing: playing, expanded: !scrolled, open: open)
+                        .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 6)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
+                }
             }
-        }
     }
 }
 

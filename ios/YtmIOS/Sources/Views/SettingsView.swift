@@ -11,9 +11,7 @@ struct SettingsView: View {
     @State private var showingTakeoutCsv = false
     @State private var showingTakeoutJson = false
     @State private var importStatus: String?
-    #if DEBUG
     @AppStorage(ShellStyle.key) private var shellStyle = ShellStyle.apple.rawValue
-    #endif
 
     var body: some View {
         NavigationStack {
@@ -69,9 +67,9 @@ struct SettingsView: View {
                     LabeledContent("Playlist Folders", value: "\(store.folders.count)")
                 }
 
-                #if DEBUG
+                // In every build while the layouts are tried on a phone; the ones not kept go.
                 Section {
-                    Picker("Layout", selection: $shellStyle) {
+                    Picker("Layout (preview)", selection: $shellStyle) {
                         ForEach(ShellStyle.allCases) { style in
                             Text(String(localized: style.name)).tag(style.rawValue)
                         }
@@ -79,11 +77,10 @@ struct SettingsView: View {
                     .pickerStyle(.inline)
                     .labelsHidden()
                 } header: {
-                    Text("Layout")
+                    Text("Layout (preview)")
                 } footer: {
-                    Text("Debug builds only, to compare layouts.")
+                    Text("Layouts to try before one is kept.")
                 }
-                #endif
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -113,7 +110,7 @@ struct SettingsView: View {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 if let stats = store.importTakeoutLikedCSV(url: url) {
-                    importStatus = "Imported \(stats.likes_imported) liked timestamps"
+                    importStatus = String(localized: "Imported \(stats.likes_imported) liked timestamps")
                 }
             }
             .fileImporter(isPresented: $showingTakeoutJson, allowedContentTypes: [.json]) { result in
@@ -121,7 +118,7 @@ struct SettingsView: View {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 if let stats = store.importTakeoutWatchHistoryJSON(url: url) {
-                    importStatus = "Imported \(stats.plays_imported) watch-history plays"
+                    importStatus = String(localized: "Imported \(stats.plays_imported) watch-history plays")
                 }
             }
         }

@@ -2,30 +2,39 @@ import SwiftUI
 
 /// What the player shows: a song from the queue, or a radio station.
 enum Playing: Equatable {
-    case song(TrackRecordDTO)
-    /// The station, with what's on or how its stream is doing.
-    case radio(RadioStation, line: String?)
+    /// The song, with why it can't play when it can't.
+    case song(TrackRecordDTO, problem: String?)
+    /// The station, with what's on or that it's connecting, or why its stream isn't playing.
+    case radio(RadioStation, line: String?, problem: String?)
 
     /// The radio while it has playback, or while there's no song to show instead.
     @MainActor
     static func current(_ player: DjAudioEngine, _ radio: RadioModel) -> Playing? {
         if radio.isThePlayer(over: player), let station = radio.currentStation {
-            return .radio(station, line: radio.onAirLine)
+            let problem = radio.streamProblem
+            return .radio(station, line: problem == nil ? radio.onAirLine : nil, problem: problem)
         }
-        return player.currentTrack.map(Playing.song)
+        return player.currentTrack.map { .song($0, problem: player.statusBanner) }
     }
 
     var title: String {
         switch self {
-        case let .song(track): track.title
-        case let .radio(station, line): line ?? station.name
+        case let .song(track, _): track.title
+        case let .radio(station, line, _): line ?? station.name
         }
     }
 
     var subtitle: String {
         switch self {
-        case let .song(track): track.artist
-        case let .radio(station, line): line == nil ? station.about : station.name
+        case let .song(track, _): track.artist
+        case let .radio(station, line, _): line == nil ? station.about : station.name
+        }
+    }
+
+    /// Why it isn't playing: shown in place of the subtitle, so a failure is never silent.
+    var problem: String? {
+        switch self {
+        case let .song(_, problem), let .radio(_, _, problem): problem
         }
     }
 }
@@ -38,9 +47,9 @@ struct PlayingArt: View {
 
     var body: some View {
         switch playing {
-        case let .song(track):
+        case let .song(track, _):
             ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: size, corner: corner)
-        case let .radio(station, _):
+        case let .radio(station, _, _):
             StationTile(name: station.name, on: true, size: size)
         }
     }
@@ -126,9 +135,13 @@ private struct AccessoryTitles: View {
 
     var body: some View {
         if placement == .inline {
-            Text(playing.title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
+            // Too narrow for the reason: its sign, which VoiceOver reads it as.
+            HStack(spacing: 4) {
+                if let problem = playing.problem { ProblemMark(spoken: problem) }
+                Text(playing.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
         } else {
             PlayerTitles(playing: playing, compact: true)
         }
@@ -145,16 +158,48 @@ struct PlayerTitles: View {
             Text(playing.title)
                 .font(compact ? .subheadline.weight(.semibold) : .body.weight(.semibold))
                 .lineLimit(1)
-            HStack(spacing: 6) {
-                if case .radio = playing {
-                    LiveMark()
+            if let problem = playing.problem {
+                ProblemText(text: problem)
+                    .font(compact ? .caption : .subheadline)
+                    .lineLimit(compact ? 1 : 2)
+            } else {
+                HStack(spacing: 6) {
+                    if case .radio = playing {
+                        LiveMark()
+                    }
+                    Text(playing.subtitle)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Text(playing.subtitle)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                .font(compact ? .caption : .subheadline)
             }
-            .font(compact ? .caption : .subheadline)
         }
+    }
+}
+
+/// Why the song or station can't play, after a warning sign.
+struct ProblemText: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            ProblemMark()
+            Text(verbatim: text).foregroundStyle(.primary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The warning sign on a song or station that can't play; read out as `spoken` where the
+/// reason isn't shown beside it.
+struct ProblemMark: View {
+    var spoken: String?
+
+    var body: some View {
+        Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundStyle(.orange)
+            .accessibilityLabel(Text(verbatim: spoken ?? ""))
+            .accessibilityHidden(spoken == nil)
     }
 }
 

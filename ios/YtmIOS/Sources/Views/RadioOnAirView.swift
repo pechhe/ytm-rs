@@ -37,7 +37,7 @@ struct RadioOnAirView: View {
             .padding(.horizontal, 20)
             .padding(.bottom, 30)
         }
-        .background(NowPlayingView.gradient(NowPlayingView.radioBackdrop).ignoresSafeArea())
+        .background(OnAirBackdrop().ignoresSafeArea())
         .addStreamAlert($addingStream)
     }
 
@@ -150,6 +150,20 @@ struct RadioTransport: View {
     }
 }
 
+/// Radio Now Playing's crimson in Dark Mode; in Light Mode a pink wash, so the page's
+/// text, in the system's colours, stays legible over it.
+private struct OnAirBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if scheme == .dark {
+            NowPlayingView.gradient(NowPlayingView.radioBackdrop)
+        } else {
+            LinearGradient(colors: [Color.pink.opacity(0.18), Color(.systemBackground)], startPoint: .top, endPoint: .center)
+        }
+    }
+}
+
 /// What "What's this song?" found, with what to do with it.
 struct ResultCard: View {
     let capture: RadioCapture
@@ -190,7 +204,7 @@ struct ResultCard: View {
             .buttonStyle(.plain)
         }
         .padding(14)
-        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .contextMenu { CaptureMenu(capture: capture) }
     }
@@ -221,19 +235,21 @@ struct RewindBar: View {
                             p.move(to: CGPoint(x: 2, y: 30))
                             p.addLine(to: CGPoint(x: max(2, heldX - 6), y: 30))
                         }
-                        .stroke(Color.white.opacity(0.25), style: StrokeStyle(lineWidth: 3, lineCap: .round, dash: [0.1, 8]))
-                        Capsule().fill(Color.white.opacity(0.16)).frame(width: max(8, w - heldX), height: 8).offset(x: min(heldX, w - 8), y: 9)
+                        .stroke(Color.primary.opacity(0.25), style: StrokeStyle(lineWidth: 3, lineCap: .round, dash: [0.1, 8]))
+                        Capsule().fill(Color.primary.opacity(0.16)).frame(width: max(8, w - heldX), height: 8).offset(x: min(heldX, w - 8), y: 9)
                         Capsule().fill(Color.pink).frame(width: max(8, px - heldX), height: 8).offset(x: min(heldX, w - 8), y: 9)
                         ForEach(radio.pins) { c in
-                            Circle().fill(Color.white.opacity(0.7)).frame(width: 6, height: 6).offset(x: x(c.heard_at_ms) - 3, y: -4)
+                            Circle().fill(Color.primary.opacity(0.6)).frame(width: 6, height: 6).offset(x: x(c.heard_at_ms) - 3, y: -4)
                         }
                         Circle().fill(.white).frame(width: 20, height: 20)
                             .overlay(Circle().fill(.pink).frame(width: 12))
+                            // A light page's thumb needs an edge, as the system slider's has.
+                            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
                             .offset(x: px - 10, y: 9)
                         Text(verbatim: RadioFormat.clock(position))
                             .font(.caption2.weight(.semibold).monospacedDigit())
                             .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .background(Color.primary.opacity(0.12), in: Capsule())
                             .offset(x: min(max(0, px - 22), w - 44), y: -24)
                     }
                     .frame(height: 44, alignment: .center)

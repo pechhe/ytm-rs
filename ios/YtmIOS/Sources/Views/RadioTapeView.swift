@@ -47,8 +47,8 @@ struct RadioTapeView: View {
                         Text(verbatim: s.name)
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 14).padding(.vertical, 8)
-                            .foregroundStyle(on ? .black : .white)
-                            .background(on ? Color.white : Color.white.opacity(0.1), in: Capsule())
+                            .foregroundStyle(on ? Color(.systemBackground) : .primary)
+                            .background(on ? Color.primary : Color.primary.opacity(0.1), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .stationMenu(s)
@@ -57,7 +57,7 @@ struct RadioTapeView: View {
                     Label("Find stations", systemImage: "magnifyingglass")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 14).padding(.vertical, 8)
-                        .overlay(Capsule().stroke(Color.white.opacity(0.25)))
+                        .overlay(Capsule().stroke(Color.primary.opacity(0.25)))
                 }
                 .buttonStyle(.plain)
             }
@@ -135,7 +135,7 @@ private struct TapeStrip: View {
                 clock(live: live, y: y, playhead: py)
                 // The band: held, playback to live, then not recorded yet.
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(0.10))
+                    .fill(Color.primary.opacity(0.10))
                     .frame(width: bandWidth, height: max(4, heldBottom))
                     .offset(x: bandX)
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -144,7 +144,7 @@ private struct TapeStrip: View {
                     .offset(x: bandX)
                 if height - heldBottom > 60 {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                        .strokeBorder(Color.primary.opacity(0.2), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
                         .frame(width: bandWidth, height: height - heldBottom - 4)
                         .offset(x: bandX, y: heldBottom + 4)
                     Text("Not recorded yet")
@@ -156,11 +156,11 @@ private struct TapeStrip: View {
                 HStack(spacing: 0) {
                     Text(verbatim: radio.isAsking ? String(localized: "Listening…") : radio.isLive ? String(localized: "Live") : RadioFormat.clock(position))
                         .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(.black)
+                        .foregroundStyle(Color(.systemBackground))
                         .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(.white, in: Capsule())
+                        .background(.primary, in: Capsule())
                         .fixedSize()
-                    Rectangle().fill(.white).frame(width: bandWidth + 6, height: 2)
+                    Rectangle().fill(.primary).frame(width: bandWidth + 6, height: 2)
                 }
                 .frame(width: bandX + bandWidth + 6, alignment: .trailing)
                 .offset(y: py - 11)
@@ -232,7 +232,7 @@ private struct TapeStrip: View {
                 p.move(to: CGPoint(x: bandX + bandWidth, y: aired))
                 p.addLine(to: CGPoint(x: cardX, y: top + pinHeight / 2))
             }
-            .stroke(Color.white.opacity(picked ? 0.9 : 0.35), lineWidth: 1.5)
+            .stroke(Color.primary.opacity(picked ? 0.9 : 0.35), lineWidth: 1.5)
             .allowsHitTesting(false)
             Pin(capture: c, picked: picked)
                 .frame(height: pinHeight)
@@ -259,7 +259,7 @@ private struct Pin: View {
         let playing = song.map(songs.isPlaying) ?? false
         HStack(spacing: 10) {
             CaptureCover(capture: capture, size: 44)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.white, lineWidth: picked ? 2 : 0))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.primary, lineWidth: picked ? 2 : 0))
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: capture.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text(verbatim: "\(capture.artist) · \(RadioFormat.clock(capture.heard_at_ms))").font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -274,7 +274,7 @@ private struct Pin: View {
             .accessibilityLabel(song == nil ? "Search" : playing ? "Pause" : "Play")
         }
         .padding(8)
-        .background(picked ? Color.white.opacity(0.1) : Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color.primary.opacity(picked ? 0.1 : 0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onTapGesture { songs.goBack(capture) }
         .contextMenu { CaptureMenu(capture: capture) }

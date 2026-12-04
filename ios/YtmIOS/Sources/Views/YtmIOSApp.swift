@@ -24,7 +24,9 @@ struct YtmIOSApp: App {
                     if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
                     if Demo.isOn {
                         Demo.seed(store: store, client: client, player: player)
-                        if Demo.radio, let station = radio.stations.first { radio.tune(station) }
+                        if Demo.radio, let station = radio.stations.first {
+                            radio.tune(Demo.broken ? Demo.brokenStation(station) : station)
+                        }
                         return
                     }
                     #endif
@@ -53,10 +55,18 @@ struct YtmIOSApp: App {
 /// with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
 /// `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue` what's open,
 /// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song.
+/// `-YtmDemoBroken YES` makes it fail for real: a song that won't load is played, or the
+/// station's stream can't be reached.
 enum Demo {
     static var isOn: Bool { UserDefaults.standard.bool(forKey: "YtmDemo") }
     static var panel: String? { UserDefaults.standard.string(forKey: "YtmDemoPanel") }
     static var radio: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRadio") }
+    static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
+
+    /// The station, at an address that can't resolve.
+    static func brokenStation(_ station: RadioStation) -> RadioStation {
+        RadioStation(name: station.name, url: "https://stream.invalid/live", about: station.about, added: false)
+    }
     static let searchQuery = "e"
 
     /// Now Playing opens over the area unless the panel is an area or a playlist.
@@ -109,6 +119,14 @@ enum Demo {
             byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: "PLdemo1", entry: entry)) }
         }
         player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"), context: "Late Night Drives")
+        if broken, !radio {
+            let wontLoad = TrackInputDTO(video_id: "zzzzzzzzzzz", title: "Won't Load", artist: "Sample", album: nil,
+                                         duration_secs: 200, art_url: inputs[0].art_url, is_upload: false)
+            store.upsertTracks([wontLoad])
+            if let track = store.tracks.first(where: { $0.video_id == wontLoad.video_id }) {
+                player.playList([track], startAt: 0, context: "Late Night Drives")
+            }
+        }
         client.showDemoSearch(Array(inputs.reversed().prefix(5)))
         store.upsertSmartPlaylist(SmartPlaylistDTO(
             id: "smart-demo", name: "Loved Lately", match_all: true,

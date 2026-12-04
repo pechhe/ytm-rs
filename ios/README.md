@@ -17,12 +17,12 @@ Native SwiftUI iOS client sharing the exact same Rust core (`crates/ytm-core`) a
 
 ## Layouts
 
-The areas are Radio, Library, Smart and Search; Settings opens from the account button at the top of Library. On iOS 26.1 and later, Debug builds offer three shell layouts to compare, picked with `-YtmShell a|b|c` or in Settings > Layout:
+The areas are Radio, Library, Smart and Search; Settings opens from the account button at the top of Library. On iOS 26.1 and later, every build offers three shell layouts to try, picked with `-YtmShell a|b|c` or in Settings > Layout (preview):
 - **A** (default): tabs along the bottom, with the player as the tab bar's accessory.
 - **B**: the player is the whole bottom bar, and the areas are the title's menu (a button on Radio, whose title is its switch).
 - **C**: tabs along the bottom, with the player a card above them that shrinks to a pill as a list scrolls.
 
-In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station.
+In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station; `-YtmDemoBroken YES` makes the song (or, with the radio, the station's stream) fail, to show how a failure reads. The demo flags work in Debug builds only.
 
 ## Radio engine
 

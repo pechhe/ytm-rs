@@ -246,7 +246,7 @@ public final class YTMClient: ObservableObject {
             playlistEntries = Dictionary(uniqueKeysWithValues: entries.map { id, read in (id, withRecentEdits(read, of: id)) })
             ownPlaylistIds = own
             saveCache()
-            lastStatus = "Synced \(lists.count) playlists, \(songs.count) songs"
+            lastStatus = String(localized: "Synced \(lists.count) playlists, \(songs.count) songs")
         } catch {
             guard scope == smartPlaylistAccountScope else { return }
             lastStatus = "Sync failed: \(error.localizedDescription)"

@@ -395,7 +395,8 @@ public final class DjAudioEngine: ObservableObject {
                 attachAndPlay(url: streamURL, token: token)
             } catch {
                 guard token == playToken else { return }
-                statusBanner = String(localized: "Can't play \(track.title): \(error.localizedDescription)")
+                // Shown under the song's title, which it needn't repeat.
+                statusBanner = String(localized: "Couldn't play this song: \(error.localizedDescription)")
                 isPlaying = false
             }
         }

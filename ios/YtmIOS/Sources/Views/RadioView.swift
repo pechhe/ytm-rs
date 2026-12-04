@@ -102,12 +102,17 @@ enum RadioFormat {
 extension RadioModel {
     /// What's on, as the station says, or how the stream is doing.
     var onAirLine: String? {
+        if let streamProblem { return streamProblem }
+        return health == .connecting ? String(localized: "Connecting…") : RadioFormat.worthShowing(nowPlaying)
+    }
+
+    /// Why the station isn't playing: its stream failed, dropped or ended.
+    var streamProblem: String? {
         switch health {
-        case .connecting: return String(localized: "Connecting…")
-        case .reconnecting: return String(localized: "The stream dropped. Reconnecting…")
-        case .failed(let why): return String(localized: "Couldn't play this station: \(why)")
-        case .ended: return String(localized: "The radio stream ended.")
-        case .idle, .ready: return RadioFormat.worthShowing(nowPlaying)
+        case .reconnecting: String(localized: "The stream dropped. Reconnecting…")
+        case .failed(let why): String(localized: "Couldn't play this station: \(why)")
+        case .ended: String(localized: "The radio stream ended.")
+        case .idle, .connecting, .ready: nil
         }
     }
 
@@ -292,7 +297,7 @@ struct StationTile: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
-            .fill(on ? Color.pink : Color.white.opacity(0.09))
+            .fill(on ? Color.pink : Color.primary.opacity(0.09))
             .frame(width: size, height: size)
             .overlay {
                 Text(verbatim: Self.mark(name))
@@ -300,7 +305,7 @@ struct StationTile: View {
                     .minimumScaleFactor(0.4)
                     .lineLimit(1)
                     .padding(.horizontal, size * 0.1)
-                    .foregroundStyle(on ? .black : .white)
+                    .foregroundStyle(on ? Color.black : .primary)
             }
     }
 }
@@ -372,7 +377,7 @@ struct CaptureRow: View {
         .buttonStyle(.plain)
         .padding(.vertical, 6)
         .padding(.horizontal, 8)
-        .background(highlighted ? Color.white.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(highlighted ? Color.primary.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onTapGesture { songs.open(capture) }
         .contextMenu { CaptureMenu(capture: capture) }
@@ -416,8 +421,8 @@ struct WhatsThisButton: View {
                 .symbolEffect(.variableColor.iterative, isActive: radio.isAsking)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.black)
-        .background(.white, in: Capsule())
+        .foregroundStyle(Color(.systemBackground))
+        .background(.primary, in: Capsule())
         .opacity(radio.bufferRange == nil ? 0.5 : 1)
         .disabled(radio.isAsking || radio.bufferRange == nil)
     }

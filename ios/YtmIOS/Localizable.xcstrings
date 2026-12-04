@@ -18,7 +18,28 @@
     "%lld h %lld min": {},
     "%lld min": {},
     "%lld s": {},
-    "%lld songs": {},
+    "%lld songs": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld song"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld songs"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "Account and Settings": {},
     "Add": {},
     "Add a stream": {},
@@ -37,7 +58,6 @@
     "Beat-matched · %llds phrase": {},
     "Beat-matched · %llds phrase · Harmonic": {},
     "Behind live": {},
-    "Can't play %@: %@": {},
     "Cancel": {},
     "Capture": {},
     "Capture failed: %@": {},
@@ -47,6 +67,7 @@
     "Couldn't add this stream": {},
     "Couldn't add to %@: %@": {},
     "Couldn't like %@: %@": {},
+    "Couldn't play this song: %@": {},
     "Couldn't play this station: %@": {},
     "Couldn't reach YouTube Music.": {},
     "Couldn't remove from %@: %@": {},
@@ -54,7 +75,6 @@
     "Couldn't search for stations: %@": {},
     "Couldn't unlike %@: %@": {},
     "Create": {},
-    "Debug builds only, to compare layouts.": {},
     "Delete": {},
     "DJ mixing": {},
     "DJ settings": {},
@@ -80,6 +100,51 @@
     "Go live": {},
     "Heard at %@ on %@": {},
     "Heard on the radio": {},
+    "Imported %lld liked timestamps": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %lld liked timestamp"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %lld liked timestamps"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Imported %lld watch-history plays": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %lld watch-history play"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %lld watch-history plays"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Layout (preview)": {},
     "https://…/stream": {},
     "Identifying the song…": {},
     "Import from Google Takeout": {},
@@ -88,7 +153,7 @@
     "Import Watch History JSON": {},
     "In Your Library": {},
     "Just identified · %@ · %@": {},
-    "Layout": {},
+    "Layouts to try before one is kept.": {},
     "Library": {},
     "Like": {},
     "Liked": {},
@@ -97,7 +162,28 @@
     "Live checks finished": {},
     "Looking for a match on YouTube Music…": {},
     "Match ALL rules (AND)": {},
-    "Merged %lld songs from the Mac snapshot": {},
+    "Merged %lld songs from the Mac snapshot": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Merged %lld song from the Mac snapshot"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Merged %lld songs from the Mac snapshot"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "More": {},
     "Name": {},
     "New Folder": {},
@@ -218,6 +304,58 @@
     "Stop": {},
     "Sync Library & Uploads Now": {},
     "Sync with Mac": {},
+    "Synced %lld playlists, %lld songs": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synced %#@playlists@, %#@songs@"
+          },
+          "substitutions": {
+            "playlists": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg playlist"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg playlists"
+                    }
+                  }
+                }
+              }
+            },
+            "songs": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg song"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg songs"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "Syncing...": {},
     "Tab bar with player accessory": {},
     "Tab bar with player card": {},
