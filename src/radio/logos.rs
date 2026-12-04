@@ -65,9 +65,15 @@ async fn look(http: &reqwest::Client, dir: &Path, lookups: &[String], url: &str,
     }
     let Some(lead) = lead else { return Ok(None) };
     let mut unsure = false;
+    // The homepage as it came, and where from (where its redirects ended), which its
+    // pictures' addresses are read from.
+    let mut page_at = lead.homepage.clone();
     let html = match &lead.homepage {
         Some(page) => match fetch(http, page, logo::MAX_PAGE_BYTES, false).await {
-            Ok((body, answered)) if logo::page_answered(page, answered.as_str()) => Some(String::from_utf8_lossy(&body).into_owned()),
+            Ok((body, answered)) if logo::page_answered(page, answered.as_str()) => {
+                page_at = Some(answered.into());
+                Some(String::from_utf8_lossy(&body).into_owned())
+            }
             Ok(_) => {
                 // Another site answered for it: a sign-in page in the way, most likely. Its
                 // pictures aren't the station's, and this look can't say there's none.
@@ -82,7 +88,7 @@ async fn look(http: &reqwest::Client, dir: &Path, lookups: &[String], url: &str,
         },
         None => None,
     };
-    for c in logo::candidates(lead.homepage.as_deref(), html.as_deref(), lead.favicon.as_deref()) {
+    for c in logo::candidates(page_at.as_deref(), html.as_deref(), lead.favicon.as_deref()) {
         match picture(http, dir, &c).await {
             Ok(_) => return Ok(Some(c)),
             Err(miss) => unsure |= miss == Miss::Unsure,
@@ -299,8 +305,9 @@ async fn fetch(http: &reqwest::Client, url: &str, cap: usize, whole: bool) -> Re
 }
 
 fn miss(e: reqwest::Error) -> Miss {
-    // A redirect off the web or past the limit, or an address that can't be asked.
-    if e.is_redirect() || e.is_builder() { Miss::Gone } else { Miss::Unsure }
+    // An address that can't be asked. A redirect that isn't followed (off the web, round
+    // and round, or past the limit) may be a sign-in page's doing: it may pass.
+    if e.is_builder() { Miss::Gone } else { Miss::Unsure }
 }
 
 enum Entry {
@@ -446,6 +453,9 @@ mod tests {
                 // Round and round, never anywhere.
                 "/loop/a" => (302, "/loop/b", Vec::new()),
                 "/loop/b" => (302, "/loop/a", Vec::new()),
+                // Redirect after redirect, to /far/10, which is /ok.
+                "/far/10" => return (302, "/ok".into(), Vec::new()),
+                p if p.starts_with("/far/") => return (302, format!("/far/{}", p[5..].parse::<u32>().unwrap_or(0) + 1), Vec::new()),
                 _ => (404, "", Vec::new()),
             };
             (status, location.to_owned(), body)
@@ -462,8 +472,11 @@ mod tests {
         assert_eq!(get("/missing", 100, true).await, Err(Miss::Gone));
         assert_eq!(get("/limited", 100, true).await, Err(Miss::Unsure));
         assert_eq!(get("/broken", 100, true).await, Err(Miss::Unsure));
-        assert_eq!(get("/off-the-web", 100, true).await, Err(Miss::Gone));
-        assert_eq!(get("/loop/a", 100, true).await, Err(Miss::Gone), "too many redirects");
+        // A redirect that isn't followed may be a sign-in page's doing.
+        assert_eq!(get("/off-the-web", 100, true).await, Err(Miss::Unsure));
+        assert_eq!(get("/loop/a", 100, true).await, Err(Miss::Unsure), "round and round");
+        assert_eq!(get("/far/0", 100, true).await, Err(Miss::Unsure), "past the limit");
+        assert_eq!(get(&format!("/far/{}", 11 - logo::MAX_REDIRECTS), 100, true).await, Ok(b"hello".to_vec()), "up to the limit");
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
         assert_eq!(fetch(&http(), &format!("http://{closed}/"), 100, true).await, Err(Miss::Unsure), "offline");
         assert_eq!(fetch(&http(), "file:///etc/hosts", 100, true).await, Err(Miss::Gone));
@@ -473,8 +486,14 @@ mod tests {
 
     #[tokio::test]
     async fn only_definite_misses_settle_on_no_logo() {
+        // What's asked of anywhere but the directory.
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         // The directory's answer for each path under /dir/ names /<the rest> as its picture.
         let web = server(|path, web| {
+            if !path.starts_with("/dir/") {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+            }
+            let portal = web.replace("127.0.0.1", "localhost");
             let (status, body) = match path {
                 "/dir/down" => (502, Vec::new()),
                 "/dir/none" => (200, b"[]".to_vec()),
@@ -510,6 +529,16 @@ mod tests {
                 "/home" => (200, b"<html><head><title>Kiosk</title></head></html>".to_vec()),
                 "/home-moved" => return (302, format!("{web}/home"), Vec::new()),
                 "/home-portal" => return (302, web.replace("127.0.0.1", "localhost") + "/sign-in", Vec::new()),
+                // A sign-in page sending it round and round, or on and on.
+                "/home-loop" | "/portal-loop.png" => return (302, format!("{portal}/loop-a"), Vec::new()),
+                "/loop-a" => return (302, format!("{portal}/loop-b"), Vec::new()),
+                "/loop-b" => return (302, format!("{portal}/loop-a"), Vec::new()),
+                "/home-far" => return (302, format!("{portal}/far/0"), Vec::new()),
+                p if p.starts_with("/far/") => return (302, format!("{portal}/far/{}", p[5..].parse::<u32>().unwrap_or(0) + 1), Vec::new()),
+                // A homepage that moved on its own site, its icon beside where it went.
+                "/station" => return (302, format!("{web}/stations/kiosk/"), Vec::new()),
+                "/stations/kiosk/" => (200, br#"<html><head><link rel="icon" sizes="128x128" href="logo.png"></head></html>"#.to_vec()),
+                "/stations/kiosk/logo.png" => (200, png(128, 128)),
                 "/forbidden" => (403, Vec::new()),
                 _ => (404, Vec::new()),
             };
@@ -522,7 +551,10 @@ mod tests {
             let (dir, lookups) = (dir.clone(), paths.iter().map(|p| format!("{web}/dir/{p}")).collect::<Vec<_>>());
             async move { look(&http(), &dir, &lookups, "https://kiosk.example/stream", "Kiosk").await }
         };
+        // The directory doesn't know it: so there's no website to look at, and nothing left
+        // to try. (A station's website is known only from the directory.)
         assert_eq!(find(&["none", "none"]).await, Ok(None), "the directory doesn't know it");
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "nothing else to ask");
         assert_eq!(find(&["down"]).await, Err(Miss::Unsure), "the directory couldn't say");
         assert_eq!(find(&["none", "down"]).await, Err(Miss::Unsure));
         assert_eq!(find(&["missing.png"]).await, Ok(None), "its picture isn't there");
@@ -543,6 +575,11 @@ mod tests {
         assert_eq!(find(&["home/home"]).await, Ok(None), "its website has no logo");
         assert_eq!(find(&["home/home-moved"]).await, Ok(None), "nor once it's moved itself");
         assert_eq!(find(&["home/home-portal"]).await, Err(Miss::Unsure), "a sign-in page answered for its website");
+        assert_eq!(find(&["home/home-loop"]).await, Err(Miss::Unsure), "a sign-in page sent its website round and round");
+        assert_eq!(find(&["home/home-far"]).await, Err(Miss::Unsure), "a sign-in page sent its website on and on");
+        assert_eq!(find(&["portal-loop.png"]).await, Err(Miss::Unsure), "a sign-in page sent its picture round and round");
+        let beside = format!("{web}/stations/kiosk/logo.png");
+        assert_eq!(find(&["home/station"]).await, Ok(Some(beside)), "an icon beside where its homepage moved to");
         let logo = format!("{web}/logo.png");
         assert_eq!(find(&["logo.png"]).await, Ok(Some(logo.clone())));
         let kept = read_kept(&crate::images::disk_path(&dir, &logo)).unwrap();

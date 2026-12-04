@@ -629,11 +629,15 @@ enum RadioLogos {
         guard let lead else { return nil }
         var unsure = false
         var html: String?
+        // The homepage as it came, and where from (where its redirects ended), which its
+        // pictures' addresses are read from.
+        var pageAt = lead.homepage
         if let page = lead.homepage {
             do {
                 let (body, answered) = try await fetch(page, cap: limits.max_page_bytes, whole: false)
                 if page.withCString({ p in answered.withCString { ytm_radio_logo_page_answered(p, $0) } }) {
                     html = String(decoding: body, as: UTF8.self)
+                    pageAt = answered
                 } else {
                     // Another site answered for it: a sign-in page in the way, most likely. Its
                     // pictures aren't the station's, and this look can't say there's none.
@@ -644,7 +648,7 @@ enum RadioLogos {
                 unsure = unsure || error as? Miss != .gone
             }
         }
-        let candidates = cString(lead.homepage) { h in cString(html) { p in cString(lead.favicon) { f in
+        let candidates = cString(pageAt) { h in cString(html) { p in cString(lead.favicon) { f in
             radioJSON([String].self, ytm_radio_logo_candidates_json(h, p, f))
         } } } ?? []
         for candidate in candidates {
@@ -872,9 +876,9 @@ enum RadioLogos {
         guard let http = response as? HTTPURLResponse else { throw Miss.gone }
         let answered = http.url?.absoluteString ?? address
         guard (200..<300).contains(http.statusCode) else {
-            // A redirect left unfollowed (off the web, or one too many) is a miss for good.
-            let gone = (300..<400).contains(http.statusCode)
-                || address.withCString { a in answered.withCString { ytm_radio_logo_gone(UInt16(clamping: http.statusCode), a, $0) } }
+            // A redirect left unfollowed (off the web, or one too many) is no client error:
+            // it may be a sign-in page's doing, and pass.
+            let gone = address.withCString { a in answered.withCString { ytm_radio_logo_gone(UInt16(clamping: http.statusCode), a, $0) } }
             throw gone ? Miss.gone : Miss.unsure
         }
         // Too big: a miss if its site said so, else it may be a sign-in page in the way.
@@ -903,7 +907,9 @@ enum RadioLogos {
 
     private static func miss(_ error: Error) -> Miss {
         switch (error as? URLError)?.code {
-        case .badURL?, .unsupportedURL?, .httpTooManyRedirects?, .redirectToNonExistentLocation?: .gone
+        // An address that can't be asked. A redirect that can't be followed (round and
+        // round, or past the limit) may be a sign-in page's doing: it may pass.
+        case .badURL?, .unsupportedURL?: .gone
         default: .unsure
         }
     }

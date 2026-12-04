@@ -8,7 +8,9 @@
 //! [`too_big_gone`], or a picture that isn't a logo), settle on none, and only when the
 //! station's own website answered for itself ([`page_answered`]); a failure that may pass
 //! is asked again after [`retry_after`]. A Wi-Fi sign-in page put in the way (by a
-//! redirect, or a proxy) is one that may pass. The presets come with theirs (see `presets`).
+//! redirect, or a proxy) is one that may pass, and so is a redirect that can't be followed
+//! (round and round, past [`MAX_REDIRECTS`], or off the web). The presets come with theirs
+//! (see `presets`).
 
 use url::Url;
 
@@ -184,7 +186,9 @@ struct Candidate {
 
 /// The pictures to try for a station, best first: the directory's picture, the website's
 /// own icons (the biggest first), the usual home-screen icon's address, then the
-/// website's share picture. `html` is the `homepage` page, if it could be had. Pictures
+/// website's share picture. `html` is the `homepage` page, if it could be had, and then
+/// `homepage` is where it came from (where its redirects ended), so the addresses it gives
+/// are read as a browser reads them. Pictures
 /// the apps can't draw (SVG, ICO) and ones the page says are small are left out.
 pub fn candidates(homepage: Option<&str>, html: Option<&str>, favicon: Option<&str>) -> Vec<String> {
     let page = homepage.and_then(|h| Url::parse(h).ok()).filter(|u| matches!(u.scheme(), "http" | "https"));
@@ -223,12 +227,17 @@ fn drawable(url: &str) -> bool {
     matches!(u.scheme(), "http" | "https") && !path.ends_with(".svg") && !path.ends_with(".ico") && !path.ends_with(".gif")
 }
 
-/// The icons and share picture a page's `<head>` names.
+/// The icons and share picture a page's `<head>` names, read from `page`'s address (or
+/// the one its `<base href>` gives).
 fn page_pictures(page: &Url, html: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
     let mut card_size = (None, None);
     let mut cards = Vec::new();
-    for (tag, attrs) in tags(html) {
+    let tags = tags(html);
+    let base = tags.iter().filter(|(tag, _)| tag == "base").find_map(|(_, attrs)| attrs.iter().find(|(n, _)| n == "href"));
+    let based = base.and_then(|(_, href)| page.join(href.trim()).ok()).filter(|b| matches!(b.scheme(), "http" | "https"));
+    let page = based.as_ref().unwrap_or(page);
+    for (tag, attrs) in tags.iter() {
         let get = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         match tag.as_str() {
             "link" => {
@@ -292,7 +301,7 @@ fn side_of(sizes: &str) -> Option<u32> {
         .max()
 }
 
-/// The `<link>` and `<meta>` tags in `html`, each with its attributes (names lowercased).
+/// The `<base>`, `<link>` and `<meta>` tags in `html`, each with its attributes (names lowercased).
 fn tags(html: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut out = Vec::new();
     let mut rest = html;
@@ -303,7 +312,7 @@ fn tags(html: &str) -> Vec<(String, Vec<(String, String)>)> {
         if name == "body" {
             break;
         }
-        if name != "link" && name != "meta" {
+        if !matches!(name.as_str(), "base" | "link" | "meta") {
             continue;
         }
         let (attrs, after) = attributes(&rest[name_end..]);
@@ -459,6 +468,18 @@ mod tests {
         assert_eq!(retry_after(0), None);
         assert_eq!([1, 2, 3].map(retry_after), [Some(60), Some(600), Some(3600)]);
         assert_eq!(retry_after(4), None, "enough for one run");
+    }
+
+    #[test]
+    fn a_pages_icons_are_read_from_where_it_came_from() {
+        let html = r#"<head><link rel="icon" sizes="128x128" href="logo.png"></head>"#;
+        // /station redirected here: its icon is beside it, not at the site's root.
+        let moved = "https://kiosk.example/stations/kiosk/";
+        assert_eq!(candidates(Some(moved), Some(html), None)[0], "https://kiosk.example/stations/kiosk/logo.png");
+        let based = r#"<head><base href="/static/"><link rel="icon" sizes="128x128" href="logo.png"></head>"#;
+        assert_eq!(candidates(Some(moved), Some(based), None)[0], "https://kiosk.example/static/logo.png", "as its <base> says");
+        let odd = r#"<head><base href="javascript:void(0)"><link rel="icon" sizes="128x128" href="logo.png"></head>"#;
+        assert_eq!(candidates(Some(moved), Some(odd), None)[0], "https://kiosk.example/stations/kiosk/logo.png", "a <base> off the web isn't");
     }
 
     #[test]
