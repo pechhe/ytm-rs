@@ -56,8 +56,10 @@ pub fn take_opened() -> Vec<(String, String)> {
     Vec::new()
 }
 
-/// Dev hook: a followed show's notification for the station streaming from `url` (named
-/// `name`) pressed, as the OS hands it to the app. Whether notifications are made here.
+/// Dev hook, in debug builds: a followed show's notification for the station streaming
+/// from `url` (named `name`) pressed, as the OS hands it to the app. Whether notifications
+/// are made here.
+#[cfg(debug_assertions)]
 pub fn dev_press(url: &str, name: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -72,7 +74,8 @@ pub fn dev_press(url: &str, name: &str) -> bool {
     }
 }
 
-/// Dev hook: logs the notifications pending and delivered.
+/// Dev hook, in debug builds: logs the notifications pending and delivered.
+#[cfg(debug_assertions)]
 pub fn dev_report() {
     #[cfg(target_os = "macos")]
     mac::dev_report();

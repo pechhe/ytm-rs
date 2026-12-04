@@ -99,13 +99,15 @@ fn user_info(alert: &Alert) -> Retained<NSDictionary> {
     unsafe { Retained::cast_unchecked(info) }
 }
 
-/// Dev hook: a notification for `alert` pressed, as the delegate has it, short of macOS's
-/// own click (see `YTM_SCRIPT`'s `n:` step).
+/// Dev hook, in debug builds: a notification for `alert` pressed, as the delegate has it,
+/// short of macOS's own click (see `YTM_SCRIPT`'s `n:` step).
+#[cfg(debug_assertions)]
 pub fn dev_press(alert: &Alert) {
     pressed(&user_info(alert));
 }
 
-/// Dev hook: logs what's waiting to show and what has shown.
+/// Dev hook, in debug builds: logs what's waiting to show and what has shown.
+#[cfg(debug_assertions)]
 pub fn dev_report() {
     let Some(center) = center() else { return };
     let pending = RcBlock::new(|list: NonNull<NSArray<UNNotificationRequest>>| {
