@@ -248,16 +248,18 @@ impl Timeline {
         // bar: along what's held (the player bar) and along the last three hours (On air and
         // the Tape), which is how far behind live it is. The ends easing onto a step can
         // outrun it for a frame, and after a pause it's drawn where it stopped while playback
-        // starts from a little before. Within a step of the reading; further off is a real
-        // change (a stall), drawn as it is.
-        if moving && !pinned && !fresh && self.seek.is_none() {
-            if let Some(last) = self.knob {
+        // starts from a little before. From a seek on too, while it waits for the output
+        // (the readings till then are the old playhead's): only the jump itself goes back.
+        // Within a step of the reading; further off is a real change (a stall), drawn as it is.
+        if moving && !pinned {
+            if !fresh && let Some(last) = self.knob {
                 let mut want = from_at + (last.ratio * (live_at - from_at) as f64).ceil() as i64;
                 while want < live_at && along(from_at, live_at, want) < last.ratio {
                     want += 1;
                 }
                 let want = want.max(live_at - last.behind).min(live_at);
-                if want > pos && (want - snap.position_ms.unwrap_or(pos)) as f64 <= JUMP_MS {
+                let heard = if self.seek.is_some() { pos } else { snap.position_ms.unwrap_or(pos) };
+                if want > pos && (want - heard) as f64 <= JUMP_MS {
                     pos = want;
                     self.pos.set(want, now);
                 }
@@ -425,6 +427,28 @@ mod tests {
         assert_eq!(shown[0].pos, old + 6_000, "drawn where it went, at once");
         // Within 2 s it's what's read again, and stays so.
         assert!(shown[(CONFIRM_S * 60.0) as usize + 1..].iter().all(|s| s.pos == old), "{:?}", shown.last());
+    }
+
+    #[test]
+    fn from_a_seek_on_the_playhead_never_goes_back_while_it_waits_for_the_output() {
+        // 6 s segments, so the live end eases on faster than a second a second at times. 5 s
+        // forward; the output lands 4 s past it (on a segment's start) a second later, so
+        // the seek is waited on for 2 s, then drawn where it's heard.
+        for chunk in [900, 6_000] {
+            let mut tl = Timeline::default();
+            run(&mut tl, 0.0, 20.0, |t| reading(t, 30_000, chunk, None));
+            let heard = reading(20.0, 30_000, chunk, None).position_ms.unwrap();
+            tl.jump(Some(heard + 5_000));
+            let shown = run(&mut tl, 20.0, 6.0, |t| reading(t, if t < 21.0 { 30_000 } else { 21_000 }, chunk, None));
+            assert_eq!(shown[0].pos, heard + 5_000);
+            for (a, b) in shown.iter().zip(&shown[1..]) {
+                assert!(b.live - b.pos <= a.live - a.pos, "{chunk} ms chunks: it fell further behind live ({a:?} → {b:?})");
+                assert!(b.hours(b.pos) >= a.hours(a.pos) && b.ratio(b.pos) >= a.ratio(a.pos), "{chunk} ms chunks: went back ({a:?} → {b:?})");
+            }
+            let last = shown.last().unwrap();
+            let now_heard = reading(25.98, 21_000, chunk, None).position_ms.unwrap();
+            assert!((last.pos - now_heard).abs() < 1_000, "{chunk} ms chunks: drawn where it's heard ({} ms off)", last.pos - now_heard);
+        }
     }
 
     #[test]

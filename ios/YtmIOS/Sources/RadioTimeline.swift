@@ -181,14 +181,16 @@ struct RadioTimeline {
         // bar: along what's held (the player card) and along the last three hours (On Air and
         // the Tape), which is how far behind live it is. The ends easing onto a step can
         // outrun it for a moment, and after a pause it's drawn where it stopped while playback
-        // starts from a little before. Within a step of the reading; further off is a real
-        // change (a stall), drawn as it is.
-        if moving && !pinned && !fresh && !jumped && seek == nil {
-            if let last = knob {
+        // starts from a little before. From a seek on too, while it waits for the output (the
+        // readings till then are the old playhead's): only the jump itself goes back. Within
+        // a step of the reading; further off is a real change (a stall), drawn as it is.
+        if moving && !pinned {
+            if !fresh && !jumped, let last = knob {
                 var want = fromAt + Int64((last.ratio * Double(liveAt - fromAt)).rounded(.up))
                 while want < liveAt && Self.along(fromAt, liveAt, want) < last.ratio { want += 1 }
                 want = min(liveAt, max(want, liveAt - last.behind))
-                if want > at && Double(want - (reading ?? at)) <= Steady.jumpMs {
+                let heard = seek != nil ? at : (reading ?? at)
+                if want > at && Double(want - heard) <= Steady.jumpMs {
                     at = want
                     position.set(want, now: now)
                 }

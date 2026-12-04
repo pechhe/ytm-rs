@@ -105,6 +105,24 @@ struct RadioTimelineProbe {
         check(waited.dropFirst(Int(RadioTimeline.confirmS * 60) + 1).allSatisfy { $0.position == heard },
               "a seek the output never reached gives way to what's read: \(waited.last!)")
 
+        // From a seek on, it never goes back while it waits for the output: 5 s forward, the
+        // output landing 4 s past it (a segment's start) a second later, then drawn as heard.
+        for chunk: Int64 in [900, 6_000] {
+            var ahead = RadioTimeline()
+            _ = run(&ahead, from: 0, secs: 20, behind: 30_000, chunk: chunk, pinned: false)
+            let was = reading(20, behind: 30_000, chunk: chunk).1
+            ahead.jump(to: was + 5_000)
+            let held = run(&ahead, from: 20, secs: 1, behind: 30_000, chunk: chunk, pinned: false)
+            let landed = run(&ahead, from: 21, secs: 5, behind: 21_000, chunk: chunk, pinned: false)
+            check(held.first!.position == was + 5_000, "\(chunk) ms chunks: a seek is drawn where it went at once")
+            let all = held + landed
+            for (a, b) in zip(all, all.dropFirst()) {
+                check(b.ago(b.position) <= a.ago(a.position) && b.ratio(b.position) >= a.ratio(a.position),
+                      "\(chunk) ms chunks: waiting on a seek, it went back (\(a) → \(b))")
+            }
+            check(abs(all.last!.position - reading(25.98, behind: 21_000, chunk: chunk).1) < 1_000, "\(chunk) ms chunks: then drawn where it's heard")
+        }
+
         if failures.isEmpty {
             print("PASS: the rewind bars' playhead is pinned while live, stays put paused, goes to a seek at once, and otherwise never goes back or hops")
         } else {
