@@ -1542,15 +1542,25 @@ impl LibraryDb {
     // ---- Radio ----
 
     pub fn add_radio_capture(&self, c: &RadioCapture) -> Result<()> {
+        self.add_radio_capture_if(c, || Some(())).map(drop)
+    }
+
+    /// Saves `c` if `wanted` still wants it once it's written: the write, and any wait for
+    /// another writer, come before `wanted` is asked, and only the commit after. So whatever
+    /// `wanted` locks is held for no I/O but the commit, and what it guards sees the capture
+    /// wholly saved or not at all. Its guard comes back, still held, when it's saved.
+    pub fn add_radio_capture_if<G>(&self, c: &RadioCapture, wanted: impl FnOnce() -> Option<G>) -> Result<Option<G>> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT OR REPLACE INTO radio_captures (id, station, heard_at_ms, title, artist, track_json, sure) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![c.id, c.station, c.heard_at_ms, c.title, c.artist, c.track_json, c.sure as i32],
         )?;
         Self::index_capture(&tx, c, false)?;
+        // Not wanted: dropped, it's rolled back.
+        let Some(guard) = wanted() else { return Ok(None) };
         tx.commit()?;
-        Ok(())
+        Ok(Some(guard))
     }
 
     /// The newest first.
@@ -1562,20 +1572,42 @@ impl LibraryDb {
         let mut stmt = conn.prepare(
             "SELECT id, station, heard_at_ms, title, artist, track_json, sure FROM radio_captures ORDER BY heard_at_ms DESC LIMIT ?1",
         )?;
-        let rows = stmt
-            .query_map([limit], |r| {
-                Ok(RadioCapture {
-                    id: r.get(0)?,
-                    station: r.get(1)?,
-                    heard_at_ms: r.get(2)?,
-                    title: r.get(3)?,
-                    artist: r.get(4)?,
-                    track_json: r.get(5)?,
-                    sure: r.get::<_, i32>(6)? != 0,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let rows = stmt.query_map([limit], Self::radio_capture_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// The capture of this song (title and artist, in any case, "Élan" as "élan") on
+    /// `station` in the same airing: heard within `within_ms` of `at_ms`, the nearest if
+    /// more. However many captures came since.
+    pub fn radio_capture_near(&self, station: &str, title: &str, artist: &str, at_ms: i64, within_ms: i64) -> Result<Option<RadioCapture>> {
+        let conn = self.conn.lock().unwrap();
+        // SQLite's NOCASE folds only ASCII: the station's captures in the airing, nearest
+        // first, are compared here instead (a few dozen at most).
+        let mut stmt = conn.prepare(
+            "SELECT id, station, heard_at_ms, title, artist, track_json, sure FROM radio_captures
+             WHERE station = ?1 AND heard_at_ms > ?2 - ?3 AND heard_at_ms < ?2 + ?3
+             ORDER BY ABS(heard_at_ms - ?2)",
+        )?;
+        let (title, artist) = (fold_case(title), fold_case(artist));
+        for c in stmt.query_map(params![station, at_ms, within_ms], Self::radio_capture_row)? {
+            let c = c?;
+            if fold_case(&c.title) == title && fold_case(&c.artist) == artist {
+                return Ok(Some(c));
+            }
+        }
+        Ok(None)
+    }
+
+    fn radio_capture_row(r: &rusqlite::Row) -> rusqlite::Result<RadioCapture> {
+        Ok(RadioCapture {
+            id: r.get(0)?,
+            station: r.get(1)?,
+            heard_at_ms: r.get(2)?,
+            title: r.get(3)?,
+            artist: r.get(4)?,
+            track_json: r.get(5)?,
+            sure: r.get::<_, i32>(6)? != 0,
+        })
     }
 
     pub fn remove_radio_capture(&self, id: &str) -> Result<()> {
@@ -2120,6 +2152,14 @@ impl LibraryDb {
         )?;
         Ok(())
     }
+}
+
+/// `s` in one case and one form, Unicode-wide: what case-insensitive comparison goes by
+/// ("ß" as "SS", a final "ς" as "σ", an "É" typed as "E" and an accent as the one "É").
+/// Canonical forms only, as Swift's `caseInsensitiveCompare`: "ﬁ" stays apart from "fi".
+fn fold_case(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfd().collect::<String>().to_uppercase().to_lowercase().nfc().collect()
 }
 
 pub fn now_unix() -> i64 {
@@ -3197,6 +3237,43 @@ mod tests {
         assert_eq!(db.radio_stations().unwrap()[0].name, "A renamed");
         db.remove_radio_station("https://a/stream").unwrap();
         assert!(db.radio_stations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_same_airing_is_found_however_many_captures_came_since() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let t = 1_700_000_000_000;
+        let add = |id: &str, station: &str, title: &str, at: i64| {
+            db.add_radio_capture(&RadioCapture { id: id.into(), station: station.into(), heard_at_ms: at, title: title.into(), artist: "Artist".into(), track_json: None, sure: true }).unwrap();
+        };
+        add("a", "Rinse FM", "Song A", t);
+        add("a-earlier", "Rinse FM", "Song A", t - 10 * 60_000);
+        // Twelve songs since, newer than it, and the same song on another station.
+        for n in 0..12 {
+            add(&format!("n{n}"), "Rinse FM", &format!("Song {n}"), t + (n + 1) * 4 * 60_000);
+        }
+        add("other", "NTS 1", "Song A", t + 60_000);
+        let near = |station: &str, title: &str, artist: &str, at: i64| db.radio_capture_near(station, title, artist, at, 15 * 60_000).unwrap().map(|c| c.id);
+        // Rewound to A an hour of captures later: A's, in any case, the nearest of two.
+        assert_eq!(near("Rinse FM", "song a", "ARTIST", t + 2 * 60_000).as_deref(), Some("a"));
+        assert_eq!(near("Rinse FM", "Song A", "Artist", t - 9 * 60_000).as_deref(), Some("a-earlier"));
+        // Another station's, or long after: none.
+        assert_eq!(near("NTS 2", "Song A", "Artist", t).as_deref(), None);
+        assert_eq!(near("Rinse FM", "Song A", "Artist", t + 16 * 60_000).as_deref(), None);
+        assert_eq!(near("Rinse FM", "Song A", "Someone Else", t).as_deref(), None);
+        // In any case beyond ASCII too, as the iPhone always matched them.
+        db.add_radio_capture(&RadioCapture { id: "élan".into(), station: "FIP".into(), heard_at_ms: t, title: "Élan".into(), artist: "Ólafur Arnalds".into(), track_json: None, sure: true }).unwrap();
+        db.add_radio_capture(&RadioCapture { id: "straße".into(), station: "FIP".into(), heard_at_ms: t + 60_000, title: "Straße".into(), artist: "ΣΟΦΙΑ".into(), track_json: None, sure: true }).unwrap();
+        assert_eq!(near("FIP", "élan", "ólafur arnalds", t + 30_000).as_deref(), Some("élan"));
+        assert_eq!(near("FIP", "ÉLAN", "ÓLAFUR ARNALDS", t).as_deref(), Some("élan"));
+        assert_eq!(near("FIP", "STRASSE", "σοφια", t + 60_000).as_deref(), Some("straße"));
+        assert_eq!(near("FIP", "Elan", "Olafur Arnalds", t).as_deref(), None, "an accent is still a different letter");
+        // Either side in another normal form (NFD: "E" then a combining acute), as stored by
+        // an older version or as Shazam or the iPhone spells it.
+        assert_eq!(near("FIP", "E\u{301}LAN", "O\u{301}LAFUR ARNALDS", t).as_deref(), Some("élan"));
+        db.add_radio_capture(&RadioCapture { id: "nfd".into(), station: "FIP".into(), heard_at_ms: t + 2 * 60_000, title: "Cafe\u{301}".into(), artist: "Zoe\u{308}".into(), track_json: None, sure: true }).unwrap();
+        assert_eq!(near("FIP", "CAFÉ", "zoë", t + 2 * 60_000).as_deref(), Some("nfd"), "a stored row in NFD still matches");
+        assert_eq!(near("FIP", "Cafe", "Zoe", t + 2 * 60_000).as_deref(), None, "an accent apart is still a different letter");
     }
 
     #[test]

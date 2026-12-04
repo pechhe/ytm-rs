@@ -39,13 +39,10 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     } else {
         header(app, ui, snap);
         ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            capture_toggle(app, ui, snap);
-            if let Some(status) = capture_status(snap) {
-                dim(ui, &status, 13.0);
-            }
-        });
-        ui.add_space(8.0);
+        if let Some(status) = capture_status(snap) {
+            dim(ui, &status, 13.0);
+            ui.add_space(8.0);
+        }
         tape(app, ui, snap, accent);
     }
     if !app.radio_ui.history.rows.is_empty() {
@@ -135,9 +132,10 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         nothing_held(ui, snap);
         return;
     };
-    let start = live - HOLDS_MS;
+    let Some(drawn) = drawn(app, ui, snap) else { return };
+    let start = drawn.live - HOLDS_MS;
     // The station's shows get a lane of their own under the clock.
-    let show_lane = if shows::on_tape(snap, start, live) { 34.0 } else { 0.0 };
+    let show_lane = if shows::on_tape(snap, start, drawn.live) { 34.0 } else { 0.0 };
     let (panel, _) = ui.allocate_exact_size(vec2(ui.available_width(), 300.0 + show_lane), Sense::hover());
     widgets::fill_rounded(ui, panel, theme::card_radius().max(14.0), theme::glass_panel(0.04));
     let inner = panel.shrink2(vec2(24.0, 18.0));
@@ -146,12 +144,16 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let band = Rect::from_min_max(pos2(inner.left(), pins.bottom() + 8.0), pos2(inner.right(), pins.bottom() + 72.0));
     let axis = Rect::from_min_max(pos2(inner.left(), band.bottom() + 8.0), pos2(inner.right(), inner.bottom() - show_lane));
     let lane = Rect::from_min_max(pos2(inner.left(), axis.bottom() + 4.0), inner.max);
-    let x_of = |ms: i64| band.left() + band.width() * ((ms - start) as f32 / HOLDS_MS as f32).clamp(0.0, 1.0);
+    // The tape's one mapping from a moment to x (`Shown::hours`): three hours back from the
+    // steadied live end, so the pins, the playhead, the clock and anything else laid along
+    // the tape (the shows' blocks) move together, and the playhead only goes forward as it
+    // plays. The raw span (`from`, `live`) only bounds where a drag may seek.
+    let x_of = |ms: i64| band.left() + band.width() * drawn.hours(ms);
     let ms_at = |x: f32| (start + (((x - band.left()) / band.width()).clamp(0.0, 1.0) * HOLDS_MS as f32) as i64).max(from);
     let resp = ui.interact(band.union(axis), ui.scope_id().with("radio-tape"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-    let pos = drag(app, &resp, ms_at).or(snap.position_ms).unwrap_or(live);
+    let pos = drag(app, &resp, ms_at).unwrap_or(drawn.pos);
     let p = ui.painter();
-    let held_x = x_of(from);
+    let held_x = x_of(drawn.from);
     // Not held yet: hatched, with a word on it where there's room.
     if held_x > band.left() + 4.0 {
         let gone = Rect::from_min_max(band.min, pos2(held_x - 4.0, band.bottom()));
@@ -178,7 +180,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     // The clock: a tick every quarter hour, a time every half.
     let quarter = 15 * 60_000;
     let mut t = (start / quarter + 1) * quarter;
-    while t < live {
+    while t < drawn.live {
         let x = x_of(t);
         let local = chrono::DateTime::from_timestamp_millis(t).map(|d| d.with_timezone(&chrono::Local));
         let half = local.is_some_and(|d| chrono::Timelike::minute(&d) % 30 == 0);
@@ -191,14 +193,14 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     }
     // Live, at the right end, until the stream gives up.
     if !stream_failed(snap) {
-        live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, playing(snap) && pos >= live - LIVE_MS);
+        live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, playing(snap) && is_live(app, snap));
         let g = widgets::galley(ui, crate::tr!("radio-live"), theme::semibold(12.0), accent, f32::INFINITY);
         p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
     }
 
     let mut acts = Vec::new();
     if show_lane > 0.0
-        && let Some(at) = shows::tape_lane(ui, lane, band, snap, (start, live, from, pos), x_of)
+        && let Some(at) = shows::tape_lane(ui, lane, band, snap, (start, drawn.live, from, pos), x_of)
     {
         acts.push(Act::GoBack(at));
     }
@@ -303,10 +305,11 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         }
         shows::start_pill(app, ui, snap, pos);
         let behind = live - pos;
-        if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
+        let badge = playback_badge(snap, is_live(app, snap));
+        if badge == Some(PlaybackBadge::Behind) && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
             go_live(app);
         }
-        if let Some(badge) = playback_badge(snap, behind) {
+        if let Some(badge) = badge {
             ui.add_space(8.0);
             let (text, ink) = match badge {
                 PlaybackBadge::Live => (crate::tr!("radio-live").to_owned(), accent),

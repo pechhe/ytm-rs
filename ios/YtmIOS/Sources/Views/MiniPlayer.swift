@@ -83,6 +83,8 @@ struct PlayerActions {
     let canSecond: Bool
     /// The second button's work is under way.
     var secondBusy = false
+    /// The second button is a switch, and on: "What's this song?".
+    var secondOn = false
 
     init(_ playing: Playing, player: DjAudioEngine, radio: RadioModel, handoff: HandoffModel) {
         switch playing {
@@ -98,11 +100,12 @@ struct PlayerActions {
             toggleSymbol = radio.playPauseIcon
             toggleLabel = radio.playPauseLabel
             toggle = radio.playPause
-            second = radio.identify
-            secondSymbol = "shazam.logo"
+            second = { radio.setCapturing(!radio.capturing) }
+            secondSymbol = radio.capturing ? "waveform" : "shazam.logo"
             secondLabel = "What's this song?"
-            canSecond = !radio.isAsking && radio.bufferRange != nil
-            secondBusy = radio.isAsking
+            canSecond = true
+            secondOn = radio.capturing
+            secondBusy = radio.capturing && radio.isAsking
         case let .remote(state):
             toggleSymbol = state.playing ? "pause.fill" : "play.fill"
             toggleLabel = state.playing ? "Pause on Mac" : "Resume on Mac"
@@ -288,10 +291,17 @@ struct PlayerButtons: View {
                 Image(systemName: actions.secondSymbol)
                     .font(size == .compact ? .body : .title3)
                     .symbolEffect(.variableColor.iterative, isActive: actions.secondBusy)
+                    .contentTransition(.symbolEffect(.replace))
+                    .foregroundStyle(actions.secondOn ? Color(.systemBackground) : .primary)
+                    // On, filled, as "What's this song?" is on the Radio screen.
+                    .background {
+                        if actions.secondOn { Circle().fill(.primary).frame(width: 32, height: 32) }
+                    }
                     .frame(width: 40, height: 40)
             }
             .disabled(!actions.canSecond)
             .accessibilityLabel(String(localized: actions.secondLabel))
+            .accessibilityAddTraits(actions.secondOn ? .isSelected : [])
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
@@ -388,10 +398,14 @@ struct PlayerProgress: View {
             Self.line(position: player.positionSecs, duration: player.durationSecs)
         case .radio:
             let held = radio.bufferRange.map { Double($0.upperBound - $0.lowerBound) / 1000 } ?? 0
+            // Drawn steadied (full while live), gliding between readings; a seek, going live
+            // or a new station goes there at once.
+            let drawn = radio.shown
             HStack(spacing: 10) {
                 Text(verbatim: held > 0 ? "−" + Self.time(held) : "")
-                ProgressView(value: max(0, held - radio.behindLive), total: max(1, held))
+                ProgressView(value: drawn.map { $0.ratio($0.position) } ?? 0)
                     .tint(.primary)
+                    .animation(drawn?.jumped == false ? .linear(duration: 0.25) : nil, value: drawn)
                 LiveMark()
             }
             .font(.caption2.monospacedDigit())

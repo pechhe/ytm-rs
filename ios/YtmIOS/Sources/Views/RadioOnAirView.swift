@@ -332,16 +332,19 @@ struct RewindBar: View {
 
     var body: some View {
         if let range = radio.bufferRange {
-            let live = range.upperBound
+            // Drawn steadied; said as read.
+            let live = radio.shown?.live ?? range.upperBound
             let oldest = range.lowerBound
             let start = live - RadioFormat.holdsMs
-            let position = scrub ?? radio.position ?? live
+            let position = scrub ?? radio.shown?.position ?? radio.position ?? live
             VStack(spacing: 8) {
                 GeometryReader { geo in
                     let w = geo.size.width
-                    let x = { (ms: Int64) in w * CGFloat(Double(min(live, max(start, ms)) - start) / Double(RadioFormat.holdsMs)) }
+                    // `Shown.ago`: three hours back from the steadied live end, so the playhead
+                    // only goes forward as it plays.
+                    let x = { (ms: Int64) in w * CGFloat(1 - Double(min(RadioFormat.holdsMs, max(0, radio.shown?.ago(ms) ?? live - ms))) / Double(RadioFormat.holdsMs)) }
                     let at = { (px: CGFloat) in max(oldest, min(live, start + Int64(Double(min(w, max(0, px)) / w) * Double(RadioFormat.holdsMs)))) }
-                    let heldX = x(oldest)
+                    let heldX = x(radio.shown?.from ?? oldest)
                     let px = x(position)
                     ZStack(alignment: .leading) {
                         Path { p in

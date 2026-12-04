@@ -2264,6 +2264,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        radio::pass_begins(&mut self.radio_ui);
         self.shortcuts(&ctx);
         // Full screen is now playing's: whatever closes it (L, a link to a page, the queue
         // emptied under it) leaves full screen too, or the window would stay full screen
@@ -2625,6 +2626,7 @@ impl eframe::App for App {
         self.autoscroll.after_frame(&ctx);
         // Next frame's root starts from the pages' mode.
         theme::set_mode(&ctx, light);
+        radio::pass_ends(&mut self.radio_ui, &ctx);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {

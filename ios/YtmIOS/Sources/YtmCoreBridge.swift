@@ -207,6 +207,16 @@ public final class YtmCoreStore: ObservableObject {
         return radioJSON([RadioCapture].self, ytm_core_radio_captures_json(handle, 500)) ?? []
     }
 
+    /// The capture of `title` by `artist` on `station` heard within `withinMs` of `at`, the
+    /// nearest if there are more: asked of the whole library, not the newest page of it.
+    func radioCapture(near at: Int64, station: String, title: String, artist: String, withinMs: Int64) -> RadioCapture? {
+        guard let handle else { return nil }
+        let json = station.withCString { s in
+            title.withCString { t in artist.withCString { ytm_core_radio_capture_near_json(handle, s, t, $0, at, withinMs) } }
+        }
+        return radioJSON(RadioCapture.self, json)
+    }
+
     func saveRadioStation(url: String, name: String) -> Bool {
         guard let handle else { return false }
         return url.withCString { u in name.withCString { ytm_core_radio_save_station(handle, u, $0) } }

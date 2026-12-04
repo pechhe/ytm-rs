@@ -13,7 +13,7 @@ mod signature;
 mod stations;
 mod transport;
 
-pub use buffer::{Chunk, Codec, MAX_AGE, MAX_BYTES, Timeshift};
+pub use buffer::{Chunk, Codec, LIVE_MS, MAX_AGE, MAX_BYTES, Timeshift, still_live};
 pub use frames::{FrameClock, mp3_frame_at};
 pub use icy::{Icy, codec_of};
 pub use packed::{TIMESTAMP_OWNER, adts_at, id3};

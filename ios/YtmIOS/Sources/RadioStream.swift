@@ -91,33 +91,21 @@ final class RadioRing: @unchecked Sendable {
     private let handle: OpaquePointer
     private let variantLock = NSLock()
     private var variantStarts: Set<UInt64> = []
-    private let liveLock = NSLock()
-    private var live = LiveEdge()
-    struct LiveEdge {
-        var primed = true
-        var delay: Int64 = 1_500
-        var tolerance: Int64 = 1_500
-    }
-    var liveEdge: LiveEdge { liveLock.withLock { live } }
-    /// The newest HLS segment: when it arrived and how long it is.
-    private var newestSegment: (arrival: Int64, ms: Int64)?
+    private let primedLock = NSLock()
+    private var isPrimed = true
+    /// Live can be played: an HLS station's first segments are in (see `live`).
+    var primed: Bool { primedLock.withLock { isPrimed } }
+    func hlsStarting() { primedLock.withLock { isPrimed = false } }
+    func hlsPrimed() { primedLock.withLock { isPrimed = true } }
 
-    /// How far the station has got past the newest audio held: an HLS station is a segment
-    /// ahead of it by the time the next one arrives, so the newest held moment ages until
-    /// then. Nothing for a continuous stream.
-    func aheadOfHeld(now: Int64 = RadioRing.now) -> Int64 {
-        liveLock.withLock { newestSegment.map { min($0.ms, max(0, now - $0.arrival)) } ?? 0 }
-    }
-
-    /// Segments, from HLS, rather than a continuous stream.
-    var isSegmented: Bool { liveLock.withLock { newestSegment != nil } }
-
-    func hlsStarting() { liveLock.withLock { live.primed = false } }
-    func hlsPrimed(longestSegment: Double) {
-        // HLS publishes audio a segment at a time; leave enough runway for the
-        // next publish and a half-segment playlist poll before reaching the head.
-        let segment = Int64(min(30, max(1, longestSegment)) * 1_000)
-        liveLock.withLock { live = LiveEdge(primed: true, delay: segment * 3 / 2, tolerance: segment / 2 + 1_000) }
+    /// Live at `now`, as on the Mac (`Timeshift::live_at`): where playing live plays, and
+    /// what the badge, Go live, the bars and song capture all go by. The station's present
+    /// held back for the next audio to be in before it's needed (two HLS segments, or a
+    /// continuous stream's longest chunk and 2 s), never past the newest held. With the
+    /// hold-back, for `RadioLive`.
+    func live(now: Int64 = RadioRing.now) -> (at: Int64, holdBack: Int64)? {
+        var at: Int64 = 0, holdBack: Int64 = 0
+        return ytm_radio_live_at(handle, now, &at, &holdBack) ? (at, holdBack) : nil
     }
 
     init() { handle = ytm_radio_create()! }
@@ -155,7 +143,6 @@ final class RadioRing: @unchecked Sendable {
         guard data.withUnsafeBytes({ ytm_radio_push(handle, $0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count, arrival, segment) }) else {
             throw RadioError.unsupported
         }
-        if segment > 0 { liveLock.withLock { newestSegment = (arrival, segment) } }
     }
 
     func span(at: Int64 = .max) -> YtmRadioSpan? {
@@ -331,9 +318,7 @@ enum RadioStream {
             do {
                 defer {
                     // Let the player use what arrived even if the next segment failed.
-                    if let longest = segments.map(\.seconds).filter(\.isFinite).max(), ring.span() != nil {
-                        ring.hlsPrimed(longestSegment: longest)
-                    }
+                    if ring.span() != nil { ring.hlsPrimed() }
                 }
                 for (offset, segment) in segments.enumerated().dropFirst(Int(min(from - first, UInt64(segments.count)))) {
                     try Task.checkCancellation()

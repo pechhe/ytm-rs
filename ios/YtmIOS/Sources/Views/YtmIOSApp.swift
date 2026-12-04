@@ -43,6 +43,20 @@ struct YtmIOSApp: App {
                         Demo.seed(store: store, client: client, player: player)
                         if Demo.radio, let station = radio.stations.first(where: { Demo.station == nil || $0.name == Demo.station }) {
                             radio.tune(Demo.broken ? Demo.brokenStation(station) : station)
+                            radio.setCapturing(Demo.capture)
+                            if Demo.rewind {
+                                Task { try? await Task.sleep(for: .seconds(40)); radio.rewind() }
+                            }
+                            if Demo.scrub {
+                                Task {
+                                    let steps: [() -> Void] = [radio.pause, radio.resume, { radio.rewind() }, radio.pause, radio.resume, radio.goLive]
+                                    try? await Task.sleep(for: .seconds(40))
+                                    for step in steps {
+                                        step()
+                                        try? await Task.sleep(for: .seconds(5))
+                                    }
+                                }
+                            }
                         }
                         return
                     }
@@ -91,13 +105,19 @@ enum Fixtures {
 /// Screenshot runs, without signing in or playing audio: `-YtmDemo YES` fills the fixtures
 /// library with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
 /// `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue` what's open,
-/// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song.
+/// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song;
+/// `-YtmDemoCapture YES` switches "What's this song?" on, and `-YtmDemoRewind YES` goes back
+/// 30 s once 40 s are held; `-YtmDemoScrub YES` instead, from 40 s in, pauses, plays, goes
+/// back 30 s, pauses, plays and goes live, 5 s apart, for the rewind bars' measurements.
 /// `-YtmDemoBroken YES` makes it fail for real: a song that won't load is played, or the
 /// station's stream can't be reached.
 enum Demo {
     static var isOn: Bool { UserDefaults.standard.bool(forKey: "YtmDemo") }
     static var panel: String? { UserDefaults.standard.string(forKey: "YtmDemoPanel") }
     static var radio: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRadio") }
+    static var capture: Bool { UserDefaults.standard.bool(forKey: "YtmDemoCapture") }
+    static var rewind: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRewind") }
+    static var scrub: Bool { UserDefaults.standard.bool(forKey: "YtmDemoScrub") }
     static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
     /// `-YtmDemoStation <name>`: the station `-YtmDemoRadio` tunes in, rather than the first.
     static var station: String? { UserDefaults.standard.string(forKey: "YtmDemoStation") }

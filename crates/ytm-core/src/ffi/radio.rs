@@ -105,6 +105,27 @@ pub unsafe extern "C" fn ytm_radio_span_at(handle: *const RadioSession, position
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_live_at(handle: *const RadioSession, now_ms: i64, live_ms: *mut i64, hold_back_ms: *mut i64) -> bool {
+    ffi_or(false, || {
+        let Some(h) = (unsafe { handle.as_ref() }) else { return false };
+        if live_ms.is_null() || hold_back_ms.is_null() {
+            return false;
+        }
+        let Some((live, hold)) = h.live_at(now_ms) else { return false };
+        unsafe {
+            ptr::write(live_ms, live);
+            ptr::write(hold_back_ms, hold);
+        }
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_still_live(was: bool, behind_ms: i64, hold_back_ms: i64) -> bool {
+    crate::radio::still_live(was, behind_ms, hold_back_ms)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_radio_seek(handle: *const RadioSession, position_ms: i64) -> u64 {
     ffi_or(u64::MAX, || {
         unsafe { handle.as_ref() }.and_then(|h| h.seek(position_ms)).unwrap_or(u64::MAX)
@@ -357,6 +378,29 @@ pub unsafe extern "C" fn ytm_core_radio_save_capture_json(handle: *const YtmCore
     })
 }
 
+/// The capture of `title` by `artist` on `station` heard within `within_ms` of `at_ms`, the
+/// nearest if there are more, as JSON; NULL if there's none (or on error). However many
+/// captures there are, of any station: it asks the library, not a page of it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_radio_capture_near_json(
+    handle: *const YtmCoreHandle,
+    station: *const c_char,
+    title: *const c_char,
+    artist: *const c_char,
+    at_ms: i64,
+    within_ms: i64,
+) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let (Some(h), Some(station), Some(title), Some(artist)) = (unsafe { handle.as_ref() }, cstr_to_str(station), cstr_to_str(title), cstr_to_str(artist)) else {
+            return null_mut();
+        };
+        match h.db.radio_capture_near(station, title, artist, at_ms, within_ms) {
+            Ok(Some(capture)) => json_c_string(&capture),
+            _ => null_mut(),
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_radio_remove_capture(handle: *const YtmCoreHandle, id: *const c_char) -> bool {
     ffi_or(false, || {
@@ -532,6 +576,49 @@ pub unsafe extern "C" fn ytm_radio_alert_plan_json(request: *const c_char) -> *m
 mod tests {
     use super::*;
     use std::mem::MaybeUninit;
+
+    #[test]
+    fn the_same_airing_is_found_past_any_number_of_newer_captures() {
+        use std::ffi::{CStr, CString};
+        let dir = std::env::temp_dir().join(format!("ytm-core-radio-near-{}", uuid::Uuid::new_v4()));
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let t: i64 = 1_700_000_000_000;
+        unsafe {
+            let h = crate::ffi::ytm_core_open(dir_c.as_ptr());
+            assert!(!h.is_null());
+            let save = |id: String, station: &str, title: &str, at: i64| {
+                let c = RadioCapture { id, station: station.into(), heard_at_ms: at, title: title.into(), artist: "Artist".into(), track_json: None, sure: true };
+                let body = CString::new(serde_json::to_string(&c).unwrap()).unwrap();
+                assert!(ytm_core_radio_save_capture_json(h, body.as_ptr()));
+            };
+            save("a".into(), "Rinse FM", "Song A", t);
+            save("é".into(), "Rinse FM", "Élan", t + 1);
+            // Pushed out of any page of the newest: an import, other stations, later songs.
+            for i in 0..600 {
+                save(format!("other-{i}"), if i % 2 == 0 { "NTS 1" } else { "Rinse FM" }, &format!("Other {i}"), t + 60_000 + i);
+            }
+            let newest = ytm_core_radio_captures_json(h, 500);
+            assert!(!CStr::from_ptr(newest).to_str().unwrap().contains("\"id\":\"a\""), "not among the newest 500");
+            crate::ffi::ytm_core_free_string(newest);
+            let near = |station: &str, title: &str, at: i64| {
+                let (s, ti, ar) = (CString::new(station).unwrap(), CString::new(title).unwrap(), CString::new("ARTIST").unwrap());
+                let p = ytm_core_radio_capture_near_json(h, s.as_ptr(), ti.as_ptr(), ar.as_ptr(), at, 15 * 60_000);
+                if p.is_null() {
+                    return None;
+                }
+                let c: RadioCapture = serde_json::from_str(CStr::from_ptr(p).to_str().unwrap()).unwrap();
+                crate::ffi::ytm_core_free_string(p);
+                Some(c.id)
+            };
+            assert_eq!(near("Rinse FM", "song a", t + 30_000).as_deref(), Some("a"));
+            assert_eq!(near("Rinse FM", "élan", t + 30_000).as_deref(), Some("é"), "in any case beyond ASCII too");
+            assert_eq!(near("Rinse FM", "E\u{301}LAN", t + 30_000).as_deref(), Some("é"), "and in another normal form (NFD)");
+            assert_eq!(near("NTS 1", "Song A", t + 30_000), None, "only on its station");
+            assert_eq!(near("Rinse FM", "Song A", t + 16 * 60_000), None, "only within the airing");
+            crate::ffi::ytm_core_close(h);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn radio_ffi_accepts_uninitialized_out_storage() {

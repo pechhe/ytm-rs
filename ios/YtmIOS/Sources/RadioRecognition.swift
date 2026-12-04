@@ -80,6 +80,13 @@ actor RadioRecognition {
         return try JSONDecoder().decode(Response.self, from: data).track
     }
 
+    /// Seconds until Shazam may be asked again, after it said to wait.
+    func waitLeft() -> Double {
+        guard let retryAt else { return 0 }
+        let left = retryAt - ContinuousClock.now
+        return max(0, Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18)
+    }
+
     func match(_ heard: Heard) async throws -> (String?, Bool) {
         let hits = try await search.searchSongs("\(heard.title) \(heard.subtitle ?? "")")
         let sure = hits.prefix(5).first { song in

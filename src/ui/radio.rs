@@ -9,6 +9,7 @@ mod on_air;
 mod shows;
 mod stations;
 mod tape;
+mod timeline;
 
 pub(super) use bar::bar;
 
@@ -25,8 +26,8 @@ use crate::theme::{self, icon};
 
 /// How much the buffer can hold.
 const HOLDS_MS: i64 = crate::radio::BUFFER_MAX_AGE.as_millis() as i64;
-/// Nearer live than this is live.
-const LIVE_MS: i64 = 8_000;
+/// Nearer live than this is live (and, once live, a little further: see `Snapshot::at_live`).
+use ytm_core::radio::LIVE_MS;
 
 type Found = Arc<Mutex<Option<Result<Vec<Station>, String>>>>;
 /// Logos looked for, for the user's stations, to keep: the station looked for, and its
@@ -50,6 +51,10 @@ pub struct RadioUi {
     seen: Option<u64>,
     /// The timeline being dragged: where to, in ms since the epoch.
     scrub: Option<i64>,
+    /// Where the rewind bars draw the playhead and what's held, steadied.
+    timeline: timeline::Timeline,
+    /// The playhead or live state was moved during this pass (see `pass_ends`).
+    moved: bool,
     /// The gain last given to the radio's player.
     gain: Option<f32>,
     /// The song player was playing last frame.
@@ -513,12 +518,23 @@ enum PlaybackBadge {
     Behind,
 }
 
-/// At the end of a failed stream there's no live edge to catch up to.
-fn playback_badge(snap: &Snapshot, behind: i64) -> Option<PlaybackBadge> {
+/// Whether playback is live: the one live the badge, Go live, the bars and song capture go
+/// by (`Snapshot::at_live`). While the rewind is dragged, whether it will be where it's let
+/// go: a move by hand is live only if it's near live.
+fn is_live(app: &App, snap: &Snapshot) -> bool {
+    match app.radio_ui.scrub {
+        Some(at) => !snap.paused && behind_ms(snap, at) < LIVE_MS,
+        None => snap.at_live,
+    }
+}
+
+/// Live or behind it, as `live` says (see `is_live`). At the end of a failed stream there's
+/// no live edge to catch up to.
+fn playback_badge(snap: &Snapshot, live: bool) -> Option<PlaybackBadge> {
     snap.span?;
     if failed(snap) {
         None
-    } else if behind >= LIVE_MS {
+    } else if !live {
         Some(PlaybackBadge::Behind)
     } else if stream_failed(snap) {
         None
@@ -544,7 +560,7 @@ fn media_line(app: &App, snap: &Snapshot) -> String {
         return shows::title(show);
     }
     match snap.position_ms {
-        Some(pos) if playback_badge(snap, behind_ms(snap, pos)) == Some(PlaybackBadge::Live) => crate::tr!("radio-live").to_owned(),
+        Some(_) if playback_badge(snap, snap.at_live) == Some(PlaybackBadge::Live) => crate::tr!("radio-live").to_owned(),
         _ => on_air(snap),
     }
 }
@@ -567,6 +583,20 @@ const HEARD_FOR_MS: i64 = 4 * 60_000;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// A pass begins: what was done before it (a media key, a remote) is drawn by it as it is.
+pub(super) fn pass_begins(radio: &mut RadioUi) {
+    radio.moved = false;
+}
+
+/// A pass ends. If the playhead or live state moved during it (Back 30 s, a seek, Go live,
+/// pause or play), whatever was drawn before that (the bar's "Live", drawn ahead of its
+/// buttons) is out of date: the pass is drawn again before it's shown.
+pub(super) fn pass_ends(radio: &mut RadioUi, ctx: &egui::Context) {
+    if std::mem::take(&mut radio.moved) {
+        ctx.request_discard("radio: the playhead moved mid-pass");
+    }
 }
 
 /// Debug screenshots can exercise the views without streaming a live station.
@@ -761,7 +791,7 @@ impl Sample {
             paused_at: None,
             asking_since: None,
             identified,
-            capturing: true,
+            capturing: false,
             added: vec![
                 RadioStation { url: "https://kioskradio.example/stream".into(), name: "Kiosk Radio".into(), added_at: 0, logo: Some(String::new()) },
                 RadioStation { url: "https://dublab.example/stream".into(), name: "Dublab".into(), added_at: 0, logo: Some(String::new()) },
@@ -783,6 +813,7 @@ impl Sample {
             live: Live { health: Health::Live, station_name: None, on_air: Some(self.show.clone()) },
             position_ms: Some(self.position(now)),
             span: Some((self.from_ms, now)),
+            at_live: self.paused_at.is_none() && now - self.position(now) < ytm_core::radio::LIVE_MS,
             played_out: false,
             paused: self.paused_at.is_some(),
             output_ready: true,
@@ -814,7 +845,9 @@ impl Sample {
 // ---- What the options do, to the radio or the sample -----------------------------------
 
 fn seek(app: &mut App, at: i64) {
+    app.radio_ui.moved = true;
     app.radio_ui.cancel_capture_resume(&app.audio);
+    app.radio_ui.timeline.jump(Some(at));
     if let Some(s) = &mut app.radio_ui.sample {
         s.seek(at, now_ms());
         return;
@@ -824,7 +857,9 @@ fn seek(app: &mut App, at: i64) {
 }
 
 fn go_live(app: &mut App) {
+    app.radio_ui.moved = true;
     app.radio_ui.cancel_capture_resume(&app.audio);
+    app.radio_ui.timeline.jump(None);
     if let Some(s) = &mut app.radio_ui.sample {
         s.behind_ms = 0;
         s.paused_at = None;
@@ -835,6 +870,7 @@ fn go_live(app: &mut App) {
 }
 
 fn toggle_pause(app: &mut App, snap: &Snapshot) {
+    app.radio_ui.moved = true;
     app.radio_ui.cancel_capture_resume(&app.audio);
     if failed(snap) {
         // Tuned in afresh: what was held ended with the stream.
@@ -857,15 +893,12 @@ fn toggle_pause(app: &mut App, snap: &Snapshot) {
     app.radio.set_paused(!snap.paused);
 }
 
-fn capture_toggle(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    if widgets::chip(ui, crate::tr!("radio-capture"), snap.capturing).clicked() {
-        set_capture(app, !snap.capturing);
-    }
-}
-
+/// "What's this song?" on or off: song capture, one switch wherever it's shown.
 fn set_capture(app: &mut App, on: bool) {
     if let Some(sample) = &mut app.radio_ui.sample {
         sample.capturing = on;
+        // Names a song as it would on switching on: at once, after a listen.
+        sample.asking_since = on.then(now_ms);
     } else {
         app.radio.set_capture(on);
     }
@@ -877,19 +910,38 @@ fn rewind_30(app: &mut App, snap: &Snapshot) {
     }
 }
 
+/// "What's this song?" as a switch: on, it's filled, says it's identifying songs, and has
+/// a dot under it, as the player bar's switches do, that pulses while it listens.
 fn ask(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    if ui.add_enabled_ui(!snap.asking && snap.span.is_some(), |ui| pill(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL), true)).inner.clicked() {
-        identify(app);
+    let on = snap.capturing;
+    let resp = pill(ui, ask_label(on), Some(icon::MIC_VOCAL), on);
+    if on {
+        listening_dot(ui, pos2(resp.rect.center().x, resp.rect.bottom() + 6.0), snap, app.accent_color());
+    }
+    if resp.on_hover_text(ask_tip(snap)).clicked() {
+        set_capture(app, !on);
     }
 }
 
-/// "What's this song?": what's on at the moment being heard.
-fn identify(app: &mut App) {
-    if let Some(s) = &mut app.radio_ui.sample {
-        s.asking_since = Some(now_ms());
-    } else {
-        app.radio.identify_now();
+fn ask_label(on: bool) -> &'static str {
+    if on { crate::tr!("radio-identifying") } else { crate::tr!("radio-whats-this") }
+}
+
+/// What "What's this song?" does, or (on) what it's doing.
+fn ask_tip(snap: &Snapshot) -> String {
+    capture_status(snap).unwrap_or_else(|| crate::tr!("radio-whats-this-tip").to_owned())
+}
+
+/// Under "What's this song?" while it's on: the accent, dimmed while it has a problem, and
+/// pulsing while it listens.
+fn listening_dot(ui: &Ui, at: egui::Pos2, snap: &Snapshot, accent: Color32) {
+    let ink = if snap.problem.is_some() { theme::text_dim() } else { accent };
+    if snap.asking {
+        let t = (ui.input(|i| i.time) % 1.2 / 1.2) as f32;
+        ui.painter().circle_filled(at, 2.0 + 4.0 * t, theme::with_alpha(ink, 0.4 * (1.0 - t)));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
+    ui.painter().circle_filled(at, 2.0, ink);
 }
 
 pub(super) fn tune(app: &mut App, station: Station) {
@@ -900,6 +952,7 @@ fn tune_mode(app: &mut App, station: Station, paused: bool) {
     app.radio_ui.cancel_capture_resume(&app.audio);
     app.radio_ui.generation = app.alloc_generation();
     app.radio_ui.front = true;
+    app.radio_ui.timeline = Default::default();
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
         s.show = station.about.clone();
@@ -1531,6 +1584,12 @@ fn stream_fields(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// Where the rewind bars draw what's held and the playhead this frame, steadied (see
+/// `timeline`); nothing while nothing's held. What's said in words is as read.
+fn drawn(app: &mut App, ui: &Ui, snap: &Snapshot) -> Option<timeline::Shown> {
+    app.radio_ui.timeline.show(snap, ui.input(|i| i.time))
+}
+
 /// Dragging along a timeline: where to, while dragged, and going there on release.
 /// `ms_at` maps a pointer x to a moment.
 fn drag(app: &mut App, resp: &egui::Response, ms_at: impl Fn(f32) -> i64) -> Option<i64> {
@@ -1592,6 +1651,40 @@ fn length(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bar draws "Live" ahead of its buttons: a pass whose Back 30 s takes it out of
+    /// live is drawn again (without acting twice) before it's shown; one that moves nothing
+    /// is drawn once.
+    #[test]
+    fn a_pass_that_moves_the_playhead_is_drawn_again_before_it_is_shown() {
+        let ctx = egui::Context::default();
+        let mut radio = RadioUi::default();
+        let mut live = true;
+        let mut passes = Vec::new();
+        let frame = |input: egui::RawInput, radio: &mut RadioUi, live: &mut bool, passes: &mut Vec<(bool, bool)>| {
+            let mut out = ctx.run_ui(input, |ui| {
+                pass_begins(radio);
+                let badge = *live;
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    // As `seek` does.
+                    *live = false;
+                    radio.moved = true;
+                }
+                passes.push((badge, *live));
+                pass_ends(radio, ui.ctx());
+            });
+            out.textures_delta.clear();
+            out.platform_output.num_completed_passes
+        };
+        let back_30 = egui::Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let n = frame(egui::RawInput { events: vec![back_30], ..Default::default() }, &mut radio, &mut live, &mut passes);
+        assert_eq!(n, 2);
+        // The first pass drew "Live" over a playhead gone back; the one shown agrees.
+        assert_eq!(passes, [(true, false), (false, false)]);
+        passes.clear();
+        assert_eq!(frame(egui::RawInput::default(), &mut radio, &mut live, &mut passes), 1);
+        assert_eq!(passes, [(false, false)]);
+    }
 
     #[test]
     fn a_picture_whose_file_went_is_fetched_again() {
@@ -1713,16 +1806,16 @@ mod tests {
     fn a_failed_stream_never_has_a_live_badge() {
         let mut snap = Snapshot { span: Some((0, 10_000)), ..Snapshot::default() };
         snap.live.health = Health::Live;
-        assert_eq!(playback_badge(&snap, LIVE_MS - 1), Some(PlaybackBadge::Live));
-        assert_eq!(playback_badge(&snap, LIVE_MS), Some(PlaybackBadge::Behind));
+        assert_eq!(playback_badge(&snap, true), Some(PlaybackBadge::Live));
+        assert_eq!(playback_badge(&snap, false), Some(PlaybackBadge::Behind));
 
         snap.live.health = Health::Failed("ended".into());
-        assert_eq!(playback_badge(&snap, LIVE_MS), Some(PlaybackBadge::Behind));
+        assert_eq!(playback_badge(&snap, false), Some(PlaybackBadge::Behind));
         assert_eq!(behind_label(&snap, LIVE_MS, Some(2_000)), crate::tr!("radio-behind-short", time = mmss(LIVE_MS)));
-        assert_eq!(playback_badge(&snap, LIVE_MS - 1), None);
+        assert_eq!(playback_badge(&snap, true), None);
         snap.played_out = true;
-        assert_eq!(playback_badge(&snap, 0), None);
-        assert_eq!(playback_badge(&snap, LIVE_MS), None);
+        assert_eq!(playback_badge(&snap, true), None);
+        assert_eq!(playback_badge(&snap, false), None);
     }
 
     #[test]

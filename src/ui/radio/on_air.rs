@@ -14,13 +14,10 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         ui.add_space(26.0);
         rewind(app, ui, snap, accent);
         ui.add_space(24.0);
-        ui.horizontal_wrapped(|ui| {
-            capture_toggle(app, ui, snap);
-            if let Some(status) = capture_status(snap) {
-                dim(ui, &status, 13.0);
-            }
-        });
-        ui.add_space(12.0);
+        if let Some(status) = capture_status(snap) {
+            dim(ui, &status, 13.0);
+            ui.add_space(12.0);
+        }
         result(app, ui, snap);
     } else {
         dim(ui, crate::tr!("radio-pick"), 14.0);
@@ -69,7 +66,7 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let pictured = on_air_art(ui, art, snap, show);
     let x = art.right() + 30.0;
     let tw = rect.right() - x - 50.0;
-    let live = snap.live.health == Health::Live && snap.position_ms.is_some() && snap.behind().as_millis() < LIVE_MS as u128;
+    let live = snap.live.health == Health::Live && is_live(app, snap);
     // Live, or rewound (how far is under the bar).
     let mut lx = x;
     if live {
@@ -124,15 +121,17 @@ fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click_and_drag());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let start = live - HOLDS_MS;
+    let Some(drawn) = drawn(app, ui, snap) else { return };
+    let start = drawn.live - HOLDS_MS;
     let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 18.0), pos2(rect.right(), rect.bottom() - 8.0));
-    let x_of = |ms: i64| bar.left() + bar.width() * ((ms - start) as f32 / HOLDS_MS as f32).clamp(0.0, 1.0);
+    // The steadied three hours (see `Shown::hours`): the playhead only goes forward on it as it plays.
+    let x_of = |ms: i64| bar.left() + bar.width() * drawn.hours(ms);
     let ms_at = |x: f32| (start + (((x - bar.left()) / bar.width()).clamp(0.0, 1.0) * HOLDS_MS as f32) as i64).max(from);
     let dragging = drag(app, &resp, ms_at);
-    let pos = dragging.or(snap.position_ms).unwrap_or(live);
+    let pos = dragging.unwrap_or(drawn.pos);
     let p = ui.painter();
     // Not held yet: dotted, so the bar reads as room still to fill.
-    let held_x = x_of(from);
+    let held_x = x_of(drawn.from);
     let mut x = bar.left() + 2.0;
     while x < held_x - 6.0 {
         p.circle_filled(pos2(x, bar.center().y), 1.5, theme::glass(0.22));
@@ -184,10 +183,11 @@ fn rewind(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         }
         shows::start_pill(app, ui, snap, pos);
         let behind = behind_ms(snap, pos);
-        if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
+        let badge = playback_badge(snap, is_live(app, snap));
+        if badge == Some(PlaybackBadge::Behind) && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
             go_live(app);
         }
-        if playback_badge(snap, behind) == Some(PlaybackBadge::Behind) {
+        if badge == Some(PlaybackBadge::Behind) {
             ui.add_space(8.0);
             ui.label(RichText::new(behind_label(snap, behind, Some(pos))).font(theme::semibold(13.5)).color(theme::text()));
         }

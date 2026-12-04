@@ -31,15 +31,24 @@ public final class RadioModel: ObservableObject {
         didSet { if health != oldValue { updateNowPlaying() } }
     }
     @Published public private(set) var isPaused = false
+    /// Live, and connected (see `RadioLive`).
     @Published public private(set) var isLive = false
-    /// Seconds between the audible playhead and the station: the newest recorded audio, and
-    /// for HLS how far the station has got since its newest segment arrived.
+    /// Seconds between the audible playhead and live (`RadioRing.live`).
     @Published public private(set) var behindLive: TimeInterval = 0
-    /// Times are milliseconds since the Unix epoch.
+    /// The oldest moment held to live (`RadioRing.live`). Times are milliseconds since the
+    /// Unix epoch.
     @Published public private(set) var bufferRange: ClosedRange<Int64>?
     @Published public private(set) var position: Int64?
+    /// What the rewind bars draw: `bufferRange` and `position` steadied, so they glide
+    /// rather than hop as the readings step, with the playhead pinned to the live end while
+    /// live. Words say what's read.
+    @Published private(set) var shown: RadioTimeline.Shown?
     @Published public private(set) var captures: [RadioCapture] = []
     @Published public private(set) var captureState: CaptureState = .idle
+    /// "What's this song?" switched on: it names each song as it comes on, at the playhead,
+    /// while the station plays (see `RadioCadence`). Off at launch, and stays on across
+    /// stations until switched off.
+    @Published public private(set) var capturing = false
     /// Each station's shows, earliest first, from its own schedule, by its address: kept
     /// across tuning, and read again when due (see `wantShows`). None for a station without
     /// a schedule, or until it's read.
@@ -82,6 +91,7 @@ public final class RadioModel: ObservableObject {
     private var output: RadioOutput?
     private var interrupted = false
     private var followingLive = true
+    private var live = RadioLive()
     private var lastLiveRefresh: ContinuousClock.Instant?
     /// Since when playback following live has sat outside the live target's window.
     private var lagSince: ContinuousClock.Instant?
@@ -89,6 +99,10 @@ public final class RadioModel: ObservableObject {
     /// there, what's left to hear is what's held after it, not after the old playhead.
     private var seeking: (to: Int64, at: ContinuousClock.Instant)?
     private let recognition = RadioRecognition()
+    private var timeline = RadioTimeline()
+    private var cadence = RadioCadence(now: 0)
+    /// Which ask is `capture`'s: only it may say what it found, or end it.
+    private var tickets = RadioCaptureTickets()
     /// Stations whose logo is being looked for, or was this run: by address and which time
     /// they were added, not name, so renaming one mid-look doesn't start a second look.
     private var logosAsked = Set<YtmCoreStore.RadioLogoWanted.Station>()
@@ -204,6 +218,7 @@ public final class RadioModel: ObservableObject {
         self.handedLogo = handedLogo
         tunes += 1
         currentStation = station
+        cadence = RadioCadence(now: Self.uptime, busy: cadence.busy)
         wantShows([station.url])
         do {
             // The radio is the player from here, whether or not the station plays: a song
@@ -246,10 +261,10 @@ public final class RadioModel: ObservableObject {
         }
     }
 
-    /// Go live does something: playback is a live distance or more behind, and the stream is
-    /// still coming in. The Mac's rule.
+    /// Go live does something: playback isn't live (see `RadioLive`), and the stream is still
+    /// coming in. The Mac's rule.
     public var canGoLive: Bool {
-        bufferRange != nil && !streamGaveUp && behindLive * 1_000 >= Double(Self.liveMs)
+        bufferRange != nil && !streamGaveUp && !live.isLive
     }
 
     /// Tunes the station in afresh: what was held ended with the stream.
@@ -276,7 +291,7 @@ public final class RadioModel: ObservableObject {
     public func stop() {
         network?.cancel(); network = nil
         poll?.cancel(); poll = nil
-        capture?.cancel(); capture = nil
+        dropCapture()
         output = nil
         ring = nil
         currentStation = nil
@@ -290,10 +305,12 @@ public final class RadioModel: ObservableObject {
         behindLive = 0
         position = nil
         bufferRange = nil
-        captureState = .idle
+        shown = nil
+        timeline = RadioTimeline()
         interrupted = false
         lastFailedChunk = nil
         followingLive = true
+        live = RadioLive()
         lastLiveRefresh = nil
         lagSince = nil
         seeking = nil
@@ -309,7 +326,9 @@ public final class RadioModel: ObservableObject {
         guard let output else { return }
         isPaused = true
         followingLive = false
+        live.left()
         isLive = false
+        dropCapture()
         // The source keeps rendering zeros so background recording survives a pause.
         output.pause(true)
         updateNowPlaying()
@@ -350,6 +369,10 @@ public final class RadioModel: ObservableObject {
         }
         if isPaused { play() }
         followingLive = false
+        live.left()
+        timeline.jump(to: to)
+        dropCapture()
+        cadence.moved(now: Self.uptime)
         output.seek(to)
     }
 
@@ -364,7 +387,13 @@ public final class RadioModel: ObservableObject {
         guard !streamGaveUp else { return }
         if isPaused { resume() }
         followingLive = true
+        live.went()
+        // Live at once: until the output gets there, its playhead is the old one.
+        seeking = ring?.live().map { ($0.at, .now) }
         lastLiveRefresh = .now
+        timeline.jump(to: nil)
+        dropCapture()
+        cadence.moved(now: Self.uptime)
         output?.seek(nil)
     }
 
@@ -384,40 +413,98 @@ public final class RadioModel: ObservableObject {
         }
     }
 
-    public func identify() {
+    /// "What's this song?" on or off. Switched on, it asks at once.
+    public func setCapturing(_ on: Bool) {
+        guard on != capturing else { return }
+        capturing = on
+        cadence = RadioCadence(now: Self.uptime, busy: cadence.busy)
+        if !on { dropCapture() }
+    }
+
+    /// The ask under way, if any, is no longer wanted (a seek, a pause, a stop, a new station,
+    /// or switched off): it's cancelled, and nothing it finds is said, saved or counted.
+    private func dropCapture() {
+        tickets.void()
+        if capture != nil {
+            capture?.cancel(); capture = nil
+            captureState = .idle
+        }
+    }
+
+    /// How much of the stream one question to Shazam is about.
+    static let listenMs: Int64 = 12_000
+
+    /// Song capture's turn, each refresh: asks about the `listenMs` up to the playhead when
+    /// it's due, while the station plays and that much is held.
+    private func captureIfDue() {
+        guard capturing, capture == nil, !isPaused, hasAudioLeft, let range = bufferRange, let at = position,
+              at - range.lowerBound >= Self.listenMs,
+              cadence.ready(now: Self.uptime, playing: true) else { return }
+        identify { [weak self] in self?.cadence.asked(now: Self.uptime, $0) }
+    }
+
+    /// Seconds on a steady clock, for song capture's cadence.
+    private static var uptime: Double { ProcessInfo.processInfo.systemUptime }
+
+    /// Asks Shazam once what's at the playhead (the debug probe's, and song capture's), and
+    /// says what came of it. Only while it's still capture's own ask (see `dropCapture`):
+    /// checked after every wait, before asking Shazam, and before saving or saying.
+    func identify(then done: ((RadioCadence.Asked) -> Void)? = nil) {
         guard capture == nil, let station = currentStation, let ring, let span = ring.span() else { return }
-        let at = min(span.live_ms, max(span.oldest_ms, position ?? span.live_ms))
-        let from = max(span.oldest_ms, at - 12_000)
+        // At the playhead, or, not heard yet, live: the Mac's.
+        let at = min(span.live_ms, max(span.oldest_ms, position ?? ring.live()?.at ?? span.live_ms))
+        let from = max(span.oldest_ms, at - Self.listenMs)
+        let ticket = tickets.take()
         captureState = .listening
         capture = Task { [weak self, recognition] in
-            defer { if self?.ring === ring { self?.capture = nil } }
+            /// Still capture's own ask: not cancelled, and nothing has made it stale.
+            @MainActor func owns() -> Bool {
+                guard !Task.isCancelled, let self else { return false }
+                return self.tickets.owns(ticket)
+            }
+            var outcome = RadioCadence.Asked.nothing
+            defer {
+                if owns() {
+                    self?.capture = nil
+                    done?(outcome)
+                }
+            }
             do {
                 let build = Task.detached(priority: .userInitiated) { try RadioFingerprint.make(ring: ring, from: from, to: at) }
                 let fingerprint = try await withTaskCancellationHandler { try await build.value } onCancel: { build.cancel() }
-                try Task.checkCancellation()
+                guard owns() else { return }
                 guard let fingerprint else { self?.captureState = .failed(RadioError.noAudio.localizedDescription); return }
                 self?.captureState = .identifying
-                guard let heard = try await recognition.recognize(fingerprint) else {
-                    if !Task.isCancelled { self?.captureState = .noMatch }
+                let found = try await recognition.recognize(fingerprint)
+                guard owns() else { return }
+                guard let heard = found else {
+                    self?.captureState = .noMatch
                     return
                 }
-                try Task.checkCancellation()
-                // Asked again about the song already caught: that entry, not a second one.
-                if let again = self.flatMap({ Self.heardBefore(in: $0.captures, station: station.name, title: heard.title,
-                                                               artist: heard.subtitle ?? "", at: from) }) {
+                outcome = .named
+                // Asked again about the song already caught (still on, or gone back to):
+                // that entry, not a second one.
+                if let again = self?.store?.radioCapture(near: from, station: station.name, title: heard.title,
+                                                         artist: heard.subtitle ?? "", withinMs: Self.sameSongMs) {
                     self?.captureState = .saved(again)
                     return
                 }
                 self?.captureState = .matching
                 let (track, sure) = (try? await recognition.match(heard)) ?? (nil, false)
-                try Task.checkCancellation()
+                guard owns() else { return }
                 let item = RadioCapture(id: UUID().uuidString, station: station.name, heard_at_ms: from,
                                         title: heard.title, artist: heard.subtitle ?? "", track_json: track, sure: sure)
                 guard let store = self?.store, store.saveRadioCapture(item) else { throw RadioError.storage }
                 self?.captures = store.radioCaptures()
                 self?.captureState = .saved(item)
             } catch {
-                if !Task.isCancelled { self?.captureState = .failed(error.localizedDescription) }
+                if case RadioError.rateLimited = error {
+                    // Shazam's wait holds whoever asked.
+                    let until = Self.uptime + (await recognition.waitLeft())
+                    self?.cadence.wait(until: until)
+                    outcome = .busy(until: until)
+                }
+                if owns() { self?.captureState = .failed(error.localizedDescription) }
             }
         }
     }
@@ -459,12 +546,13 @@ public final class RadioModel: ObservableObject {
         let oldLive = isLive
         let changedTitle = nowPlaying != title
         if changedTitle { nowPlaying = title }
-        bufferRange = span.oldest_ms...span.live_ms
+        // Live, as on the Mac: the station's present held back, which runs on smoothly
+        // between an HLS station's segments, rather than the newest audio held, which steps.
+        let (liveAt, holdBack) = ring.live() ?? (latest.live_ms, 0)
+        bufferRange = span.oldest_ms...max(span.oldest_ms, liveAt)
         position = current == nil ? nil : span.position_ms
-        // Behind the station, not just the newest audio held: an HLS station's newest segment
-        // ages until the next arrives, so Live and "behind" don't flicker with each one.
-        let behind = span.behind_ms + (health == .ready ? ring.aheadOfHeld() : 0)
-        behindLive = Double(behind) / 1_000
+        let behind = position.map { max(0, liveAt - $0) }
+        behindLive = Double(behind ?? 0) / 1_000
         if let failure = output.failure { health = .failed(failure) }
         else {
             switch health {
@@ -473,22 +561,20 @@ public final class RadioModel: ObservableObject {
             default: break
             }
         }
-        let live = ring.liveEdge
-        // As on the Mac: live is connected and within `liveMs` of the newest audio, nothing
-        // wider. An HLS station whose segments are long plays further back than that to
-        // ride out its publishing, and says honestly how far.
-        isLive = current != nil && !isPaused && health == .ready && behind < Self.liveMs
+        // Until the output is heard where it was sent, as it was sent.
+        let atLive = live.read(behindMs: seeking == nil ? behind : nil, holdBackMs: holdBack, playing: !isPaused)
+        isLive = atLive && current != nil && health == .ready
         // A station's connect burst (Rinse FM sends 16 s) or a reconnection can append
         // seconds ahead of the starting playhead, and the offset then holds: playback
-        // doesn't drift. Bring it back to the live target: at once when it's far out, and
-        // when it's only just outside the target's window once it has stayed there long
-        // enough not to be jitter or an HLS segment's publish. Only in follow-live mode,
-        // never during rewind.
-        let window = live.delay + live.tolerance
-        let following = followingLive && !isPaused && current != nil && live.primed && output.failure == nil
-        lagSince = following && span.behind_ms > window ? lagSince ?? .now : nil
-        let settled = lagSince.map { $0.duration(to: .now) >= .milliseconds(max(4_000, live.delay * 2)) } ?? false
-        if following, span.behind_ms > window + 2_000 || settled,
+        // doesn't drift. Bring it back to live: at once when it's far out, and when it's
+        // only just outside live's window once it has stayed there long enough not to be
+        // jitter. Only in follow-live mode, never during rewind.
+        let window = holdBack / 4 + 1_000
+        let following = followingLive && !isPaused && current != nil && ring.primed && output.failure == nil
+        let lag = behind ?? 0
+        lagSince = following && lag > window ? lagSince ?? .now : nil
+        let settled = lagSince.map { $0.duration(to: .now) >= .milliseconds(max(4_000, holdBack * 3 / 2)) } ?? false
+        if following, lag > window + 2_000 || settled,
            lastLiveRefresh.map({ $0.duration(to: .now) >= .seconds(2) }) ?? true {
             lastLiveRefresh = .now
             lagSince = nil
@@ -503,6 +589,12 @@ public final class RadioModel: ObservableObject {
         hasAudioLeft = seeking.map { latest.live_ms - $0.to >= Self.endSlackMs }
             ?? Self.audioLeft(behindMs: current == nil ? nil : span.behind_ms,
                               queued: output.buffered, decodable: output.failure == nil)
+        // Until the output reaches a seek, its playhead is the old one: the bars stay where
+        // the seek went.
+        shown = timeline.show(range: span.oldest_ms...max(span.oldest_ms, liveAt), position: seeking == nil ? position : nil,
+                              pinned: isLive, coming: !streamGaveUp, moving: !isPaused && current != nil,
+                              holdsMs: RadioFormat.holdsMs, now: Self.uptime)
+        captureIfDue()
         if let station = currentStation { wantShows([station.url]) }
         let heard = HeardKey(song: heardSong?.id, show: heardShow?.start_ms)
         let changedHeard = heard != shownHeard
@@ -831,22 +923,10 @@ public final class RadioModel: ObservableObject {
 
     private var lastFailedChunk: UInt64?
 
-    /// Nearer live than this is live: the Mac's `LIVE_MS`.
+    /// Nearer live than this is live (see `RadioLive`): the Mac's `LIVE_MS`.
     static let liveMs: Int64 = 8_000
     /// The same song heard again within this long is the same airing: the Mac's `SAME_SONG`.
     static let sameSongMs: Int64 = 15 * 60_000
-
-    /// The song identified again: the capture of this song on this station in the same
-    /// airing, the nearest if there are more, whatever was caught in between. The Mac's rule.
-    static func heardBefore(in captures: [RadioCapture], station: String, title: String, artist: String, at: Int64) -> RadioCapture? {
-        captures
-            .filter {
-                $0.station == station && abs(at - $0.heard_at_ms) < sameSongMs
-                    && $0.title.caseInsensitiveCompare(title) == .orderedSame
-                    && $0.artist.caseInsensitiveCompare(artist) == .orderedSame
-            }
-            .min { abs(at - $0.heard_at_ms) < abs(at - $1.heard_at_ms) }
-    }
 
     private func interruption(began: Bool, resume: Bool) {
         interrupted = began || !resume
@@ -997,8 +1077,6 @@ public final class RadioModel: ObservableObject {
 
     /// What's held, for probes: a fresh connection replaces it.
     var heldAudio: ObjectIdentifier? { ring.map(ObjectIdentifier.init) }
-    /// The station is HLS, which plays further back than live to ride out its publishing.
-    var isSegmented: Bool { ring?.isSegmented ?? false }
 
     /// The failure rules without a stream: a station whose address isn't a stream still
     /// takes the player from a song, to say why; and what's held plays on through a failure,
@@ -1099,17 +1177,30 @@ public final class RadioModel: ObservableObject {
     }
 
     /// Asking again about a song caught before another: A, then B, then rewound to A. It's
-    /// A's capture, not a second one; and only on that station, within the airing.
+    /// A's capture, not a second one, however many were caught since (600 here, of other
+    /// stations and songs, more than any page of the newest), in any case ("Élan" as "élan");
+    /// and only on that station, within the airing. In a library of its own, through the bridge the model asks.
     static func dedupeProbe() -> Bool {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-dedupe-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = YtmCoreStore(directory: dir)
         let t: Int64 = 1_700_000_000_000
-        func caught(_ id: String, _ title: String, _ at: Int64) -> RadioCapture {
-            RadioCapture(id: id, station: "Rinse FM", heard_at_ms: at, title: title, artist: "Artist", track_json: nil, sure: true)
+        func caught(_ id: String, _ station: String, _ title: String, _ at: Int64) -> Bool {
+            store.saveRadioCapture(RadioCapture(id: id, station: station, heard_at_ms: at, title: title, artist: "Artist", track_json: nil, sure: true))
         }
-        let captures = [caught("b", "Song B", t + 4 * 60_000), caught("a", "Song A", t)]
-        return heardBefore(in: captures, station: "Rinse FM", title: "song a", artist: "ARTIST", at: t + 30_000)?.id == "a"
-            && heardBefore(in: captures, station: "Rinse FM", title: "Song B", artist: "Artist", at: t + 4 * 60_000 + 10_000)?.id == "b"
-            && heardBefore(in: captures, station: "NTS 1", title: "Song A", artist: "Artist", at: t + 30_000) == nil
-            && heardBefore(in: captures, station: "Rinse FM", title: "Song A", artist: "Artist", at: t + 16 * 60_000) == nil
+        guard caught("a", "Rinse FM", "Song A", t), caught("b", "Rinse FM", "Song B", t + 4 * 60_000),
+              caught("é", "Rinse FM", "Élan", t + 60_000),
+              (0..<600).allSatisfy({ caught("other-\($0)", $0 % 2 == 0 ? "NTS 1" : "Rinse FM", "Other \($0)", t + 5 * 60_000 + Int64($0)) }),
+              !store.radioCaptures().contains(where: { $0.id == "a" }) else { return false }
+        func near(_ station: String, _ title: String, _ artist: String, _ at: Int64) -> String? {
+            store.radioCapture(near: at, station: station, title: title, artist: artist, withinMs: sameSongMs)?.id
+        }
+        return near("Rinse FM", "song a", "ARTIST", t + 30_000) == "a"
+            && near("Rinse FM", "Song B", "Artist", t + 4 * 60_000 + 10_000) == "b"
+            // In any case beyond ASCII too.
+            && near("Rinse FM", "élan", "artist", t + 60_000) == "é"
+            && near("NTS 1", "Song A", "Artist", t + 30_000) == nil
+            && near("Rinse FM", "Song A", "Artist", t + 16 * 60_000) == nil
     }
 
     /// Exercise the model transition directly, without a live stream or a system interruption.
