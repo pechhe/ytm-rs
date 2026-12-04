@@ -1,0 +1,307 @@
+use std::{ffi::c_char, ptr};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, de::DeserializeOwned};
+
+use super::{cstr_to_str, json_c_string};
+use crate::handoff::{
+    CodeJoiner, Device, FrameCodec, MAX_FRAME_BYTES, Pairing, SequenceCheckpoint, Session,
+};
+
+pub struct YtmHandoffJoiner(CodeJoiner);
+pub struct YtmHandoffCodec(FrameCodec);
+pub struct YtmHandoffSession(Session);
+
+fn parse<T: DeserializeOwned>(json: *const c_char) -> Option<T> {
+    serde_json::from_str(cstr_to_str(json)?).ok()
+}
+
+#[derive(Deserialize)]
+struct JoinInput {
+    local: Device,
+    code: zeroize::Zeroizing<String>,
+}
+
+#[derive(Deserialize)]
+struct ConnectionInput {
+    local: Device,
+    pairing: Pairing,
+}
+
+#[derive(Deserialize)]
+struct CodecInput {
+    #[serde(flatten)]
+    connection: ConnectionInput,
+    checkpoint: SequenceCheckpoint,
+}
+
+/// Returns the phone joiner and writes its first pairing message to `out_json`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_join_json(
+    input: *const c_char,
+    now_ms: u64,
+    out_json: *mut *mut c_char,
+) -> *mut YtmHandoffJoiner {
+    let Some(out) = (unsafe { out_json.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    *out = ptr::null_mut();
+    let Some(JoinInput { local, code }) = parse(input) else {
+        return ptr::null_mut();
+    };
+    let Ok((joiner, first)) = CodeJoiner::join(local, &code, now_ms) else {
+        return ptr::null_mut();
+    };
+    *out = json_c_string(&first);
+    if out.is_null() {
+        return ptr::null_mut();
+    }
+    Box::into_raw(Box::new(YtmHandoffJoiner(joiner)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_pairing_receive_json(
+    handle: *mut YtmHandoffJoiner,
+    message: *const c_char,
+    now_ms: u64,
+) -> *mut c_char {
+    let (Some(h), Some(msg)) = (unsafe { handle.as_mut() }, parse(message)) else {
+        return ptr::null_mut();
+    };
+    h.0.receive(msg, now_ms)
+        .ok()
+        .map(|v| json_c_string(&v))
+        .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_joiner_free(handle: *mut YtmHandoffJoiner) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_codec_new_json(
+    input: *const c_char,
+) -> *mut YtmHandoffCodec {
+    let Some(CodecInput {
+        connection,
+        checkpoint,
+    }) = parse(input)
+    else {
+        return ptr::null_mut();
+    };
+    FrameCodec::new(&connection.local, &connection.pairing, checkpoint)
+        .ok()
+        .map(|codec| Box::into_raw(Box::new(YtmHandoffCodec(codec))))
+        .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_seal_json(
+    handle: *mut YtmHandoffCodec,
+    input: *const c_char,
+    now_ms: u64,
+) -> *mut c_char {
+    let (Some(h), Some(message)) = (unsafe { handle.as_mut() }, parse(input)) else {
+        return ptr::null_mut();
+    };
+    h.0.seal(message, now_ms)
+        .ok()
+        .map(|frame| json_c_string(&STANDARD.encode(frame)))
+        .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_open_json(
+    handle: *mut YtmHandoffCodec,
+    input: *const c_char,
+    now_ms: u64,
+) -> *mut c_char {
+    let (Some(h), Some(json)) = (unsafe { handle.as_mut() }, cstr_to_str(input)) else {
+        return ptr::null_mut();
+    };
+    if json.len() > MAX_FRAME_BYTES.div_ceil(3) * 4 + 2 {
+        return ptr::null_mut();
+    }
+    let Ok(base64) = serde_json::from_str::<&str>(json) else {
+        return ptr::null_mut();
+    };
+    let Ok(frame) = STANDARD.decode(base64) else {
+        return ptr::null_mut();
+    };
+    h.0.open(&frame, now_ms)
+        .ok()
+        .map(|message| json_c_string(&message))
+        .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_checkpoint_json(
+    handle: *const YtmHandoffCodec,
+) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    json_c_string(&h.0.checkpoint())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_codec_free(handle: *mut YtmHandoffCodec) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_session_new_json(
+    input: *const c_char,
+) -> *mut YtmHandoffSession {
+    let Some(ConnectionInput { local, pairing }) = parse(input) else {
+        return ptr::null_mut();
+    };
+    Session::new(local, &pairing)
+        .ok()
+        .map(|session| Box::into_raw(Box::new(YtmHandoffSession(session))))
+        .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_session_apply_json(
+    handle: *mut YtmHandoffSession,
+    event: *const c_char,
+    now_ms: u64,
+) -> *mut c_char {
+    let (Some(h), Some(evt)) = (unsafe { handle.as_mut() }, parse(event)) else {
+        return ptr::null_mut();
+    };
+    h.0.apply(evt, now_ms)
+        .ok()
+        .map(|u| json_c_string(&u))
+        .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_peer_json(
+    handle: *const YtmHandoffSession,
+    now_ms: u64,
+) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    json_c_string(&serde_json::json!({
+        "present": h.0.peer_present(), "state": h.0.peer_state(),
+        "position_ms": h.0.peer_position_now(now_ms), "last_transport": h.0.last_peer_transport(),
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_session_free(handle: *mut YtmHandoffSession) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_handoff_room_id_json(pairing: *const c_char) -> *mut c_char {
+    let Some(pairing) = parse::<Pairing>(pairing) else {
+        return ptr::null_mut();
+    };
+    json_c_string(&pairing.room_id())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+    use crate::{
+        ffi::ytm_core_free_string,
+        handoff::{
+            CodeHolder, Command, Effect, Event, Message, PairingMessage, PairingUpdate, Transport,
+            Update,
+            tests::{mac, phone},
+        },
+    };
+
+    fn json(val: impl serde::Serialize) -> CString {
+        CString::new(serde_json::to_vec(&val).unwrap()).unwrap()
+    }
+
+    unsafe fn read<T: DeserializeOwned>(ptr: *mut c_char) -> T {
+        let parsed = parse(ptr).expect("valid FFI response");
+        unsafe { ytm_core_free_string(ptr) };
+        parsed
+    }
+
+    #[test]
+    fn ffi_pairs_and_applies_an_authenticated_command_once() {
+        let mut holder = CodeHolder::new(mac(), 0).unwrap();
+        let input = json(serde_json::json!({"local": phone(), "code": holder.code()}));
+        unsafe {
+            let mut first = ptr::null_mut();
+            let joiner = ytm_core_handoff_join_json(input.as_ptr(), 1, &mut first);
+            assert!(!joiner.is_null());
+            let join: PairingMessage = read(first);
+            let offer = json(holder.receive(join, 1).unwrap().outbound.unwrap());
+            let proof: PairingUpdate = read(ytm_core_handoff_pairing_receive_json(
+                joiner,
+                offer.as_ptr(),
+                1,
+            ));
+            let reply = holder.receive(proof.outbound.unwrap(), 1).unwrap();
+            let accepted: PairingUpdate = read(ytm_core_handoff_pairing_receive_json(
+                joiner,
+                json(reply.outbound).as_ptr(),
+                1,
+            ));
+            let (mac_pairing, phone_pairing) = (reply.pairing.unwrap(), accepted.pairing.unwrap());
+            ytm_core_handoff_joiner_free(joiner);
+            let room: String = read(ytm_core_handoff_room_id_json(json(&phone_pairing).as_ptr()));
+            assert_eq!(room, mac_pairing.room_id());
+            let input = json(
+                serde_json::json!({"local": phone(), "pairing": &phone_pairing, "checkpoint": SequenceCheckpoint::default()}),
+            );
+            let codec = ytm_core_handoff_codec_new_json(input.as_ptr());
+            let session = ytm_core_handoff_session_new_json(input.as_ptr());
+            let mut mac_codec =
+                FrameCodec::new(&mac(), &mac_pairing, SequenceCheckpoint::default()).unwrap();
+            let encrypted = mac_codec.seal(Message::Command(Command::Pause), 2).unwrap();
+            let encrypted = json(STANDARD.encode(encrypted));
+            let message: Message = read(ytm_core_handoff_open_json(codec, encrypted.as_ptr(), 2));
+            let event = json(Event::Inbound {
+                message,
+                transport: Transport::Lan,
+            });
+            let update: Update = read(ytm_core_handoff_session_apply_json(
+                session,
+                event.as_ptr(),
+                2,
+            ));
+            assert_eq!(update.effects, [Effect::ApplyCommand(Command::Pause)]);
+            assert!(ytm_core_handoff_open_json(codec, encrypted.as_ptr(), 2).is_null());
+            let sealed: String = read(ytm_core_handoff_seal_json(
+                codec,
+                json(Message::Bye).as_ptr(),
+                3,
+            ));
+            assert_eq!(
+                mac_codec
+                    .open(&STANDARD.decode(sealed).unwrap(), 3)
+                    .unwrap(),
+                Message::Bye
+            );
+            let checkpoint: SequenceCheckpoint = read(ytm_core_handoff_checkpoint_json(codec));
+            assert_eq!(
+                checkpoint,
+                SequenceCheckpoint {
+                    sent: 1,
+                    received: 1
+                }
+            );
+            ytm_core_handoff_codec_free(codec);
+            ytm_core_handoff_session_free(session);
+        }
+    }
+}

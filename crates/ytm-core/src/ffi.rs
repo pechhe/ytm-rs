@@ -4,6 +4,7 @@
 //! All returned heap-allocated C strings must be freed with \`ytm_core_free_string\`.
 //! All JSON-returning functions return UTF-8 JSON or NULL on invalid input / error.
 
+mod handoff;
 mod radio;
 
 use std::ffi::{CStr, CString, c_char};
