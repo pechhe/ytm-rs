@@ -466,6 +466,10 @@ public final class RadioModel: ObservableObject {
 
     /// The last read's number: each read has its own.
     private var showsReadCount: UInt64 = 0
+    #if DEBUG
+    /// How many reads of each station's line-up have ended, kept or let go: for probes.
+    private var showsReadsEnded: [String: Int] = [:]
+    #endif
     /// Where line-ups are read from: the stations' schedules, or a probe's.
     private var showsSource = ShowsSource.live
 
@@ -506,21 +510,25 @@ public final class RadioModel: ObservableObject {
         showsReads[url].map { $0.reading && $0.read == number } ?? false
     }
 
-    /// Reads the station's line-up off the main actor and keeps it, as soon as it's read:
-    /// then the later shows' pictures the listings left out, as a best effort apart, within
-    /// their own time, so a slow picture can't cost the line-up. A read that's no longer
-    /// the station's (forgotten, and read again since) is let go.
+    /// Reads the station's line-up off the main actor and keeps it, as soon as it's read,
+    /// with the pictures of episodes already read: then the later shows' pictures not yet
+    /// read, as a best effort apart, within their own time, so a slow picture can't cost
+    /// the line-up or the pictures it has. A read that's no longer the station's
+    /// (forgotten, and read again since) is let go.
     private func readShows(_ url: String, now: Int64, known: [String: String], number: UInt64) async {
+        #if DEBUG
+        defer { showsReadsEnded[url, default: 0] += 1 }
+        #endif
         let source = showsSource
-        let schedule = await Self.within(source.scheduleTime) { await Self.readSchedule(url, now: now, source) }
+        let schedule = await Self.within(source.scheduleTime) { await Self.readSchedule(url, now: now, known: known, source) }
         guard isReading(url, number) else { return }
-        guard case .read(let lineup, let responses)? = schedule else {
+        guard case .read(let lineup, let responses, let missing)? = schedule else {
             finishShows(url, schedule ?? .failed)
             return
         }
         keepLineup(url, lineup)
-        if !lineup.more_requests.isEmpty,
-           let (richer, fetched) = await Self.within(source.picturesTime, { await Self.readPictures(url, lineup, responses, now: now, known: known, source) }) ?? nil,
+        if !missing.isEmpty,
+           let (richer, fetched) = await Self.within(source.picturesTime, { await Self.readPictures(url, responses, missing: missing, now: now, source) }) ?? nil,
            isReading(url, number) {
             keepEpisodes(fetched)
             keepLineup(url, richer)
@@ -585,8 +593,8 @@ public final class RadioModel: ObservableObject {
     private enum ShowsResult {
         /// The station has no schedule to read.
         case none
-        /// With the responses it was read from.
-        case read(RadioLineup, responses: [ShowResponse])
+        /// With the responses it was read from, and the later shows' details not yet read.
+        case read(RadioLineup, responses: [ShowResponse], missing: [String])
         case failed
     }
 
@@ -616,26 +624,31 @@ public final class RadioModel: ObservableObject {
             lineup: { RadioModel.lineup($0, $1, $2) })
     }
 
-    /// The station's schedule.
-    private nonisolated static func readSchedule(_ url: String, now: Int64, _ source: ShowsSource) async -> ShowsResult {
+    /// The station's schedule, with what the listings left out (their later shows'
+    /// pictures) from `known` episodes, already read; and those not yet read.
+    private nonisolated static func readSchedule(_ url: String, now: Int64, known: [String: String], _ source: ShowsSource) async -> ShowsResult {
         guard let requests = source.requests(url, now) else { return .none }
-        let responses = await source.fetch(requests)
-        guard let lineup = source.lineup(url, responses, now) else { return .failed }
-        return .read(lineup, responses: responses)
-    }
-
-    /// The line-up again with what the listings left out (their later shows' pictures), from
-    /// `known` episodes where they've been read; with the episodes fetched for it, by alias.
-    private nonisolated static func readPictures(_ url: String, _ lineup: RadioLineup, _ responses: [ShowResponse], now: Int64, known: [String: String], _ source: ShowsSource) async -> (RadioLineup, [String: String])? {
-        var responses = responses
+        var responses = await source.fetch(requests)
+        guard var lineup = source.lineup(url, responses, now) else { return .failed }
         var missing: [String] = []
+        var cached: [ShowResponse] = []
         for request in lineup.more_requests {
             if let body = known[episodeAlias(request)] {
-                responses.append(ShowResponse(url: request, body: body))
+                cached.append(ShowResponse(url: request, body: body))
             } else {
                 missing.append(request)
             }
         }
+        if !cached.isEmpty {
+            responses += cached
+            lineup = source.lineup(url, responses, now) ?? lineup
+        }
+        return .read(lineup, responses: responses, missing: missing)
+    }
+
+    /// The line-up again with the `missing` details fetched (the later shows' pictures not
+    /// yet read); with the episodes fetched, by alias.
+    private nonisolated static func readPictures(_ url: String, _ responses: [ShowResponse], missing: [String], now: Int64, _ source: ShowsSource) async -> (RadioLineup, [String: String])? {
         let got = await source.fetch(missing)
         var fetched: [String: String] = [:]
         for r in got { fetched[episodeAlias(r.url)] = r.body }
@@ -781,49 +794,67 @@ public final class RadioModel: ObservableObject {
     /// - a schedule read in 0.3 s is kept at once, though its pictures trickle in for 10 s
     ///   (not stopping when told to), given 1 s: the read ends at about 1.3 s, the line-up
     ///   kept, without them;
-    /// - a read whose station is forgotten (removed) and wanted again leaves the new read's
-    ///   line-up alone when it finishes after it.
+    /// - one show's picture already read and another's slow: the first is there from the
+    ///   line-up's first showing to the read's end, and isn't fetched again;
+    /// - a read whose station is forgotten (removed) and wanted again, finishing after the
+    ///   new read, leaves the new read's line-up alone.
     func showsProbe() async -> Bool {
         let saved = showsSource
-        defer { showsSource = saved }
-        let (calls, read) = (ProbeCalls(), ProbeCalls())
-        func show(_ title: String, image: String? = nil) -> RadioShow {
-            let now = RadioRing.now
-            return RadioShow(title: title, hosts: nil, start_ms: now - 3_600_000, end_ms: now + 3_600_000, about: nil, image: image)
+        let (slow, cached, gone) = ("probe://slow", "probe://cached", "probe://gone")
+        defer {
+            showsSource = saved
+            [slow, cached, gone].forEach { forgetShows($0); showsReadsEnded[$0] = nil }
+            episodes["cached-a"] = nil
         }
-        let (on, old) = (show("On"), show("Old"))
+        let (calls, refetched) = (ProbeCalls(), ProbeCalls())
+        let now = RadioRing.now
+        let hour: Int64 = 3_600_000
+        @Sendable nonisolated func show(_ title: String, from: Int64, image: Bool) -> RadioShow {
+            RadioShow(title: title, hosts: nil, start_ms: from, end_ms: from + hour, about: nil, image: image ? "https://example.com/\(title).jpg" : nil)
+        }
+        /// A picture trickling in for 10 s, deaf to cancellation.
+        @Sendable func trickle() async {
+            await withUnsafeContinuation { c in DispatchQueue.global().asyncAfter(deadline: .now() + 10) { c.resume() } }
+        }
         showsSource = ShowsSource(
             requests: { url, _ in [url + "/schedule"] },
             fetch: { urls in
                 var out: [ShowResponse] = []
                 for url in urls {
-                    if url.hasSuffix("/picture") {
-                        // A picture trickling in, deaf to cancellation.
-                        await withUnsafeContinuation { c in DispatchQueue.global().asyncAfter(deadline: .now() + 10) { c.resume() } }
-                        out.append(ShowResponse(url: url, body: "picture"))
-                    } else if url.hasPrefix("probe://gone") {
+                    if url.hasSuffix("/picture") || url.hasSuffix("/cached-b") {
+                        await trickle()
+                    } else if url.hasSuffix("/cached-a") {
+                        _ = refetched.next()
+                    } else if url.hasPrefix(gone) {
                         // The first read of the station is slow and finds the old schedule.
                         let first = calls.next() == 0
                         try? await Task.sleep(for: .milliseconds(first ? 2_000 : 100))
                         out.append(ShowResponse(url: url, body: first ? "Old" : "New"))
+                        continue
                     } else {
                         try? await Task.sleep(for: .milliseconds(300))
-                        out.append(ShowResponse(url: url, body: "On"))
                     }
+                    out.append(ShowResponse(url: url, body: "detail"))
                 }
                 return out
             },
             lineup: { url, responses, _ in
-                if url.hasPrefix("probe://gone") { _ = read.next() }
                 guard let schedule = responses.first(where: { $0.url.hasSuffix("/schedule") }) else { return nil }
-                let pictured = responses.contains { $0.url.hasSuffix("/picture") }
-                let base = schedule.body == "On" ? on : old
-                let shows = [RadioShow(title: schedule.body, hosts: nil, start_ms: base.start_ms, end_ms: base.end_ms, about: nil, image: pictured ? "https://example.com/p.jpg" : nil)]
-                return RadioLineup(shows: shows, refresh_at_ms: RadioRing.now + 600_000, more_requests: url.hasPrefix("probe://slow") ? [url + "/picture"] : [])
+                let has = { (suffix: String) in responses.contains { $0.url.hasSuffix(suffix) } }
+                let shows: [RadioShow]
+                let more: [String]
+                if url == cached {
+                    // Two shows the listing has bare, each with its episode's details to read.
+                    shows = [show("A", from: now - hour, image: has("/cached-a")), show("B", from: now, image: has("/cached-b"))]
+                    more = shows.filter { $0.image == nil }.map { "\(url)/episodes/cached-\($0.title.lowercased())" }
+                } else {
+                    shows = [show(url == gone ? schedule.body : "On", from: now - hour / 2, image: has("/picture"))]
+                    more = url == slow && shows[0].image == nil ? [url + "/picture"] : []
+                }
+                return RadioLineup(shows: shows, refresh_at_ms: RadioRing.now + 600_000, more_requests: more)
             },
             scheduleTime: .seconds(5),
             picturesTime: .seconds(1))
-        defer { ["probe://slow", "probe://gone"].forEach(forgetShows) }
 
         func waitFor(_ limit: Duration, _ done: () -> Bool) async -> Duration? {
             let clock = ContinuousClock()
@@ -835,27 +866,43 @@ public final class RadioModel: ObservableObject {
             return nil
         }
         func fail(_ why: String) -> Bool {
-            print("RADIO_PROBE_DETAIL shows: \(why)")
+            FileHandle.standardOutput.write(Data("RADIO_PROBE_DETAIL shows: \(why)\n".utf8))
             return false
         }
+
         // Slow pictures: the line-up kept while they're still coming, and the read over
         // without them, long before they'd have come.
-        let slow = "probe://slow"
         wantShows([slow])
         guard await waitFor(.seconds(5), { lineups[slow]?.first?.title == "On" }) != nil else { return fail("no line-up") }
         guard showsReads[slow]?.reading == true else { return fail("the read ended before its pictures were given up") }
         guard let ended = await waitFor(.seconds(8), { showsReads[slow]?.reading == false }), ended < .seconds(7) else { return fail("waited for the pictures") }
         guard lineups[slow]?.first?.image == nil, showsReads[slow]?.failures == 0 else { return fail("the read counted as failed") }
 
+        // A's picture read before, B's slow: A's is there whenever the line-up is.
+        episodes["cached-a"] = "detail"
+        wantShows([cached])
+        var shown = false
+        var lost = false
+        guard await waitFor(.seconds(8), {
+            if let shows = lineups[cached] {
+                shown = true
+                if shows.first(where: { $0.title == "A" })?.image == nil { lost = true }
+            }
+            return showsReads[cached]?.reading == false
+        }) != nil else { return fail("the read with a slow picture never ended") }
+        guard shown else { return fail("no line-up with a cached picture") }
+        guard !lost else { return fail("a cached picture went missing while another was slow") }
+        guard lineups[cached]?.first(where: { $0.title == "B" })?.image == nil, refetched.count == 0 else { return fail("a cached picture was fetched again") }
+
         // Forgotten while read: the old read finishes after the new one, and is left out.
-        let gone = "probe://gone"
         wantShows([gone])
+        // The old read is under way (its fetch begun) before the station's forgotten.
+        guard await waitFor(.seconds(5), { calls.count >= 1 }) != nil else { return fail("the old read never began") }
         forgetShows(gone)
         wantShows([gone])
         guard await waitFor(.seconds(5), { lineups[gone]?.first?.title == "New" }) != nil else { return fail("no new line-up") }
-        // Both reads have made their line-ups; the old one's has had time to land.
-        guard await waitFor(.seconds(10), { read.count >= 2 }) != nil else { return fail("the old read never finished") }
-        try? await Task.sleep(for: .milliseconds(500))
+        // Both reads have ended, the old one kept or let go.
+        guard await waitFor(.seconds(10), { (showsReadsEnded[gone] ?? 0) >= 2 }) != nil else { return fail("the old read never ended") }
         guard lineups[gone]?.first?.title == "New", showsReads[gone]?.reading == false else { return fail("the old read overwrote the new line-up") }
         return true
     }
