@@ -190,9 +190,11 @@ fn decode(buffer: &Timeshift, from: From, stop: &AtomicBool, tx: &Sender<(i64, P
         From::At(at) => at,
         From::Live => {
             // Just tuned in: the burst a station sends on connecting takes a moment to come
-            // in (an HLS station's is a few segments, fetched one at a time).
+            // in (an HLS station's is its first three segments, fetched one at a time, which
+            // set its clock: `ingest::hls`).
             let started = std::time::Instant::now();
-            let held = |b: &Timeshift| b.edges().is_some_and(|(from, to, _)| to - from >= b.hold_back());
+            let enough = |b: &Timeshift| if b.segmented() { b.hold_back() * 3 / 2 } else { b.hold_back() };
+            let held = |b: &Timeshift| b.edges().is_some_and(|(from, to, _)| to - from >= enough(b));
             let patience = |b: &Timeshift| Duration::from_millis(if b.segmented() { 3_000 } else { 1_200 });
             while !held(buffer) && started.elapsed() < patience(buffer) {
                 if stop.load(Ordering::Relaxed) || buffer.ended() {

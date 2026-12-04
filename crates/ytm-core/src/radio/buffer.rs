@@ -81,6 +81,8 @@ struct Inner {
     /// The longest chunk, and (HLS) the longest segment, so far.
     longest_chunk: i64,
     longest_segment: i64,
+    /// When the first audio came.
+    first_ms: Option<i64>,
 }
 
 #[derive(Default)]
@@ -108,13 +110,23 @@ impl Timeshift {
         let mut s = self.inner.lock().unwrap();
         s.longest_chunk = s.longest_chunk.max(dur_ms);
         let anchor = *s.anchor.get_or_insert(now_ms - dur_ms);
+        let first = *s.first_ms.get_or_insert(now_ms);
+        // An HLS station's segments keep their own clock: each is as long as it says, one
+        // after another, however unevenly they're fetched (its playlist is read every few
+        // seconds, and a CDN serves one seconds late at times).
+        let segment = s.longest_segment;
         let mut start = s.end;
-        if now_ms - (start + dur_ms) > anchor + GAP_MS {
-            // Arrived well after it would have played: the stream was away.
+        if now_ms - (start + dur_ms) > anchor + GAP_MS + 2 * segment {
+            // Arrived well after it would have played: the stream was away (for HLS,
+            // longer than a late playlist and a publish).
             start = now_ms - anchor - dur_ms;
         }
         let end = start + dur_ms;
-        if now_ms - end < anchor {
+        // An HLS station's clock is set by the segments it's tuned in with, fetched at once.
+        // A later one fetched sooner after it's published than those were doesn't move it:
+        // that would step everything held, and the playhead, seconds back, unasked.
+        let tuning_in = segment == 0 || now_ms - first < segment;
+        if tuning_in && now_ms - end < anchor {
             // Faster than it plays: all of it aired earlier than thought.
             s.anchor = Some(now_ms - end);
         }
@@ -346,5 +358,43 @@ mod tests {
             live = still_live(live, behind, hold);
             assert!(live, "{behind} ms behind");
         }
+    }
+
+    #[test]
+    fn an_hls_stations_audio_keeps_its_clock_however_unevenly_it_is_fetched() {
+        // 6.4 s segments: three at once on tuning in, then one each 6.4 s, fetched anywhere
+        // from 8 s sooner than the first were (relative to when they're published) to 9 s
+        // later, as BBC Radio 6 Music's playlist comes.
+        let t = Timeshift::default();
+        let t0 = 1_000_000;
+        for i in 0..3 {
+            t.push(t0 + i * 150, 6_400, Bytes::from_static(b"x"));
+            t.note_segment(6_400);
+        }
+        let first = t.get(0, Duration::ZERO).unwrap().at_ms;
+        for k in 1..60 {
+            let late = [-4_000, 9_000, 500, -1_500, 3_000, -8_000][k as usize % 6];
+            t.push(t0 + k * 6_400 + late, 6_400, Bytes::from_static(b"x"));
+        }
+        // Not moved (the playhead would step back), and no gaps: one stretch of audio.
+        assert_eq!(t.get(0, Duration::ZERO).unwrap().at_ms, first);
+        let (from, to, _) = t.edges().unwrap();
+        assert_eq!(to - from, 62 * 6_400);
+        // A catch-up still moves it: tuning in, the first segments came at once.
+        assert_eq!(first, t0 + 300 - 3 * 6_400);
+    }
+
+    #[test]
+    fn a_continuous_stream_still_learns_its_clock_and_its_gaps() {
+        let t = Timeshift::default();
+        t.push(10_000, 1_000, Bytes::from_static(b"x"));
+        // A connect burst: 4 s more at once, all aired earlier than thought.
+        for _ in 0..4 {
+            t.push(10_050, 1_000, Bytes::from_static(b"x"));
+        }
+        assert_eq!(t.edges().map(|(from, to, _)| (from, to)), Some((5_050, 10_050)));
+        // Away 10 s: a gap.
+        t.push(21_000, 1_000, Bytes::from_static(b"x"));
+        assert_eq!(t.edges().unwrap().1, 21_000);
     }
 }
