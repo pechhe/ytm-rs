@@ -47,7 +47,7 @@ fn hours(show: &Show) -> String {
 }
 
 /// The line under the show's name: who presents it and its hours, and, while it's still
-/// on, until when (with the day, if not today's).
+/// on, until when: within the day, so the clock alone, as the iPhone has it.
 fn when(show: &Show) -> String {
     let mut parts = Vec::new();
     if let Some(hosts) = &show.hosts {
@@ -55,7 +55,7 @@ fn when(show: &Show) -> String {
     }
     parts.push(hours(show));
     if show.end_ms > now_ms() {
-        parts.push(crate::tr!("radio-show-until", time = clock(show.end_ms)));
+        parts.push(crate::tr!("radio-show-until", time = hhmm(show.end_ms)));
     }
     parts.join("  ·  ")
 }
@@ -198,8 +198,8 @@ fn schedule_row(ui: &mut Ui, s: &Show, station: &str, now: i64, accent: Color32)
     widgets::text_at(ui, pos2(tx, rect.top() + 27.0), &line, theme::regular(12.5), theme::text_dim(), tw);
 }
 
-/// A time on the device's clock, without its day: the schedule, or the "until", says
-/// which day.
+/// A time on the device's clock, without its day: the schedule says which day, and a show
+/// on now ends within one.
 fn hhmm(ms: i64) -> String {
     use chrono::TimeZone;
     chrono::Local.timestamp_millis_opt(ms).single().map_or_else(String::new, |t| t.format("%H:%M").to_string())
