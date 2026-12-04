@@ -19,11 +19,13 @@ pub(super) enum WriteRequest {
     Clear,
 }
 
-pub(super) struct Worker(std::sync::mpsc::Sender<(WriteRequest, tokio::sync::oneshot::Sender<bool>)>);
+use std::sync::mpsc;
+
+pub(super) struct Worker(mpsc::Sender<(WriteRequest, mpsc::Sender<bool>)>);
 
 impl Worker {
     pub fn spawn(mut write: impl FnMut(WriteRequest) -> Result<()> + Send + 'static, wake: egui::Context) -> Result<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<(WriteRequest, tokio::sync::oneshot::Sender<bool>)>();
+        let (tx, rx) = mpsc::channel::<(WriteRequest, mpsc::Sender<bool>)>();
         std::thread::Builder::new().name("handoff-store".into()).spawn(move || {
             while let Ok((request, ack)) = rx.recv() {
                 let _ = ack.send(write(request).is_ok());
@@ -33,8 +35,8 @@ impl Worker {
         Ok(Self(tx))
     }
 
-    pub fn submit(&self, request: WriteRequest) -> tokio::sync::oneshot::Receiver<bool> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    pub fn submit(&self, request: WriteRequest) -> mpsc::Receiver<bool> {
+        let (tx, rx) = mpsc::channel();
         let _ = self.0.send((request, tx));
         rx
     }
@@ -89,7 +91,19 @@ impl Store {
         replace(&self.dir.join("use-relay.json"), &on)
     }
 
+    pub(super) fn forget_marker(&self) -> PathBuf {
+        self.dir.join("forgotten.json")
+    }
+
+    pub(super) fn mark_forgotten(marker: &Path) -> Result<()> {
+        replace(marker, &true)
+    }
+
     pub fn load(&self) -> Result<Option<(Uuid, Pairing, SequenceCheckpoint)>> {
+        // An in-flight checkpoint may still replace pair.json after Forget.
+        if self.forget_marker().try_exists()? {
+            return Ok(None);
+        }
         let Some(record): Option<Record> = read(&self.dir.join("pair.json"))? else {
             return Ok(None);
         };
@@ -133,6 +147,9 @@ impl Store {
     pub(super) fn write(&self, request: WriteRequest) -> Result<()> {
         match request {
             WriteRequest::Checkpoint { credential, pairing, checkpoint, initial } => {
+                if initial && self.forget_marker().try_exists()? {
+                    self.clear()?;
+                }
                 let result = self.save(credential, &pairing, checkpoint);
                 if initial && result.is_err() {
                     let _ = remove_credential(credential);
@@ -154,12 +171,17 @@ impl Store {
         if let Ok(Some(CredentialOnly { credential })) = read(&path) {
             remove_credential(credential)?;
         }
-        match fs::remove_file(&path) {
-            Ok(()) => sync_dir(&self.dir)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
+        remove_durable(&path, &self.dir)?;
+        // Lift the restart fence only after pair.json is durably gone.
+        remove_durable(&self.forget_marker(), &self.dir)
+    }
+}
+
+fn remove_durable(path: &Path, dir: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => sync_dir(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 

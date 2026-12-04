@@ -6,13 +6,18 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc as sync,
+    },
+    time::Instant,
 };
 
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use uuid::Uuid;
 use ytm_core::handoff::{
     CODE_LIFETIME_MS, CodeHolder, Device, DeviceKind, Effect, Error, Event, FrameCodec, Message, Pairing, RelayConfig, SequenceCheckpoint, Session, State, Transport,
@@ -20,12 +25,13 @@ use ytm_core::handoff::{
 
 use crate::backend::Backend;
 use store::{Store, Worker, WriteRequest};
-use transport::{Frame, Inbox, NetEvent};
+use transport::{Frame, Inbox, NetEvent, Shutdown, Stop};
 pub use wire::now_ms;
 
 pub struct Mac {
     pub local: Device,
     store: Worker,
+    forget_marker: PathBuf,
     pending: Option<PendingWrite>,
     ready_inbound: Option<Box<Incoming>>,
     events: VecDeque<Event>,
@@ -46,8 +52,8 @@ pub struct Mac {
     inbox: Inbox,
     rx: mpsc::Receiver<NetEvent>,
     frames: broadcast::Sender<Frame>,
-    lan: Option<oneshot::Sender<()>>,
-    relay: Option<oneshot::Sender<()>>,
+    lan: Option<LinkTask>,
+    relay: Option<LinkTask>,
     last_announce: Option<u64>,
     last_state: Option<(State, u64)>,
     force_state: bool,
@@ -77,8 +83,31 @@ impl Paired {
     }
 }
 
+struct LinkTask {
+    stop: watch::Sender<Option<Shutdown>>,
+    done: sync::Receiver<()>,
+}
+
+impl LinkTask {
+    fn channel() -> (Self, Stop, sync::Sender<()>) {
+        let (stop, receiver) = watch::channel(None);
+        let (done_tx, done) = sync::channel();
+        (Self { stop, done }, receiver, done_tx)
+    }
+
+    fn spawn<F: std::future::Future<Output = ()> + Send + 'static>(backend: &Backend, run: impl FnOnce(Stop) -> F) -> Self {
+        let (task, stop, done) = Self::channel();
+        let future = run(stop);
+        backend.spawn(async move {
+            future.await;
+            let _ = done.send(());
+        });
+        task
+    }
+}
+
 struct PendingWrite {
-    ack: oneshot::Receiver<bool>,
+    ack: sync::Receiver<bool>,
     release: Release,
 }
 
@@ -129,8 +158,11 @@ impl Mac {
         let pair_again = pair.is_err();
         let fault = pair_again && store.clear().is_err();
         let use_relay = store.use_relay().unwrap_or(false);
+        let forget_marker = store.forget_marker();
+        let forgetting = forget_marker.try_exists().unwrap_or(false);
         let store = Worker::spawn(move |request| store.write(request), ctx.clone())?;
-        let mut mac = Self::with_store(local, store, ctx);
+        let mut mac = Self::with_store(local, store, forget_marker, ctx);
+        mac.forgetting = forgetting;
         mac.configured_relay = configured_relay;
         mac.use_relay = use_relay;
         mac.pair_again = pair_again;
@@ -143,12 +175,13 @@ impl Mac {
         Ok(mac)
     }
 
-    fn with_store(local: Device, store: Worker, ctx: &egui::Context) -> Self {
+    fn with_store(local: Device, store: Worker, forget_marker: PathBuf, ctx: &egui::Context) -> Self {
         let (tx, rx) = mpsc::channel(96);
         let (frames, _) = broadcast::channel(48);
         Self {
             local,
             store,
+            forget_marker,
             pending: None,
             ready_inbound: None,
             events: VecDeque::new(),
@@ -224,9 +257,7 @@ impl Mac {
             return;
         }
         self.lan_failed = false;
-        let (tx, rx) = oneshot::channel();
-        backend.spawn(transport::lan(self.local.clone(), self.pairing_epoch.clone(), self.inbox.clone(), self.frames.clone(), rx));
-        self.lan = Some(tx);
+        self.lan = Some(LinkTask::spawn(backend, |stop| transport::lan(self.local.clone(), self.pairing_epoch.clone(), self.inbox.clone(), self.frames.clone(), stop)));
     }
 
     fn start_relay(&mut self, backend: &Backend) {
@@ -236,9 +267,7 @@ impl Mac {
         if let Some(pair) = &self.paired
             && pair.pairing.relay.is_some()
         {
-            let (tx, rx) = oneshot::channel();
-            backend.spawn(transport::relay((*pair.pairing).clone(), self.inbox.clone(), self.frames.clone(), rx));
-            self.relay = Some(tx);
+            self.relay = Some(LinkTask::spawn(backend, |stop| transport::relay((*pair.pairing).clone(), self.inbox.clone(), self.frames.clone(), stop)));
         }
     }
 
@@ -296,8 +325,63 @@ impl Mac {
     }
 
     pub fn forget(&mut self) {
+        if self.forgetting {
+            return;
+        }
+        if Store::mark_forgotten(&self.forget_marker).is_err() {
+            self.fault = true;
+            return;
+        }
         self.forgetting = true;
         self.events.clear();
+    }
+
+    pub fn shutdown(mut self, deadline: Instant) {
+        self.pairing_epoch.store(0, Ordering::Relaxed);
+        let mut bye = None;
+        let mut clear = self.forgetting;
+        let mut can_send_bye = self.paired.is_some();
+        // Drain the single outstanding commit, but do not dispatch playback or
+        // send queued UI events now that the app is exiting.
+        if let Some(PendingWrite { ack, release }) = self.pending.take() {
+            let ok = ack.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Ok(true);
+            can_send_bye &= ok;
+            match release {
+                Release::Clear => {
+                    clear = false;
+                    can_send_bye = false;
+                }
+                Release::Pair(..) => clear = true, // Accepted was never released.
+                Release::Outbound { frames, bye: true, .. } => {
+                    can_send_bye = false;
+                    if ok {
+                        bye = frames.into_iter().next();
+                    }
+                }
+                _ => (),
+            }
+        }
+        if can_send_bye && Instant::now() < deadline {
+            self.apply(Event::Bye);
+            if let Some(PendingWrite { ack, release: Release::Outbound { frames, .. } }) = self.pending.take()
+                && ack.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Ok(true)
+            {
+                bye = frames.into_iter().next();
+            }
+        }
+        let signal = Shutdown { bye, deadline };
+        let links = [self.lan.take(), self.relay.take()];
+        for link in links.iter().flatten() {
+            link.stop.send_replace(Some(signal.clone()));
+        }
+        if clear {
+            // The tombstone already prevents resurrection even if the worker
+            // never finishes deleting the old Keychain item during this quit.
+            let _ = self.store.submit(WriteRequest::Clear).recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        for link in links.into_iter().flatten() {
+            let _ = link.done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
     }
 
     fn clear_pairing(&mut self) {
@@ -501,8 +585,8 @@ impl Mac {
     fn release_write(&mut self, backend: Option<&Backend>) -> Option<Vec<Effect>> {
         let ok = match self.pending.as_mut()?.ack.try_recv() {
             Ok(ok) => ok,
-            Err(oneshot::error::TryRecvError::Empty) => return None,
-            Err(oneshot::error::TryRecvError::Closed) => false,
+            Err(sync::TryRecvError::Empty) => return None,
+            Err(sync::TryRecvError::Disconnected) => false,
         };
         let release = self.pending.take().expect("write acknowledged").release;
         let effects = match release {

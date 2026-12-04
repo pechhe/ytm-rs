@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, watch};
 use ytm_core::handoff::{CODE_LIFETIME_MS, CodeHolder, Device, DeviceKind, Event, FrameCodec, Session, State, Track};
 
 use super::{
@@ -27,10 +27,10 @@ pub async fn run() -> Result<()> {
     let epoch = Arc::new(AtomicU64::new(1));
     let (tx, mut rx) = mpsc::channel(64);
     let (frames, _) = broadcast::channel(32);
-    let (_stop, stopped) = oneshot::channel();
+    let (_stop, stopped) = watch::channel(None);
     let inbox = Inbox { tx, wake: None };
     tokio::spawn(transport::lan(local.clone(), epoch.clone(), inbox.clone(), frames.clone(), stopped));
-    let (_relay_stop, relay_stopped) = oneshot::channel();
+    let (_relay_stop, relay_stopped) = watch::channel(None);
     let mut relay_stopped = Some(relay_stopped);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut peer: Option<Peer> = None;

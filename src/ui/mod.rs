@@ -2780,8 +2780,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        if let Some(mac) = &mut self.device_handoff {
-            mac.event(ytm_core::handoff::Event::Bye);
+        if let Some(mac) = self.device_handoff.take() {
+            mac.shutdown(std::time::Instant::now() + Duration::from_millis(1500));
         }
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
