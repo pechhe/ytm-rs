@@ -371,7 +371,7 @@ fn media_cover(app: &mut App, image: Option<&str>) -> Option<String> {
         return Some(url.to_owned());
     }
     let now = std::time::Instant::now();
-    match MediaCover::next(&mut app.radio_ui.media_cover, url, now, |file| file.strip_prefix("file://").is_some_and(|p| std::path::Path::new(p).is_file())) {
+    match MediaCover::next(&mut app.radio_ui.media_cover, url, now, cover_file_there) {
         CoverStep::Use(file) => Some(file),
         CoverStep::Fetch(key) => {
             app.fetch_media_cover(key, url.to_owned());
@@ -385,6 +385,11 @@ fn media_cover(app: &mut App, image: Option<&str>) -> Option<String> {
 /// whether it was its.
 pub(super) fn media_cover_fetched(app: &mut App, key: &str, file: Option<&str>) -> bool {
     MediaCover::fetched(&mut app.radio_ui.media_cover, key, file, std::time::Instant::now())
+}
+
+/// Whether a cover's `file://` file is still there.
+fn cover_file_there(file: &str) -> bool {
+    file.strip_prefix("file://").is_some_and(|p| std::path::Path::new(p).is_file())
 }
 
 /// A picture for the OS's media controls, downloaded through the app's own client: its
@@ -1586,6 +1591,24 @@ mod tests {
         assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Fetch(key.clone()));
         // A late answer for another picture changes nothing.
         assert!(!MediaCover::fetched(&mut slot, &song_key, Some("file:///covers/song.jpg"), now));
+    }
+
+    #[test]
+    fn a_kept_picture_whose_file_is_deleted_is_fetched_again() {
+        let dir = std::env::temp_dir().join(format!("ytm-radio-kept-cover-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logo.jpg");
+        std::fs::write(&path, b"jpg").unwrap();
+        let file = format!("file://{}", path.display());
+        let (now, logo) = (std::time::Instant::now(), "https://kiosk.example/logo.png");
+        let mut slot = None;
+        let CoverStep::Fetch(key) = MediaCover::next(&mut slot, logo, now, cover_file_there) else { panic!("the logo is fetched") };
+        assert!(MediaCover::fetched(&mut slot, &key, Some(&file), now));
+        assert_eq!(MediaCover::next(&mut slot, logo, now, cover_file_there), CoverStep::Use(file.clone()));
+        // Deleted from outside, the same picture still asked for: fetched again.
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(MediaCover::next(&mut slot, logo, now, cover_file_there), CoverStep::Fetch(key));
     }
 
     #[test]
