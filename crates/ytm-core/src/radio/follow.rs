@@ -1,11 +1,15 @@
 //! Following shows: which shows are followed, which airings in the stations' schedules
 //! are theirs, and the local alerts each app keeps scheduled for them.
 //!
-//! A show is told apart within its station's network (both NTS channels, the BBC, Rinse's
-//! channels, one Radiocult station) by its ID at the station where there is one, *or* by
-//! its title without who presents it: NTS gives some shows a new ID per host ("The Early
-//! Bird Show w/ Maria Somerville" and "… w/ Jack Rollo" are two NTS shows), so either one
-//! matching is the same show.
+//! A show is one series within its station's network (both NTS channels, the BBC, Rinse's
+//! channels, one Radiocult station), told apart by [`series_id`]: the provider's own
+//! stable ID for the series where it has one (the BBC's brand or series PID, Rinse's show
+//! slug, Radiocult's recurring slot), and its title without who presents it where it has
+//! none. NTS's IDs are its hosts', not its series' ("The Early Bird Show w/ Maria
+//! Somerville" and "… w/ Jack Rollo" have an ID each, and an airing is sometimes listed
+//! under another show's), so an NTS series is its title. A follow's ID is its series',
+//! and an airing is the follow's when their series IDs are equal: one show followed on
+//! two devices is one follow, and unfollowing it on either ends it.
 //!
 //! Each app fetches [`Source::ahead_requests`] for the stations with followed shows,
 //! reads them into [`Lineup`]s and passes them to [`plan`]; [`reconcile`] then says which
@@ -28,11 +32,11 @@ pub const IOS_PENDING_MAX: usize = 64;
 /// other device through the sync snapshot rather than the follow coming back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Follow {
-    /// `network` and the show's ID, else its title key: the same show followed twice is
-    /// one follow.
+    /// Its series' ID, as [`series_id`] has it: the same show followed twice, here or on
+    /// another device, is one follow.
     pub id: String,
     pub network: String,
-    /// The show's ID at its station, where it has one.
+    /// The series' own ID at its station, where the provider has a stable one (not NTS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Its title, as [`title_key`] has it.
@@ -47,26 +51,62 @@ pub struct Follow {
     pub following: bool,
 }
 
+/// Whether `network`'s show IDs name a series, the same for each of its episodes whoever
+/// presents them. NTS's name the host's show instead (see the module's docs).
+fn has_series_ids(network: &str) -> bool {
+    network != "nts"
+}
+
+/// The series an airing on a station of `network` is of: `<network>:<its ID>` where the
+/// provider has a stable series ID, else `<network>:title:<title key>`.
+pub fn series_id(network: &str, show: &Show) -> String {
+    let key = series_key(network, show.key.as_deref());
+    series_id_of(network, key, &title_key(&show.title))
+}
+
+fn series_key<'a>(network: &str, key: Option<&'a str>) -> Option<&'a str> {
+    key.filter(|k| has_series_ids(network) && !k.is_empty())
+}
+
+fn series_id_of(network: &str, key: Option<&str>, title_key: &str) -> String {
+    match key {
+        Some(k) => format!("{network}:{k}"),
+        None => format!("{network}:title:{title_key}"),
+    }
+}
+
 impl Follow {
     /// Following `show` on the station streaming from `station_url`: none for a station
     /// without a schedule.
     pub fn new(station_url: &str, station_name: &str, show: &Show, now_ms: i64) -> Option<Self> {
         let network = super::shows::source(station_url)?.network();
-        let title_key = title_key(&show.title);
-        let id = match &show.key {
-            Some(k) => format!("{network}:{k}"),
-            None => format!("{network}:title:{title_key}"),
-        };
         let title = split_hosts(&show.title).0;
         let title = title.strip_suffix("(R)").map_or(title.as_str(), str::trim_end).to_owned();
-        Some(Self { id, network, key: show.key.clone(), title_key, title, station_url: station_url.into(), station_name: station_name.into(), updated_at_ms: now_ms, following: true })
+        let f = Self {
+            id: String::new(),
+            key: series_key(&network, show.key.as_deref()).map(str::to_owned),
+            network,
+            title_key: title_key(&show.title),
+            title,
+            station_url: station_url.into(),
+            station_name: station_name.into(),
+            updated_at_ms: now_ms,
+            following: true,
+        };
+        Some(f.canonical())
+    }
+
+    /// As kept from now on: its ID its series', whatever an earlier version made it (an NTS
+    /// follow was its host's show's).
+    pub fn canonical(mut self) -> Self {
+        self.key = series_key(&self.network, self.key.as_deref()).map(str::to_owned);
+        self.id = series_id_of(&self.network, self.key.as_deref(), &self.title_key);
+        self
     }
 
     /// Whether `show`, on a station of `network`, is this one.
     pub fn matches(&self, network: &str, show: &Show) -> bool {
-        self.following
-            && self.network == network
-            && (self.key.is_some() && self.key == show.key || !self.title_key.is_empty() && self.title_key == title_key(&show.title))
+        self.following && self.network == network && self.id == series_id(network, show)
     }
 }
 
@@ -96,20 +136,40 @@ pub fn title_key(title: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Merges `incoming` follows (from the other device) into `mine`: per show, the later
+/// `follows` with each one's ID its series' ([`Follow::canonical`]) and one per series:
+/// the latest change, an unfollow winning a tie. In the order of each series' first.
+pub fn canonical(follows: impl IntoIterator<Item = Follow>) -> Vec<Follow> {
+    let mut out: Vec<Follow> = Vec::new();
+    for f in follows.into_iter().map(Follow::canonical) {
+        match out.iter_mut().find(|o| o.id == f.id) {
+            Some(o) if later(&f, o) => *o = f,
+            Some(_) => {}
+            None => out.push(f),
+        }
+    }
+    out
+}
+
+/// Whether `a` is a later change to its series than `b`.
+pub fn later(a: &Follow, b: &Follow) -> bool {
+    a.updated_at_ms > b.updated_at_ms || a.updated_at_ms == b.updated_at_ms && b.following && !a.following
+}
+
+/// Merges `incoming` follows (from the other device) into `mine`: per series, the later
 /// change wins. What changed in `mine`.
 pub fn merge(mine: &mut Vec<Follow>, incoming: &[Follow]) -> Vec<Follow> {
     let mut changed = Vec::new();
-    for f in incoming {
+    *mine = canonical(std::mem::take(mine));
+    for f in canonical(incoming.iter().cloned()) {
         match mine.iter_mut().find(|m| m.id == f.id) {
-            Some(m) if f.updated_at_ms > m.updated_at_ms => {
+            Some(m) if later(&f, m) => {
                 *m = f.clone();
-                changed.push(f.clone());
+                changed.push(f);
             }
             Some(_) => {}
             None => {
                 mine.push(f.clone());
-                changed.push(f.clone());
+                changed.push(f);
             }
         }
     }
@@ -269,7 +329,8 @@ mod tests {
     fn early_bird_matches_every_host() {
         // NTS's IDs for it change with the host (from its schedule on 4 Dec 2026).
         let f = follow(NTS1, "THE EARLY BIRD SHOW W/ MARIA SOMERVILLE", Some("early-bird-show-maria-somerville"));
-        assert_eq!(f.id, "nts:early-bird-show-maria-somerville");
+        assert_eq!(f.id, "nts:title:the early bird show");
+        assert_eq!(f.key, None);
         assert_eq!((f.title.as_str(), f.title_key.as_str()), ("THE EARLY BIRD SHOW", "the early bird show"));
         for (title, key) in [
             ("THE EARLY BIRD SHOW W/ JACK ROLLO", "early-bird-show-jack-rollo"),
@@ -279,27 +340,89 @@ mod tests {
         ] {
             assert!(f.matches("nts", &show(title, Some(key), 0)), "{title}");
         }
-        assert!(!f.matches("nts", &show("THE NTS BREAKFAST SHOW w/ 404 Eros", Some("breakfast"), 0)));
+        // Another show, even under this host's ID.
+        assert!(!f.matches("nts", &show("THE NTS BREAKFAST SHOW w/ 404 Eros", Some("early-bird-show-maria-somerville"), 0)));
         // Another network's show of the same name isn't it.
         assert!(!f.matches("bbc", &show("The Early Bird Show", None, 0)));
         // NTS 2 is the same network.
-        assert!(followed(&[f.clone()], NTS2, &show("The Early Bird Show w/ Someone New", Some("ebs-new"), 0)).is_some());
+        assert!(followed(std::slice::from_ref(&f), NTS2, &show("The Early Bird Show w/ Someone New", Some("ebs-new"), 0)).is_some());
         // Unfollowed: matches nothing.
         let off = Follow { following: false, ..f };
         assert!(!off.matches("nts", &show("THE EARLY BIRD SHOW W/ JACK ROLLO", Some("early-bird-show-jack-rollo"), 0)));
     }
 
+    /// NTS 1's schedule from 7 to 11 December 2026, as captured, to the fields read.
+    const NTS1_AHEAD: &str = include_str!("testdata/shows-nts-schedule-1-ahead.json");
+
     #[test]
-    fn a_renamed_show_still_matches_by_its_id() {
-        let f = follow(NTS1, "BRADLEY ZERO PRESENTS: RHYTHM SECTION", Some("rhythmsection"));
-        assert!(f.matches("nts", &show("Rhythm Section w/ Bradley Zero", Some("rhythmsection"), 0)));
-        assert!(f.matches("nts", &show("Bradley Zero Presents: Rhythm Section (R)", None, 0)));
-        assert!(!f.matches("nts", &show("Rhythm Section International", Some("rsi"), 0)));
+    fn a_captured_nts_schedule_tells_early_bird_from_breakfast() {
+        let lineup = Lineup::from_responses(&source_of(NTS1).unwrap(), [("https://www.nts.live/api/v2/radio/schedule/1", NTS1_AHEAD)]).unwrap();
+        let early: Vec<&Show> = lineup.shows.iter().filter(|s| s.title.starts_with("THE EARLY BIRD SHOW")).collect();
+        let flo: Vec<&Show> = lineup.shows.iter().filter(|s| s.key.as_deref() == Some("the-breakfast-show-flo")).collect();
+        // Five hosts' IDs, and on 8 December an Early Bird listed under Flo's.
+        assert_eq!(early.iter().filter_map(|s| s.key.as_deref()).collect::<std::collections::BTreeSet<_>>().len(), 5);
+        assert!(flo.iter().any(|s| s.title.starts_with("THE EARLY BIRD SHOW")));
+        // Every Early Bird host is one series, and Flo's Breakfast Show another.
+        let series = |s: &Show| series_id("nts", s);
+        assert!(early.iter().all(|s| series(s) == "nts:title:the early bird show"), "{:?}", early.iter().map(|s| series(s)).collect::<Vec<_>>());
+        let breakfast = flo.iter().find(|s| s.title.contains("BREAKFAST")).unwrap();
+        assert_eq!(series(breakfast), "nts:title:the nts breakfast show");
+
+        // Following Flo's show plans none of the Early Bird's airings.
+        let f = Follow::new(NTS1, "NTS 1", breakfast, 1).unwrap();
+        let stations = [Ahead { url: NTS1, name: "NTS 1", lineup: &lineup }];
+        let alerts = plan(&[f], &stations, 0, false, 64);
+        assert!(!alerts.is_empty());
+        assert!(alerts.iter().all(|a| a.title.to_uppercase().contains("BREAKFAST")), "{:?}", alerts.iter().map(|a| &a.title).collect::<Vec<_>>());
+        // Following the Early Bird plans its every airing, whoever presents it.
+        let f = Follow::new(NTS1, "NTS 1", early[0], 1).unwrap();
+        let alerts = plan(&[f], &stations, 0, false, 64);
+        assert_eq!(alerts.len(), early.len());
+    }
+
+    #[test]
+    fn a_series_with_an_id_matches_by_it_alone() {
+        // BBC: two programmes' PIDs, their titles alike up to " - ".
+        let house = show("Night Shift - House", Some("b0011111"), 0);
+        let jazz = show("Night Shift - Jazz", Some("b0022222"), H);
+        let f = Follow::new(SIX, "BBC 6 Music", &house, 1).unwrap();
+        assert_eq!(f.id, "bbc:b0011111");
+        assert!(f.matches("bbc", &house));
+        assert!(!f.matches("bbc", &jazz));
+        // Renamed, by its PID still; without one, not by the title it shares.
+        assert!(f.matches("bbc", &show("Night Shift: House Special", Some("b0011111"), 0)));
+        assert!(!f.matches("bbc", &show("Night Shift - House", None, 0)));
+        let l = lineup(vec![house.clone(), jazz]);
+        assert_eq!(plan(&[f], &[Ahead { url: SIX, name: "6 Music", lineup: &l }], -1, false, 64).len(), 1);
         // Without IDs (Worldwide FM's fallback) the title alone.
         let w = Follow::new(WWFM, "Worldwide FM", &show("Miche (Live From DJOON)", None, 0), 1).unwrap();
         assert_eq!(w.id, "radiocult:worldwide-fm:title:miche (live from djoon)");
         assert!(w.matches("radiocult:worldwide-fm", &show("MICHE (LIVE FROM DJOON)", None, 0)));
+        assert!(!w.matches("radiocult:worldwide-fm", &show("MICHE (LIVE FROM DJOON)", Some("slot"), 0)));
         assert!(Follow::new("https://example.com/stream", "X", &show("A", None, 0), 1).is_none());
+    }
+
+    #[test]
+    fn one_series_followed_on_two_devices_is_one_follow() {
+        // As an earlier version kept them: each by its host's NTS ID.
+        let legacy = |key: &str, at: i64| Follow { id: format!("nts:{key}"), key: Some(key.into()), updated_at_ms: at, ..follow(NTS1, "The Early Bird Show", Some(key)) };
+        let maria = legacy("early-bird-show-maria-somerville", 10);
+        let jack = legacy("early-bird-show-jack-rollo", 20);
+        assert_eq!(canonical([maria.clone(), jack.clone()]), [Follow { id: "nts:title:the early bird show".into(), key: None, ..jack.clone() }]);
+        // Followed on the Mac and the phone, merged: one follow; unfollowed later on one,
+        // the unfollow wins for both.
+        let mut mac = vec![follow(NTS1, "THE EARLY BIRD SHOW W/ MARIA SOMERVILLE", Some("early-bird-show-maria-somerville"))];
+        let phone = Follow { updated_at_ms: 5, ..follow(NTS1, "THE EARLY BIRD SHOW W/ JACK ROLLO", Some("early-bird-show-jack-rollo")) };
+        assert_eq!(phone.id, mac[0].id);
+        merge(&mut mac, std::slice::from_ref(&phone));
+        assert_eq!(mac.len(), 1);
+        let off = Follow { following: false, updated_at_ms: 6, ..mac[0].clone() };
+        merge(&mut mac, &[off, legacy("early-bird-show-jack-rollo", 5)]);
+        assert_eq!(mac.len(), 1);
+        assert!(!mac[0].following);
+        // A tie goes to the unfollow.
+        let tie = Follow { following: true, ..mac[0].clone() };
+        assert!(merge(&mut mac, &[tie]).is_empty());
     }
 
     fn lineup(shows: Vec<Show>) -> Lineup {

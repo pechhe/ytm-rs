@@ -52,17 +52,84 @@ struct RadioAlertPlanProbe {
         return out
     }
 
-    /// Rhythm Section on NTS 2, Thursdays at 13:00, titled two ways with the same key.
+    /// Rhythm Section on NTS 2, Thursdays at 13:00, titled two ways under two keys (NTS's
+    /// are its hosts', not the show's).
     static func nts2Shows(days: Int64) -> [RadioShow] {
         var out: [RadioShow] = []
         for d in 0..<days {
             let at = monday + d * day
             if d % 7 == 3 {
-                out.append(show(d % 14 == 3 ? "BRADLEY ZERO PRESENTS: RHYTHM SECTION" : "Rhythm Section w/ Bradley Zero", nil, at + 13 * hour, key: "rhythmsection"))
+                out.append(d % 14 == 3
+                    ? show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", nil, at + 13 * hour, key: "rhythmsection")
+                    : show("Bradley Zero Presents: Rhythm Section w/ Guest", nil, at + 13 * hour, key: "rhythmsection-guest"))
             }
             out.append(show("Rhythm Section", "someone else", at + 16 * hour, key: "rhythm-section-other"))
         }
         return out
+    }
+
+    static let bbc = "https://as-hls-ww-live.akamaized.net/pool_904/live/ww/bbc_6music/bbc_6music.isml/bbc_6music-audio%3d96000.norewind.m3u8"
+    /// The repository, from this file's place in it.
+    static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+    static func openCore(_ dir: URL, _ name: String) throws -> OpaquePointer {
+        let path = dir.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        guard let core = path.path.withCString({ ytm_core_open($0) }) else { fatalError("core didn't open") }
+        return core
+    }
+
+    static func follow(_ core: OpaquePointer, _ s: RadioShow, _ url: String, _ name: String, at: Int64 = now) -> RadioFollow? {
+        let json = String(decoding: try! JSONEncoder().encode(s), as: UTF8.self)
+        return url.withCString { u in name.withCString { n in json.withCString { radioJSON(RadioFollow.self, ytm_core_radio_follow_json(core, u, n, $0, at)) } } }
+    }
+
+    static func follows(_ core: OpaquePointer) -> [RadioFollow] { radioJSON([RadioFollow].self, ytm_core_radio_follows_json(core)) ?? [] }
+
+    static func lineup(_ url: String, _ responses: [[String: String]], at: Int64) -> [RadioShow] {
+        let data = try! JSONSerialization.data(withJSONObject: responses)
+        return url.withCString { u in String(decoding: data, as: UTF8.self).withCString { radioJSON(RadioLineup.self, ytm_radio_lineup_json(u, $0, at)) } }?.shows ?? []
+    }
+
+    /// A review's counterexamples (/tmp/radio-alert-review-scratch's EdgeProbe and
+    /// RefreshProbe), kept: each now as it should be.
+    static func reviewCounterexamples() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-edges-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mac = try openCore(dir, "mac"), phone = try openCore(dir, "phone")
+        defer { ytm_core_close(mac); ytm_core_close(phone) }
+
+        // 7. NTS 1's captured schedule: an Early Bird Show listed under Flo's Breakfast
+        // Show's ID. Following Flo's show schedules no Early Bird.
+        let fixture = try String(contentsOf: repo.appendingPathComponent("crates/ytm-core/src/radio/testdata/shows-nts-schedule-1-ahead.json"), encoding: .utf8)
+        let captured = lineup(nts1, [["url": "https://www.nts.live/api/v2/radio/schedule/1", "body": fixture]], at: monday)
+        let flo = captured.first { $0.title.uppercased().hasPrefix("THE NTS BREAKFAST SHOW") && $0.key == "the-breakfast-show-flo" }
+        let early = captured.filter { $0.title.uppercased().hasPrefix("THE EARLY BIRD SHOW") }
+        check(early.contains { $0.key == "the-breakfast-show-flo" }, "the capture has an Early Bird under Flo's ID")
+        let floFollow = flo.flatMap { follow(mac, $0, nts1, "NTS 1") }
+        let floPlan = RadioAlertPlan.make(follows: floFollow.map { [$0] } ?? [], stations: [(nts1, "NTS 1", captured)], now_ms: monday, headsUp: false, cap: 64, pending: [])
+        check(floPlan.map { !$0.add.isEmpty && !$0.add.contains { $0.title.uppercased().contains("EARLY BIRD") } } == true,
+              "following Flo's Breakfast Show schedules none of the Early Bird's airings")
+        _ = floFollow.map { f in f.id.withCString { ytm_core_radio_unfollow(mac, $0, now + 1) } }
+
+        // 8. Maria's Early Bird followed on the Mac, Jack's on the phone: one follow once
+        // synced, and unfollowing it there leaves none.
+        let maria = follow(mac, show("The Early Bird Show", nil, now, key: "early-bird-show-maria-somerville"), nts1, "NTS 1")
+        let jack = follow(phone, show("THE EARLY BIRD SHOW", nil, now, key: "early-bird-show-jack-rollo"), nts1, "NTS 1")
+        check(maria != nil && maria?.id == jack?.id, "both hosts' episodes give one follow ID (\(maria?.id ?? "-"))")
+        let exported = ytm_core_export_sync_json(phone).map { p in defer { ytm_core_free_string(p) }; return String(cString: p) } ?? ""
+        _ = exported.withCString { ytm_core_merge_sync_json(mac, $0) }
+        let earlyBirds = follows(mac).filter { $0.following && $0.title_key == "the early bird show" }
+        check(earlyBirds.count == 1, "synced: one Early Bird follow, not one per host")
+        _ = maria.map { m in m.id.withCString { ytm_core_radio_unfollow(mac, $0, now + 2) } }
+        check(!follows(mac).contains { $0.following && $0.title_key == "the early bird show" }, "unfollowed on the Mac: none left")
+
+        // 9. Two BBC programmes, their titles alike up to " - ": following one schedules it only.
+        let house = show("Night Shift - House", nil, now + hour, hours: 1, key: "b0011111")
+        let jazz = show("Night Shift - Jazz", nil, now + 2 * hour, hours: 1, key: "b0022222")
+        let brand = follow(mac, house, bbc, "BBC 6 Music")
+        let brandPlan = RadioAlertPlan.make(follows: brand.map { [$0] } ?? [], stations: [(bbc, "BBC 6 Music", [house, jazz])], now_ms: now, headsUp: false, cap: 64, pending: [])
+        check(brandPlan?.add.map(\.title) == ["Night Shift - House"], "a BBC programme's own PID only, not another sharing its title's start")
     }
 
     static func main() throws {
@@ -100,7 +167,7 @@ struct RadioAlertPlanProbe {
         check(!plan.add.contains { $0.title.uppercased().contains("SHOWCASE") }, "not a show whose title only starts the same")
         check(!plan.add.contains { $0.station_url == rinse }, "not a same-titled show on another network")
         check(rhythms.count == 2 && rhythms.allSatisfy { $0.title.lowercased().contains("rhythm section") && $0.station_name == "NTS 2" },
-              "Rhythm Section: both Thursdays on NTS 2, by its key, under either title")
+              "Rhythm Section: both Thursdays on NTS 2, by its title, under either key")
         check(!plan.add.contains { $0.hosts == "someone else" }, "not NTS's other show called Rhythm Section")
         check(plan.add.map(\.fire_at_ms) == plan.add.map(\.fire_at_ms).sorted(), "soonest first")
         check(plan.add.allSatisfy { $0.fire_at_ms > now && !$0.heads_up && $0.fire_at_ms == $0.start_ms }, "each at its show's start, none already past")
@@ -147,6 +214,8 @@ struct RadioAlertPlanProbe {
         check(follows().filter { $0.following }.count == 1, "Rhythm Section unfollowed")
         let after = RadioAlertPlan.make(follows: follows(), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: ids)
         check(Set(after?.remove ?? []) == Set(rhythms.map(\.id)) && after?.add.isEmpty == true, "unfollowed: its 2 removed, nothing else")
+
+        try reviewCounterexamples()
 
         print(failures == 0 ? "PASS: radio alert plan probe" : "FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)

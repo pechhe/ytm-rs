@@ -438,10 +438,10 @@ mod tests {
         unsafe {
             assert_eq!(take(ytm_radio_ahead_requests_json(nts.as_ptr(), 0)), serde_json::json!(["https://www.nts.live/api/v2/radio/schedule/1"]));
             let f = take(ytm_core_radio_follow_json(&handle, nts.as_ptr(), c"NTS 1".as_ptr(), cs(&show("THE EARLY BIRD SHOW", "ebs-maria", 0)).as_ptr(), 10));
-            assert_eq!(f["id"], "nts:ebs-maria");
+            assert_eq!(f["id"], "nts:title:the early bird show");
             let follows = take(ytm_core_radio_follows_json(&handle));
             let shows = serde_json::json!([show("THE EARLY BIRD SHOW", "ebs-jack", 24 * h), show("OTHER", "other", 25 * h)]);
-            assert_eq!(take(ytm_radio_followed_json(cs(&follows).as_ptr(), nts.as_ptr(), cs(&shows).as_ptr())), serde_json::json!(["nts:ebs-maria", null]));
+            assert_eq!(take(ytm_radio_followed_json(cs(&follows).as_ptr(), nts.as_ptr(), cs(&shows).as_ptr())), serde_json::json!(["nts:title:the early bird show", null]));
             let req = serde_json::json!({"follows": follows, "stations": [{"url": nts.to_str().unwrap(), "name": "NTS 1", "shows": shows}], "now_ms": 0, "heads_up": true, "cap": 64, "pending": ["radio-alert:old", "other-app"]});
             let plan = take(ytm_radio_alert_plan_json(cs(&req).as_ptr()));
             assert_eq!(plan["remove"], serde_json::json!(["radio-alert:old"]));
@@ -449,8 +449,8 @@ mod tests {
             assert_eq!(plan["next"][0]["start_ms"], 24 * h);
             let urls = serde_json::json!([nts.to_str().unwrap(), "https://stream-relay-geo.ntslive.net/stream2", "https://example.com/x"]);
             assert_eq!(take(ytm_radio_stations_to_read_json(cs(&follows).as_ptr(), cs(&urls).as_ptr())), serde_json::json!([nts.to_str().unwrap(), "https://stream-relay-geo.ntslive.net/stream2"]));
-            assert!(ytm_core_radio_unfollow(&handle, c"nts:ebs-maria".as_ptr(), 20));
-            assert!(!ytm_core_radio_unfollow(&handle, c"nts:ebs-maria".as_ptr(), 30));
+            assert!(ytm_core_radio_unfollow(&handle, c"nts:title:the early bird show".as_ptr(), 20));
+            assert!(!ytm_core_radio_unfollow(&handle, c"nts:title:the early bird show".as_ptr(), 30));
             assert_eq!(take(ytm_core_radio_follows_json(&handle))[0]["following"], false);
             // Followed again with the clock behind the unfollow: still the later change.
             let again = take(ytm_core_radio_follow_json(&handle, nts.as_ptr(), c"NTS 1".as_ptr(), cs(&show("THE EARLY BIRD SHOW", "ebs-maria", 0)).as_ptr(), 5));

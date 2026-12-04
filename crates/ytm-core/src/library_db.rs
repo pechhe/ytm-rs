@@ -448,6 +448,14 @@ impl LibraryDb {
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('spotify_match_flags_v1')", [])? != 0 {
             Self::repair_spotify_matches(&tx)?;
         }
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('radio_follow_series_v1')", [])? != 0 {
+            // Follows kept by their host's NTS ID before: one per series now.
+            let follows = Self::read_radio_follows(&tx)?;
+            tx.execute("DELETE FROM radio_follows", [])?;
+            for f in &follows {
+                Self::write_radio_follow(&tx, f)?;
+            }
+        }
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM smart_playlists", [], |r| r.get(0))?;
         if count == 0 {
             for sp in smart_playlist::starter_presets(now) {
@@ -1564,7 +1572,7 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// Every show followed, and those unfollowed (`following` false), oldest change first.
+    /// Every show followed, and those unfollowed (`following` false), one per series.
     pub fn radio_follows(&self) -> Result<Vec<crate::radio::follow::Follow>> {
         Self::read_radio_follows(&self.conn.lock().unwrap())
     }
@@ -1573,7 +1581,7 @@ impl LibraryDb {
         let mut stmt = conn.prepare("SELECT follow_json FROM radio_follows ORDER BY updated_at_ms ASC, id ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
         // A row a later version wrote differently is skipped rather than failing the rest.
-        Ok(rows.iter().filter_map(|j| serde_json::from_str(j).ok()).collect())
+        Ok(crate::radio::follow::canonical(rows.iter().filter_map(|j| serde_json::from_str(j).ok())))
     }
 
     /// Keeps `follow` (a follow or an unfollow), unless a later change to the same show is
@@ -1583,6 +1591,7 @@ impl LibraryDb {
     }
 
     fn write_radio_follow(conn: &Connection, f: &crate::radio::follow::Follow) -> Result<bool> {
+        let f = &f.clone().canonical();
         let n = conn.execute(
             "INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET follow_json = excluded.follow_json, updated_at_ms = excluded.updated_at_ms
@@ -1864,14 +1873,13 @@ impl LibraryDb {
         if !snap.radio_follows.is_empty() {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
-            for f in &snap.radio_follows {
+            // One per series, whatever ID the other device's version kept it by.
+            for f in crate::radio::follow::canonical(snap.radio_follows.iter().cloned()) {
                 // Only a later change: an older follow doesn't undo an unfollow made since.
-                let newer: bool = tx
-                    .query_row("SELECT updated_at_ms FROM radio_follows WHERE id = ?1", params![f.id], |r| r.get::<_, i64>(0))
-                    .optional()?
-                    .is_none_or(|at| f.updated_at_ms > at);
-                if newer {
-                    Self::write_radio_follow(&tx, f)?;
+                let kept: Option<String> = tx.query_row("SELECT follow_json FROM radio_follows WHERE id = ?1", params![f.id], |r| r.get(0)).optional()?;
+                let kept = kept.and_then(|j| serde_json::from_str::<crate::radio::follow::Follow>(&j).ok());
+                if kept.is_none_or(|k| crate::radio::follow::later(&f, &k)) {
+                    Self::write_radio_follow(&tx, &f)?;
                 }
             }
             tx.commit()?;
@@ -2244,16 +2252,72 @@ mod tests {
         let f = Follow::new(nts, "NTS 1", &show, 100).unwrap();
         assert!(mac.set_radio_follow(&f).unwrap());
         phone.merge_sync_snapshot(&mac.export_sync_snapshot().unwrap()).unwrap();
-        assert_eq!(phone.radio_follows().unwrap(), [f.clone()]);
+        assert_eq!(phone.radio_follows().unwrap(), std::slice::from_ref(&f));
         // Unfollowed on the phone later: the Mac's older follow doesn't bring it back, and
         // the unfollow reaches the Mac.
         let off = Follow { following: false, updated_at_ms: 200, ..f.clone() };
         phone.set_radio_follow(&off).unwrap();
         phone.merge_sync_snapshot(&mac.export_sync_snapshot().unwrap()).unwrap();
-        assert_eq!(phone.radio_follows().unwrap(), [off.clone()]);
+        assert_eq!(phone.radio_follows().unwrap(), std::slice::from_ref(&off));
         assert!(!phone.set_radio_follow(&f).unwrap());
         mac.merge_sync_snapshot(&phone.export_sync_snapshot().unwrap()).unwrap();
         assert_eq!(mac.radio_follows().unwrap(), [off]);
+    }
+
+    #[test]
+    fn one_series_followed_on_two_devices_syncs_as_one_follow() {
+        use crate::radio::follow::Follow;
+        use crate::radio::shows::Show;
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let episode = |host: &str, key: &str| Show { title: format!("THE EARLY BIRD SHOW W/ {host}"), key: Some(key.into()), ..Default::default() };
+        let mac = LibraryDb::open_in_memory().unwrap();
+        let phone = LibraryDb::open_in_memory().unwrap();
+        // Maria's episode followed on the Mac, Jack's on the phone: the same show.
+        let maria = Follow::new(nts, "NTS 1", &episode("MARIA SOMERVILLE", "early-bird-show-maria-somerville"), 100).unwrap();
+        let jack = Follow::new(nts, "NTS 1", &episode("JACK ROLLO", "early-bird-show-jack-rollo"), 150).unwrap();
+        mac.set_radio_follow(&maria).unwrap();
+        phone.set_radio_follow(&jack).unwrap();
+        mac.merge_sync_snapshot(&phone.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(mac.radio_follows().unwrap(), std::slice::from_ref(&jack));
+        // A snapshot from a version that kept them by host: the same one follow.
+        let mut old = phone.export_sync_snapshot().unwrap();
+        old.radio_follows = vec![
+            Follow { id: "nts:early-bird-show-maria-somerville".into(), key: Some("early-bird-show-maria-somerville".into()), ..maria.clone() },
+            Follow { id: "nts:early-bird-show-jack-rollo".into(), key: Some("early-bird-show-jack-rollo".into()), ..jack.clone() },
+        ];
+        mac.merge_sync_snapshot(&old).unwrap();
+        assert_eq!(mac.radio_follows().unwrap(), std::slice::from_ref(&jack));
+        // Unfollowed on the Mac: nothing of it is followed, there or, once synced, on the phone.
+        mac.set_radio_follow(&Follow { following: false, updated_at_ms: 200, ..maria }).unwrap();
+        assert!(mac.radio_follows().unwrap().iter().all(|f| !f.following));
+        phone.merge_sync_snapshot(&mac.export_sync_snapshot().unwrap()).unwrap();
+        assert!(phone.radio_follows().unwrap().iter().all(|f| !f.following));
+        assert_eq!(phone.radio_follows().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn follows_kept_by_host_open_as_one_per_series() {
+        let dir = std::env::temp_dir().join(format!("ytm-follows-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = LibraryDb::open(&dir).unwrap();
+            // As the earlier version kept them, and as if it hadn't been migrated yet.
+            let conn = db.conn.lock().unwrap();
+            for (key, at, following) in [("early-bird-show-maria-somerville", 100, true), ("early-bird-show-jack-rollo", 300, false), ("rhythmsection", 50, true)] {
+                let json = serde_json::json!({"id": format!("nts:{key}"), "network": "nts", "key": key, "title_key": if key == "rhythmsection" { "rhythm section" } else { "the early bird show" },
+                    "title": "T", "station_url": "https://stream-relay-geo.ntslive.net/stream", "station_name": "NTS 1", "updated_at_ms": at, "following": following});
+                conn.execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)", params![format!("nts:{key}"), json.to_string(), at]).unwrap();
+            }
+            conn.execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v1'", []).unwrap();
+        }
+        let db = LibraryDb::open(&dir).unwrap();
+        let follows = db.radio_follows().unwrap();
+        let ids: Vec<(&str, bool)> = follows.iter().map(|f| (f.id.as_str(), f.following)).collect();
+        assert_eq!(ids, [("nts:title:rhythm section", true), ("nts:title:the early bird show", false)]);
+        let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM radio_follows", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
