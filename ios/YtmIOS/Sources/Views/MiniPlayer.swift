@@ -56,10 +56,12 @@ struct PlayingArt: View {
 }
 
 /// Play/pause and a second button, for whichever is playing: the next song, or on the
-/// radio "What's this song?".
+/// radio "What's this song?". A station whose stream gave up with nothing left to play
+/// has Retry in place of play/pause, so one tap reconnects.
 @MainActor
 struct PlayerActions {
-    let isPlaying: Bool
+    let toggleSymbol: String
+    let toggleLabel: LocalizedStringResource
     let toggle: () -> Void
     let second: () -> Void
     let secondSymbol: String
@@ -71,15 +73,17 @@ struct PlayerActions {
     init(_ playing: Playing, player: DjAudioEngine, radio: RadioModel) {
         switch playing {
         case .song:
-            isPlaying = player.isPlaying
+            toggleSymbol = player.isPlaying ? "pause.fill" : "play.fill"
+            toggleLabel = player.isPlaying ? "Pause" : "Play"
             toggle = player.togglePlayPause
             second = { player.next(manual: true) }
             secondSymbol = "forward.fill"
             secondLabel = "Next"
             canSecond = true
         case .radio:
-            isPlaying = !radio.isPaused
-            toggle = { radio.isPaused ? radio.resume() : radio.pause() }
+            toggleSymbol = radio.playPauseIcon
+            toggleLabel = radio.playPauseLabel
+            toggle = radio.playPause
             second = radio.identify
             secondSymbol = "shazam.logo"
             secondLabel = "What's this song?"
@@ -204,12 +208,14 @@ struct ProblemMark: View {
 }
 
 /// Paused; a red dot and "Live" at the live edge; how far behind it otherwise. Nothing
-/// before the stream has any audio held.
+/// before the stream has any audio held, or once it has given up and played out.
 struct LiveMark: View {
     @EnvironmentObject private var radio: RadioModel
 
     var body: some View {
-        if radio.isPaused {
+        if radio.needsRetry {
+            EmptyView()
+        } else if radio.isPaused {
             Text("Paused").foregroundStyle(.secondary)
         } else if radio.bufferRange == nil {
             EmptyView()
@@ -235,12 +241,12 @@ struct PlayerButtons: View {
     var body: some View {
         HStack(spacing: size == .compact ? 4 : 10) {
             Button(action: actions.toggle) {
-                Image(systemName: actions.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: actions.toggleSymbol)
                     .font(size == .compact ? .title3 : .title2)
                     .contentTransition(.symbolEffect(.replace))
                     .frame(width: 40, height: 40)
             }
-            .accessibilityLabel(actions.isPlaying ? "Pause" : "Play")
+            .accessibilityLabel(String(localized: actions.toggleLabel))
             Button(action: actions.second) {
                 Image(systemName: actions.secondSymbol)
                     .font(size == .compact ? .body : .title3)

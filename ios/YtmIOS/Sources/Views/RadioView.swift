@@ -119,7 +119,7 @@ extension RadioModel {
     /// The transport's middle button: Retry once the stream has given up with nothing left
     /// to play, else play or pause.
     var playPauseIcon: String { needsRetry ? "arrow.clockwise" : isPaused ? "play.fill" : "pause.fill" }
-    var playPauseLabel: LocalizedStringKey { needsRetry ? "Retry" : isPaused ? "Play" : "Pause" }
+    var playPauseLabel: LocalizedStringResource { needsRetry ? "Retry" : isPaused ? "Play" : "Pause" }
 
     /// The song "What's this song?" found last.
     var identified: RadioCapture? {

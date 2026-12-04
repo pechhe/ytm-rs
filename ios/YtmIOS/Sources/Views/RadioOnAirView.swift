@@ -142,7 +142,7 @@ struct RadioTransport: View {
                 Image(systemName: radio.needsRetry ? "arrow.clockwise.circle.fill" : radio.isPaused ? "play.circle.fill" : "pause.circle.fill")
                     .font(.system(size: 56))
             }
-            .accessibilityLabel(radio.playPauseLabel)
+            .accessibilityLabel(Text(radio.playPauseLabel))
             Spacer()
             Button { radio.goLive() } label: {
                 Label("Go live", systemImage: "forward.end.fill").font(.subheadline.weight(.semibold))
