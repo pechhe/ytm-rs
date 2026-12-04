@@ -301,12 +301,17 @@ fn side_of(sizes: &str) -> Option<u32> {
         .max()
 }
 
-/// The `<base>`, `<link>` and `<meta>` tags in `html`, each with its attributes (names lowercased).
-/// Tags in a comment (`<!-- … -->`, as far as its first `-->`, or the page's end if it has
-/// none) aren't the page's, nor is what a `<script>` or `<style>` holds.
+/// The `<base>`, `<link>` and `<meta>` tags in `html`, each with its attributes (names
+/// lowercased), as a browser would apply them. Every tag's attributes are read past, quotes
+/// and all, so what's in a value is never taken for markup. What's in a comment (`<!-- …
+/// -->`, to its first `-->`, or the page's end if it has none) isn't the page's; nor is
+/// what a `<script>`, `<style>`, `<title>` or `<textarea>` holds, as far as its own closing
+/// tag; nor what's in a `<template>`, which a browser leaves inert.
 fn tags(html: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut out = Vec::new();
     let mut rest = html;
+    // How many `<template>`s deep.
+    let mut inert = 0usize;
     while let Some(at) = rest.find('<') {
         rest = &rest[at + 1..];
         if let Some(comment) = rest.strip_prefix("!--") {
@@ -316,25 +321,44 @@ fn tags(html: &str) -> Vec<(String, Vec<(String, String)>)> {
             rest = after;
             continue;
         }
+        if let Some(closing) = rest.strip_prefix('/') {
+            if after_name(closing, "template").is_some() {
+                inert = inert.saturating_sub(1);
+            }
+            continue;
+        }
+        if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
         let name_end = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
         let name = rest[..name_end].to_ascii_lowercase();
-        if name == "body" {
-            break;
-        }
-        if matches!(name.as_str(), "script" | "style") {
-            let closes = |at: &usize| rest.get(at + 2..at + 2 + name.len()).is_some_and(|n| n.eq_ignore_ascii_case(&name));
-            let Some(end) = rest.match_indices("</").map(|(at, _)| at).find(closes) else { break };
-            rest = &rest[end + 2 + name.len()..];
-            continue;
-        }
-        if !matches!(name.as_str(), "base" | "link" | "meta") {
-            continue;
-        }
         let (attrs, after) = attributes(&rest[name_end..]);
-        out.push((name, attrs));
         rest = after;
+        match name.as_str() {
+            "body" if inert == 0 => break,
+            "template" => inert += 1,
+            "script" | "style" | "title" | "textarea" => {
+                let Some(after) = closed(rest, &name) else { break };
+                rest = after;
+            }
+            "base" | "link" | "meta" if inert == 0 => out.push((name, attrs)),
+            _ => {}
+        }
     }
     out
+}
+
+/// What follows the first `</name` in `text` that closes a `name` tag (not `</names`, say).
+fn closed<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.match_indices("</").find_map(|(at, _)| after_name(&text[at + 2..], name))
+}
+
+/// What follows `name` at the start of `tag`, if `tag` is named that: it ends there, at a
+/// space, `/` or `>`. Any case.
+fn after_name<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let after = tag.get(name.len()..)?;
+    let ends = after.starts_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>');
+    (tag[..name.len()].eq_ignore_ascii_case(name) && ends).then_some(after)
 }
 
 /// A tag's attributes, up to its `>`, and what follows it.
@@ -522,6 +546,18 @@ mod tests {
         // Nor is what a script holds, a comment's start included.
         assert_eq!(first(&format!(r#"<head><script>var s = "<!--"; var b = "<base href='/old/'>";</SCRIPT>{icon}</head>"#)), beside);
         assert_eq!(first(&format!("<head><script>{icon}")), Some("https://kiosk.example/apple-touch-icon.png".to_owned()), "a script that never ends");
+        // A script or style ends only at its own closing tag, of any case.
+        assert_eq!(first(&format!(r#"<head><script>var s = "</scripture><!--";</script>{icon}</head>"#)), beside, "</scripture>");
+        assert_eq!(first(&format!("<head><style>/* </stylesheet><!-- */</style>{icon}</head>")), beside, "</stylesheet>");
+        assert_eq!(first(&format!("<head><script>a<b</SCRIPT >{icon}<script>x</script/>{icon}</head>")), beside);
+        assert_eq!(first(&format!("<head><title>Kiosk <!-- live</title>{icon}</head>")), beside, "a title's text");
+        // What's in any tag's quoted values is never markup.
+        assert_eq!(first(&format!(r#"<html data-note="<!-- old"><head><div title='<!--'>{icon}</head>"#)), beside, "<!-- in a value");
+        assert_eq!(first(&format!(r#"<head><script src="a</script><!--.js"></script>{icon}</head>"#)), beside);
+        // A <template> is inert: its <base> and icons aren't the page's.
+        let held = r#"<template><base href='/old/'><template></template><link rel="icon" sizes="512x512" href="/old.png"></template>"#;
+        assert_eq!(first(&format!("<head>{held}{icon}</head>")), beside, "a template's");
+        assert_eq!(first(&format!("<head><TEMPLATE><body></Template >{icon}</head>")), beside, "a template's <body> ends nothing");
     }
 
     #[test]
