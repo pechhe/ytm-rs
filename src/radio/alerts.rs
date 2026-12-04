@@ -74,7 +74,8 @@ pub fn dev_press(url: &str, name: &str) -> bool {
     }
 }
 
-/// Dev hook, in debug builds: logs the notifications pending and delivered.
+/// Dev hook, in debug builds: logs how many notifications are pending, each of them, and
+/// those delivered.
 #[cfg(debug_assertions)]
 pub fn dev_report() {
     #[cfg(target_os = "macos")]
@@ -91,8 +92,12 @@ pub fn denied() -> bool {
 
 #[derive(Default)]
 struct State {
-    /// Every follow and unfollow, as kept.
+    /// Every follow and unfollow, as kept (none shown for a show a later version's row
+    /// holds).
     follows: Vec<Follow>,
+    /// Whether `follows` was read from the store: until it is, what's pending stays as it
+    /// is (a failed read isn't nothing followed).
+    known: bool,
     /// Each station's shows ahead as read, by address.
     ahead: HashMap<String, Arc<Schedule>>,
     names: HashMap<String, String>,
@@ -142,10 +147,53 @@ impl State {
         }
     }
 
+    /// What to do at `now_ms`, every frame, with the heads-up as set and whether the OS
+    /// takes notifications from this copy.
+    fn step(&mut self, now_ms: i64, heads_up: bool, available: bool) -> Step {
+        // The follows not read: what's pending stays as it is. Read, and none followed (the
+        // last unfollowed, or hidden by a later version's row), the plan has no alert, so
+        // every one of the app's pending goes.
+        if !self.known {
+            return Step::Wait;
+        }
+        if self.heads_up != heads_up {
+            self.heads_up = heads_up;
+            self.changed();
+        }
+        if !self.reading && self.due_ms <= now_ms {
+            self.reading = true;
+            return Step::Read;
+        }
+        // With whatever has been read: a station not read (yet, or since its read failed)
+        // keeps its notifications, but an unfollow takes its show's away all the same.
+        if !self.due_to_apply(now_ms) {
+            return Step::Wait;
+        }
+        // Without notifications here, the schedules ahead still say when each is next on.
+        if !available {
+            self.applied = Some(self.generation);
+            return Step::Wait;
+        }
+        let stations = self.stations();
+        let ahead: Vec<Ahead> = stations.iter().map(|(u, n, s)| Ahead { url: u, name: n, schedule: s }).collect();
+        let plan = follow::plan(&self.follows, &ahead, now_ms, self.heads_up, CAP);
+        self.applying = true;
+        Step::Apply(plan, self.generation)
+    }
+
     /// Each station read: (address, name, its shows ahead).
     fn stations(&self) -> Vec<(String, String, Arc<Schedule>)> {
         self.ahead.iter().map(|(u, s)| (u.clone(), self.names.get(u).cloned().unwrap_or_default(), s.clone())).collect()
     }
+}
+
+/// What [`State::step`] says to do.
+enum Step {
+    Wait,
+    /// Read the schedules ahead.
+    Read,
+    /// Hand the plan, made at that generation, to the OS.
+    Apply(Plan, u64),
 }
 
 #[derive(Clone)]
@@ -156,11 +204,14 @@ pub struct Alerts {
 
 impl Alerts {
     pub fn new(db: Arc<LibraryDb>) -> Self {
-        let follows = db.radio_follows().unwrap_or_else(|e| {
-            log::warn!("radio follows: {e:#}");
-            Vec::new()
-        });
-        Self { state: Arc::new(Mutex::new(State { follows, ..Default::default() })), db }
+        let (follows, known) = match db.radio_follows() {
+            Ok(follows) => (follows, true),
+            Err(e) => {
+                log::warn!("radio follows: {e:#}");
+                (Vec::new(), false)
+            }
+        };
+        Self { state: Arc::new(Mutex::new(State { follows, known, ..Default::default() })), db }
     }
 
     /// The shows followed, oldest first.
@@ -207,17 +258,26 @@ impl Alerts {
         };
         let mut st = self.state.lock().unwrap();
         st.follows = follows;
+        st.known = true;
         // Read what's newly followed's station's schedule now; the plan is made again
         // either way.
         st.due_ms = 0;
         st.changed();
     }
 
-    /// The follows as kept now, after a sync snapshot was merged in.
+    /// The follows as kept now, after a sync snapshot was merged in. Not read, they stay
+    /// as they were.
     pub fn reload(&self) {
-        let Ok(follows) = self.db.radio_follows() else { return };
+        let follows = match self.db.radio_follows() {
+            Ok(follows) => follows,
+            Err(e) => {
+                log::warn!("radio follows: {e:#}");
+                return;
+            }
+        };
         let mut st = self.state.lock().unwrap();
         st.follows = follows;
+        st.known = true;
         st.due_ms = 0;
         st.changed();
     }
@@ -242,78 +302,57 @@ impl Alerts {
     pub fn tick(&self, backend: &crate::backend::Backend, heads_up: bool) {
         let now = now_ms();
         let mut st = self.state.lock().unwrap();
-        // Nothing ever followed here (an unfollow is kept): the OS's notifications aren't
-        // touched.
-        if st.follows.is_empty() {
-            return;
-        }
-        if st.heads_up != heads_up {
-            st.heads_up = heads_up;
-            st.changed();
-        }
-        if !st.reading && st.due_ms <= now {
-            st.reading = true;
-            // The presets and the person's own, as on the Stations page.
-            let mut stations: Vec<(String, String)> = super::stations::presets().into_iter().map(|s| (s.url, s.name)).collect();
-            stations.extend(self.db.radio_stations().unwrap_or_default().into_iter().map(|s| (s.url, s.name)));
-            for (u, n) in &stations {
-                st.names.insert(u.clone(), n.clone());
-            }
-            let urls: Vec<String> = follow::stations_to_read(&st.follows, stations.iter().map(|(u, _)| u.as_str())).into_iter().map(str::to_owned).collect();
-            drop(st);
-            let (this, http, wake) = (self.clone(), backend.http(), backend.clone());
-            backend.spawn(async move {
-                let mut read = HashMap::new();
-                let mut failed = false;
-                for url in urls {
-                    let Some(src) = source(&url) else { continue };
-                    let at = now_ms();
-                    let requests = src.ahead_requests(at);
-                    let mut bodies = Vec::new();
-                    super::shows::fetch_all(&http, requests.clone(), &mut bodies).await;
-                    match Schedule::read(&src, &requests, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str())), at) {
-                        Ok(mut s) => {
-                            super::shows::dev_fake(&url, &mut s.lineup);
-                            // Part read: what was read is kept, but it cancels nothing beyond
-                            // where its shows run unbroken.
-                            failed |= !s.complete;
-                            read.insert(url, s);
-                        }
-                        Err(e) => {
-                            log::info!("radio alerts: {url}: {e}");
-                            failed = true;
+        match st.step(now, heads_up, available()) {
+            Step::Wait => {}
+            Step::Read => {
+                // The presets and the person's own, as on the Stations page.
+                let mut stations: Vec<(String, String)> = super::stations::presets().into_iter().map(|s| (s.url, s.name)).collect();
+                stations.extend(self.db.radio_stations().unwrap_or_default().into_iter().map(|s| (s.url, s.name)));
+                for (u, n) in &stations {
+                    st.names.insert(u.clone(), n.clone());
+                }
+                let urls: Vec<String> = follow::stations_to_read(&st.follows, stations.iter().map(|(u, _)| u.as_str())).into_iter().map(str::to_owned).collect();
+                drop(st);
+                let (this, http, wake) = (self.clone(), backend.http(), backend.clone());
+                backend.spawn(async move {
+                    let mut read = HashMap::new();
+                    let mut failed = false;
+                    for url in urls {
+                        let Some(src) = source(&url) else { continue };
+                        let at = now_ms();
+                        let requests = src.ahead_requests(at);
+                        let mut bodies = Vec::new();
+                        super::shows::fetch_all(&http, requests.clone(), &mut bodies).await;
+                        match Schedule::read(&src, &requests, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str())), at) {
+                            Ok(mut s) => {
+                                super::shows::dev_fake(&url, &mut s.lineup);
+                                // Part read: what was read is kept, but it cancels nothing beyond
+                                // where its shows run unbroken.
+                                failed |= !s.complete;
+                                read.insert(url, s);
+                            }
+                            Err(e) => {
+                                log::info!("radio alerts: {url}: {e}");
+                                failed = true;
+                            }
                         }
                     }
+                    this.read(read, failed);
+                    wake.wake();
+                });
+            }
+            // Handed to the OS off the UI thread (it answers through callbacks).
+            Step::Apply(plan, generation) => {
+                drop(st);
+                let this = self.clone();
+                let spawned = std::thread::Builder::new().name("radio-alerts".into()).spawn(move || {
+                    let done = apply(&plan);
+                    this.state.lock().unwrap().answered(generation, done, now_ms());
+                });
+                if spawned.is_err() {
+                    self.state.lock().unwrap().answered(generation, false, now);
                 }
-                this.read(read, failed);
-                wake.wake();
-            });
-            return;
-        }
-        // With whatever has been read: a station not read (yet, or since its read failed)
-        // keeps its notifications, but an unfollow takes its show's away all the same.
-        if !st.due_to_apply(now) {
-            return;
-        }
-        // Without notifications here, the schedules ahead still say when each is next on.
-        if !available() {
-            st.applied = Some(st.generation);
-            return;
-        }
-        // The plan, handed to the OS off the UI thread (it answers through callbacks).
-        let stations = st.stations();
-        let ahead: Vec<Ahead> = stations.iter().map(|(u, n, s)| Ahead { url: u, name: n, schedule: s }).collect();
-        let plan = follow::plan(&st.follows, &ahead, now, st.heads_up, CAP);
-        st.applying = true;
-        let generation = st.generation;
-        drop(st);
-        let this = self.clone();
-        let spawned = std::thread::Builder::new().name("radio-alerts".into()).spawn(move || {
-            let done = apply(&plan);
-            this.state.lock().unwrap().answered(generation, done, now_ms());
-        });
-        if spawned.is_err() {
-            self.state.lock().unwrap().answered(generation, false, now);
+            }
         }
     }
 
@@ -463,5 +502,98 @@ mod tests {
         assert_eq!(title, crate::tr!("radio-alert-on", show = "THE EARLY BIRD SHOW", station = "NTS 1"));
         assert_eq!(body, crate::tr!("radio-show-hosts", hosts = "Jack Rollo"));
         assert_ne!(text(&Alert { heads_up: true, ..a }).0, title);
+    }
+
+    /// The ninth review's case: the last show followed hidden (a later version's row kept
+    /// by an ID it's known by), or unfollowed. The follows are read, so with none followed
+    /// every one of the app's pending goes, and nothing else; a read that failed takes
+    /// none away.
+    #[test]
+    fn none_followed_takes_every_alert_away_but_a_failed_read_none() {
+        let dir = std::env::temp_dir().join(format!("ytm-radio-alerts-{}", uuid::Uuid::new_v4()));
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let (h, now) = (3_600_000, 1_000_000_000_000);
+        let show = Show { title: "THE EARLY BIRD SHOW".into(), hosts: Some("JACK ROLLO".into()), key: Some("ebs-jack".into()), start_ms: now + h, end_ms: now + 2 * h, ..Default::default() };
+        // The same show under a shorter title: kept as one, by another ID.
+        let other = Show { title: "EARLY BIRD".into(), start_ms: now + 3 * h, end_ms: now + 4 * h, ..show.clone() };
+        // A frame: the plan it hands to the OS, if any, the schedule read first if due.
+        let plan = |alerts: &Alerts| {
+            let step = |alerts: &Alerts| {
+                let mut st = alerts.state.lock().unwrap();
+                st.applying = false;
+                st.step(now, false, true)
+            };
+            match step(alerts) {
+                Step::Read => {
+                    let lineup = ytm_core::radio::shows::Lineup::new([show.clone(), other.clone()]);
+                    alerts.state.lock().unwrap().names.insert(nts.into(), "NTS 1".into());
+                    alerts.read(HashMap::from([(nts.to_owned(), Schedule { lineup, complete: false, known: None })]), false);
+                    match step(alerts) {
+                        Step::Apply(plan, _) => Some(plan),
+                        _ => None,
+                    }
+                }
+                Step::Apply(plan, _) => Some(plan),
+                Step::Wait => None,
+            }
+        };
+        let sql = |f: &dyn Fn(&rusqlite::Connection)| f(&rusqlite::Connection::open(dir.join("library.db")).unwrap());
+        let theirs = "other-app:reminder".to_owned();
+
+        // Followed by both titles (kept as one), two alerts pending, and
+        // another app's notification.
+        let db = LibraryDb::open(&dir).unwrap();
+        let alerts = Alerts::new(db.clone());
+        alerts.follow(nts, "NTS 1", &show);
+        alerts.follow(nts, "NTS 1", &other);
+        let made = plan(&alerts).unwrap();
+        assert_eq!(made.alerts.len(), 2);
+        let mut pending: Vec<String> = made.alerts.iter().map(|a| a.id.clone()).collect();
+        pending.push(theirs.clone());
+        assert_eq!(made.reconcile(&pending), follow::Changes::default());
+        let ids = alerts.state.lock().unwrap().follows[0].ids();
+        assert_eq!(ids.len(), 2);
+
+        // Hidden by a later version's row kept by the ID it's known by besides its own.
+        let alias = ids[1].clone();
+        assert_ne!(alias, ids[0]);
+        sql(&|c| {
+            c.execute("INSERT OR REPLACE INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, 9999)", rusqlite::params![alias, format!(r#"{{"id":"{alias}","shape":"a later version's"}}"#)]).unwrap();
+        });
+        alerts.reload();
+        assert!(alerts.follows().is_empty());
+        let hidden = plan(&alerts).expect("the follows were read");
+        assert_eq!(hidden.reconcile(&pending), follow::Changes { remove: pending[..2].to_vec(), add: Vec::new() });
+        // And from a fresh start, as on the next launch.
+        let fresh = Alerts::new(db.clone());
+        assert_eq!(plan(&fresh).unwrap().reconcile(&pending).remove, pending[..2]);
+
+        // Shown again, then the last show unfollowed.
+        sql(&|c| {
+            c.execute("DELETE FROM radio_follows WHERE id = ?1", [&alias]).unwrap();
+        });
+        alerts.reload();
+        assert_eq!(plan(&alerts).unwrap().reconcile(&pending), follow::Changes::default());
+        alerts.unfollow(&alerts.follows()[0].id);
+        assert!(alerts.follows().is_empty());
+        assert_eq!(plan(&alerts).unwrap().reconcile(&pending), follow::Changes { remove: pending[..2].to_vec(), add: Vec::new() });
+
+        // Followed again; then the follows can't be read: what's pending stays, whether
+        // they were read before (a reload) or not (a launch).
+        alerts.follow(nts, "NTS 1", &show);
+        let before = plan(&alerts).unwrap();
+        sql(&|c| {
+            c.execute("ALTER TABLE radio_follows RENAME TO radio_follows_away", []).unwrap();
+        });
+        alerts.reload();
+        let after = plan(&alerts).unwrap();
+        assert_eq!((after.alerts.len(), after.reconcile(&pending)), (before.alerts.len(), before.reconcile(&pending)));
+        assert!(after.reconcile(&pending).remove.is_empty());
+        let unread = Alerts::new(db.clone());
+        assert!(unread.follows().is_empty());
+        assert!(plan(&unread).is_none(), "no plan, so nothing pending is touched");
+        assert!(matches!(unread.state.lock().unwrap().step(now, false, true), Step::Wait));
+        drop((alerts, fresh, unread, db));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -7,6 +7,7 @@
 //   ios/Tests/RadioAlertPlanProbe.swift -o /tmp/radio-alert-plan-probe/probe
 // /tmp/radio-alert-plan-probe/probe
 import Foundation
+import SQLite3
 import YtmCoreC
 
 @main
@@ -86,7 +87,16 @@ struct RadioAlertPlanProbe {
         return url.withCString { u in name.withCString { n in json.withCString { radioJSON(RadioFollow.self, ytm_core_radio_follow_json(core, u, n, $0, at)) } } }
     }
 
-    static func follows(_ core: OpaquePointer) -> [RadioFollow] { radioJSON([RadioFollow].self, ytm_core_radio_follows_json(core)) ?? [] }
+    static func follows(_ core: OpaquePointer) -> [RadioFollow] { RadioFollow.kept(in: core) ?? [] }
+
+    /// `sql` run on the library of the core opened as `name` in `dir`, as another version
+    /// of the app (or a broken file) would leave it.
+    static func alter(_ dir: URL, _ name: String, _ sql: String) {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        let path = dir.appendingPathComponent(name).appendingPathComponent("library.db").path
+        guard sqlite3_open(path, &db) == SQLITE_OK, sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { fatalError("couldn't alter \(path)") }
+    }
 
     static func lineup(_ url: String, _ responses: [[String: String]], at: Int64) -> [RadioShow] {
         let data = try! JSONSerialization.data(withJSONObject: responses)
@@ -432,6 +442,59 @@ struct RadioAlertPlanProbe {
         check(Set(off?.remove ?? []) == Set(queued) && !queued.isEmpty, "the one unfollowed: every member's pending request cancelled")
     }
 
+    /// The ninth review's: the last show followed hidden, or unfollowed, with requests
+    /// queued. Read, and none followed, the plan cancels every one of the app's pending and
+    /// leaves others' alone; the follows not read, there's no plan, so nothing is touched.
+    static func ninthReviewCounterexamples() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-r9-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let phone = try openCore(dir, "phone")
+        defer { ytm_core_close(phone) }
+        // Bradley Zero's long and short titles under rhythmsection: one follow, known by two IDs.
+        let long = show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", nil, now + day, key: "rhythmsection")
+        let short = show("Rhythm Section w/ Bradley Zero", nil, now + 2 * day, key: "rhythmsection")
+        _ = follow(phone, long, nts1, "NTS 1", at: now)
+        _ = follow(phone, short, nts1, "NTS 1", at: now + 1)
+        let stations = whole([(nts1, "NTS 1", [long, short])])
+        let queued = RadioAlertPlan.make(follows: follows(phone), stations: stations, now_ms: now, headsUp: false, cap: 64, pending: [])?.add.map(\.id) ?? []
+        let pending = queued + ["someone-else:reminder"]
+        let group = follows(phone)
+        check(queued.count == 2 && group.count == 1 && Set(group[0].also?.map(\.title) ?? []).count == 1, "two requests queued for one follow kept as one with another title")
+
+        // 25. Hidden by a later version's row under the ID it's known by besides its own: read, nothing's
+        // followed, and both go; the other app's stays. Then shown again.
+        // Each title's ID, as followed alone: the one it's not shown by is its alias.
+        let ids = try [long, short].enumerated().compactMap { i, s -> String? in
+            let alone = try openCore(dir, "alone-\(i)")
+            defer { ytm_core_close(alone) }
+            return follow(alone, s, nts1, "NTS 1")?.id
+        }
+        let alias = ids.first { $0 != group[0].id } ?? ""
+        check(ids.count == 2 && ids.contains(group[0].id) && !alias.isEmpty, "the follow's other ID found")
+        alter(dir, "phone", "INSERT OR REPLACE INTO radio_follows (id, follow_json, updated_at_ms) VALUES ('\(alias)', '{\"id\":\"\(alias)\",\"shape\":\"later\"}', 9999)")
+        let hidden = RadioFollow.kept(in: phone)
+        let cancelled = RadioAlertPlan.make(follows: hidden, stations: stations, now_ms: now, headsUp: false, cap: 64, pending: pending)
+        check(hidden?.isEmpty == true && Set(cancelled?.remove ?? []) == Set(queued) && cancelled?.add.isEmpty == true,
+              "the last group hidden: both its pending requests cancelled, another app's left")
+        let unscheduled = RadioAlertPlan.make(follows: hidden, stations: [], now_ms: now, headsUp: false, cap: 64, pending: pending)
+        check(Set(unscheduled?.remove ?? []) == Set(queued), "and with no schedule read")
+        alter(dir, "phone", "DELETE FROM radio_follows WHERE id = '\(alias)'")
+
+        // 26. The last show unfollowed: the same.
+        let shown = follows(phone)
+        check(shown.count == 1 && RadioAlertPlan.make(follows: shown, stations: [], now_ms: now, headsUp: false, cap: 64, pending: pending)?.remove.isEmpty == true, "shown again: its requests stay")
+        _ = shown[0].id.withCString { ytm_core_radio_unfollow(phone, $0, now + 10) }
+        let off = RadioAlertPlan.make(follows: RadioFollow.kept(in: phone), stations: [], now_ms: now, headsUp: false, cap: 64, pending: pending)
+        check(Set(off?.remove ?? []) == Set(queued) && off?.add.isEmpty == true, "the last show unfollowed: every pending request cancelled, another app's left")
+
+        // 27. The follows can't be read: no plan, so the requests stay.
+        _ = follow(phone, long, nts1, "NTS 1", at: now + 20)
+        alter(dir, "phone", "ALTER TABLE radio_follows RENAME TO radio_follows_away")
+        let unread = RadioFollow.kept(in: phone)
+        check(unread == nil && RadioAlertPlan.make(follows: unread, stations: stations, now_ms: now, headsUp: false, cap: 64, pending: pending) == nil,
+              "the follows not read: no plan, so nothing pending is touched")
+    }
+
     static func main() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-alert-plan-probe-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -520,6 +583,7 @@ struct RadioAlertPlanProbe {
         try thirdReviewCounterexamples()
         try fourthReviewCounterexamples()
         try fifthReviewCounterexamples()
+        try ninthReviewCounterexamples()
 
         print(failures == 0 ? "PASS: radio alert plan probe" : "FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)

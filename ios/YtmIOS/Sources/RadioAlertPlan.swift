@@ -22,6 +22,14 @@ public struct RadioFollow: Codable, Hashable, Identifiable {
     var also: [RadioFollowedAs]? = nil
 }
 
+extension RadioFollow {
+    /// Every follow and unfollow the store `core` keeps, or nil if they couldn't be read:
+    /// that's not nothing followed.
+    static func kept(in core: OpaquePointer) -> [RadioFollow]? {
+        radioJSON([RadioFollow].self, ytm_core_radio_follows_json(core))
+    }
+}
+
 /// A follow kept as one with another of the same show: the provider's ID for the airing
 /// it was followed from, and the title it was followed by.
 public struct RadioFollowedAs: Codable, Hashable {
@@ -126,9 +134,13 @@ extension RadioAlertPlan {
 
     /// The notifications to remove from `pending` (their identifiers) and to add, soonest
     /// first and at most `cap` in all, for `follows` and each station's shows ahead as read.
-    /// A station left out keeps its notifications, but for a show no longer followed.
-    static func make(follows: [RadioFollow], stations: [(url: String, name: String, schedule: RadioSchedule)],
+    /// A station left out keeps its notifications, but for a show no longer followed. With
+    /// none followed (the last unfollowed, or hidden by a later version's row), every one of
+    /// the app's pending goes; others' are left alone. With `follows` not read (nil), there's
+    /// no plan: what's pending stays as it is.
+    static func make(follows: [RadioFollow]?, stations: [(url: String, name: String, schedule: RadioSchedule)],
                      now_ms: Int64, headsUp: Bool, cap: Int, pending: [String]) -> RadioAlertPlan? {
+        guard let follows else { return nil }
         let request = Request(follows: follows,
                               stations: stations.map { Station(url: $0.url, name: $0.name, shows: $0.schedule.shows, complete: $0.schedule.complete, known: $0.schedule.known) },
                               now_ms: now_ms, heads_up: headsUp, cap: cap, pending: pending)

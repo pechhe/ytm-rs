@@ -43,8 +43,9 @@ final class RadioAlerts: ObservableObject {
 
     private var store: YtmCoreStore?
     private weak var radio: RadioModel?
-    /// Every follow and unfollow, as kept.
-    private var all: [RadioFollow] = []
+    /// Every follow and unfollow, as kept; nil until they're read. Until then the
+    /// notifications pending stay as they are: a read that failed isn't nothing followed.
+    private var all: [RadioFollow]?
     /// Each station's shows ahead as read, by address.
     private var ahead: [String: RadioSchedule] = [:]
     private var readAt: Date?
@@ -70,16 +71,17 @@ final class RadioAlerts: ObservableObject {
         }
     }
 
+    /// A read that fails keeps what was read before.
     private func load() {
-        all = store?.radioFollows() ?? []
-        follows = all.filter(\.following)
+        if let read = store?.radioFollows() { all = read }
+        follows = (all ?? []).filter(\.following)
     }
 
     // MARK: - Following
 
     /// The follow each of `shows` on the station streaming from `url` is of, if any.
     func followIDs(_ shows: [RadioShow], on url: String) -> [String?] {
-        guard !all.isEmpty,
+        guard let all, !all.isEmpty,
               let follows = try? JSONEncoder().encode(all), let list = try? JSONEncoder().encode(shows) else {
             return shows.map { _ in nil }
         }
@@ -137,11 +139,6 @@ final class RadioAlerts: ObservableObject {
     }
 
     private func run(readNow: Bool) async {
-        // Nothing ever followed here (an unfollow is kept): notifications aren't touched.
-        guard !all.isEmpty else {
-            reading = false
-            return
-        }
         let stations = stationsToRead()
         let toRead = readNow || readAt.map({ -$0.timeIntervalSinceNow > Self.readEvery }) ?? true || stations.contains(where: { ahead[$0.url] == nil })
         // Each run says whether it's reading, so one cancelled while it read (by a follow, say)
@@ -173,6 +170,7 @@ final class RadioAlerts: ObservableObject {
     /// same ones), and those the follows were made on.
     private func stationsToRead() -> [RadioStation] {
         var known = store?.radioStations() ?? radio?.stations ?? []
+        let all = all ?? []
         for f in all where !known.contains(where: { $0.url == f.station_url }) {
             known.append(RadioStation(name: f.station_name, url: f.station_url, about: "", added: false))
         }
@@ -191,6 +189,9 @@ final class RadioAlerts: ObservableObject {
         guard !Task.isCancelled else { return }
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
         let read = stations.compactMap { s in ahead[s.url].map { (url: s.url, name: s.name, schedule: $0) } }
+        // The follows not read: no plan, so notifications aren't touched. Read, and none
+        // followed (the last unfollowed, or hidden by a later version's row), every one of
+        // the app's pending goes.
         guard let plan = RadioAlertPlan.make(follows: all, stations: read, now_ms: now, headsUp: headsUp, cap: Self.cap, pending: pending) else { return }
         next = Dictionary(plan.next.map { ($0.follow_id, $0) }, uniquingKeysWith: { a, _ in a })
         // Without permission there's nothing to schedule; the plan is made again once

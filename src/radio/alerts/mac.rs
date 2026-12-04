@@ -112,9 +112,11 @@ pub fn dev_report() {
     let Some(center) = center() else { return };
     let pending = RcBlock::new(|list: NonNull<NSArray<UNNotificationRequest>>| {
         // SAFETY: the center passes a valid array for the duration of the call.
-        for r in unsafe { list.as_ref() }.iter() {
-            let c = r.content();
-            log::info!("radio alerts: pending {} {:?} {:?}", r.identifier(), c.title().to_string(), c.body().to_string());
+        let list = unsafe { list.as_ref() };
+        log::info!("radio alerts: {} pending", list.count());
+        // Not the body: one without hosts has it empty, which comes back as null.
+        for r in list.iter() {
+            log::info!("radio alerts: pending {} {:?}", r.identifier(), r.content().title().to_string());
         }
     });
     center.getPendingNotificationRequestsWithCompletionHandler(&pending);
