@@ -226,7 +226,7 @@ mod tests {
         handoff::{
             CodeHolder, Command, Effect, Event, Message, PairingMessage, PairingUpdate, Transport,
             Update,
-            tests::{mac, phone},
+            tests::{mac, paired, phone},
         },
     };
 
@@ -238,6 +238,60 @@ mod tests {
         let parsed = parse(ptr).expect("valid FFI response");
         unsafe { ytm_core_free_string(ptr) };
         parsed
+    }
+
+    #[test]
+    fn ffi_requires_the_checkpoint_bye_fence() {
+        let (_, pairing) = paired();
+        let mut checkpoint = serde_json::to_value(SequenceCheckpoint::default()).unwrap();
+        assert_eq!(
+            checkpoint.as_object_mut().unwrap().remove("received_bye"),
+            Some(serde_json::json!(0)),
+        );
+        let input = json(serde_json::json!({
+            "local": phone(), "pairing": pairing, "checkpoint": checkpoint,
+        }));
+        unsafe {
+            assert!(ytm_core_handoff_codec_new_json(input.as_ptr()).is_null());
+        }
+    }
+
+    #[test]
+    fn ffi_rejects_null_or_missing_checkpoints() {
+        let (_, pairing) = paired();
+        for input in [
+            serde_json::json!({"local": phone(), "pairing": pairing, "checkpoint": null}),
+            serde_json::json!({"local": phone(), "pairing": pairing}),
+        ] {
+            unsafe {
+                assert!(ytm_core_handoff_codec_new_json(json(input).as_ptr()).is_null());
+            }
+        }
+    }
+
+    #[test]
+    fn ffi_rejects_legacy_toggle_play_without_advancing_the_checkpoint() {
+        let (_, pairing) = paired();
+        let checkpoint = SequenceCheckpoint::default();
+        let input = json(serde_json::json!({
+            "local": phone(), "pairing": pairing, "checkpoint": checkpoint,
+        }));
+        let message = c"{\"type\":\"command\",\"data\":{\"type\":\"toggle_play\"}}";
+        let event = c"{\"type\":\"send_command\",\"data\":{\"type\":\"toggle_play\"}}";
+        unsafe {
+            let codec = ytm_core_handoff_codec_new_json(input.as_ptr());
+            let session = ytm_core_handoff_session_new_json(input.as_ptr());
+            assert!(!codec.is_null());
+            assert!(!session.is_null());
+            assert!(ytm_core_handoff_seal_json(codec, message.as_ptr(), 1).is_null());
+            assert!(ytm_core_handoff_session_apply_json(session, event.as_ptr(), 1).is_null());
+            assert_eq!(
+                read::<SequenceCheckpoint>(ytm_core_handoff_checkpoint_json(codec)),
+                checkpoint,
+            );
+            ytm_core_handoff_codec_free(codec);
+            ytm_core_handoff_session_free(session);
+        }
     }
 
     #[test]
@@ -261,6 +315,7 @@ mod tests {
                 offer.as_ptr(),
                 1,
             ));
+            assert!(proof.pairing.is_none() && proof.initial_checkpoint.is_none());
             let reply = holder.receive(proof.outbound.unwrap(), 1).unwrap();
             let accepted: PairingUpdate = read(ytm_core_handoff_pairing_receive_json(
                 joiner,
@@ -272,9 +327,10 @@ mod tests {
             ytm_core_handoff_joiner_free(joiner);
             let room: String = read(ytm_core_handoff_room_id_json(json(&phone_pairing).as_ptr()));
             assert_eq!(room, mac_pairing.room_id());
-            let input = json(
-                serde_json::json!({"local": phone(), "pairing": &phone_pairing, "checkpoint": SequenceCheckpoint::default()}),
-            );
+            let initial_checkpoint = accepted.initial_checkpoint.unwrap();
+            let input = json(serde_json::json!({
+                "local": phone(), "pairing": &phone_pairing, "checkpoint": initial_checkpoint,
+            }));
             let codec = ytm_core_handoff_codec_new_json(input.as_ptr());
             let session = ytm_core_handoff_session_new_json(input.as_ptr());
             // Make the sequence header contain consecutive 0xff bytes so base64 has '/'.
@@ -284,7 +340,7 @@ mod tests {
                 &mac_pairing,
                 SequenceCheckpoint {
                     sent,
-                    ..Default::default()
+                    ..reply.initial_checkpoint.unwrap()
                 },
             )
             .unwrap();
