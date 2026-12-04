@@ -136,7 +136,7 @@ fn run(rx: &Receiver<Cmd>, ran_out: &Arc<AtomicU64>) {
                 // About two seconds ahead, in decoded frames of 20 to 50 ms.
                 let (tx, pcm) = bounded(64);
                 let ending = stop.clone();
-                let _ = std::thread::Builder::new().name("radio-decode".into()).spawn(move || decode(&buffer, from, &ending, &tx));
+                let _ = std::thread::Builder::new().name("radio-decode".into()).spawn(move || decode(&buffer, from, &ending, &tx, || {}));
                 decoding = Some(stop);
                 player.clear();
                 if paused { player.pause(); }
@@ -174,8 +174,9 @@ fn run(rx: &Receiver<Cmd>, ran_out: &Arc<AtomicU64>) {
 
 /// Decodes from `from` on, as far ahead as the channel holds: from the chunk it's in, less
 /// the sound before it, so it's heard from there exactly (an HLS station's chunk is a whole
-/// segment, seconds long).
-fn decode(buffer: &Timeshift, from: From, stop: &AtomicBool, tx: &Sender<(i64, Pcm)>) {
+/// segment, seconds long). `out_of_patience` is called if tuning in live stops waiting
+/// for the station's first burst with no sound at all yet (tests wait on it).
+fn decode(buffer: &Timeshift, from: From, stop: &AtomicBool, tx: &Sender<(i64, Pcm)>, out_of_patience: impl FnOnce()) {
     let codec = loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -204,6 +205,9 @@ fn decode(buffer: &Timeshift, from: From, stop: &AtomicBool, tx: &Sender<(i64, P
             }
             // Out of patience with no audio at all yet (its header can come well before
             // its first sound): wait on that, and play from live once it's here.
+            if buffer.edges().is_none() {
+                out_of_patience();
+            }
             loop {
                 if let Some(live) = buffer.live_at(super::ingest::now_ms()) {
                     break live;
@@ -344,12 +348,13 @@ mod tests {
         let buffer = Arc::new(Timeshift::default());
         buffer.set_codec(ytm_core::radio::Codec::Mp3);
         let (stop, (tx, rx)) = (Arc::new(AtomicBool::new(false)), bounded(64));
+        let (gave_up, given_up) = bounded(1);
         let decoding = {
             let (buffer, stop) = (buffer.clone(), stop.clone());
-            std::thread::spawn(move || decode(&buffer, From::Live, &stop, &tx))
+            std::thread::spawn(move || decode(&buffer, From::Live, &stop, &tx, move || gave_up.send(()).unwrap()))
         };
-        // Longer than an MP3 station's 1.2 s of patience, with nothing held.
-        std::thread::sleep(Duration::from_millis(1_600));
+        // Until it has run out of patience (an MP3 station's is 1.2 s) with nothing held.
+        given_up.recv_timeout(Duration::from_secs(30)).expect("the decoder runs out of patience with no sound held");
         assert!(!decoding.is_finished(), "still waiting for the first sound");
         let mp3 = include_bytes!("../../ios/RadioFixtures/test.mp3");
         let now = super::super::ingest::now_ms();
