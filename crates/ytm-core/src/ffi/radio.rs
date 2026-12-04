@@ -266,6 +266,7 @@ mod tests {
                 assert!(ytm_core_radio_save_capture_json(h, body.as_ptr()));
             };
             save("a".into(), "Rinse FM", "Song A", t);
+            save("é".into(), "Rinse FM", "Élan", t + 1);
             // Pushed out of any page of the newest: an import, other stations, later songs.
             for i in 0..600 {
                 save(format!("other-{i}"), if i % 2 == 0 { "NTS 1" } else { "Rinse FM" }, &format!("Other {i}"), t + 60_000 + i);
@@ -284,6 +285,7 @@ mod tests {
                 Some(c.id)
             };
             assert_eq!(near("Rinse FM", "song a", t + 30_000).as_deref(), Some("a"));
+            assert_eq!(near("Rinse FM", "élan", t + 30_000).as_deref(), Some("é"), "in any case beyond ASCII too");
             assert_eq!(near("NTS 1", "Song A", t + 30_000), None, "only on its station");
             assert_eq!(near("Rinse FM", "Song A", t + 16 * 60_000), None, "only within the airing");
             crate::ffi::ytm_core_close(h);

@@ -556,8 +556,8 @@ public final class RadioModel: ObservableObject {
 
     /// Asking again about a song caught before another: A, then B, then rewound to A. It's
     /// A's capture, not a second one, however many were caught since (600 here, of other
-    /// stations and songs, more than any page of the newest); and only on that station,
-    /// within the airing. In a library of its own, through the bridge the model asks.
+    /// stations and songs, more than any page of the newest), in any case ("Élan" as "élan");
+    /// and only on that station, within the airing. In a library of its own, through the bridge the model asks.
     static func dedupeProbe() -> Bool {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-dedupe-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -567,6 +567,7 @@ public final class RadioModel: ObservableObject {
             store.saveRadioCapture(RadioCapture(id: id, station: station, heard_at_ms: at, title: title, artist: "Artist", track_json: nil, sure: true))
         }
         guard caught("a", "Rinse FM", "Song A", t), caught("b", "Rinse FM", "Song B", t + 4 * 60_000),
+              caught("é", "Rinse FM", "Élan", t + 60_000),
               (0..<600).allSatisfy({ caught("other-\($0)", $0 % 2 == 0 ? "NTS 1" : "Rinse FM", "Other \($0)", t + 5 * 60_000 + Int64($0)) }),
               !store.radioCaptures().contains(where: { $0.id == "a" }) else { return false }
         func near(_ station: String, _ title: String, _ artist: String, _ at: Int64) -> String? {
@@ -574,6 +575,8 @@ public final class RadioModel: ObservableObject {
         }
         return near("Rinse FM", "song a", "ARTIST", t + 30_000) == "a"
             && near("Rinse FM", "Song B", "Artist", t + 4 * 60_000 + 10_000) == "b"
+            // In any case beyond ASCII too.
+            && near("Rinse FM", "élan", "artist", t + 60_000) == "é"
             && near("NTS 1", "Song A", "Artist", t + 30_000) == nil
             && near("Rinse FM", "Song A", "Artist", t + 16 * 60_000) == nil
     }

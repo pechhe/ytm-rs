@@ -1512,18 +1512,26 @@ impl LibraryDb {
         Ok(rows)
     }
 
-    /// The capture of this song (title and artist, in any ASCII case) on `station` in the
-    /// same airing: heard within `within_ms` of `at_ms`, the nearest if more. However many
-    /// captures came since.
+    /// The capture of this song (title and artist, in any case, "Élan" as "élan") on
+    /// `station` in the same airing: heard within `within_ms` of `at_ms`, the nearest if
+    /// more. However many captures came since.
     pub fn radio_capture_near(&self, station: &str, title: &str, artist: &str, at_ms: i64, within_ms: i64) -> Result<Option<RadioCapture>> {
         let conn = self.conn.lock().unwrap();
+        // SQLite's NOCASE folds only ASCII: the station's captures in the airing, nearest
+        // first, are compared here instead (a few dozen at most).
         let mut stmt = conn.prepare(
             "SELECT id, station, heard_at_ms, title, artist, track_json, sure FROM radio_captures
-             WHERE station = ?1 AND title = ?2 COLLATE NOCASE AND artist = ?3 COLLATE NOCASE
-               AND heard_at_ms > ?4 - ?5 AND heard_at_ms < ?4 + ?5
-             ORDER BY ABS(heard_at_ms - ?4) LIMIT 1",
+             WHERE station = ?1 AND heard_at_ms > ?2 - ?3 AND heard_at_ms < ?2 + ?3
+             ORDER BY ABS(heard_at_ms - ?2)",
         )?;
-        Ok(stmt.query_row(params![station, title, artist, at_ms, within_ms], Self::radio_capture_row).optional()?)
+        let (title, artist) = (fold_case(title), fold_case(artist));
+        for c in stmt.query_map(params![station, at_ms, within_ms], Self::radio_capture_row)? {
+            let c = c?;
+            if fold_case(&c.title) == title && fold_case(&c.artist) == artist {
+                return Ok(Some(c));
+            }
+        }
+        Ok(None)
     }
 
     fn radio_capture_row(r: &rusqlite::Row) -> rusqlite::Result<RadioCapture> {
@@ -1955,6 +1963,12 @@ impl LibraryDb {
         )?;
         Ok(())
     }
+}
+
+/// `s` in one case, Unicode-wide: what case-insensitive comparison goes by ("ß" as "SS",
+/// a final "ς" as "σ").
+fn fold_case(s: &str) -> String {
+    s.to_uppercase().to_lowercase()
 }
 
 pub fn now_unix() -> i64 {
@@ -2557,5 +2571,12 @@ mod tests {
         assert_eq!(near("NTS 2", "Song A", "Artist", t).as_deref(), None);
         assert_eq!(near("Rinse FM", "Song A", "Artist", t + 16 * 60_000).as_deref(), None);
         assert_eq!(near("Rinse FM", "Song A", "Someone Else", t).as_deref(), None);
+        // In any case beyond ASCII too, as the iPhone always matched them.
+        db.add_radio_capture(&RadioCapture { id: "élan".into(), station: "FIP".into(), heard_at_ms: t, title: "Élan".into(), artist: "Ólafur Arnalds".into(), track_json: None, sure: true }).unwrap();
+        db.add_radio_capture(&RadioCapture { id: "straße".into(), station: "FIP".into(), heard_at_ms: t + 60_000, title: "Straße".into(), artist: "ΣΟΦΙΑ".into(), track_json: None, sure: true }).unwrap();
+        assert_eq!(near("FIP", "élan", "ólafur arnalds", t + 30_000).as_deref(), Some("élan"));
+        assert_eq!(near("FIP", "ÉLAN", "ÓLAFUR ARNALDS", t).as_deref(), Some("élan"));
+        assert_eq!(near("FIP", "STRASSE", "σοφια", t + 60_000).as_deref(), Some("straße"));
+        assert_eq!(near("FIP", "Elan", "Olafur Arnalds", t).as_deref(), None, "an accent is still a different letter");
     }
 }
