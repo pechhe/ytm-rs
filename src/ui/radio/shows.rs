@@ -172,10 +172,9 @@ pub(super) fn schedule(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: Colo
 }
 
 /// One show in the schedule: its start, its picture (the station's own where it has none),
-/// its name and a line about it.
-/// One show in the line-up, with its Follow button if `followable`.
+/// its name and a line about it; and its Follow button if `followable`.
 fn schedule_row(app: &mut App, ui: &mut Ui, snap: &Snapshot, s: &Show, followable: bool, now: i64, accent: Color32) {
-    let station = snap.station.as_ref().map_or("", |st| st.name.as_str());
+    let Some(station) = &snap.station else { return };
     let on = s.on_at(now);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
     if on {
@@ -191,7 +190,7 @@ fn schedule_row(app: &mut App, ui: &mut Ui, snap: &Snapshot, s: &Show, followabl
     }
     let thumb = Rect::from_min_size(pos2(x + 62.0, rect.center().y - 19.0), vec2(38.0, 38.0));
     // The station's own under it, while it loads and where there's none.
-    station_art(ui, thumb, station, None);
+    station_art(ui, thumb, &station.name, Art::of(station, false));
     if let Some(url) = &s.image {
         show_picture(ui, thumb, url);
     }

@@ -15,7 +15,7 @@ pub(super) fn logic(app: &mut App) {
 /// The stations of notifications pressed: the last tuned in to, live.
 pub(super) fn opened(app: &mut App) -> bool {
     let Some((url, name)) = crate::radio::alerts::take_opened().pop() else { return false };
-    let station = all_stations(app).into_iter().find(|s| s.url == url).unwrap_or_else(|| Station { about: host_of(&url), name, url, added: true });
+    let station = all_stations(app).into_iter().find(|s| s.url == url).unwrap_or_else(|| Station { about: host_of(&url), name, url, added: true, logo: None });
     if playing_healthily(&snapshot(app), &station.url) {
         go_live(app);
     } else {
@@ -149,7 +149,7 @@ mod tests {
     fn a_notification_goes_live_only_on_a_healthy_stream() {
         let url = "https://stream-relay-geo.ntslive.net/stream";
         let on = |health: Health| Snapshot {
-            station: Some(Station { name: "NTS 1".into(), url: url.into(), about: String::new(), added: false }),
+            station: Some(Station { name: "NTS 1".into(), url: url.into(), about: String::new(), added: false, logo: None }),
             live: crate::radio::Live { health, ..Default::default() },
             ..Default::default()
         };

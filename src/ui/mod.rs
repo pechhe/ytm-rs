@@ -488,6 +488,10 @@ pub struct Channels {
 type ProxyTest = Option<Option<(bool, String)>>;
 type PickedCover = (String, anyhow::Result<Vec<u8>>);
 
+/// Where a media-controls cover download says it's done: (video id, `file://` path, or
+/// None when it failed).
+type MediaCoverSlot = Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
 pub struct App {
     backend: Backend,
     audio: AudioHandle,
@@ -999,9 +1003,10 @@ pub struct App {
     proxy_test: Arc<std::sync::Mutex<ProxyTest>>,
     /// Close and start again (the proxy changed).
     restart_app: bool,
-    /// The media controls' cover as a local file (video id, `file://` path), fetched
-    /// through the proxy: Windows would otherwise download the URL itself, directly.
-    media_cover: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// The media controls' cover as a local file (video id, `file://` path, or None when
+    /// its download failed), fetched through the proxy: Windows would otherwise download
+    /// the URL itself, directly.
+    media_cover: MediaCoverSlot,
 
     // window
     /// Clicking × hides the window to the tray instead of quitting.
@@ -1554,7 +1559,7 @@ impl App {
         // address> to that stream (a broken one, say); YTM_RADIO_CAPTURE=1 switches song
         // capture on.
         if let Some(name) = dev_var("YTM_RADIO") {
-            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true });
+            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true, logo: None });
             if let Some(station) = stream.or_else(|| crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))) {
                 radio::tune(&mut app, station);
             }

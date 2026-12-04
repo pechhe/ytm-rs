@@ -1,7 +1,10 @@
 import AVFoundation
 import Combine
+import CryptoKit
+import ImageIO
 import MediaPlayer
 import SwiftUI
+import UIKit
 import YtmCoreC
 
 @MainActor
@@ -16,6 +19,11 @@ public final class RadioModel: ObservableObject {
 
     @Published public private(set) var stations: [RadioStation] = []
     @Published public private(set) var currentStation: RadioStation?
+    /// Counts station starts, including the same station tuned again; not a logo found
+    /// for the station on.
+    public private(set) var tunes = 0
+    /// The logo the other device sent for the station on (see `tune`).
+    private var handedLogo: String?
     @Published public private(set) var nowPlaying: String?
     /// The lock screen follows: a stream that gives up with nothing left to play is shown
     /// stopped there at once, held audio or not.
@@ -59,8 +67,17 @@ public final class RadioModel: ObservableObject {
     /// Pictures for the lock screen being downloaded, or that couldn't be.
     private var lockScreenArtLoading: Set<URL> = []
     private var lockScreenArtFailed: Set<URL> = []
-    /// The station's own tile, drawn for the lock screen where there's no other picture.
-    private var stationArtwork: (url: String, art: MPMediaItemArtwork)?
+    /// The station's own tile, drawn for the lock screen where there's no other picture:
+    /// its logo once that has loaded (`logo`), else its name.
+    private var stationArtwork: (url: String, logo: String?, art: MPMediaItemArtwork)?
+    /// Logos being loaded for the lock screen (or waiting to be tried again), and how many
+    /// tries of each have failed.
+    private var lockScreenLogoLoading: Set<String> = []
+    private var lockScreenLogoFailures: [String: Int] = [:]
+    /// How long after a failed try a logo is tried again: this, then twice it, then four
+    /// times (the logos' own loader waits a minute between tries of its own).
+    private var lockScreenLogoRetry: Duration = .seconds(60)
+    private static let lockScreenLogoTries = 4
     private var ring: RadioRing?
     private var output: RadioOutput?
     private var interrupted = false
@@ -72,6 +89,9 @@ public final class RadioModel: ObservableObject {
     /// there, what's left to hear is what's held after it, not after the old playhead.
     private var seeking: (to: Int64, at: ContinuousClock.Instant)?
     private let recognition = RadioRecognition()
+    /// Stations whose logo is being looked for, or was this run: by address and which time
+    /// they were added, not name, so renaming one mid-look doesn't start a second look.
+    private var logosAsked = Set<YtmCoreStore.RadioLogoWanted.Station>()
 
     public init() {
         stations = radioJSON([RadioStation].self, ytm_core_radio_stations_json(nil)) ?? []
@@ -92,10 +112,47 @@ public final class RadioModel: ObservableObject {
         self.store = store
         stations = store.radioStations()
         captures = store.radioCaptures()
+        findLogos()
         imports = store.$radioImportRevision.dropFirst().sink { [weak self, weak store] _ in
             guard let self, let store else { return }
-            self.stations = store.radioStations()
+            self.stationsChanged(store.radioStations())
             self.captures = store.radioCaptures()
+            self.findLogos()
+        }
+    }
+
+    /// The station list, read again: the station on takes a logo found for it since it
+    /// was tuned in, for On air, the tape, the player and the lock screen, in place of none
+    /// or of the one the other device sent. It's the same tune still.
+    private func stationsChanged(_ list: [RadioStation]) {
+        stations = list
+        if let on = currentStation, on.logo == nil || on.logo == handedLogo,
+           let logo = list.first(where: { $0.url == on.url })?.logo, !logo.isEmpty, logo != on.logo {
+            currentStation?.logo = logo
+            updateNowPlaying()
+        }
+    }
+
+    /// Looks for the logos of the user's stations that have none yet, off the main thread.
+    /// A look that couldn't tell (offline, say) is tried again a little later, then next
+    /// launch; what's found is kept only for the station it was begun for.
+    private func findLogos() {
+        guard let store else { return }
+        for wanted in store.radioLogosWanted() where logosAsked.insert(wanted.station).inserted {
+            Task { [weak self] in
+                for attempt in UInt32(1)... {
+                    let found: String?
+                    do { found = try await RadioLogos.find(url: wanted.url, name: wanted.name) } catch {
+                        let wait = ytm_radio_logo_retry_secs(attempt)
+                        if wait == 0 || Task.isCancelled { return }
+                        try? await Task.sleep(for: .seconds(Double(wait)))
+                        continue
+                    }
+                    guard let self, let store = self.store, store.setRadioLogo(wanted, logo: found ?? "") else { return }
+                    self.stationsChanged(store.radioStations())
+                    return
+                }
+            }
         }
     }
 
@@ -127,7 +184,8 @@ public final class RadioModel: ObservableObject {
         }
         if let existing = stations.first(where: { !$0.added && $0.url == url.absoluteString }) { return existing }
         guard let store, store.saveRadioStation(url: url.absoluteString, name: name) else { throw RadioError.storage }
-        stations = store.radioStations()
+        stationsChanged(store.radioStations())
+        findLogos()
         return stations.first { $0.url == url.absoluteString } ?? .init(name: name, url: url.absoluteString, about: "", added: true)
     }
 
@@ -137,8 +195,14 @@ public final class RadioModel: ObservableObject {
         if station.url != currentStation?.url { forgetShows(station.url) }
     }
 
-    public func tune(_ station: RadioStation) {
+    /// Tunes `station` in. `handedLogo` is the logo the other device sent with it, if it
+    /// was handed over: drawn while the station has none of its own here, until one is found.
+    public func tune(_ station: RadioStation, handedLogo: String? = nil) {
         stop()
+        var station = station
+        if station.logo?.isEmpty ?? true { station.logo = handedLogo }
+        self.handedLogo = handedLogo
+        tunes += 1
         currentStation = station
         wantShows([station.url])
         do {
@@ -190,7 +254,7 @@ public final class RadioModel: ObservableObject {
 
     /// Tunes the station in afresh: what was held ended with the stream.
     public func retry() {
-        if let currentStation { tune(currentStation) }
+        if let currentStation { tune(currentStation, handedLogo: handedLogo) }
     }
 
     /// The transport's middle button: Retry once the stream has given up, else play or pause.
@@ -216,6 +280,7 @@ public final class RadioModel: ObservableObject {
         output = nil
         ring = nil
         currentStation = nil
+        handedLogo = nil
         shownHeard = nil
         nowPlaying = nil
         health = .idle
@@ -958,6 +1023,81 @@ public final class RadioModel: ObservableObject {
         return cases.allSatisfy { Self.audioLeft(behindMs: $0.0, queued: $0.1, decodable: $0.2) == $0.3 }
     }
 
+    /// A station handed over that's kept here without a logo: it draws the one the other
+    /// device sent, until one is found for it here, which takes its place on the same tune.
+    /// A station with a logo of its own here keeps it, and Retry keeps the one sent.
+    func handedLogoProbe() -> Bool {
+        let saved = stations
+        stop()
+        defer { stop(); stations = saved }
+        let (sent, found) = ("https://peer.example/logo.png", "https://kiosk.example/logo.png")
+        let kept = RadioStation(name: "Kiosk", url: "sample:handed-logo", about: "", added: true)
+        stations = saved + [kept]
+        tune(kept, handedLogo: sent)
+        let tuned = tunes
+        guard currentStation?.logo == sent else { return false }
+        retry()
+        guard currentStation?.logo == sent, tunes == tuned + 1 else { return false }
+        var withLogo = kept
+        withLogo.logo = found
+        stationsChanged(saved + [withLogo])
+        guard currentStation?.logo == found, tunes == tuned + 1 else { return false }
+        tune(withLogo, handedLogo: sent)
+        return currentStation?.logo == found
+    }
+
+    /// The lock screen's station art, with no song or show picture: a logo found for the
+    /// station on is drawn there at once; one drawn stays though it leaves memory; and one
+    /// whose load failed is tried again later and drawn then, with nothing else changing.
+    func lockScreenLogoProbe() async -> Bool {
+        let saved = stations
+        let retry = lockScreenLogoRetry
+        stop()
+        let (found, later) = ("https://kiosk.example/lock-logo.png", "https://127.0.0.1:9/lock-logo.png")
+        defer {
+            stop()
+            stations = saved
+            lockScreenLogoRetry = retry
+            RadioLogos.forget(found)
+            RadioLogos.forget(later)
+        }
+        let logo = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256)).image { c in
+            UIColor.systemTeal.setFill()
+            c.fill(CGRect(x: 0, y: 0, width: 256, height: 256))
+        }
+        func shown() -> MPMediaItemArtwork? {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork
+        }
+        func until(_ done: () -> Bool) async -> Bool {
+            for _ in 0..<100 where !done() { try? await Task.sleep(for: .milliseconds(100)) }
+            return done()
+        }
+        let kept = RadioStation(name: "Kiosk", url: "sample:lock-logo", about: "", added: true)
+        stations = saved + [kept]
+        tune(kept)
+        updateNowPlaying()
+        guard PlaybackSession.shared.owner == .radio, stationArtwork?.logo == nil, shown() != nil else { return false }
+        // Found while it's on: on the lock screen at once.
+        RadioLogos.remember(logo, for: found)
+        var withLogo = kept
+        withLogo.logo = found
+        stationsChanged(saved + [withLogo])
+        guard stationArtwork?.logo == found, shown() === stationArtwork?.art else { return false }
+        // Gone from memory: what's drawn stays.
+        RadioLogos.forget(found)
+        updateNowPlaying()
+        guard stationArtwork?.logo == found, shown() === stationArtwork?.art else { return false }
+        // A logo that can't be had at first: the tile, then the logo once a later try has it.
+        lockScreenLogoRetry = .milliseconds(300)
+        var failing = kept
+        failing.logo = later
+        tune(failing)
+        updateNowPlaying()
+        guard await until({ lockScreenLogoFailures[later] == 1 }), stationArtwork?.logo == nil else { return false }
+        RadioLogos.remember(logo, for: later)
+        return await until({ stationArtwork?.logo == later && shown() === stationArtwork?.art })
+    }
+
     /// Asking again about a song caught before another: A, then B, then rewound to A. It's
     /// A's capture, not a second one; and only on that station, within the airing.
     static func dedupeProbe() -> Bool {
@@ -1017,7 +1157,7 @@ public final class RadioModel: ObservableObject {
     }
 
     /// The first of these pictures that has loaded, starting those that haven't; else the
-    /// station's tile.
+    /// station's tile, with its logo once that has.
     private func lockScreenArtwork(urls: [String?], station: RadioStation) -> MPMediaItemArtwork? {
         for url in urls.compactMap({ $0.flatMap(URL.init(string:)) }) where !lockScreenArtFailed.contains(url) {
             if let image = ArtworkLoader.shared.cached(url) {
@@ -1038,14 +1178,399 @@ public final class RadioModel: ObservableObject {
         }
     }
 
-    /// The station's tile as a picture, drawn as it is on screen.
+    /// The station's tile as a picture, drawn as it is on screen: its logo once that has
+    /// loaded (it's loaded here if it hasn't), else its name. Once drawn with its logo it
+    /// stays so, though the logo has since left memory.
     private func stationLockScreenArt(_ station: RadioStation) -> MPMediaItemArtwork? {
-        if let drawn = stationArtwork, drawn.url == station.url { return drawn.art }
-        let renderer = ImageRenderer(content: StationTile(name: station.name, on: true, size: 320))
+        if let drawn = stationArtwork, drawn.url == station.url, drawn.logo != nil, drawn.logo == station.logo { return drawn.art }
+        let loaded = station.logo.flatMap { RadioLogos.cached($0) == nil ? nil : $0 }
+        if let logo = station.logo, loaded == nil { loadLockScreenLogo(logo) }
+        if let drawn = stationArtwork, drawn.url == station.url, drawn.logo == loaded { return drawn.art }
+        let renderer = ImageRenderer(content: StationTile(name: station.name, logo: loaded, on: true, size: 320))
         renderer.scale = 2
         guard let image = renderer.uiImage else { return nil }
         let art = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-        stationArtwork = (station.url, art)
+        stationArtwork = (station.url, loaded, art)
         return art
+    }
+
+    /// Loads a logo for the lock screen, which is drawn again once it's there, while it's
+    /// the station on's. A try that fails is made again later, a few times.
+    private func loadLockScreenLogo(_ logo: String) {
+        guard lockScreenLogoFailures[logo, default: 0] < Self.lockScreenLogoTries,
+              lockScreenLogoLoading.insert(logo).inserted else { return }
+        Task {
+            if await RadioLogos.image(logo) != nil {
+                lockScreenLogoFailures[logo] = nil
+            } else {
+                let failures = lockScreenLogoFailures[logo, default: 0] + 1
+                lockScreenLogoFailures[logo] = failures
+                if failures < Self.lockScreenLogoTries {
+                    try? await Task.sleep(for: lockScreenLogoRetry * (1 << (failures - 1)))
+                }
+            }
+            lockScreenLogoLoading.remove(logo)
+            if currentStation?.logo == logo { updateNowPlaying() }
+        }
+    }
+}
+
+/// Station logos: looking for one for a station the user added, and the pictures
+/// themselves. The shared core (`radio::logo`) says where to look, which pictures to try,
+/// best first, and the bounds on each download; this fetches them. Each picture is
+/// downloaded once, read as it comes, checked to be a logo (its size before it's decoded
+/// whole), kept on disk under a budget (made `kept_side` a side if it's bigger), and drawn
+/// from there through a memory cache with limits of its own.
+enum RadioLogos {
+    /// Why a download, or a picture, gave no logo.
+    enum Miss: Error {
+        /// It isn't there, or isn't a logo: asking again won't change that.
+        case gone
+        /// Offline, a timeout, a server's error: it may be there next time.
+        case unsure
+    }
+
+    private struct Lead: Decodable {
+        let favicon: String?
+        let homepage: String?
+    }
+
+    private struct Limits: Decodable {
+        let max_bytes: Int
+        let max_page_bytes: Int
+        let max_answer_bytes: Int
+        let max_redirects: Int
+        let deadline_secs: Double
+        let kept_side: Int
+    }
+
+    private static let limits = radioJSON(Limits.self, ytm_radio_logo_limits_json())
+        ?? Limits(max_bytes: 2 << 20, max_page_bytes: 1 << 20, max_answer_bytes: 4 << 20, max_redirects: 5, deadline_secs: 15, kept_side: 1024)
+    /// The kept logos may take this much disk; the least recently drawn go first.
+    private static let diskBudget = 16 << 20
+    private static let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("station-logos", isDirectory: true)
+
+    /// A logo for a station the user added: the first picture that's one, or nil once every
+    /// place to look has said so for sure. Throws `Miss.unsure` when one couldn't say
+    /// (offline, most likely), so it's looked for again later. What's found is kept, so it's
+    /// drawn without being downloaded again.
+    static func find(url: String, name: String) async throws -> String? {
+        let lookups = url.withCString { u in name.withCString { radioJSON([String].self, ytm_radio_logo_lookups_json(u, $0)) } } ?? []
+        var lead: Lead?
+        for lookup in lookups {
+            let body: Data
+            do { body = try await fetch(lookup, cap: limits.max_answer_bytes, whole: true).body } catch Miss.gone { continue }
+            // Not the directory's answer (a Wi-Fi sign-in page, say): it couldn't say.
+            guard (try? JSONSerialization.jsonObject(with: body)) is [Any] else { throw Miss.unsure }
+            let text = String(decoding: body, as: UTF8.self)
+            lead = text.withCString { b in url.withCString { u in name.withCString { radioJSON(Lead.self, ytm_radio_logo_lead_json(b, u, $0)) } } }
+            if lead != nil { break }
+        }
+        guard let lead else { return nil }
+        var unsure = false
+        var html: String?
+        // The homepage as it came, and where from (where its redirects ended), which its
+        // pictures' addresses are read from.
+        var pageAt = lead.homepage
+        if let page = lead.homepage {
+            do {
+                let (body, answered) = try await fetch(page, cap: limits.max_page_bytes, whole: false)
+                if page.withCString({ p in answered.withCString { ytm_radio_logo_page_answered(p, $0) } }) {
+                    html = String(decoding: body, as: UTF8.self)
+                    pageAt = answered
+                } else {
+                    // Another site answered for it: a sign-in page in the way, most likely. Its
+                    // pictures aren't the station's, and this look can't say there's none.
+                    unsure = true
+                }
+            } catch {
+                // Its icons weren't asked about.
+                unsure = unsure || error as? Miss != .gone
+            }
+        }
+        let candidates = cString(pageAt) { h in cString(html) { p in cString(lead.favicon) { f in
+            radioJSON([String].self, ytm_radio_logo_candidates_json(h, p, f))
+        } } } ?? []
+        for candidate in candidates {
+            do {
+                _ = try await picture(candidate)
+                return candidate
+            } catch {
+                unsure = unsure || error as? Miss != .gone
+            }
+        }
+        if unsure { throw Miss.unsure }
+        return nil
+    }
+
+    // MARK: Drawing
+
+    /// Decoded logos in memory, apart from covers: a few dozen at most.
+    @MainActor private final class Memory {
+        static let shared = Memory()
+        let images = NSCache<NSString, UIImage>()
+        var loading: [String: Task<Result<UIImage, Miss>, Never>] = [:]
+        /// Addresses that are no logo, not asked for again this run; and when one that may
+        /// come failed, not asked for again for a minute.
+        var gone = Set<String>()
+        var failed: [String: ContinuousClock.Instant] = [:]
+
+        init() {
+            images.countLimit = 64
+            images.totalCostLimit = 32 << 20
+        }
+    }
+
+    #if DEBUG
+    /// For the probes: `image` in memory as the logo at `address`, or none there.
+    @MainActor static func remember(_ image: UIImage, for address: String) {
+        Memory.shared.images.setObject(image, forKey: address as NSString)
+    }
+
+    @MainActor static func forget(_ address: String) {
+        let memory = Memory.shared
+        memory.images.removeObject(forKey: address as NSString)
+        memory.failed[address] = nil
+        memory.gone.remove(address)
+    }
+    #endif
+
+    /// The logo at `address`, if it's in memory.
+    @MainActor static func cached(_ address: String) -> UIImage? {
+        Memory.shared.images.object(forKey: address as NSString)
+    }
+
+    /// The logo at `address`: from memory, the disk, or downloaded and checked first. Nil if
+    /// it's no logo, or can't be had now.
+    @MainActor static func image(_ address: String) async -> UIImage? {
+        let memory = Memory.shared
+        if let hit = cached(address) { return hit }
+        if memory.gone.contains(address) { return nil }
+        if let at = memory.failed[address], at.duration(to: .now) < .seconds(60) { return nil }
+        let task = memory.loading[address] ?? Task.detached(priority: .userInitiated) {
+            do {
+                guard let image = UIImage(data: try await picture(address)) else { return .failure(.gone) }
+                return .success(image.preparingForDisplay() ?? image)
+            } catch {
+                return .failure(error as? Miss ?? .unsure)
+            }
+        }
+        memory.loading[address] = task
+        let result = await task.value
+        memory.loading[address] = nil
+        switch result {
+        case let .success(image):
+            let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+            memory.images.setObject(image, forKey: address as NSString, cost: cost)
+            return image
+        case .failure(.gone):
+            memory.gone.insert(address)
+        case .failure(.unsure):
+            memory.failed[address] = .now
+        }
+        return nil
+    }
+
+    // MARK: Pictures
+
+    /// The logo at `address`: kept in memory or on disk, else downloaded, checked and kept.
+    /// A kept one is sealed with its digest and written whole or not at all (beside its
+    /// place, then moved there), and checked again when it's read: one that isn't whole or
+    /// a logo any more (cut short, say) is removed and downloaded again. One that can't be
+    /// kept on disk is kept in memory.
+    private static func picture(_ address: String) async throws -> Data {
+        if let data = unkept.get(address) { return data }
+        let file = directory.appendingPathComponent(SHA256.hash(data: Data(address.utf8)).map { String(format: "%02x", $0) }.joined())
+        if let data = try? Data(contentsOf: file) {
+            if let picture = unsealed(data), let checked = try? kept(picture) {
+                // Touched, so trimming drops logos that aren't drawn any more.
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+                return checked
+            }
+            try? FileManager.default.removeItem(at: file)
+        }
+        let (body, answered) = try await fetch(address, cap: limits.max_bytes, whole: true)
+        let kept: Data
+        do { kept = try self.kept(body) } catch Bad.noLogo { throw Miss.gone } catch {
+            // A page where a picture should be, unless a redirect led there: it may be a
+            // Wi-Fi sign-in page in the way.
+            let gone = address.withCString { a in answered.withCString { ytm_radio_logo_no_picture_gone(a, $0) } }
+            throw gone ? Miss.gone : Miss.unsure
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try sealed(kept).write(to: file, options: .atomic)
+            trim()
+        } catch {
+            unkept.put(address, kept)
+        }
+        return kept
+    }
+
+    /// What a kept logo's file starts with: this, then the picture's SHA-256, then the
+    /// picture. A picture cut short can still read as one (ImageIO draws what's there), so
+    /// its digest says it's whole.
+    private static let seal = Data("ytmlogo1".utf8)
+
+    private static func sealed(_ picture: Data) -> Data {
+        seal + Data(SHA256.hash(data: picture)) + picture
+    }
+
+    /// The picture in a kept logo's file, if it's whole.
+    private static func unsealed(_ file: Data) -> Data? {
+        guard file.count > seal.count + 32, file.prefix(seal.count) == seal else { return nil }
+        let digest = file.dropFirst(seal.count).prefix(32), picture = Data(file.dropFirst(seal.count + 32))
+        return Data(SHA256.hash(data: picture)) == digest ? picture : nil
+    }
+
+    /// Logos that couldn't be kept on disk (it's full, or can't be written to), kept here
+    /// for the run instead, up to `diskBudget`, so they aren't downloaded again.
+    private final class Unkept: @unchecked Sendable {
+        private let lock = NSLock()
+        private var logos: [(address: String, data: Data)] = []
+
+        func get(_ address: String) -> Data? {
+            lock.withLock { logos.first { $0.address == address }?.data }
+        }
+
+        func put(_ address: String, _ data: Data) {
+            lock.withLock {
+                logos.removeAll { $0.address == address }
+                logos.append((address, data))
+                // The oldest go first.
+                while logos.count > 1, logos.reduce(0, { $0 + $1.data.count }) > RadioLogos.diskBudget { logos.removeFirst() }
+            }
+        }
+    }
+
+    private static let unkept = Unkept()
+
+    /// Why a download isn't a logo.
+    private enum Bad: Error {
+        /// It's no picture at all: a page, or broken.
+        case noPicture
+        /// It's a picture, but not a logo: too small, say.
+        case noLogo
+    }
+
+    /// Keeps the kept logos under their budget, the least recently drawn going first.
+    private static func trim() {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) else { return }
+        let kept = files.compactMap { file -> (at: Date, size: Int, file: URL)? in
+            guard let values = try? file.resourceValues(forKeys: keys) else { return nil }
+            return (values.contentModificationDate ?? .distantPast, values.fileSize ?? 0, file)
+        }
+        var total = kept.reduce(0) { $0 + $1.size }
+        for old in kept.sorted(by: { $0.at < $1.at }) where total > diskBudget {
+            if (try? FileManager.default.removeItem(at: old.file)) != nil { total -= old.size }
+        }
+    }
+
+    /// The picture to keep for a logo, if `data` is one: as it came if it's small enough,
+    /// else made `kept_side` a side. Its size is read before it's decoded, so a huge one
+    /// never is.
+    private static func kept(_ data: Data) throws -> Data {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int
+        else { throw Bad.noPicture }
+        guard ytm_radio_logo_usable(UInt32(clamping: width), UInt32(clamping: height)) else { throw Bad.noLogo }
+        // Decoded whole (made smaller, if it's big), so one that's broken is no logo.
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(max(width, height), limits.kept_side),
+        ]
+        guard let picture = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw Bad.noPicture }
+        if max(width, height) <= limits.kept_side { return data }
+        guard let png = UIImage(cgImage: picture).pngData() else { throw Bad.noLogo }
+        return png
+    }
+
+    // MARK: Downloads
+
+    /// Nothing kept by the system (logos are kept above), and each download within
+    /// `deadline_secs` all told.
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = limits.deadline_secs
+        config.httpAdditionalHeaders = ["User-Agent": RadioStream.agent]
+        return URLSession(configuration: config)
+    }()
+
+    /// Follows one download's redirects only to `http` or `https`, and `max_redirects` of
+    /// them at most: one it won't follow ends the download with the redirect's answer.
+    private final class Redirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private var hops = 0
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            hops += 1
+            guard hops <= RadioLogos.limits.max_redirects, let scheme = request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https"
+            else { return nil }
+            return request
+        }
+    }
+
+    /// `address`'s body, read as it comes, and where it came from (where its redirects
+    /// ended). One longer than `cap` is a miss if it has to be `whole`, else its first
+    /// `cap` bytes.
+    private static func fetch(_ address: String, cap: Int, whole: Bool) async throws -> (body: Data, answered: String) {
+        guard let url = URL(string: address), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { throw Miss.gone }
+        let bytes: URLSession.AsyncBytes, response: URLResponse
+        do { (bytes, response) = try await session.bytes(from: url, delegate: Redirects()) } catch { throw miss(error) }
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw Miss.gone }
+        let answered = http.url?.absoluteString ?? address
+        guard (200..<300).contains(http.statusCode) else {
+            // A redirect left unfollowed (off the web, or one too many) is no client error:
+            // it may be a sign-in page's doing, and pass.
+            let gone = address.withCString { a in answered.withCString { ytm_radio_logo_gone(UInt16(clamping: http.statusCode), a, $0) } }
+            throw gone ? Miss.gone : Miss.unsure
+        }
+        // Too big: a miss if its site said so, else it may be a sign-in page in the way.
+        let kind = http.value(forHTTPHeaderField: "Content-Type")
+        let tooBig = address.withCString { a in answered.withCString { b in
+            cString(kind) { ytm_radio_logo_too_big_gone(a, b, $0) }
+        } } ? Miss.gone : Miss.unsure
+        if whole, http.expectedContentLength > cap { throw tooBig }
+        var data = Data()
+        data.reserveCapacity(min(max(Int(http.expectedContentLength), 0), cap))
+        do {
+            for try await byte in bytes {
+                if data.count == cap {
+                    if whole { throw tooBig }
+                    break
+                }
+                data.append(byte)
+            }
+        } catch let error as Miss {
+            throw error
+        } catch {
+            throw miss(error)
+        }
+        return (data, answered)
+    }
+
+    private static func miss(_ error: Error) -> Miss {
+        switch (error as? URLError)?.code {
+        // An address that can't be asked. A redirect that can't be followed (round and
+        // round, or past the limit) may be a sign-in page's doing: it may pass.
+        case .badURL?, .unsupportedURL?: .gone
+        default: .unsure
+        }
+    }
+
+    private static func cString<T>(_ string: String?, _ body: (UnsafePointer<CChar>?) -> T) -> T {
+        guard let string else { return body(nil) }
+        return string.withCString { body($0) }
     }
 }

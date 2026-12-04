@@ -130,6 +130,26 @@ size_t ytm_radio_read(const YtmRadioSession *handle, uint64_t sequence, uint8_t 
 char *ytm_radio_fingerprint_json(const float *mono_16k, size_t frames);
 char *ytm_radio_playlist_json(const char *base, const char *body);
 char *ytm_radio_directory_json(const char *body);
+// Station logos (radio::logo): the directory questions to ask in turn, what an answer
+// knows ({"favicon","homepage"}, or NULL), the pictures to try best first (any argument
+// may be NULL), whether a picture's size makes a logo, whether an HTTP status (asked of
+// `asked`, answered from `answered`, where its redirects ended) is a miss that won't pass,
+// whether an answer that's no picture at all is, whether a download stopped at its cap is
+// (`content_type` may be NULL), whether the station's homepage answered from its own site
+// (else a look settles nothing), how long to wait before looking again (0: not this run),
+// and the limits
+// on each download ({"max_bytes","max_page_bytes","max_answer_bytes","max_redirects",
+// "deadline_secs","kept_side"}).
+char *ytm_radio_logo_lookups_json(const char *stream_url, const char *name);
+char *ytm_radio_logo_lead_json(const char *body, const char *stream_url, const char *name);
+char *ytm_radio_logo_candidates_json(const char *homepage, const char *html, const char *favicon);
+bool ytm_radio_logo_usable(uint32_t width, uint32_t height);
+bool ytm_radio_logo_gone(uint16_t status, const char *asked, const char *answered);
+bool ytm_radio_logo_no_picture_gone(const char *asked, const char *answered);
+bool ytm_radio_logo_too_big_gone(const char *asked, const char *answered, const char *content_type);
+bool ytm_radio_logo_page_answered(const char *homepage, const char *answered);
+uint64_t ytm_radio_logo_retry_secs(uint32_t attempt);
+char *ytm_radio_logo_limits_json(void);
 // What to fetch for a station's shows: a JSON array of URLs; NULL with no schedule source.
 char *ytm_radio_show_requests_json(const char *station_url, int64_t now_ms);
 // responses: [{"url": ..., "body": ...}]. Returns {"shows": [...], "refresh_at_ms": ...,
@@ -166,6 +186,11 @@ char *ytm_core_radio_follows_json(const YtmCoreHandle *handle);
 char *ytm_core_radio_follow_json(const YtmCoreHandle *handle, const char *station_url, const char *station_name, const char *show, int64_t now_ms);
 bool ytm_core_radio_unfollow(const YtmCoreHandle *handle, const char *follow_id, int64_t now_ms);
 bool ytm_core_radio_remove_station(const YtmCoreHandle *handle, const char *url);
+// The user's stations whose logo is yet to be looked for ([{"url","name","generation"}]),
+// and what looking found (an address, or "" for none): kept, and true, only while the
+// station is still that generation and has none.
+char *ytm_core_radio_logos_wanted_json(const YtmCoreHandle *handle);
+bool ytm_core_radio_set_logo(const YtmCoreHandle *handle, const char *url, int64_t generation, const char *logo);
 char *ytm_core_radio_captures_json(const YtmCoreHandle *handle, size_t limit);
 bool ytm_core_radio_save_capture_json(const YtmCoreHandle *handle, const char *body);
 bool ytm_core_radio_remove_capture(const YtmCoreHandle *handle, const char *id);

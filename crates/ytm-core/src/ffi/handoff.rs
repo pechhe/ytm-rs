@@ -275,6 +275,37 @@ mod tests {
     }
 
     #[test]
+    fn ffi_seals_a_phone_state_with_a_huge_logo_leaving_the_logo_out() {
+        let (mac_pairing, phone_pairing) = paired();
+        let input = json(serde_json::json!({
+            "local": phone(), "pairing": phone_pairing, "checkpoint": SequenceCheckpoint::default(),
+        }));
+        let mut state = crate::handoff::tests::state();
+        state.device = phone();
+        state.track = None;
+        state.upcoming.clear();
+        state.current_index = None;
+        // As the iPhone fills it in, straight from its station.
+        let mut message = serde_json::to_value(Message::State(state)).unwrap();
+        message["data"]["radio"] = serde_json::json!({
+            "station_id": "https://stream.example/live", "station_name": "Kiosk", "live": true,
+            "logo": format!("https://kiosk.example/{}.png", "a".repeat(70_000)),
+        });
+        unsafe {
+            assert!(ytm_core_handoff_state_size_json(json(&message["data"]).as_ptr()) < 4_000);
+            let codec = ytm_core_handoff_codec_new_json(input.as_ptr());
+            let sealed = ytm_core_handoff_seal_json(codec, json(&message).as_ptr(), 1);
+            assert!(!sealed.is_null(), "the State goes, not lost as too big");
+            let sealed: String = read(sealed);
+            let mut mac_codec = FrameCodec::new(&mac(), &mac_pairing, SequenceCheckpoint::default()).unwrap();
+            let Message::State(got) = mac_codec.open(&STANDARD.decode(sealed).unwrap(), 1).unwrap() else { panic!() };
+            let radio = got.radio.unwrap();
+            assert_eq!((radio.station_name.as_str(), radio.logo), ("Kiosk", None));
+            ytm_core_handoff_codec_free(codec);
+        }
+    }
+
+    #[test]
     fn ffi_requires_the_checkpoint_bye_fence() {
         let (_, pairing) = paired();
         let mut checkpoint = serde_json::to_value(SequenceCheckpoint::default()).unwrap();

@@ -140,7 +140,7 @@ impl Shows {
             Err(why) => {
                 entry.failures += 1;
                 entry.due_ms = now + retry_in_ms(entry.failures);
-                log::info!("radio shows: {url}: {why}");
+                log::info!("radio shows: {}: {why}", site(url));
             }
         }
     }
@@ -196,21 +196,34 @@ pub(super) async fn fetch_all(http: &reqwest::Client, requests: Vec<String>, bod
     for (request, body) in got {
         match body {
             Ok(body) => bodies.push((request, body)),
-            Err(e) => log::info!("radio shows: {request}: {e:#}"),
+            Err(e) => log::info!("radio shows: {}: {e:#}", site(&request)),
         }
     }
 }
 
+/// An address as logs say it: its host alone, as a stream's address (and so its station's)
+/// can carry a sign-in or a token.
+fn site(url: &str) -> String {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| "(an address)".into())
+}
+
 /// `url`'s body, up to [`MAX_BODY_BYTES`]: a schedule is far smaller, and anything bigger
-/// isn't one.
+/// isn't one. Its errors don't carry the address (see `site`).
 async fn fetch(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
-    let mut res = http.get(url).header(reqwest::header::USER_AGENT, USER_AGENT).timeout(TIMEOUT).send().await?.error_for_status()?;
+    let mut res = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .timeout(TIMEOUT)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?;
     let too_big = || anyhow::anyhow!("more than {MAX_BODY_BYTES} bytes");
     if res.content_length().is_some_and(|n| n > MAX_BODY_BYTES as u64) {
         return Err(too_big());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = res.chunk().await? {
+    while let Some(chunk) = res.chunk().await.map_err(reqwest::Error::without_url)? {
         if body.len() + chunk.len() > MAX_BODY_BYTES {
             return Err(too_big());
         }
@@ -223,6 +236,16 @@ async fn fetch(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use ytm_core::radio::shows::Show;
+
+    #[tokio::test]
+    async fn what_a_failed_read_says_carries_no_address() {
+        assert_eq!(site("https://user:secret@stream.example/live?token=hunter2"), "stream.example");
+        assert_eq!(site("not an address"), "(an address)");
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let e = fetch(&reqwest::Client::new(), &format!("http://{closed}/schedule?token=hunter2")).await.expect_err("nothing there");
+        let said = format!("{e:#}");
+        assert!(!said.contains("hunter2") && !said.contains("/schedule"), "{said}");
+    }
 
     #[test]
     fn a_failed_read_keeps_the_last_line_up_and_tries_again_sooner() {

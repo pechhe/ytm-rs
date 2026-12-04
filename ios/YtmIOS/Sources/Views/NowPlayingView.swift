@@ -142,7 +142,7 @@ struct NowPlayingView: View {
                 topBar(context: String(localized: "Radio"), menu: false)
                 gap(min: 8, max: 36)
                 GeometryReader { g in
-                    StationArt(name: station.name, image: radio.streamProblem == nil ? radio.heardShow?.image : nil, size: min(g.size.width, g.size.height)) { pictured = $0 }
+                    StationArt(name: station.name, logo: station.logo, image: radio.streamProblem == nil ? radio.heardShow?.image : nil, size: min(g.size.width, g.size.height)) { pictured = $0 }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .aspectRatio(1, contentMode: .fit)
@@ -166,7 +166,7 @@ struct NowPlayingView: View {
                         // The show's picture in the station's place: the station's own beside its
                         // name, once the picture is there to see.
                         if line != nil, let image = radio.heardShow?.image, pictured == image {
-                            StationTile(name: station.name, on: true, size: 20)
+                            StationTile(name: station.name, logo: station.logo, on: true, size: 20)
                         }
                         Text(verbatim: line == nil ? station.about : station.name)
                             .font(.body)

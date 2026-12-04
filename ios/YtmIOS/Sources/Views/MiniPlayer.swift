@@ -61,7 +61,7 @@ struct PlayingArt: View {
         case let .song(track, _):
             ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: size, corner: corner)
         case let .radio(station, _, problem):
-            StationArt(name: station.name, image: problem == nil ? radio.heardShow?.image : nil, size: size)
+            StationArt(name: station.name, logo: station.logo, image: problem == nil ? radio.heardShow?.image : nil, size: size)
         case let .remote(state):
             RemoteArtwork(state: state, size: size, corner: corner)
         }

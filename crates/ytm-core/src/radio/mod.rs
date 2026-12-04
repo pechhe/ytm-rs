@@ -4,6 +4,7 @@ mod buffer;
 pub mod follow;
 mod frames;
 mod icy;
+pub mod logo;
 mod packed;
 mod playlist;
 mod session;
