@@ -109,6 +109,11 @@ enum Demo {
         RadioStation(name: station.name, url: "https://stream.invalid/live", about: station.about, added: false, logo: station.logo)
     }
     static let searchQuery = "e"
+    /// `-YtmDemoArtist <UC… id or name>`: the artist page opened over the area.
+    static var artist: ArtistRoute? {
+        guard isOn, let a = UserDefaults.standard.string(forKey: "YtmDemoArtist"), !a.isEmpty else { return nil }
+        return a.hasPrefix("UC") && !a.contains(" ") ? ArtistRoute(browseId: a, name: "") : ArtistRoute(browseId: nil, name: a)
+    }
 
     /// Now Playing opens over the area unless the panel is an area or a playlist.
     static var opensNowPlaying: Bool {

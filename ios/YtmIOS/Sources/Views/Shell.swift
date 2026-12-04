@@ -152,6 +152,7 @@ struct RootView: View {
     @State private var area: Area = .radio
     @State private var query = ""
     @State private var showNowPlaying = false
+    @State private var artistRoute: ArtistRoute?
     @Namespace private var playerSpace
 
     private var style: ShellStyle { ShellStyle(rawValue: styleKey) ?? .apple }
@@ -168,9 +169,11 @@ struct RootView: View {
             // A followed show's notification, tapped: Radio, on its station.
             .onChange(of: alerts.opened) { area = .radio }
             .songNotices()
+            .artistPages($artistRoute)
             .nowPlaying(isPresented: $showNowPlaying, from: playerSpace)
             #if DEBUG
             .onAppear {
+                if let demo = Demo.artist { artistRoute = demo }
                 if let demo = Demo.area { area = demo }
                 if Demo.area == .search { query = Demo.searchQuery }
                 if Demo.opensNowPlaying { showNowPlaying = true }

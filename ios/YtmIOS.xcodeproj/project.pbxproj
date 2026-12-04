@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		A10000370000000000000001 /* SongRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000370000000000000001 /* SongRow.swift */; };
+		A100003A0000000000000001 /* ArtistView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200003A0000000000000001 /* ArtistView.swift */; };
 		A10000360000000000000001 /* MiniPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000360000000000000001 /* MiniPlayer.swift */; };
 		A10000350000000000000001 /* Shell.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000350000000000000001 /* Shell.swift */; };
 		A10000340000000000000001 /* SmartPlaylistDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000340000000000000001 /* SmartPlaylistDTO.swift */; };
@@ -52,6 +53,7 @@
 
 /* Begin PBXFileReference section */
 		A20000370000000000000001 /* SongRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SongRow.swift; sourceTree = "<group>"; };
+		A200003A0000000000000001 /* ArtistView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/ArtistView.swift; sourceTree = "<group>"; };
 		A20000360000000000000001 /* MiniPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/MiniPlayer.swift; sourceTree = "<group>"; };
 		A20000350000000000000001 /* Shell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/Shell.swift; sourceTree = "<group>"; };
 		A20000340000000000000001 /* SmartPlaylistDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/SmartPlaylistDTO.swift; sourceTree = "<group>"; };
@@ -150,6 +152,7 @@
 				A20000280000000000000001 /* RadioStationsView.swift */,
 				A20000290000000000000001 /* RadioTapeView.swift */,
 				A20000370000000000000001 /* SongRow.swift */,
+				A200003A0000000000000001 /* ArtistView.swift */,
 				A20000360000000000000001 /* MiniPlayer.swift */,
 				A20000350000000000000001 /* Shell.swift */,
 				A200000B0000000000000001 /* Artwork.swift */,
@@ -257,6 +260,7 @@
 				A10000280000000000000001 /* RadioStationsView.swift in Sources */,
 				A10000290000000000000001 /* RadioTapeView.swift in Sources */,
 				A10000370000000000000001 /* SongRow.swift in Sources */,
+				A100003A0000000000000001 /* ArtistView.swift in Sources */,
 				A10000360000000000000001 /* MiniPlayer.swift in Sources */,
 				A10000350000000000000001 /* Shell.swift in Sources */,
 				A100000B0000000000000001 /* Artwork.swift in Sources */,

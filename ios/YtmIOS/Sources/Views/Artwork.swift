@@ -76,6 +76,31 @@ final class ArtworkLoader {
         return color
     }
 
+    /// The colour along the foot of a picture: what a page under it runs on from it.
+    func footColor(_ url: URL) async -> UIColor? {
+        guard let image = await image(url) else { return nil }
+        return await Task.detached(priority: .userInitiated) { Self.footColor(image) }.value
+    }
+
+    /// The average of a picture's bottom eighth.
+    nonisolated static func footColor(_ image: UIImage) -> UIColor? {
+        guard let cg = image.cgImage else { return nil }
+        let n = 16
+        var px = [UInt8](repeating: 0, count: n * n * 4)
+        guard let ctx = CGContext(data: &px, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: n))
+        // Rows from the top in memory: the last two are the foot.
+        var sum = (r: 0, g: 0, b: 0)
+        for i in stride(from: (n - 2) * n * 4, to: px.count, by: 4) {
+            sum.r += Int(px[i]); sum.g += Int(px[i + 1]); sum.b += Int(px[i + 2])
+        }
+        let count = CGFloat(2 * n) * 255
+        return UIColor(red: CGFloat(sum.r) / count, green: CGFloat(sum.g) / count, blue: CGFloat(sum.b) / count, alpha: 1)
+    }
+
     /// A video's 16:9 (or 16:9 inside 4:3) thumbnail's middle square, as the desktop
     /// app's `square_crop_px` takes it; square covers as they are.
     nonisolated static func squared(_ image: UIImage) -> UIImage {

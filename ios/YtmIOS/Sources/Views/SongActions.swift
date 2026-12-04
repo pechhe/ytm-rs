@@ -80,6 +80,11 @@ enum SongActions {
         ]
         return [account, queue].filter { !$0.isEmpty }
     }
+
+    /// The page "Go to Artist" opens: the first credited artist of a song from YouTube Music.
+    static func artist(of track: TrackInputDTO) -> ArtistRoute? {
+        track.is_upload || track.video_id.hasPrefix("file://") ? nil : ArtistRoute.credited(track.artist)
+    }
 }
 
 /// The song menu as menu items: a song row's long-press and its "…" button.
@@ -87,6 +92,7 @@ struct SongMenuItems: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
+    @Environment(\.openArtist) private var openArtist
 
     let track: TrackInputDTO
     /// The playlist entry the song is shown or playing from.
@@ -97,6 +103,11 @@ struct SongMenuItems: View {
         ForEach(groups.indices, id: \.self) { i in
             Section {
                 ForEach(groups[i]) { item($0) }
+            }
+        }
+        if let openArtist, let route = SongActions.artist(of: track) {
+            Section {
+                Button { openArtist(route) } label: { Label("Go to Artist", systemImage: "music.mic") }
             }
         }
     }
@@ -128,6 +139,7 @@ struct SongActionSheet: View {
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openArtist) private var openArtist
 
     let track: TrackInputDTO
     /// The playlist entry the song is shown or playing from.
@@ -149,6 +161,14 @@ struct SongActionSheet: View {
                 ForEach(groups.indices, id: \.self) { i in
                     Section {
                         ForEach(groups[i]) { row($0) }
+                    }
+                }
+                if let openArtist, let route = SongActions.artist(of: track) {
+                    Section {
+                        Button { openArtist(route) } label: {
+                            Label("Go to Artist", systemImage: "music.mic").symbolRenderingMode(.monochrome)
+                        }
+                        .foregroundStyle(.primary)
                     }
                 }
             }

@@ -18,8 +18,12 @@ struct SongRow: View {
         self.origin = origin
     }
 
-    init(song: TrackInputDTO) {
+    /// What shows under the title instead of the artist: on an artist's page, the album.
+    var detail: String?
+
+    init(song: TrackInputDTO, detail: String? = nil) {
         self.song = song
+        self.detail = detail
     }
 
     var body: some View {
@@ -58,7 +62,7 @@ struct SongRow: View {
     }
 
     private var subtitle: String {
-        [song.artist, tempo].compactMap { $0 }.joined(separator: " · ")
+        [detail ?? song.artist, tempo].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

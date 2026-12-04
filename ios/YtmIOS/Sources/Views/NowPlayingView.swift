@@ -19,6 +19,10 @@ struct NowPlayingView: View {
     /// The show's picture on the radio, once it's there to see.
     @State private var pictured: String?
     @State private var showQueue = false
+    /// The artist page open over Now Playing, and one picked from the song menu, opened
+    /// once the menu has gone.
+    @State private var artistRoute: ArtistRoute?
+    @State private var menuArtist: ArtistRoute?
 
     var body: some View {
         Group {
@@ -39,19 +43,32 @@ struct NowPlayingView: View {
             guard !Task.isCancelled, player.currentTrack?.art_url == art else { return }
             backdrop = color ?? Self.defaultBackdrop
         }
-        .sheet(isPresented: $showMenu) {
+        .sheet(isPresented: $showMenu, onDismiss: {
+            if let route = menuArtist {
+                menuArtist = nil
+                artistRoute = route
+            }
+        }) {
             if let item = player.currentItem {
                 // The same menu as the song's row: from its playlist, it can come out of it.
                 SongActionSheet(track: item.track.toInput(), origin: item.origin)
-                    .presentationDetents([.height(440), .large])
+                    .presentationDetents([.height(500), .large])
+                    .environment(\.openArtist) { route in
+                        menuArtist = route
+                        showMenu = false
+                    }
             }
         }
         .sheet(isPresented: $showDj) {
             DjSheet().presentationDetents([.height(400), .large])
+                .environment(\.openArtist, nil)
         }
         .sheet(isPresented: $showQueue) {
+            // No artist pages from the queue: one sheet at a time.
             QueueSheet().presentationDetents([.medium, .large])
+                .environment(\.openArtist, nil)
         }
+        .artistPages($artistRoute)
         .songNotices()
         #if DEBUG
         .onAppear {
@@ -240,10 +257,18 @@ struct NowPlayingView: View {
                     .font(.title2.bold())
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                Text(track.artist)
-                    .font(.body)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .lineLimit(1)
+                // The artist opens their page, as in Apple Music.
+                Button {
+                    artistRoute = ArtistRoute.credited(track.artist)
+                } label: {
+                    Text(track.artist)
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.7))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .disabled(track.is_upload || ArtistRoute.credited(track.artist) == nil)
+                .accessibilityHint("Opens the artist's page")
                 if let problem = player.playbackError {
                     ProblemText(text: problem)
                         .font(.subheadline)
