@@ -59,8 +59,9 @@ public final class RadioModel: ObservableObject {
     /// there, what's left to hear is what's held after it, not after the old playhead.
     private var seeking: (to: Int64, at: ContinuousClock.Instant)?
     private let recognition = RadioRecognition()
-    /// Stations (and which time they were added) whose logo is being looked for, or was this run.
-    private var logosAsked = Set<YtmCoreStore.RadioLogoWanted>()
+    /// Stations whose logo is being looked for, or was this run: by address and which time
+    /// they were added, not name, so renaming one mid-look doesn't start a second look.
+    private var logosAsked = Set<YtmCoreStore.RadioLogoWanted.Station>()
 
     public init() {
         stations = radioJSON([RadioStation].self, ytm_core_radio_stations_json(nil)) ?? []
@@ -104,7 +105,7 @@ public final class RadioModel: ObservableObject {
     /// launch; what's found is kept only for the station it was begun for.
     private func findLogos() {
         guard let store else { return }
-        for wanted in store.radioLogosWanted() where logosAsked.insert(wanted).inserted {
+        for wanted in store.radioLogosWanted() where logosAsked.insert(wanted.station).inserted {
             Task { [weak self] in
                 for attempt in UInt32(1)... {
                     let found: String?

@@ -208,10 +208,18 @@ public final class YtmCoreStore: ObservableObject {
 
     /// A station whose logo is yet to be looked for, and which time it was added: what's
     /// found is kept only while that's still the station.
-    struct RadioLogoWanted: Decodable, Hashable {
+    struct RadioLogoWanted: Decodable {
         let url: String
         let name: String
         let generation: Int64
+
+        /// Which station this is: its address and which time it was added. Its name can change.
+        struct Station: Hashable {
+            let url: String
+            let generation: Int64
+        }
+
+        var station: Station { Station(url: url, generation: generation) }
     }
 
     /// The user's stations whose logo is yet to be looked for.
