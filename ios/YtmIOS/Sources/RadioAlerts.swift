@@ -126,7 +126,8 @@ final class RadioAlerts: ObservableObject {
     /// planned from that too. It covers less time than the schedule ahead, and replaces
     /// that only where it says what's on: a complete read from when it was made to its last
     /// show's end, so an airing moved there, or gone, is cancelled; a part read only where
-    /// its shows run unbroken.
+    /// its shows run unbroken. Not where a read made after it (the schedule ahead read
+    /// again meanwhile) said so already: whichever ends last, the later-made one counts.
     func lineupRead(_ read: RadioSchedule, url: String) {
         guard let schedule = ahead[url] else { return }
         let overlaid = schedule.overlaid(with: read)

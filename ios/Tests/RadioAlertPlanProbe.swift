@@ -52,16 +52,13 @@ struct RadioAlertPlanProbe {
         return out
     }
 
-    /// Rhythm Section on NTS 2, Thursdays at 13:00, titled two ways under two keys (NTS's
-    /// are its hosts', not the show's).
+    /// Rhythm Section on NTS 2, Thursdays at 13:00, titled two ways with the same key.
     static func nts2Shows(days: Int64) -> [RadioShow] {
         var out: [RadioShow] = []
         for d in 0..<days {
             let at = monday + d * day
             if d % 7 == 3 {
-                out.append(d % 14 == 3
-                    ? show("BRADLEY ZERO PRESENTS: RHYTHM SECTION", nil, at + 13 * hour, key: "rhythmsection")
-                    : show("Bradley Zero Presents: Rhythm Section w/ Guest", nil, at + 13 * hour, key: "rhythmsection-guest"))
+                out.append(show(d % 14 == 3 ? "BRADLEY ZERO PRESENTS: RHYTHM SECTION" : "Rhythm Section w/ Bradley Zero", nil, at + 13 * hour, key: "rhythmsection"))
             }
             out.append(show("Rhythm Section", "someone else", at + 16 * hour, key: "rhythm-section-other"))
         }
@@ -207,8 +204,84 @@ struct RadioAlertPlanProbe {
         let readEarly = RadioSchedule.read(url: nts1, requests: lineupAsked, responses: bodies, now_ms: first - hour)
         let noLive = RadioSchedule.read(url: nts1, requests: lineupAsked, responses: bodies.filter { !$0.0.hasSuffix("/live") }, now_ms: first - hour)
         check(lineupAsked.count == 2 && readEarly?.complete == true && readEarly?.known?.first?.first == first - hour
-              && noLive?.complete == false && noLive?.known == nil,
-              "a line-up read in full is known from when it was made; one missing its live listing isn't complete")
+              && noLive?.complete == false && noLive?.known?.first?.first == first && noLive?.known?.allSatisfy { $0.last == first - hour } == true,
+              "a line-up read in full is known from when it was made; one missing its live listing isn't complete, and is known only where its shows are")
+    }
+
+    /// The second review's counterexamples (/tmp/radio-alert-r2-review-scratch's
+    /// EdgeProbe), kept: each now as it should be.
+    static func secondReviewCounterexamples() throws {
+        let a = nts1, b = nts2
+        let ww = "https://worldwide-fm.radiocult.fm/stream"
+        func s(_ title: String, _ start: Int64, _ key: String? = nil) -> RadioShow {
+            RadioShow(title: title, hosts: nil, start_ms: start, end_ms: start + 90, about: nil, image: nil, key: key)
+        }
+        // In the shape an earlier version made them: the core makes each its series' again.
+        func legacy(_ title: String, _ url: String = nts1, _ network: String = "nts", _ key: String? = nil) -> RadioFollow {
+            RadioFollow(id: "legacy", network: network, key: key, title_key: title.lowercased(), title: title,
+                        station_url: url, station_name: "Radio", updated_at_ms: 0, following: true)
+        }
+        func plan(_ fs: [RadioFollow], _ ss: [(url: String, name: String, schedule: RadioSchedule)], _ pending: [String] = [], now: Int64 = 0) -> RadioAlertPlan? {
+            RadioAlertPlan.make(follows: fs, stations: ss, now_ms: now, headsUp: false, cap: 64, pending: pending)
+        }
+        func whole(_ url: String, _ shows: [RadioShow]) -> (url: String, name: String, schedule: RadioSchedule) {
+            (url, "Radio", RadioSchedule(shows: shows, complete: true))
+        }
+
+        // 15. 64 requests pending for a station not read this time, another read with 64
+        // sooner: 64 pending afterwards, the soonest.
+        let daily = [legacy("Daily")]
+        let pending = plan(daily, [whole(a, (1...64).map { s("Daily", 100_000 + Int64($0) * 100) })])?.add.map(\.id) ?? []
+        let sooner = plan(daily, [whole(b, (1...64).map { s("Daily", 1_000 + Int64($0) * 100) })], pending)
+        check(pending.count == 64 && sooner?.add.count == 64 && Set(sooner?.remove ?? []) == Set(pending)
+              && sooner?.add.allSatisfy { $0.start_ms < 100_000 } == true,
+              "the cap holds after reconciling: 64 sooner added, the 64 later removed")
+
+        // 16. NTS, one ID, the show's title one way and the other: both airings.
+        let rhythm = legacy("Bradley Zero Presents: Rhythm Section", a, "nts", "rhythmsection")
+        let titles = whole(a, [s("BRADLEY ZERO PRESENTS: RHYTHM SECTION", 100, "rhythmsection"), s("Rhythm Section w/ Bradley Zero", 200, "rhythmsection")])
+        check(plan([rhythm], [titles])?.add.map(\.start_ms) == [100, 200], "Rhythm Section's two titles under its one ID: both airings")
+
+        // 17. Worldwide FM: Miche followed from the page (Radiocult down) is Radiocult's
+        // "Miche" in the same slot once it's back.
+        let at: Int64 = 1_796_371_200_000 // 4 December 2026, 08:00 UTC
+        let html = try String(contentsOf: repo.appendingPathComponent("crates/ytm-core/src/radio/testdata/shows-worldwide-fm-schedule.html"), encoding: .utf8)
+        let data = try String(contentsOf: repo.appendingPathComponent("crates/ytm-core/src/radio/testdata/shows-radiocult-worldwide-fm.json"), encoding: .utf8)
+        let lineupAsked = ww.withCString { radioJSON([String].self, ytm_radio_show_requests_json($0, at)) } ?? []
+        let aheadAsked = ww.withCString { radioJSON([String].self, ytm_radio_ahead_requests_json($0, at)) } ?? []
+        let page = lineupAsked.count == 2 ? RadioSchedule.read(url: ww, requests: lineupAsked, responses: [(lineupAsked[1], html)], now_ms: at) : nil
+        let full = aheadAsked.first.flatMap { RadioSchedule.read(url: ww, requests: aheadAsked, responses: [($0, data)], now_ms: at) }
+        let pageMiche = page?.shows.first { $0.title == "Miche (Live From DJOON)" }
+        let apiMiche = full?.shows.first { $0.start_ms == pageMiche?.start_ms && $0.title == "Miche" }
+        let readAt = (pageMiche?.start_ms ?? 0) - 1
+        let fromPage = legacy("Miche (Live From DJOON)", ww, "radiocult:worldwide-fm")
+        let fromAPI = legacy("Miche", ww, "radiocult:worldwide-fm", apiMiche?.key)
+        let pageResult = full.flatMap { plan([fromPage], [(ww, "Worldwide FM", $0)], now: readAt) }
+        check(apiMiche?.key != nil && pageResult?.add.map(\.start_ms) == [pageMiche?.start_ms ?? -1] && pageResult?.next.isEmpty == false,
+              "Miche followed from Worldwide FM's page: Radiocult's Miche, in the same slot, alerted")
+
+        // 18. Radiocult answering the date range asked for with no shows: nothing's on then,
+        // so the request there goes.
+        let before = full.flatMap { plan([fromAPI], [(ww, "Worldwide FM", $0)], now: readAt) }?.add.map(\.id) ?? []
+        let later = at + hour
+        let laterAsked = ww.withCString { radioJSON([String].self, ytm_radio_ahead_requests_json($0, later)) } ?? []
+        let cleared = laterAsked.first.flatMap { RadioSchedule.read(url: ww, requests: laterAsked, responses: [($0, #"{"schedules":[]}"#)], now_ms: later) }
+        let canceled = full.flatMap { f in cleared.flatMap { plan([fromAPI], [(ww, "Worldwide FM", f.overlaid(with: $0))], before, now: readAt) } }
+        check(cleared?.complete == true && before.count == 1 && canceled?.remove == before && canceled?.add.isEmpty == true,
+              "a date range read with no shows cancels the request in it")
+
+        // 19. A read made earlier, taken in after a later one: the later one's airing stays.
+        let older = RadioSchedule(shows: [s("Daily", 10_000)], complete: true, known: [[0, 20_100, 100]])
+        let newer = RadioSchedule(shows: [s("Daily", 20_000)], complete: true, known: [[0, 20_100, 200]])
+        let shouldRemain = plan(daily, [(a, "NTS", newer)])?.add.map(\.id) ?? []
+        let delayed = plan(daily, [(a, "NTS", newer.overlaid(with: older))], shouldRemain)
+        check(shouldRemain.count == 1 && delayed?.remove.isEmpty == true && delayed?.add.isEmpty == true && newer.overlaid(with: older) == newer,
+              "an older read ending last doesn't undo the newer one")
+        // The same reads as RadioSchedule.read stamps them, by when each was made.
+        let early = RadioSchedule.read(url: ww, requests: aheadAsked, responses: aheadAsked.map { ($0, data) }, now_ms: at)
+        let late = laterAsked.first.flatMap { RadioSchedule.read(url: ww, requests: laterAsked, responses: [($0, #"{"schedules":[]}"#)], now_ms: later) }
+        let lastIn = late.flatMap { l in early.map { l.overlaid(with: $0) } }
+        check(lastIn?.shows.contains { $0.start_ms == pageMiche?.start_ms } == false, "an empty range read later still says nothing's on, the earlier read taken in after it")
     }
 
     static func main() throws {
@@ -246,7 +319,7 @@ struct RadioAlertPlanProbe {
         check(!plan.add.contains { $0.title.uppercased().contains("SHOWCASE") }, "not a show whose title only starts the same")
         check(!plan.add.contains { $0.station_url == rinse }, "not a same-titled show on another network")
         check(rhythms.count == 2 && rhythms.allSatisfy { $0.title.lowercased().contains("rhythm section") && $0.station_name == "NTS 2" },
-              "Rhythm Section: both Thursdays on NTS 2, by its title, under either key")
+              "Rhythm Section: both Thursdays on NTS 2, by its key, under either title")
         check(!plan.add.contains { $0.hosts == "someone else" }, "not NTS's other show called Rhythm Section")
         check(plan.add.map(\.fire_at_ms) == plan.add.map(\.fire_at_ms).sorted(), "soonest first")
         check(plan.add.allSatisfy { $0.fire_at_ms > now && !$0.heads_up && $0.fire_at_ms == $0.start_ms }, "each at its show's start, none already past")
@@ -295,6 +368,7 @@ struct RadioAlertPlanProbe {
         check(Set(after?.remove ?? []) == Set(rhythms.map(\.id)) && after?.add.isEmpty == true, "unfollowed: its 2 removed, nothing else")
 
         try reviewCounterexamples()
+        try secondReviewCounterexamples()
 
         print(failures == 0 ? "PASS: radio alert plan probe" : "FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)

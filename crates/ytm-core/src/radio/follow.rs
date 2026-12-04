@@ -4,12 +4,15 @@
 //! A show is one series within its station's network (both NTS channels, the BBC, Rinse's
 //! channels, one Radiocult station), told apart by [`series_id`]: the provider's own
 //! stable ID for the series where it has one (the BBC's brand or series PID, Rinse's show
-//! slug, Radiocult's recurring slot), and its title without who presents it where it has
-//! none. NTS's IDs are its hosts', not its series' ("The Early Bird Show w/ Maria
-//! Somerville" and "… w/ Jack Rollo" have an ID each, and an airing is sometimes listed
-//! under another show's), so an NTS series is its title. A follow's ID is its series',
-//! and an airing is the follow's when their series IDs are equal: one show followed on
-//! two devices is one follow, and unfollowing it on either ends it.
+//! slug), and its title as compared ([`title_key`]: without who presents it or what's in
+//! brackets after it) where it has none. NTS's IDs are its hosts', not its series' ("The
+//! Early Bird Show w/ Maria Somerville" and "… w/ Jack Rollo" have an ID each, and an
+//! airing is sometimes listed under another show's), and Worldwide FM's come from one of
+//! its two listings only (Radiocult's "Miche" is its page's "Miche (Live From DJOON)"), so
+//! theirs is the title. A follow's ID is its series': one show followed on two devices is
+//! one follow, and unfollowing it on either ends it. An airing is the follow's when their
+//! series IDs are equal, or (see [`Follow::matches`]) when it's under the ID the follow was
+//! made from and its title is the series' with more around it.
 //!
 //! Each app fetches [`Source::ahead_requests`] for the stations with followed shows,
 //! reads them into [`Schedule`]s and passes them to [`plan`]; [`Plan::reconcile`] then
@@ -37,7 +40,9 @@ pub struct Follow {
     /// another device, is one follow.
     pub id: String,
     pub network: String,
-    /// The series' own ID at its station, where the provider has a stable one (not NTS).
+    /// The ID the provider gave the airing it was followed from: the series' own where
+    /// [`has_series_ids`]; otherwise only a hint (an NTS host's show, a Radiocult slot),
+    /// see [`Follow::matches`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Its title, as [`title_key`] has it.
@@ -53,9 +58,10 @@ pub struct Follow {
 }
 
 /// Whether `network`'s show IDs name a series, the same for each of its episodes whoever
-/// presents them. NTS's name the host's show instead (see the module's docs).
+/// presents them and wherever they're listed: the BBC's and Rinse's. NTS's name the host's
+/// show instead, and a Radiocult station's fallback listing has none (see the module's docs).
 fn has_series_ids(network: &str) -> bool {
-    network != "nts"
+    matches!(network, "bbc" | "rinse")
 }
 
 /// The series an airing on a station of `network` is of: `<network>:<its ID>` where the
@@ -85,9 +91,9 @@ impl Follow {
         let title = title.strip_suffix("(R)").map_or(title.as_str(), str::trim_end).to_owned();
         let f = Self {
             id: String::new(),
-            key: series_key(&network, show.key.as_deref()).map(str::to_owned),
+            key: show.key.clone(),
             network,
-            title_key: title_key(&show.title),
+            title_key: String::new(),
             title,
             station_url: station_url.into(),
             station_name: station_name.into(),
@@ -97,18 +103,37 @@ impl Follow {
         Some(f.canonical())
     }
 
-    /// As kept from now on: its ID its series', whatever an earlier version made it (an NTS
-    /// follow was its host's show's).
+    /// As kept from now on: its title key and ID as this version makes them, whatever an
+    /// earlier one did (an NTS follow was its host's show's, a Radiocult one its slot's, and
+    /// a title kept what was in brackets after it).
     pub fn canonical(mut self) -> Self {
-        self.key = series_key(&self.network, self.key.as_deref()).map(str::to_owned);
-        self.id = series_id_of(&self.network, self.key.as_deref(), &self.title_key);
+        self.key = self.key.filter(|k| !k.is_empty());
+        self.title_key = title_key(&self.title);
+        self.id = series_id_of(&self.network, series_key(&self.network, self.key.as_deref()), &self.title_key);
         self
     }
 
-    /// Whether `show`, on a station of `network`, is this one.
+    /// Whether `show`, on a station of `network`, is this one: of its series
+    /// ([`series_id`]); or, where the network's IDs aren't its series', under the ID it was
+    /// followed from with a title that's the series' with more around it, one way or the
+    /// other (Rhythm Section's "Bradley Zero Presents: Rhythm Section" and "Rhythm Section
+    /// w/ Bradley Zero", both under NTS's `rhythmsection`). Not under that ID with another
+    /// title: NTS lists an Early Bird Show under Flo's Breakfast Show's ID, and that's
+    /// neither one's airing for the other.
     pub fn matches(&self, network: &str, show: &Show) -> bool {
-        self.following && self.network == network && self.id == series_id(network, show)
+        self.following
+            && self.network == network
+            && (self.id == series_id(network, show)
+                || !has_series_ids(network) && self.key.is_some() && self.key == show.key && titles_agree(&self.title_key, &title_key(&show.title)))
     }
+}
+
+/// Whether one title key's words run unbroken within the other's.
+fn titles_agree(a: &str, b: &str) -> bool {
+    let words = |t: &str| t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (a, b) = (words(a), words(b));
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    !short.is_empty() && long.windows(short.len()).any(|w| w == short.as_slice())
 }
 
 /// The follow `show` (on the station streaming from `station_url`) is of, if followed.
@@ -118,13 +143,18 @@ pub fn followed<'a>(follows: &'a [Follow], station_url: &str, show: &Show) -> Op
 }
 
 /// A show's title as compared: in lower case, without who presents it ("… w/ Host",
-/// "… with Host"), a rerun's "(R)" or a special's " - Ten Year Special", in single spaces.
+/// "… with Host"), what's in brackets after it (a rerun's "(R)", "(Live From DJOON)") or a
+/// special's " - Ten Year Special", in single spaces.
 pub fn title_key(title: &str) -> String {
     let lower = split_hosts(title).0.to_lowercase();
     let mut t = lower.trim();
     loop {
         let before = t;
-        t = t.strip_suffix("(r)").unwrap_or(t).trim_end();
+        if t.ends_with(')')
+            && let Some(i) = t.rfind('(').filter(|&i| i > 0)
+        {
+            t = t[..i].trim_end();
+        }
         for cut in [" with ", " w/ ", " - ", " – ", " | "] {
             if let Some(i) = t.find(cut).filter(|&i| i > 0) {
                 t = t[..i].trim_end();
@@ -186,48 +216,126 @@ pub struct Schedule {
     /// Every request for it was answered and read.
     #[serde(default)]
     pub complete: bool,
-    /// Where it says what's on, so an airing missing there isn't on: see [`Self::spans`].
-    /// Left out, it's worked out from the shows and `complete`.
+    /// Where it says what's on, so an airing missing there isn't on, and as of which read:
+    /// see [`Self::spans`]. Left out, it's worked out from the shows and `complete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub known: Option<Vec<(i64, i64)>>,
+    pub known: Option<Vec<Span>>,
+}
+
+/// Part of where a schedule says what's on, and when the read that says so was made (its
+/// requests sent, in ms since the epoch; 0 if not known): a read made later has the say
+/// there, whichever of the two is taken in last ([`Schedule::overlay`]). In JSON
+/// `[from, to, read_ms]`, or `[from, to]` for one read at an unknown time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "(i64, i64, i64)", from = "SpanJson")]
+pub struct Span {
+    pub from: i64,
+    pub to: i64,
+    pub read_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SpanJson {
+    Read(i64, i64, i64),
+    Unknown(i64, i64),
+}
+
+impl From<SpanJson> for Span {
+    fn from(j: SpanJson) -> Self {
+        let (from, to, read_ms) = match j {
+            SpanJson::Read(f, t, r) => (f, t, r),
+            SpanJson::Unknown(f, t) => (f, t, 0),
+        };
+        Self { from, to, read_ms }
+    }
+}
+
+impl From<Span> for (i64, i64, i64) {
+    fn from(s: Span) -> Self {
+        (s.from, s.to, s.read_ms)
+    }
 }
 
 /// Shows further apart than this aren't taken to run on from one to the next.
 const GAP_MS: i64 = 60_000;
 
+/// Where `shows` (earliest first) say what's on: from the first's start to the last's end
+/// if `complete`, else each run of shows one after another.
+fn runs(shows: &[Show], complete: bool) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for s in shows {
+        match out.last_mut() {
+            Some(last) if complete || s.start_ms <= last.1 + GAP_MS => last.1 = last.1.max(s.end_ms),
+            _ => out.push((s.start_ms, s.end_ms)),
+        }
+    }
+    out
+}
+
+/// `ranges` as few as they make, earliest first: those that overlap or meet, one.
+fn joined(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// What's left of `range` outside each of `cuts`.
+fn without(range: (i64, i64), cuts: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut left = vec![range];
+    for &(cut_from, cut_to) in cuts {
+        left = left
+            .into_iter()
+            .flat_map(|(from, to)| [(from, to.min(cut_from)), (from.max(cut_to), to)])
+            .filter(|(from, to)| from < to)
+            .collect();
+    }
+    left
+}
+
 impl Schedule {
     /// The shows from the responses to `requests` (a station's [`Source::ahead_requests`],
-    /// or its line-up's [`Source::requests`]) made at `now_ms`: complete only if each
+    /// or its line-up's [`Source::requests`]) sent at `now_ms`: complete only if each
     /// request has a response, and each reads. What follows up on them (a later show's
-    /// picture, say) has no say. A complete read says what's on from `now_ms` (or its first
-    /// show, if that started before) to its last show's end, even where it has no show:
-    /// nothing's on there.
+    /// picture, say) has no say. It says what's on, as of `now_ms`, throughout the time a
+    /// request answered asked for ([`Source::window`]: a Radiocult station's dates), shows
+    /// or none; and, read complete, from `now_ms` (or its first show, if that started
+    /// before) to its last show's end, even where it has no show: nothing's on there. Part
+    /// read, only where its shows run unbroken.
     pub fn read<'a>(source: &Source, requests: &[String], responses: impl IntoIterator<Item = (&'a str, &'a str)> + Clone, now_ms: i64) -> Result<Self, String> {
-        let complete = requests.iter().all(|r| responses.clone().into_iter().any(|(q, body)| q == r && source.parse(q, body).is_ok()));
-        let mut read = Self { lineup: Lineup::from_responses(source, responses)?, complete, known: None };
-        if complete {
-            let shows = &read.lineup.shows;
-            let end = shows.iter().map(|s| s.end_ms).max();
-            read.known = Some(end.map(|end| vec![(shows[0].start_ms.min(now_ms), end)]).unwrap_or_default());
+        let answered: Vec<&String> = requests.iter().filter(|r| responses.clone().into_iter().any(|(q, body)| q == *r && source.parse(q, body).is_ok())).collect();
+        let complete = answered.len() == requests.len();
+        let lineup = Lineup::from_responses(source, responses)?;
+        let mut said = runs(&lineup.shows, complete);
+        if complete && let Some(first) = said.first_mut() {
+            first.0 = first.0.min(now_ms);
         }
-        Ok(read)
+        said.extend(answered.iter().filter_map(|r| source.window(r)));
+        let known = joined(said).into_iter().map(|(from, to)| Span { from, to, read_ms: now_ms }).collect();
+        Ok(Self { lineup, complete, known: Some(known) })
     }
 
-    /// Where it says what's on: as read ([`Self::read`]), else from its first show's start
-    /// to its last's end if it's complete, else each run of shows one after another (a
-    /// request that failed leaves a gap, and an alert in a gap stays).
+    /// Where it says what's on, each part as of the read that says so: as read
+    /// ([`Self::read`]) and taken in since ([`Self::overlay`]), else from its first show's
+    /// start to its last's end if it's complete, else each run of shows one after another
+    /// (a request that failed leaves a gap, and an alert in a gap stays), as of a read at an
+    /// unknown time.
+    pub fn known(&self) -> Vec<Span> {
+        match &self.known {
+            Some(known) => known.clone(),
+            None => runs(&self.lineup.shows, self.complete).into_iter().map(|(from, to)| Span { from, to, read_ms: 0 }).collect(),
+        }
+    }
+
+    /// Where it says what's on, whichever read says so.
     pub fn spans(&self) -> Vec<(i64, i64)> {
-        if let Some(known) = &self.known {
-            return known.clone();
-        }
-        let mut out: Vec<(i64, i64)> = Vec::new();
-        for s in &self.lineup.shows {
-            match out.last_mut() {
-                Some(last) if self.complete || s.start_ms <= last.1 + GAP_MS => last.1 = last.1.max(s.end_ms),
-                _ => out.push((s.start_ms, s.end_ms)),
-            }
-        }
-        out
+        joined(self.known().iter().map(|s| (s.from, s.to)).collect())
     }
 
     /// Whether it says what's on at `at_ms`.
@@ -235,26 +343,42 @@ impl Schedule {
         self.spans().iter().any(|&(from, to)| from <= at_ms && at_ms < to)
     }
 
-    /// `fresh`, a later read of the same station's shows (its schedule ahead again, or a
+    /// `fresh`, another read of the same station's shows (its schedule ahead again, or a
     /// line-up read for what's on now), taken in: in place of what this had where `fresh`
-    /// says what's on ([`Self::spans`]), the rest kept as it was. Its `complete` is the
-    /// later read's.
+    /// says what's on ([`Self::known`]), unless a read made after `fresh`'s already said so
+    /// there, as one taken in before it may have (reads end in any order); the rest kept as
+    /// it was. Its `complete` is `fresh`'s, unless nothing of it is newer than what's here.
     pub fn overlay(&mut self, fresh: Schedule) {
-        let spans = fresh.spans();
-        let mut known = self.spans();
-        known.extend(spans.iter().copied());
-        known.sort_unstable();
-        let mut merged: Vec<(i64, i64)> = Vec::new();
-        for (from, to) in known {
-            match merged.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => merged.push((from, to)),
-            }
+        let mine = self.known();
+        let theirs = fresh.known();
+        let mut taken: Vec<Span> = Vec::new();
+        for t in &theirs {
+            let newer: Vec<(i64, i64)> = mine.iter().filter(|m| m.read_ms > t.read_ms).map(|m| (m.from, m.to)).collect();
+            taken.extend(without((t.from, t.to), &newer).into_iter().map(|(from, to)| Span { from, to, read_ms: t.read_ms }));
         }
+        if taken.is_empty() && !theirs.is_empty() {
+            return;
+        }
+        let cuts: Vec<(i64, i64)> = taken.iter().map(|s| (s.from, s.to)).collect();
+        let inside = |at: i64| cuts.iter().any(|&(from, to)| from <= at && at < to);
         let mut shows = std::mem::take(&mut self.lineup.shows);
-        shows.retain(|s| !spans.iter().any(|&(from, to)| from <= s.start_ms && s.start_ms < to));
-        shows.extend(fresh.lineup.shows);
-        *self = Self { lineup: Lineup::new(shows), complete: fresh.complete, known: Some(merged) };
+        shows.retain(|s| !inside(s.start_ms));
+        shows.extend(fresh.lineup.shows.into_iter().filter(|s| inside(s.start_ms)));
+        let mut known: Vec<Span> = mine
+            .iter()
+            .flat_map(|m| without((m.from, m.to), &cuts).into_iter().map(|(from, to)| Span { from, to, read_ms: m.read_ms }))
+            .chain(taken)
+            .collect();
+        known.sort_by_key(|s| (s.from, s.to));
+        // What one read says in parts that meet, one part.
+        known.dedup_by(|next, kept| {
+            let one = next.read_ms == kept.read_ms && next.from <= kept.to;
+            if one {
+                kept.to = kept.to.max(next.to);
+            }
+            one
+        });
+        *self = Self { lineup: Lineup::new(shows), complete: fresh.complete, known: Some(known) };
     }
 }
 
@@ -354,6 +478,8 @@ pub struct Plan {
     heads_up: bool,
     /// Each station read's address, hashed, and where its schedule says what's on.
     covered: Vec<(u64, Vec<(i64, i64)>)>,
+    /// The most to have pending.
+    cap: usize,
 }
 
 /// The alerts to have scheduled at `now_ms`, soonest first and at most `cap` of them: one
@@ -379,6 +505,7 @@ pub fn plan(follows: &[Follow], stations: &[Ahead], now_ms: i64, heads_up: bool,
         following: follows.iter().filter(|f| f.following).map(|f| fnv1a(f.id.as_bytes())).collect(),
         heads_up,
         covered: stations.iter().map(|st| (fnv1a(st.url.as_bytes()), st.schedule.spans())).collect(),
+        cap,
     }
 }
 
@@ -394,10 +521,11 @@ impl Plan {
     /// longer followed go, and heads-ups once they're off, whatever was read. Otherwise
     /// one goes only if a station read says its airing isn't on then any more: one whose
     /// station wasn't read, or not that far, or not completely there, stays, so a read
-    /// that failed never takes alerts away. Adds what's planned and not pending. (More
-    /// than iOS's 64 pending, it keeps the soonest.)
+    /// that failed never takes alerts away. Adds what's planned and not pending. Of what's
+    /// pending then, those kept and those added, at most the cap (iOS's 64): the soonest,
+    /// the rest removed or not added.
     pub fn reconcile(&self, pending: &[String]) -> Changes {
-        let remove = pending
+        let mut remove: Vec<String> = pending
             .iter()
             .filter(|id| id.starts_with(ALERT_PREFIX) && !self.alerts.iter().any(|w| &w.id == *id))
             .filter(|id| {
@@ -410,6 +538,30 @@ impl Plan {
             .collect();
         let mut add: Vec<Alert> = self.alerts.iter().filter(|w| !pending.contains(&w.id)).cloned().collect();
         add.dedup_by(|a, b| a.id == b.id);
+        // Every one of the app's to be pending, by when it fires (a heads-up first), as the
+        // plan orders them: `Ok` one kept, `Err` one added.
+        let mut kept: Vec<&String> = pending.iter().filter(|id| id.starts_with(ALERT_PREFIX) && !remove.contains(id)).collect();
+        kept.dedup();
+        let mut after: Vec<(i64, bool, &str, Result<&String, usize>)> = kept
+            .into_iter()
+            .filter_map(|id| Pending::parse(id).map(|p| (p.start_ms - if p.heads_up { HEADS_UP_MS } else { 0 }, !p.heads_up, id.as_str(), Ok(id))))
+            .chain(add.iter().enumerate().map(|(i, a)| (a.fire_at_ms, !a.heads_up, a.id.as_str(), Err(i))))
+            .collect();
+        if after.len() > self.cap {
+            after.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+            let mut dropped = Vec::new();
+            for (.., which) in after.drain(self.cap..) {
+                match which {
+                    Ok(id) => remove.push(id.clone()),
+                    Err(i) => dropped.push(i),
+                }
+            }
+            let mut i = 0;
+            add.retain(|_| {
+                i += 1;
+                !dropped.contains(&(i - 1))
+            });
+        }
         Changes { remove, add }
     }
 }
@@ -482,7 +634,8 @@ mod tests {
         // NTS's IDs for it change with the host (from its schedule on 4 Dec 2026).
         let f = follow(NTS1, "THE EARLY BIRD SHOW W/ MARIA SOMERVILLE", Some("early-bird-show-maria-somerville"));
         assert_eq!(f.id, "nts:title:the early bird show");
-        assert_eq!(f.key, None);
+        // The ID it was followed from, kept only as a hint (see a_renamed_show_still_matches_by_its_id).
+        assert_eq!(f.key.as_deref(), Some("early-bird-show-maria-somerville"));
         assert_eq!((f.title.as_str(), f.title_key.as_str()), ("THE EARLY BIRD SHOW", "the early bird show"));
         for (title, key) in [
             ("THE EARLY BIRD SHOW W/ JACK ROLLO", "early-bird-show-jack-rollo"),
@@ -532,6 +685,63 @@ mod tests {
         assert_eq!(alerts.len(), early.len());
     }
 
+    /// The review's requirement, each part on NTS 1's captured schedule and all at once:
+    /// (a) every Early Bird host is one follow; (b) Flo's Breakfast Show is never the Early
+    /// Bird, nor the other way round, even on the airing listed under Flo's ID, whichever
+    /// was followed from it; (c) Rhythm Section's two titles under its one ID are one show.
+    #[test]
+    fn nts_series_hold_across_hosts_ids_and_titles() {
+        let mut shows = Lineup::from_responses(&source_of(NTS1).unwrap(), [("https://www.nts.live/api/v2/radio/schedule/1", NTS1_AHEAD)]).unwrap().shows;
+        let rhythm = shows.iter().find(|s| s.key.as_deref() == Some("rhythmsection")).unwrap().clone();
+        assert_eq!(rhythm.title, "BRADLEY ZERO PRESENTS: RHYTHM SECTION");
+        // A week on, as NTS titles it other weeks, under the same ID.
+        let mut renamed = show("Rhythm Section w/ Bradley Zero", Some("rhythmsection"), rhythm.start_ms + 7 * 24 * H);
+        renamed.end_ms = renamed.start_ms + H;
+        shows.push(renamed);
+        let schedule = lineup(shows);
+        let all = &schedule.lineup.shows;
+        let stations = [Ahead { url: NTS1, name: "NTS 1", schedule: &schedule }];
+        let titled = |p: &str| all.iter().filter(|s| s.title.to_uppercase().starts_with(p)).collect::<Vec<_>>();
+        let (early, breakfast) = (titled("THE EARLY BIRD SHOW"), titled("THE NTS BREAKFAST SHOW"));
+        let misfiled = *early.iter().find(|s| s.key.as_deref() == Some("the-breakfast-show-flo")).unwrap();
+        let flo = *breakfast.iter().find(|s| s.key.as_deref() == Some("the-breakfast-show-flo")).unwrap();
+
+        // (a) Each host's episode, the misfiled one too, makes the one follow.
+        let birds: Vec<Follow> = early.iter().map(|s| Follow::new(NTS1, "NTS 1", s, 1).unwrap()).collect();
+        assert!(birds.iter().all(|f| f.id == "nts:title:the early bird show"));
+        assert_eq!(canonical(birds.clone()).len(), 1);
+        // Each of them, alone, plans every Early Bird and nothing else.
+        for f in &birds {
+            let alerts = plan(std::slice::from_ref(f), &stations, 0, false, 64).alerts;
+            assert_eq!(alerts.iter().map(|a| a.start_ms).collect::<Vec<_>>(), early.iter().map(|s| s.start_ms).collect::<Vec<_>>(), "{:?}", f.key);
+        }
+        // (b) Flo's, followed from an airing under her ID: every Breakfast Show (with a
+        // guest, or plain under another ID), never the Early Bird under her ID.
+        let flo_f = Follow::new(NTS1, "NTS 1", flo, 1).unwrap();
+        assert!(!flo_f.matches("nts", misfiled) && !birds[0].matches("nts", flo));
+        let (bird_f, rhythm_f) = (Follow::new(NTS1, "NTS 1", misfiled, 1).unwrap(), Follow::new(NTS1, "NTS 1", &rhythm, 1).unwrap());
+        assert!(!bird_f.matches("nts", flo));
+        // (c) Rhythm Section, under either title.
+        assert!(rhythm_f.matches("nts", all.last().unwrap()));
+
+        // All three followed at once: each airing is the one follow's it should be.
+        let follows = [bird_f, flo_f, rhythm_f];
+        let alerts = plan(&follows, &stations, 0, false, 64).alerts;
+        let of = |id: &str| alerts.iter().filter(|a| a.follow_id == id).map(|a| a.start_ms).collect::<Vec<_>>();
+        assert_eq!(of(&follows[0].id), early.iter().map(|s| s.start_ms).collect::<Vec<_>>());
+        assert_eq!(of(&follows[1].id), breakfast.iter().map(|s| s.start_ms).collect::<Vec<_>>());
+        assert_eq!(of(&follows[2].id), [rhythm.start_ms, rhythm.start_ms + 7 * 24 * H]);
+        assert_eq!(alerts.len(), early.len() + breakfast.len() + 2);
+    }
+
+    #[test]
+    fn a_renamed_show_still_matches_by_its_id() {
+        let f = follow(NTS1, "BRADLEY ZERO PRESENTS: RHYTHM SECTION", Some("rhythmsection"));
+        assert!(f.matches("nts", &show("Rhythm Section w/ Bradley Zero", Some("rhythmsection"), 0)));
+        assert!(f.matches("nts", &show("Bradley Zero Presents: Rhythm Section (R)", None, 0)));
+        assert!(!f.matches("nts", &show("Rhythm Section International", Some("rsi"), 0)));
+    }
+
     #[test]
     fn a_series_with_an_id_matches_by_it_alone() {
         // BBC: two programmes' PIDs, their titles alike up to " - ".
@@ -546,11 +756,14 @@ mod tests {
         assert!(!f.matches("bbc", &show("Night Shift - House", None, 0)));
         let l = lineup(vec![house.clone(), jazz]);
         assert_eq!(plan(&[f], &[Ahead { url: SIX, name: "6 Music", schedule: &l }], -1, false, 64).alerts.len(), 1);
-        // Without IDs (Worldwide FM's fallback) the title alone.
+        // Worldwide FM by its title, without what's in brackets after it: its fallback
+        // listing has no IDs, and titles its shows apart from Radiocult's.
         let w = Follow::new(WWFM, "Worldwide FM", &show("Miche (Live From DJOON)", None, 0), 1).unwrap();
-        assert_eq!(w.id, "radiocult:worldwide-fm:title:miche (live from djoon)");
+        assert_eq!(w.id, "radiocult:worldwide-fm:title:miche");
         assert!(w.matches("radiocult:worldwide-fm", &show("MICHE (LIVE FROM DJOON)", None, 0)));
-        assert!(!w.matches("radiocult:worldwide-fm", &show("MICHE (LIVE FROM DJOON)", Some("slot"), 0)));
+        assert!(w.matches("radiocult:worldwide-fm", &show("MICHE (LIVE FROM DJOON)", Some("slot"), 0)));
+        assert!(w.matches("radiocult:worldwide-fm", &show("Miche", Some("slot"), 0)));
+        assert!(!w.matches("radiocult:worldwide-fm", &show("Michelle", Some("slot"), 0)));
         assert!(Follow::new("https://example.com/stream", "X", &show("A", None, 0), 1).is_none());
     }
 
@@ -560,7 +773,7 @@ mod tests {
         let legacy = |key: &str, at: i64| Follow { id: format!("nts:{key}"), key: Some(key.into()), updated_at_ms: at, ..follow(NTS1, "The Early Bird Show", Some(key)) };
         let maria = legacy("early-bird-show-maria-somerville", 10);
         let jack = legacy("early-bird-show-jack-rollo", 20);
-        assert_eq!(canonical([maria.clone(), jack.clone()]), [Follow { id: "nts:title:the early bird show".into(), key: None, ..jack.clone() }]);
+        assert_eq!(canonical([maria.clone(), jack.clone()]), [Follow { id: "nts:title:the early bird show".into(), ..jack.clone() }]);
         // Followed on the Mac and the phone, merged: one follow; unfollowed later on one,
         // the unfollow wins for both.
         let mut mac = vec![follow(NTS1, "THE EARLY BIRD SHOW W/ MARIA SOMERVILLE", Some("early-bird-show-maria-somerville"))];
@@ -765,7 +978,7 @@ mod tests {
         assert_eq!(c.add.iter().map(|a| a.start_ms).collect::<Vec<_>>(), [4 * H]);
         // A complete read replaces what was there where it says what's on; the rest stays.
         let mut whole = before.clone();
-        whole.overlay(Schedule { known: Some(vec![(now, 11 * H)]), ..lineup(vec![show("Other", None, 10 * H)]) });
+        whole.overlay(Schedule { known: Some(vec![Span { from: now, to: 11 * H, read_ms: 0 }]), ..lineup(vec![show("Other", None, 10 * H)]) });
         assert_eq!(whole.lineup.shows.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Other"]);
         let mut later = before.clone();
         later.overlay(lineup(vec![show("Other", None, 10 * H)]));
@@ -784,7 +997,7 @@ mod tests {
         let mut ahead = Schedule { lineup: Lineup::new(vec![s(10_000)]), complete: true, known: None };
         let pending: Vec<String> = at(&ahead).alerts.iter().map(|a| a.id.clone()).collect();
         // As Schedule::read has a complete read made at 0.
-        ahead.overlay(Schedule { lineup: Lineup::new(vec![s(20_000)]), complete: true, known: Some(vec![(0, 20_100)]) });
+        ahead.overlay(Schedule { lineup: Lineup::new(vec![s(20_000)]), complete: true, known: Some(vec![Span { from: 0, to: 20_100, read_ms: 0 }]) });
         let c = at(&ahead).reconcile(&pending);
         assert_eq!(c.remove, pending);
         assert_eq!(c.add.iter().map(|a| a.start_ms).collect::<Vec<_>>(), [20_000]);
@@ -812,7 +1025,10 @@ mod tests {
         // A request unanswered: only where its shows run unbroken.
         let both = [requests[0].clone(), "https://www.nts.live/api/v2/live".to_owned()];
         let part = Schedule::read(&src, &both, responses, early).unwrap();
-        assert!(!part.complete && part.known.is_none() && !part.covers(early));
+        assert!(!part.complete && !part.covers(early));
+        let shows = &part.lineup.shows;
+        assert_eq!(part.spans(), runs(shows, false));
+        assert!(part.known().iter().all(|s| s.read_ms == early));
     }
 
     #[test]
@@ -823,6 +1039,133 @@ mod tests {
         assert!(partial.covers(H) && !partial.covers(3 * H) && partial.covers(5 * H) && !partial.covers(6 * H));
         let complete = Schedule { lineup: Lineup::new(shows), complete: true, known: None };
         assert_eq!(complete.spans(), [(0, 6 * H)]);
+    }
+
+    /// Worldwide FM's schedule page and Radiocult's schedule, as captured on 4 December 2026.
+    const WWFM_PAGE_HTML: &str = include_str!("testdata/shows-worldwide-fm-schedule.html");
+    const RADIOCULT_WWFM: &str = include_str!("testdata/shows-radiocult-worldwide-fm.json");
+
+    /// The review's case: Miche followed from Worldwide FM's page, read while Radiocult was
+    /// down, is the Radiocult schedule's "Miche" once it's back; and the other way round.
+    #[test]
+    fn worldwide_fm_follows_hold_across_its_two_listings() {
+        let src = source_of(WWFM).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-04T08:00:00Z").unwrap().timestamp_millis();
+        let lineup_asked = src.requests(at);
+        let ahead_asked = src.ahead_requests(at);
+        // Radiocult down: the page stands in, its Miche without an ID.
+        let page = Schedule::read(&src, &lineup_asked, [(lineup_asked[1].as_str(), WWFM_PAGE_HTML)], at).unwrap();
+        let from_page = page.lineup.shows.iter().find(|s| s.title == "Miche (Live From DJOON)").unwrap();
+        assert_eq!(from_page.key, None);
+        let full = Schedule::read(&src, &ahead_asked, [(ahead_asked[0].as_str(), RADIOCULT_WWFM)], at).unwrap();
+        let from_api = full.lineup.shows.iter().find(|s| s.start_ms == from_page.start_ms).unwrap();
+        assert!(from_api.title == "Miche" && from_api.key.is_some());
+        let by_page = Follow::new(WWFM, "Worldwide FM", from_page, 1).unwrap();
+        let by_api = Follow::new(WWFM, "Worldwide FM", from_api, 1).unwrap();
+        assert_eq!(by_page.id, by_api.id);
+        for (f, schedule) in [(&by_page, &full), (&by_api, &page), (&by_page, &page), (&by_api, &full)] {
+            let alerts = plan(std::slice::from_ref(f), &[Ahead { url: WWFM, name: "Worldwide FM", schedule }], at, false, 64).alerts;
+            assert_eq!(alerts.iter().map(|a| a.start_ms).collect::<Vec<_>>(), [from_page.start_ms]);
+        }
+    }
+
+    /// The review's case: Radiocult answering a date range it was asked for with no shows
+    /// says nothing's on then, and cancels what was pending there; not answering says nothing.
+    #[test]
+    fn a_range_read_empty_says_nothing_is_on() {
+        let src = source_of(WWFM).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-04T08:00:00Z").unwrap().timestamp_millis();
+        let asked = src.ahead_requests(at);
+        let full = Schedule::read(&src, &asked, [(asked[0].as_str(), RADIOCULT_WWFM)], at).unwrap();
+        let miche = full.lineup.shows.iter().find(|s| s.title == "Miche").unwrap().clone();
+        let f = [Follow::new(WWFM, "Worldwide FM", &miche, 1).unwrap()];
+        let now = miche.start_ms - 1;
+        let at_now = |s: &Schedule| plan(&f, &[Ahead { url: WWFM, name: "Worldwide FM", schedule: s }], now, false, 64);
+        let pending: Vec<String> = at_now(&full).alerts.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(pending.len(), 1);
+        // Read again later: an empty answer, complete, for the whole two weeks asked for.
+        let later = at + H;
+        let asked = src.ahead_requests(later);
+        let cleared = Schedule::read(&src, &asked, [(asked[0].as_str(), r#"{"schedules":[]}"#)], later).unwrap();
+        assert!(cleared.complete && cleared.lineup.shows.is_empty());
+        let (from, to) = src.window(&asked[0]).unwrap();
+        assert_eq!(cleared.spans(), [(from, to)]);
+        assert!(from <= later && to - from == 14 * 24 * H);
+        let mut after = full.clone();
+        after.overlay(cleared);
+        let c = at_now(&after).reconcile(&pending);
+        assert_eq!((c.remove, c.add.len()), (pending.clone(), 0));
+        // Unanswered: not read, so it says nothing, and the alert stays.
+        assert!(Schedule::read(&src, &asked, [], later).is_err());
+        let failed = Schedule::read(&src, &asked, [(asked[0].as_str(), "<html>busy</html>")], later);
+        assert!(failed.is_err());
+        assert!(at_now(&full).reconcile(&pending) == Changes::default());
+    }
+
+    /// The review's case: a read that ends after a later one began and ended (a slow
+    /// schedule ahead, say, and the line-up read meanwhile) never undoes what the later one
+    /// said, whichever order they're taken in.
+    #[test]
+    fn a_later_read_has_the_say_whichever_ends_first() {
+        let s = |start: i64| Show { title: "Daily".into(), start_ms: start, end_ms: start + 90, key: Some("daily".into()), ..Default::default() };
+        let f = [follow(NTS1, "Daily", Some("daily"))];
+        let at = |s: &Schedule| plan(&f, &[Ahead { url: NTS1, name: "NTS", schedule: s }], 0, false, 64);
+        let older = Schedule { lineup: Lineup::new(vec![s(10_000)]), complete: true, known: Some(vec![Span { from: 0, to: 20_100, read_ms: 100 }]) };
+        let newer = Schedule { lineup: Lineup::new(vec![s(20_000)]), complete: true, known: Some(vec![Span { from: 0, to: 20_100, read_ms: 200 }]) };
+        // In the order they were made, then taken in the other way round: the same.
+        let mut in_order = older.clone();
+        in_order.overlay(newer.clone());
+        let mut delayed = newer.clone();
+        delayed.overlay(older.clone());
+        assert_eq!(delayed, newer);
+        assert_eq!(in_order.lineup, newer.lineup);
+        let pending: Vec<String> = at(&newer).alerts.iter().map(|a| a.id.clone()).collect();
+        let c = at(&delayed).reconcile(&pending);
+        assert_eq!(c, Changes::default());
+        assert_eq!(at(&delayed).alerts.iter().map(|a| a.start_ms).collect::<Vec<_>>(), [20_000]);
+        // An older read going further still says what's on beyond the newer one.
+        let longer = Schedule { lineup: Lineup::new(vec![s(10_000), s(30_000)]), complete: true, known: Some(vec![Span { from: 0, to: 40_000, read_ms: 100 }]) };
+        let mut both = newer.clone();
+        both.overlay(longer);
+        assert_eq!(both.lineup.shows.iter().map(|s| s.start_ms).collect::<Vec<_>>(), [20_000, 30_000]);
+        assert_eq!(both.known, Some(vec![Span { from: 0, to: 20_100, read_ms: 200 }, Span { from: 20_100, to: 40_000, read_ms: 100 }]));
+        assert_eq!(both.spans(), [(0, 40_000)]);
+        // As a JSON round trip (the iPhone's) keeps it, and an unstamped one reads as oldest.
+        let json = serde_json::to_string(&both).unwrap();
+        assert!(json.contains("[0,20100,200]"));
+        assert_eq!(serde_json::from_str::<Schedule>(&json).unwrap(), both);
+        let unstamped: Schedule = serde_json::from_str(r#"{"shows":[],"complete":true,"known":[[0,20100]]}"#).unwrap();
+        assert_eq!(unstamped.known(), [Span { from: 0, to: 20_100, read_ms: 0 }]);
+        let mut kept = newer.clone();
+        kept.overlay(unstamped);
+        assert_eq!(kept, newer);
+    }
+
+    /// The review's case: 64 alerts pending for a station not read this time, and another
+    /// station read with 64 sooner: at most 64 pending once done, the soonest.
+    #[test]
+    fn the_cap_holds_for_everything_pending_afterwards() {
+        let f = [follow(NTS1, "Daily", Some("daily"))];
+        let daily = |from: i64| lineup((1..=64).map(|i| show("Daily", Some("daily"), from + i * H)).collect());
+        let (late, early) = (daily(1_000 * H), daily(0));
+        let pending: Vec<String> = plan(&f, &[Ahead { url: NTS1, name: "NTS 1", schedule: &late }], 0, false, 64).alerts.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(pending.len(), 64);
+        let read = plan(&f, &[Ahead { url: NTS2, name: "NTS 2", schedule: &early }], 0, false, 64);
+        let c = read.reconcile(&pending);
+        // The sooner 64 added; the later 64 removed for them.
+        assert_eq!((c.add.len(), c.remove.len()), (64, 64));
+        assert_eq!(c.remove, pending);
+        // Half as many sooner: those added, as many of the latest removed; someone else's
+        // notification neither counts nor goes.
+        let some = lineup((1..=32).map(|i| show("Daily", Some("daily"), i * H)).collect());
+        let mut with_other = pending.clone();
+        with_other.push("song-1".into());
+        let c = plan(&f, &[Ahead { url: NTS2, name: "NTS 2", schedule: &some }], 0, false, 64).reconcile(&with_other);
+        assert_eq!(c.add.len(), 32);
+        assert_eq!(c.remove, pending[32..]);
+        // Under the cap: nothing taken away.
+        let c = plan(&f, &[Ahead { url: NTS2, name: "NTS 2", schedule: &some }], 0, false, 64).reconcile(&pending[..32]);
+        assert_eq!((c.add.len(), c.remove.len()), (32, 0));
     }
 
     #[test]

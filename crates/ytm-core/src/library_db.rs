@@ -448,8 +448,9 @@ impl LibraryDb {
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('spotify_match_flags_v1')", [])? != 0 {
             Self::repair_spotify_matches(&tx)?;
         }
-        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('radio_follow_series_v1')", [])? != 0 {
-            // Follows kept by their host's NTS ID before: one per series now.
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('radio_follow_series_v2')", [])? != 0 {
+            // Follows kept by their host's NTS ID, their Radiocult slot's or a title with
+            // what's in brackets after it before: one per series, by its ID as made now.
             let follows = Self::read_radio_follows(&tx)?;
             tx.execute("DELETE FROM radio_follows", [])?;
             for f in &follows {
@@ -2301,21 +2302,35 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         {
             let db = LibraryDb::open(&dir).unwrap();
-            // As the earlier version kept them, and as if it hadn't been migrated yet.
+            // As earlier versions kept them, and as if they hadn't been migrated yet: NTS's
+            // by their host's show's ID, Worldwide FM's by Radiocult's slot, or by a title
+            // with what's in brackets after it.
             let conn = db.conn.lock().unwrap();
-            for (key, at, following) in [("early-bird-show-maria-somerville", 100, true), ("early-bird-show-jack-rollo", 300, false), ("rhythmsection", 50, true)] {
-                let json = serde_json::json!({"id": format!("nts:{key}"), "network": "nts", "key": key, "title_key": if key == "rhythmsection" { "rhythm section" } else { "the early bird show" },
-                    "title": "T", "station_url": "https://stream-relay-geo.ntslive.net/stream", "station_name": "NTS 1", "updated_at_ms": at, "following": following});
-                conn.execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)", params![format!("nts:{key}"), json.to_string(), at]).unwrap();
+            let nts = "https://stream-relay-geo.ntslive.net/stream";
+            let wwfm = "https://worldwide-fm.radiocult.fm/stream";
+            for (id, key, title, title_key, at, following) in [
+                ("nts:early-bird-show-maria-somerville", Some("early-bird-show-maria-somerville"), "THE EARLY BIRD SHOW", "the early bird show", 100, true),
+                ("nts:early-bird-show-jack-rollo", Some("early-bird-show-jack-rollo"), "The Early Bird Show", "the early bird show", 300, false),
+                ("nts:rhythmsection", Some("rhythmsection"), "Rhythm Section", "rhythm section", 50, true),
+                ("radiocult:worldwide-fm:slot-miche", Some("slot-miche"), "Miche", "miche", 60, true),
+                ("radiocult:worldwide-fm:title:miche (live from djoon)", None, "Miche (Live From DJOON)", "miche (live from djoon)", 70, true),
+            ] {
+                let (network, url) = if id.starts_with("nts") { ("nts", nts) } else { ("radiocult:worldwide-fm", wwfm) };
+                let json = serde_json::json!({"id": id, "network": network, "key": key, "title_key": title_key,
+                    "title": title, "station_url": url, "station_name": "Radio", "updated_at_ms": at, "following": following});
+                conn.execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)", params![id, json.to_string(), at]).unwrap();
             }
-            conn.execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v1'", []).unwrap();
+            conn.execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v2'", []).unwrap();
         }
         let db = LibraryDb::open(&dir).unwrap();
         let follows = db.radio_follows().unwrap();
         let ids: Vec<(&str, bool)> = follows.iter().map(|f| (f.id.as_str(), f.following)).collect();
-        assert_eq!(ids, [("nts:title:rhythm section", true), ("nts:title:the early bird show", false)]);
+        assert_eq!(ids, [("nts:title:rhythm section", true), ("radiocult:worldwide-fm:title:miche", true), ("nts:title:the early bird show", false)]);
+        // Each keeps the ID it was followed from, and its latest change.
+        assert_eq!(follows[1].updated_at_ms, 70);
+        assert_eq!(follows[0].key.as_deref(), Some("rhythmsection"));
         let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM radio_follows", [], |r| r.get(0)).unwrap();
-        assert_eq!(rows, 2);
+        assert_eq!(rows, 3);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

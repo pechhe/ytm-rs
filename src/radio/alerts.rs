@@ -313,7 +313,8 @@ impl Alerts {
     /// The line-up of the station streaming from `url` read (for what's on now and next):
     /// taken into its schedule ahead, if it has one, where it says what's on. A complete
     /// read says that from when it was made, so an airing moved there, or gone, is
-    /// cancelled; a part read only where its shows run unbroken.
+    /// cancelled; a part read only where its shows run unbroken. Not where a read made
+    /// after it has said so already: reads end in any order, and the later-made one counts.
     pub fn lineup_read(&self, url: &str, fresh: Schedule) {
         let mut st = self.state.lock().unwrap();
         let Some(old) = st.ahead.get(url) else { return };

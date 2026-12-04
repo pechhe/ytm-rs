@@ -328,7 +328,7 @@ pub unsafe extern "C" fn ytm_radio_followed_json(follows: *const c_char, station
 /// (`[{"url", "body"}]`) to `requests` (a JSON array of addresses: its
 /// `ytm_radio_ahead_requests_json`, or its line-up's `ytm_radio_show_requests_json`) made
 /// at `now_ms`, those that failed left out: a `Schedule`, `{"shows": [Show], "complete":
-/// bool, "known": [[from, to]]}`, complete only if every request was answered and read
+/// bool, "known": [[from, to, read_ms]]}`, complete only if every request was answered and read
 /// (what follows up on them, a later show's picture, has no say); see
 /// `radio::follow::Schedule::read`. Null if none could be read.
 #[unsafe(no_mangle)]
@@ -348,8 +348,9 @@ pub unsafe extern "C" fn ytm_radio_schedule_read_json(station_url: *const c_char
     })
 }
 
-/// `schedule` (a `Schedule`) with `fresh`, a later read of the same station's shows (a
-/// `Schedule`: its schedule ahead again, or a line-up read for what's on now), taken in: see
+/// `schedule` (a `Schedule`) with `fresh`, another read of the same station's shows (a
+/// `Schedule`: its schedule ahead again, or a line-up read for what's on now), taken in
+/// where no read made after it has said what's on already: see
 /// `radio::follow::Schedule::overlay`. Null if either doesn't read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_radio_ahead_overlay_json(schedule: *const c_char, fresh: *const c_char) -> *mut c_char {
@@ -513,12 +514,14 @@ mod tests {
             assert_eq!(read["complete"], true);
             assert_eq!(read["shows"].as_array().unwrap().len(), 80);
             assert_eq!(read["known"].as_array().unwrap().len(), 1);
+            assert_eq!(read["known"][0][2], now);
             assert!(ytm_radio_schedule_read_json(nts.as_ptr(), asked.as_ptr(), c"[]".as_ptr(), now).is_null());
             // Its line-up's two requests, one answered: read, but not complete.
             let lineup_asked = take(ytm_radio_show_requests_json(nts.as_ptr(), now));
             let part = take(ytm_radio_schedule_read_json(nts.as_ptr(), cs(&lineup_asked).as_ptr(), cs(&answered).as_ptr(), now));
             assert_eq!(part["complete"], false);
-            let fresh = serde_json::json!({"shows": [show("NEW", "new", 1_796_670_000_000)], "complete": false});
+            // A line-up read made after it, part read: taken in where its shows are.
+            let fresh = serde_json::json!({"shows": [show("NEW", "new", 1_796_670_000_000)], "complete": false, "known": [[1_796_670_000_000_i64, 1_796_670_000_000_i64 + h, now + 1]]});
             let both = take(ytm_radio_ahead_overlay_json(cs(&read).as_ptr(), cs(&fresh).as_ptr()));
             assert_eq!(both["complete"], false);
             assert!(both["shows"].as_array().unwrap().iter().any(|s| s["title"] == "NEW"));

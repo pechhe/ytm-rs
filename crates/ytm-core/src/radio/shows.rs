@@ -152,6 +152,16 @@ impl Source {
         }
     }
 
+    /// The time `request` asks for the shows of, where it names one (a Radiocult station's
+    /// dates, from and to): its answer, read, says what's on throughout, shows or none.
+    pub fn window(&self, request: &str) -> Option<(i64, i64)> {
+        let Source::Radiocult { .. } = self else { return None };
+        let u = url::Url::parse(request).ok()?;
+        let at = |name: &str| u.query_pairs().find(|(n, _)| n == name).and_then(|(_, v)| DateTime::parse_from_rfc3339(&v).ok()).map(|t| t.timestamp_millis());
+        let (from, to) = (at("startDate")?, at("endDate")?);
+        (from < to).then_some((from, to))
+    }
+
     /// Whether `request`'s shows only fill in what's missing from the others' (their
     /// pictures), rather than being shows of their own.
     fn fills_in(request: &str) -> bool {

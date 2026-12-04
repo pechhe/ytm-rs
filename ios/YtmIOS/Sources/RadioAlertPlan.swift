@@ -57,9 +57,11 @@ extension RadioAlert {
 
 /// A station's shows ahead as read: the Rust `radio::follow::Schedule`. `complete` only if
 /// every request for them was answered and read. `known` is where it says what's on, so an
-/// airing missing there isn't: a complete read's, from when it was made to its last show's
-/// end; a part read's, only where its shows run on unbroken, so a failed request never
-/// cancels a notification. Left out, it's worked out from the shows and `complete`.
+/// airing missing there isn't, each part `[from, to, read_ms]` with when the read saying so
+/// was made: a complete read's, from when it was made to its last show's end, and a date
+/// range asked for and answered, shows or none; a part read's, only where its shows run on
+/// unbroken, so a failed request never cancels a notification. Left out, it's worked out
+/// from the shows and `complete`, as of a read at an unknown time.
 struct RadioSchedule: Codable, Equatable {
     var shows: [RadioShow]
     var complete: Bool
@@ -83,8 +85,9 @@ struct RadioSchedule: Codable, Equatable {
         }
     }
 
-    /// With `fresh`, a later read of the same station's shows (its schedule ahead again, or
-    /// a line-up read for what's on now), taken in where it says what's on, the rest kept.
+    /// With `fresh`, another read of the same station's shows (its schedule ahead again, or
+    /// a line-up read for what's on now), taken in where it says what's on and no read made
+    /// after it has already, whichever ended first; the rest kept.
     func overlaid(with fresh: RadioSchedule) -> RadioSchedule {
         guard let a = try? JSONEncoder().encode(self), let b = try? JSONEncoder().encode(fresh) else { return self }
         return String(decoding: a, as: UTF8.self).withCString { a in
