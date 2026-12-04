@@ -25,7 +25,12 @@ pub struct StagedUpload {
 }
 
 pub struct UploaderState {
+    /// Files added by hand (picked, or dropped, signed out too): they go up only when
+    /// Upload is clicked.
     pub staged: Vec<StagedUpload>,
+    /// Files the watched inbox found, waiting for the uploads under way to finish: they go
+    /// up on their own, apart from `staged`.
+    pub inbox_queue: Vec<StagedUpload>,
     pub like_after: bool,
     pub dest_playlist_id: Option<String>,
     pub dest_playlist_name: String,
@@ -41,6 +46,7 @@ impl Default for UploaderState {
     fn default() -> Self {
         Self {
             staged: Vec::new(),
+            inbox_queue: Vec::new(),
             like_after: true,
             dest_playlist_id: None,
             dest_playlist_name: String::new(),
@@ -54,50 +60,58 @@ impl Default for UploaderState {
     }
 }
 
-impl UploaderState {
-    pub fn add_paths(&mut self, paths: Vec<PathBuf>) {
-        for path in paths {
-            if !crate::uploader::is_supported_audio(&path) {
-                continue;
-            }
-            if self.staged.iter().any(|s| s.path == path) {
-                continue;
-            }
-            let meta = read_file_tags(&path);
-            self.staged.push(StagedUpload {
-                path,
-                title: meta.title,
-                artist: meta.artist,
-                album: meta.album.unwrap_or_default(),
-                cover_url: String::new(),
-            });
+/// `paths` that are audio and not in `list` yet, onto it with their tags.
+fn push_new(list: &mut Vec<StagedUpload>, paths: Vec<PathBuf>) {
+    for path in paths {
+        if !crate::uploader::is_supported_audio(&path) || list.iter().any(|s| s.path == path) {
+            continue;
         }
+        let meta = read_file_tags(&path);
+        list.push(StagedUpload { path, title: meta.title, artist: meta.artist, album: meta.album.unwrap_or_default(), cover_url: String::new() });
+    }
+}
+
+impl UploaderState {
+    /// Stages files by hand: they wait for Upload.
+    pub fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        push_new(&mut self.staged, paths);
+    }
+
+    fn busy(&self) -> bool {
+        self.uploading.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The inbox's turn at `now`: signed in with it on, a scan every 15 s queues what's new
+    /// in it, and what it has queued is the batch to upload once nothing else is. Only
+    /// what it found itself: the files staged by hand wait for Upload.
+    fn inbox_batch(&mut self, signed_in: bool, now: f64) -> Option<Vec<StagedUpload>> {
+        if !signed_in || !self.inbox_enabled {
+            return None;
+        }
+        if let Some(dir) = self.inbox_dir.clone()
+            && now - self.last_inbox_scan >= 15.0
+        {
+            self.last_inbox_scan = now;
+            let found = scan_inbox_dir(&dir, &mut self.inbox_seen);
+            push_new(&mut self.inbox_queue, found);
+        }
+        (!self.inbox_queue.is_empty() && !self.busy()).then(|| std::mem::take(&mut self.inbox_queue))
+    }
+
+    /// The files staged by hand, as the batch to upload, when Upload is clicked.
+    fn staged_batch(&mut self) -> Option<Vec<StagedUpload>> {
+        (!self.staged.is_empty() && !self.busy()).then(|| std::mem::take(&mut self.staged))
     }
 }
 
 /// Periodic background inbox scan called from App::update.
 pub fn poll_inbox(app: &mut App, now: f64) {
-    if !app.logged_in || !app.uploader_ui.inbox_enabled {
-        return;
+    if let Some(batch) = app.uploader_ui.inbox_batch(app.logged_in, now) {
+        start_uploads(app, batch);
     }
-    let Some(dir) = app.uploader_ui.inbox_dir.clone() else { return };
-    if now - app.uploader_ui.last_inbox_scan < 15.0 {
-        return;
-    }
-    app.uploader_ui.last_inbox_scan = now;
-    let new_files = scan_inbox_dir(&dir, &mut app.uploader_ui.inbox_seen);
-    if new_files.is_empty() {
-        return;
-    }
-    app.uploader_ui.add_paths(new_files);
-    start_staged_uploads(app);
 }
 
-fn start_staged_uploads(app: &mut App) {
-    if app.uploader_ui.staged.is_empty() || app.uploader_ui.uploading.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let batch = std::mem::take(&mut app.uploader_ui.staged);
+fn start_uploads(app: &mut App, batch: Vec<StagedUpload>) {
     let dest_playlist_id = app.uploader_ui.dest_playlist_id.clone();
     let like_after = app.uploader_ui.like_after;
     let api = app.backend.api();
@@ -209,8 +223,10 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                         let busy = app.uploader_ui.uploading.load(std::sync::atomic::Ordering::Relaxed);
                         if !app.uploader_ui.staged.is_empty() && !busy && app.logged_in {
                             let lbl = crate::tr!("uploader-start", count = app.uploader_ui.staged.len());
-                            if pill(ui, &lbl, Some(icon::UPLOAD), true).clicked() {
-                                start_staged_uploads(app);
+                            if pill(ui, &lbl, Some(icon::UPLOAD), true).clicked()
+                                && let Some(batch) = app.uploader_ui.staged_batch()
+                            {
+                                start_uploads(app, batch);
                             }
                         }
                     });
@@ -298,4 +314,57 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             let _ = vec2(0.0, 0.0);
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UploaderState;
+
+    /// Signing in with a file staged by hand and a new one in the watched inbox uploads the
+    /// inbox's alone: the one staged by hand waits for Upload, untouched.
+    #[test]
+    fn the_inbox_uploads_only_what_it_found() {
+        let dir = std::env::temp_dir().join(format!("ytm-uploader-queues-{}", std::process::id()));
+        let inbox = dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let by_hand = dir.join("Staged - By Hand.mp3");
+        let found = inbox.join("Found - In Inbox.mp3");
+        std::fs::write(&by_hand, b"").unwrap();
+        std::fs::write(&found, b"").unwrap();
+
+        let mut state = UploaderState { inbox_dir: Some(inbox.clone()), inbox_enabled: true, ..Default::default() };
+        // Signed out: dropped files are staged; the inbox isn't scanned.
+        state.add_paths(vec![by_hand.clone()]);
+        assert!(state.inbox_batch(false, 100.0).is_none());
+        // Signed in: the inbox's file goes up on its own.
+        let batch = state.inbox_batch(true, 100.0).expect("the inbox's file is queued for upload");
+        assert_eq!(batch.iter().map(|s| &s.path).collect::<Vec<_>>(), vec![&found]);
+        assert_eq!(state.staged.len(), 1, "the file staged by hand stays staged");
+        assert_eq!(state.staged[0].path, by_hand);
+        assert_eq!((state.staged[0].title.as_str(), state.staged[0].artist.as_str()), ("By Hand", "Staged"));
+        // Later scans find nothing new, and never take the staged file.
+        assert!(state.inbox_batch(true, 200.0).is_none());
+        assert_eq!(state.staged.len(), 1);
+        // Upload takes it.
+        assert_eq!(state.staged_batch().map(|b| b.len()), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While an upload is under way, what the inbox finds waits in its own queue, not
+    /// among the files staged by hand, and goes up when the upload's done.
+    #[test]
+    fn inbox_files_wait_their_turn_in_their_own_queue() {
+        let dir = std::env::temp_dir().join(format!("ytm-uploader-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let found = dir.join("New.flac");
+        std::fs::write(&found, b"").unwrap();
+        let state = &mut UploaderState { inbox_dir: Some(dir.clone()), inbox_enabled: true, ..Default::default() };
+        state.uploading.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(state.inbox_batch(true, 100.0).is_none());
+        assert!(state.staged.is_empty());
+        assert_eq!(state.inbox_queue.len(), 1);
+        state.uploading.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(state.inbox_batch(true, 101.0).map(|b| b.len()), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

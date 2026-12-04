@@ -460,7 +460,8 @@ pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect, radius: f32) {
         return;
     }
     let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
-    let c = crate::preset::paint(&f.color, accent);
+    // At least 3:1 on what it sits on, whatever the accent.
+    let c = theme::focus_ring_color(crate::preset::paint(&f.color, accent));
     let outer = rect.expand(f.px + f.inner_px);
     ui.painter().rect_stroke(outer, radius + f.px + f.inner_px, egui::Stroke::new(f.px, c), egui::StrokeKind::Inside);
     if f.inner_px > 0.0 {
