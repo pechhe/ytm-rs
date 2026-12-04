@@ -131,18 +131,23 @@ enum RadioFormat {
         return calendar.date(byAdding: .day, value: 1, to: start).map { calendar.startOfDay(for: $0) } ?? start.addingTimeInterval(86_400)
     }
 
-    /// What's left of today: the show on and those after it, at most `most`; and while
-    /// fewer than `least` of today's are left, the first of tomorrow's to make them up,
+    /// What's left of today, its days `calendar`'s, ending at its local midnight: the show
+    /// on and those after it, at most `most`; and while fewer than `least` of today's are
+    /// left, the first of tomorrow's (starting by the midnight after) to make them up,
     /// apart, as they're not today's. The Rust `Lineup::rest_of_day`.
-    static func restOfDay(_ lineup: [RadioShow], now: Int64, dayEnd: Int64, most: Int = 6, least: Int = 3) -> (today: [RadioShow], tomorrow: [RadioShow]) {
-        let today = Array(lineup.filter { $0.end_ms > now && $0.start_ms < dayEnd }.prefix(most))
-        let tomorrow = Array(lineup.filter { $0.start_ms >= dayEnd }.prefix(max(0, least - today.count)))
+    static func restOfDay(_ lineup: [RadioShow], now: Int64, calendar: Calendar = .current, most: Int = 6, least: Int = 3) -> (today: [RadioShow], tomorrow: [RadioShow]) {
+        let ms = { (d: Date) in Int64(d.timeIntervalSince1970 * 1_000) }
+        let todayEnd = dayEnd(after: date(now), calendar: calendar)
+        let (end, after) = (ms(todayEnd), ms(dayEnd(after: todayEnd, calendar: calendar)))
+        let today = Array(lineup.filter { $0.end_ms > now && $0.start_ms < end }.prefix(most))
+        let tomorrow = Array(lineup.filter { $0.start_ms >= end && $0.start_ms < after }.prefix(max(0, least - today.count)))
         return (today, tomorrow)
     }
 
     #if DEBUG
     /// Today ends at London's midnight on the days the clocks change, as on any other (a
-    /// 23-hour day in March, a 25-hour one in October), and tomorrow's shows are apart.
+    /// 23-hour day in March, a 25-hour one in October), and tomorrow's shows are apart, and
+    /// only tomorrow's: the day after's aren't.
     static func scheduleDayProbe() -> Bool {
         var london = Calendar(identifier: .gregorian)
         guard let zone = TimeZone(identifier: "Europe/London") else { return false }
@@ -161,11 +166,14 @@ enum RadioFormat {
         let lineup = (0..<6).map { i in
             RadioShow(title: "S\(i)", hosts: nil, start_ms: base + Int64(i) * 2 * h, end_ms: base + Int64(i + 1) * 2 * h, about: nil, image: nil)
         }
-        let day = ms(end("2026-10-25T21:00:00Z"))
-        let late = restOfDay(lineup, now: base + 3 * h, dayEnd: day)
-        let early = restOfDay(lineup, now: base + h, dayEnd: day)
+        let late = restOfDay(lineup, now: base + 3 * h, calendar: london)
+        let early = restOfDay(lineup, now: base + h, calendar: london)
+        // Nothing on the 26th, and shows again on the 27th: no Tomorrow at all.
+        let after = ms(at("2026-10-27T09:00:00Z"))
+        let gap = restOfDay([lineup[2], RadioShow(title: "Later", hosts: nil, start_ms: after, end_ms: after + h, about: nil, image: nil)], now: base + 5 * h, calendar: london)
         return ends && late.today.map(\.title) == ["S1", "S2"] && late.tomorrow.map(\.title) == ["S3"]
             && early.today.map(\.title) == ["S0", "S1", "S2"] && early.tomorrow.isEmpty
+            && gap.today.map(\.title) == ["S2"] && gap.tomorrow.isEmpty
     }
     #endif
 

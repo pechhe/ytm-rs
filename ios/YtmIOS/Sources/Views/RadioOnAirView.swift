@@ -124,42 +124,38 @@ struct RadioOnAirView: View {
     }
 }
 
-/// Today's line-up on the station on, from the show on now, each with its picture where
-/// the schedule has them (the station's own where a show has none); late at night, the
-/// first few of tomorrow's under it, said to be tomorrow's. Days are the device's own,
-/// ending at its local midnight. The Mac's.
+/// Today's line-up on the station on, from the show on now, each with its picture (the
+/// station's own where a show has none, so every row has one, even when none has); late
+/// at night, the first few of tomorrow's under it, said to be tomorrow's. Days are the
+/// device's own, ending at its local midnight. The Mac's.
 private struct ShowSchedule: View {
     @EnvironmentObject private var radio: RadioModel
     let station: RadioStation
 
     var body: some View {
         let now = RadioRing.now
-        let dayEnd = Int64(RadioFormat.dayEnd(after: RadioFormat.date(now)).timeIntervalSince1970 * 1_000)
-        let (today, tomorrow) = RadioFormat.restOfDay(radio.lineup, now: now, dayEnd: dayEnd)
+        let (today, tomorrow) = RadioFormat.restOfDay(radio.lineup, now: now)
         if !today.isEmpty || !tomorrow.isEmpty {
-            let pictures = (today + tomorrow).contains { $0.image != nil }
             VStack(alignment: .leading, spacing: 10) {
                 Text(today.isEmpty ? "Tomorrow on \(station.name)" : "Today on \(station.name)").font(.title3.bold())
-                ForEach(today, id: \.start_ms) { row($0, now: now, pictures: pictures) }
+                ForEach(today, id: \.start_ms) { row($0, now: now) }
                 if !today.isEmpty && !tomorrow.isEmpty {
                     Text("Tomorrow").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 4)
                 }
-                ForEach(tomorrow, id: \.start_ms) { row($0, now: now, pictures: pictures) }
+                ForEach(tomorrow, id: \.start_ms) { row($0, now: now) }
             }
             .padding(.top, 6)
         }
     }
 
-    private func row(_ show: RadioShow, now: Int64, pictures: Bool) -> some View {
+    private func row(_ show: RadioShow, now: Int64) -> some View {
         let on = show.isOn(at: now)
         return HStack(spacing: 12) {
             Text(verbatim: RadioFormat.clock(show.start_ms))
                 .font(.subheadline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(on ? Color.pink : .secondary)
                 .frame(width: 46, alignment: .leading)
-            if pictures {
-                StationArt(name: station.name, image: show.image, size: 40, on: false)
-            }
+            StationArt(name: station.name, image: show.image, size: 40, on: false)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: RadioFormat.title(show)).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text(verbatim: show.about ?? RadioFormat.hours(show)).font(.caption).foregroundStyle(.secondary).lineLimit(1)

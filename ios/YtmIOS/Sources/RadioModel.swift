@@ -134,6 +134,7 @@ public final class RadioModel: ObservableObject {
     public func removeStation(_ station: RadioStation) throws {
         guard station.added, let store, store.removeRadioStation(station.url) else { throw RadioError.storage }
         stations = store.radioStations()
+        if station.url != currentStation?.url { forgetShows(station.url) }
     }
 
     public func tune(_ station: RadioStation) {
@@ -454,6 +455,8 @@ public final class RadioModel: ObservableObject {
     private struct ShowsRead {
         /// When to read it again, in ms since the epoch: what's read is kept until then.
         var due: Int64 = 0
+        /// When it was last wanted: one not wanted for a while is forgotten.
+        var wanted: Int64 = 0
         var reading = false
         var failures = 0
     }
@@ -475,8 +478,11 @@ public final class RadioModel: ObservableObject {
     /// enough to call often. The fetching and reading are off the main actor.
     public func wantShows(_ urls: [String]) {
         let now = RadioRing.now
+        forgetUnwantedShows(now: now)
         for url in urls {
             var read = showsReads[url] ?? ShowsRead()
+            read.wanted = now
+            showsReads[url] = read
             guard !read.reading, read.due <= now else { continue }
             read.reading = true
             showsReads[url] = read
@@ -488,9 +494,26 @@ public final class RadioModel: ObservableObject {
         }
     }
 
+    /// How long a station's line-up is kept unwanted: no longer shown, or the station gone.
+    private static let showsKeptMs: Int64 = 30 * 60_000
+
+    /// Forgets the line-ups no one has wanted for a while, but the station on's.
+    private func forgetUnwantedShows(now: Int64) {
+        for (url, read) in showsReads where now - read.wanted > Self.showsKeptMs && url != currentStation?.url {
+            forgetShows(url)
+        }
+    }
+
+    /// Forgets the station's line-up and when to read it: a read under way finds it gone.
+    private func forgetShows(_ url: String) {
+        showsReads[url] = nil
+        lineups[url] = nil
+    }
+
     private func finishShows(_ url: String, _ result: ShowsResult) {
         let now = RadioRing.now
-        var read = showsReads[url] ?? ShowsRead()
+        // Forgotten while it was read: no longer wanted.
+        guard var read = showsReads[url] else { return }
         read.reading = false
         switch result {
         case .none:
@@ -532,9 +555,27 @@ public final class RadioModel: ObservableObject {
         let body: String
     }
 
-    /// The station's line-up, read off the main actor: its schedule, then what the listings
-    /// left out (their later shows' pictures), from `known` episodes where they've been read.
+    /// The longest a line-up read takes, all told: past it, it's failed and tried again
+    /// later, so a response trickling in can't hold up the station's line-up.
+    private nonisolated static let showsDeadline: Duration = .seconds(20)
+
+    /// The station's line-up, read off the main actor, within `showsDeadline`.
     private nonisolated static func readLineup(_ url: String, now: Int64, known: [String: String]) async -> ShowsResult {
+        await withTaskGroup(of: ShowsResult?.self) { group in
+            group.addTask { await readLineupNow(url, now: now, known: known) }
+            group.addTask {
+                try? await Task.sleep(for: showsDeadline)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? .failed
+        }
+    }
+
+    /// The station's line-up: its schedule, then what the listings left out (their later
+    /// shows' pictures), from `known` episodes where they've been read.
+    private nonisolated static func readLineupNow(_ url: String, now: Int64, known: [String: String]) async -> ShowsResult {
         guard let requests = url.withCString({ radioJSON([String].self, ytm_radio_show_requests_json($0, now)) }) else { return .none }
         var responses = await fetch(requests)
         guard var read = lineup(url, responses, now) else { return .failed }
@@ -563,7 +604,14 @@ public final class RadioModel: ObservableObject {
 
     /// The Rust `MAX_BODY_BYTES`: a schedule is far smaller, and anything bigger isn't one.
     private nonisolated static let maxShowsBody = 4 << 20
-    private nonisolated static let showsClient = URLSession(configuration: RadioStream.config)
+    /// Schedules' own client: unlike a stream's, each fetch has a deadline for all of it,
+    /// not just between reads.
+    private nonisolated static let showsClient: URLSession = {
+        let config = RadioStream.config
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
+        return URLSession(configuration: config)
+    }()
 
     /// Each of `urls`, together; those that fail, or are too big for a schedule, are left out.
     private nonisolated static func fetch(_ urls: [String]) async -> [ShowResponse] {
