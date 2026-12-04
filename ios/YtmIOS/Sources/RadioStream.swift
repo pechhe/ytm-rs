@@ -82,6 +82,9 @@ final class RadioRing: @unchecked Sendable {
         liveLock.withLock { newestSegment.map { min($0.ms, max(0, now - $0.arrival)) } ?? 0 }
     }
 
+    /// Segments, from HLS, rather than a continuous stream.
+    var isSegmented: Bool { liveLock.withLock { newestSegment != nil } }
+
     func hlsStarting() { liveLock.withLock { live.primed = false } }
     func hlsPrimed(longestSegment: Double) {
         // HLS publishes audio a segment at a time; leave enough runway for the

@@ -199,12 +199,23 @@ public final class YtmCoreStore: ObservableObject {
         return id.withCString { ytm_core_radio_remove_capture(handle, $0) }
     }
 
-    /// Debug builds once seeded sample songs heard (ids `sample-…`) and a Broken Station
-    /// (`sample:`) into the app's own library; they keep a library of their own now. Clears
-    /// any left behind, so no build, Release over Debug included, shows them.
+    /// Debug builds once seeded exactly these songs heard and this Broken Station into the
+    /// app's own library; they keep a library of their own now. Removed by key, however old
+    /// or many the captures: a real capture's id is a UUID, saved here or imported, so none
+    /// is ever one of these.
+    private static let legacyRadioFixtures = (
+        captures: [
+            "sample-lXc8EHmFXOM", "sample-JFaNw765L2E", "sample-VNg3MxYKSi0", "sample-Q6MhT4n9nKI",
+            "sample-wU26xVT_vBU", "sample-NMRhx71bGo4", "sample-unmatched", "sample-broken",
+        ],
+        station: "sample:not-a-stream"
+    )
+
+    /// Clears any fixtures an older Debug build left in the app's own library, so no build,
+    /// Release over Debug included, shows them.
     func removeRadioFixtures() {
-        for capture in radioCaptures() where capture.id.hasPrefix("sample-") { _ = removeRadioCapture(capture.id) }
-        for station in radioStations() where station.added && station.url.hasPrefix("sample:") { _ = removeRadioStation(station.url) }
+        for id in Self.legacyRadioFixtures.captures { _ = removeRadioCapture(id) }
+        _ = removeRadioStation(Self.legacyRadioFixtures.station)
     }
 
     public func refresh() {

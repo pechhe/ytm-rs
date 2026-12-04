@@ -52,6 +52,9 @@ public final class RadioModel: ObservableObject {
     private var lastLiveRefresh: ContinuousClock.Instant?
     /// Since when playback following live has sat outside the live target's window.
     private var lagSince: ContinuousClock.Instant?
+    /// A seek the output hasn't reached yet, and when it was asked for: until it gets
+    /// there, what's left to hear is what's held after it, not after the old playhead.
+    private var seeking: (to: Int64, at: ContinuousClock.Instant)?
     private let recognition = RadioRecognition()
 
     public init() {
@@ -209,6 +212,7 @@ public final class RadioModel: ObservableObject {
         followingLive = true
         lastLiveRefresh = nil
         lagSince = nil
+        seeking = nil
         PlaybackSession.shared.release(.radio)
     }
 
@@ -222,8 +226,16 @@ public final class RadioModel: ObservableObject {
         updateNowPlaying()
     }
 
+    /// Play: where the playhead is, or with nothing held left to hear, Retry.
     public func resume() {
-        guard let output, !needsRetry else { return retry() }
+        guard output != nil, !needsRetry else { return retry() }
+        play()
+    }
+
+    /// Unpauses at the playhead. Never reconnects: that's only Retry's, or play's with
+    /// nothing left to hear.
+    private func play() {
+        guard let output else { return }
         do {
             try PlaybackSession.shared.activate(.radio)
             interrupted = false
@@ -237,10 +249,19 @@ public final class RadioModel: ObservableObject {
         } catch { health = .failed(error.localizedDescription) }
     }
 
+    /// Into what's held, which plays from there, even once the stream has given up and
+    /// played out: an explicit seek or rewind never reconnects, which would lose it.
     public func seek(to position: Int64) {
-        if isPaused { resume() }
+        guard let output else { return }
+        let span = ring?.span()
+        let to = span.map { min($0.live_ms, max($0.oldest_ms, position)) } ?? position
+        seeking = (to, .now)
+        if let span {
+            hasAudioLeft = Self.audioLeft(behindMs: span.live_ms - to, queued: false, decodable: true)
+        }
+        if isPaused { play() }
         followingLive = false
-        output?.seek(position)
+        output.seek(to)
     }
 
     public func rewind(seconds: TimeInterval = 30) {
@@ -384,8 +405,15 @@ public final class RadioModel: ObservableObject {
             lagSince = nil
             output.seek(nil)
         }
-        hasAudioLeft = Self.audioLeft(behindMs: current == nil ? nil : span.behind_ms,
-                                      queued: output.hasQueued, decodable: output.failure == nil)
+        // The output takes a moment to get to a seek: until then, the old playhead's (perhaps
+        // played out) isn't what's left.
+        if let seek = seeking, (current.map { abs($0 - seek.to) <= Self.endSlackMs } ?? false)
+            || seek.at.duration(to: .now) >= .seconds(2) {
+            seeking = nil
+        }
+        hasAudioLeft = seeking.map { latest.live_ms - $0.to >= Self.endSlackMs }
+            ?? Self.audioLeft(behindMs: current == nil ? nil : span.behind_ms,
+                              queued: output.hasQueued, decodable: output.failure == nil)
         if changedTitle || isLive != oldLive { updateNowPlaying() }
     }
 
@@ -421,6 +449,11 @@ public final class RadioModel: ObservableObject {
     }
 
     #if DEBUG
+    /// What's held, for probes: a fresh connection replaces it.
+    var heldAudio: ObjectIdentifier? { ring.map(ObjectIdentifier.init) }
+    /// The station is HLS, which plays further back than live to ride out its publishing.
+    var isSegmented: Bool { ring?.isSegmented ?? false }
+
     /// The failure rules without a stream: a station whose address isn't a stream still
     /// takes the player from a song, to say why; and what's held plays on through a failure,
     /// with Retry only once it's played out.

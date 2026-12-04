@@ -62,6 +62,9 @@ struct RadioDebugView: View {
             }
             // `--radio-denied-check <url>`: a stream that refuses before sending any audio.
             if let i = args.firstIndex(of: "--radio-denied-check"), args.indices.contains(i + 1) { await deniedProbe(args[i + 1]) }
+            // `--radio-rewind-check <url>`: a stream that sends some audio, drops, and refuses
+            // to reconnect.
+            if let i = args.firstIndex(of: "--radio-rewind-check"), args.indices.contains(i + 1) { await rewindProbe(args[i + 1]) }
             if args.contains("--radio-live-check") { await liveProbe() }
         }
     }
@@ -180,8 +183,11 @@ struct RadioDebugView: View {
             let rewound = await wait(5) { (radio.position ?? before) <= before - 27_000 }
             record("\(name): Rewound: \(result(rewound)); \(seconds(radio.behindLive)) s behind live")
             radio.goLive()
-            // Back to the live target: Live, or an HLS station's honest few seconds behind it.
-            let live = await wait(10) { radio.behindLive < 15 }
+            // Back to live: connected and within 8 s, as on the Mac. Only HLS plays further
+            // back, to ride out its publishing, and says how far: connected, and a few seconds.
+            let live = await wait(10) {
+                radio.isSegmented ? radio.health == .ready && radio.position != nil && radio.behindLive < 15 : radio.isLive
+            }
             record("\(name): Returned to live: \(result(live)); \(seconds(radio.behindLive)) s behind live")
             if radio.captures.isEmpty && name != "Rinse FM" {
                 radio.identify()
@@ -207,6 +213,35 @@ struct RadioDebugView: View {
             record("FAIL: A stream refused before any audio left playback shown as playing, or offered no Retry.")
         }
         radio.stop()
+    }
+
+    /// A station that held audio, failed and played it out; a song takes over, then Back 30 s.
+    /// That replays what's held, on the same buffer: it never reconnects.
+    private func rewindProbe(_ url: String) async {
+        defer { radio.stop() }
+        radio.tune(RadioStation(name: "Played Out", url: url, about: "", added: true))
+        guard await wait(60, for: { radio.streamGaveUp }), let range = radio.bufferRange, range.upperBound - range.lowerBound > 40_000 else {
+            return record("FAIL: The rewind check's stream didn't hold 40 s of audio and then give up.")
+        }
+        // To its last second, to play out.
+        radio.seek(to: range.upperBound - 1_500)
+        guard await wait(15, for: { radio.needsRetry }), let held = radio.heldAudio, let range = radio.bufferRange else {
+            return record("FAIL: The rewind check's held audio didn't play out to Retry.")
+        }
+        try? PlaybackSession.shared.activate(.music)
+        guard radio.isPaused, !radio.ownsPlayback else {
+            return record("FAIL: A song didn't take over from the played-out station.")
+        }
+        radio.rewind()
+        let replayed = await wait(5) { radio.position.map { $0 <= range.upperBound - 25_000 } ?? false }
+        let from = radio.position
+        let playing = await wait(5) { from.flatMap { from in radio.position.map { $0 >= from + 1_500 } } ?? false }
+        if replayed, playing, radio.heldAudio == held, radio.bufferRange == range, radio.streamGaveUp,
+           !radio.isPaused, !radio.needsRetry, radio.ownsPlayback {
+            record("PASS: Back 30 s on a played-out station a song had taken over replayed what was held, without reconnecting.")
+        } else {
+            record("FAIL: Back 30 s on a played-out station a song had taken over reconnected, or didn't play what was held.")
+        }
     }
 
     private var failed: Bool {
