@@ -60,14 +60,14 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
     let art = Rect::from_min_size(rect.min, vec2(side, side));
     let name = station_name(snap);
-    station_art(ui, art, &name, true, accent);
+    station_art(ui, art, &name, mark_of(snap));
     let x = art.right() + 30.0;
     let tw = rect.right() - x - 50.0;
     let live = snap.live.health == Health::Live && snap.position_ms.is_some() && snap.behind().as_millis() < LIVE_MS as u128;
     // Live, or rewound (how far is under the bar).
     let mut lx = x;
     if live {
-        live_dot(ui, pos2(x + 4.0, rect.top() + 16.0), accent, !snap.paused);
+        live_dot(ui, pos2(x + 4.0, rect.top() + 16.0), accent, playing(snap));
         let r = widgets::text_at(ui, pos2(x + 16.0, rect.top() + 6.0), crate::tr!("radio-live"), theme::semibold(14.5), accent, 80.0);
         lx = r.right() + 12.0;
     }
@@ -82,7 +82,7 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(x, rect.bottom() - 44.0), rect.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 10.0;
     ask(app, &mut row, snap);
-    let (label, glyph) = if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
+    let (label, glyph) = if failed(snap) { (crate::tr!("ui-try-again"), icon::PLAY) } else if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
     if pill(&mut row, label, Some(glyph), false).clicked() {
         toggle_pause(app, snap);
     }
@@ -245,12 +245,12 @@ fn stations(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) 
         if h > 0.0 || on {
             ui.painter().rect_filled(rect, 10.0, theme::glass(if on { 0.06 } else { 0.0 } + 0.05 * h));
         }
-        station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(40.0, 40.0)), &s.name, on, accent);
+        station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(40.0, 40.0)), &s.name, on.then(|| station_color(&s)));
         let tw = rect.width() - 100.0;
         widgets::text_at(ui, pos2(rect.left() + 58.0, rect.top() + 8.0), &s.name, theme::semibold(14.0), theme::text(), tw);
         widgets::text_at(ui, pos2(rect.left() + 58.0, rect.top() + 28.0), &s.about, theme::regular(12.0), theme::text_dim(), tw);
         if on {
-            widgets::equalizer(ui, Rect::from_center_size(pos2(rect.right() - 44.0, rect.center().y), vec2(14.0, 14.0)), ui.input(|i| i.time), !snap.paused, accent);
+            widgets::equalizer(ui, Rect::from_center_size(pos2(rect.right() - 44.0, rect.center().y), vec2(14.0, 14.0)), ui.input(|i| i.time), playing(snap), accent);
         }
         if s.added && resp.hovered() {
             let r = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(22.0, 22.0));
@@ -275,7 +275,7 @@ fn stations(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) 
     let w = ui.available_width() - 110.0;
     search_field(app, ui, w);
     ui.add_space(6.0);
-    search_results(app, ui, accent);
+    search_results(app, ui);
     ui.add_space(10.0);
     if app.radio_ui.finding {
         stream_fields(app, ui);

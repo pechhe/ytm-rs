@@ -20,7 +20,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                     ui.set_width(w * 0.58);
                     search_field(app, ui, w * 0.58 - 112.0);
                     ui.add_space(6.0);
-                    search_results(app, ui, accent);
+                    search_results(app, ui);
                 });
                 ui.add_space(w * 0.06);
                 ui.vertical(|ui| {
@@ -37,7 +37,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     if snap.station.is_none() {
         dim(ui, crate::tr!("radio-pick"), 14.0);
     } else {
-        header(app, ui, snap, accent);
+        header(app, ui, snap);
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             capture_toggle(app, ui, snap);
@@ -90,11 +90,11 @@ fn station_chips(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     }
 }
 
-fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
+fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let art = Rect::from_min_size(rect.min, vec2(64.0, 64.0));
     let name = station_name(snap);
-    station_art(ui, art, &name, true, accent);
+    station_art(ui, art, &name, mark_of(snap));
     let x = art.right() + 18.0;
     let compact = rect.width() < 655.0;
     let tw = rect.right() - x - if compact { 0.0 } else { 450.0 };
@@ -108,7 +108,7 @@ fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     };
     row.spacing_mut().item_spacing.x = 8.0;
     ask(app, &mut row, snap);
-    let (label, glyph) = if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
+    let (label, glyph) = if failed(snap) { (crate::tr!("ui-try-again"), icon::PLAY) } else if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
     if pill(&mut row, label, Some(glyph), false).clicked() {
         toggle_pause(app, snap);
     }
@@ -187,7 +187,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         t += quarter;
     }
     // Live, at the right end.
-    live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, !snap.paused && pos >= live - LIVE_MS);
+    live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, playing(snap) && pos >= live - LIVE_MS);
     let g = widgets::galley(ui, crate::tr!("radio-live"), theme::semibold(12.0), accent, f32::INFINITY);
     p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
 

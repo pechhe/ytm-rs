@@ -514,9 +514,9 @@ impl App {
                 crate::tray::Cmd::Toggle if shown(self) => hide(self),
                 crate::tray::Cmd::Toggle => show(self),
                 // As the media keys do.
-                crate::tray::Cmd::PlayPause => super::radio::toggle_front(self),
-                crate::tray::Cmd::Next => self.next(),
-                crate::tray::Cmd::Prev => self.prev(),
+                crate::tray::Cmd::PlayPause => super::radio::front(self, super::radio::Transport::Toggle),
+                crate::tray::Cmd::Next => super::radio::front(self, super::radio::Transport::Next),
+                crate::tray::Cmd::Prev => super::radio::front(self, super::radio::Transport::Prev),
                 crate::tray::Cmd::Recognize => super::recognize::toggle(self),
                 crate::tray::Cmd::Quit => self.quit(ctx),
             }

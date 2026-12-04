@@ -1539,12 +1539,14 @@ impl App {
             Ok(p) if p.starts_with("search:") => app.go(Page::Search(p[7..].to_owned())),
             _ => {}
         }
-        // Dev hook: YTM_RADIO=<station name> tunes in to that preset; YTM_RADIO_CAPTURE=1
-        // switches song capture on.
-        if let Some(name) = dev_var("YTM_RADIO")
-            && let Some(station) = crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))
-        {
-            app.radio.play(station);
+        // Dev hook: YTM_RADIO=<station name> tunes in to that preset, or YTM_RADIO=<stream
+        // address> to that stream (a broken one, say); YTM_RADIO_CAPTURE=1 switches song
+        // capture on.
+        if let Some(name) = dev_var("YTM_RADIO") {
+            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true });
+            if let Some(station) = stream.or_else(|| crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))) {
+                app.radio.play(station);
+            }
         }
         if dev_var("YTM_RADIO_CAPTURE") == Some("1") {
             app.radio.set_capture(true);
@@ -2036,11 +2038,21 @@ impl eframe::App for App {
         hotkeys::poll(self, ctx, frame);
         // System media controls and taskbar buttons follow the player however it changed.
         let playing = self.playing() || self.buffering;
-        let radio_shown = radio::sync_media(self);
+        // They show what has the player bar: the song, the station, or with neither, nothing.
+        let owner = radio::media_owner(self);
+        if self.media.as_mut().is_some_and(|m| m.set_owner(owner))
+            && owner == crate::media::Owner::Song
+            && let Some(t) = self.playing_track().or(self.current()).cloned()
+        {
+            self.show_in_media(&t);
+        }
+        radio::sync_media(self);
         if let Some(m) = &mut self.media {
-            if !radio_shown {
+            if owner != crate::media::Owner::Station {
                 // Play and pause from the OS skip the frame while they'd do what `toggle` does.
                 m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest());
+            }
+            if owner == crate::media::Owner::Song {
                 // Not for a song shown without loading, while the last one may still be stopping.
                 if self.resume_at.is_none() {
                     m.sync_length(self.audio.status.stream_duration(self.generation));

@@ -63,9 +63,9 @@ pub(super) fn poll(app: &mut App, ctx: &egui::Context, frame: &eframe::Frame) {
     for cmd in keys.pressed() {
         match cmd {
             // These go to the host in a jam, as the buttons do.
-            Cmd::TogglePlay => super::radio::toggle_front(app),
-            Cmd::Next => app.next(),
-            Cmd::Prev => app.prev(),
+            Cmd::TogglePlay => super::radio::front(app, super::radio::Transport::Toggle),
+            Cmd::Next => super::radio::front(app, super::radio::Transport::Next),
+            Cmd::Prev => super::radio::front(app, super::radio::Transport::Prev),
             Cmd::VolumeUp => app.nudge_volume(true),
             Cmd::VolumeDown => app.nudge_volume(false),
             Cmd::Recognize => super::recognize::toggle(app),

@@ -708,7 +708,7 @@ impl App {
             self.refresh();
         }
         if space {
-            super::radio::toggle_front(self);
+            super::radio::front(self, super::radio::Transport::Toggle);
         }
         if back {
             self.nav_back(ctx);
@@ -717,10 +717,10 @@ impl App {
             self.nav_forward();
         }
         if next {
-            self.next();
+            super::radio::front(self, super::radio::Transport::Next);
         }
         if prev {
-            self.prev();
+            super::radio::front(self, super::radio::Transport::Prev);
         }
         if lyr {
             self.toggle_lyrics();
