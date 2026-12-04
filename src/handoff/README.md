@@ -11,7 +11,11 @@ semantics. The [development peer](../../examples/handoff-peer.md) supports both
 roles.
 
 Build with `PEACH_HANDOFF_RELAY_URL` and `PEACH_HANDOFF_RELAY_TOKEN` in the
-build environment (normally from `bws run`). To override them at runtime, use a
+build environment (normally from `bws run`). On Henry's Mac,
+`macos/install-local.sh` does the whole install: it reads both from BWS, warns
+loudly when they're missing, signs with a stable Apple Development identity so
+the Keychain's "Always Allow" survives updates, and replaces
+`/Applications/Peach Music.app`. To override them at runtime, use a
 macOS generic-password item with service **Peach Music Handoff**, account
 **relay-override**, and the `RelayConfig` JSON (`url`, `access_token`) as the
 password. Manage that item in Keychain Access rather than passing secrets on a

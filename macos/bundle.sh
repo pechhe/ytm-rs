@@ -4,6 +4,8 @@
 # With `portable`, the app keeps its data in a folder beside itself (see portable.txt).
 # The app is signed ad hoc (there's no Developer ID), so macOS asks before its first
 # launch: right-click it and pick Open, or run `xattr -dr com.apple.quarantine 'Peach Music.app'`.
+# YTM_CODESIGN_IDENTITY signs it with a certificate instead: its identity then stays the same
+# from build to build, so the Keychain keeps trusting it (see macos/install-local.sh).
 set -e
 
 bin=$1
@@ -27,5 +29,5 @@ cp "$here/../assets/icon/icon.icns" "$app/Contents/Resources/ytm-rs.icns"
 # Before signing: the signature seals everything in Resources.
 [ "$kind" = portable ] && cp "$here/portable.txt" "$app/Contents/Resources/portable.txt"
 
-codesign --force --sign - "$app"
+codesign --force --sign "${YTM_CODESIGN_IDENTITY:--}" "$app"
 echo "Made $app"
