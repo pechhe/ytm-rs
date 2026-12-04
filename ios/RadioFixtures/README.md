@@ -23,7 +23,7 @@ python3 ios/RadioFixtures/stream-probe.py
 
 The server supplies segments 100 and 101, then returns HTTP 503 for 102. The probe checks the exact buffered bytes after every retry and that the retry budget is exhausted. It also checks that reconnecting to a different variant or a same-URL encoder with a rolled-back sequence starts at the replacement's live edge and decodes HE-AAC after AAC-LC. A window that slides forward past the cursor must append all available segments without resetting the decoder. A playlist redirect that changes its query token on the next poll must not replay buffered segments or reset the decoder. Oversized playlist and segment responses must close before EOF, both with and without a declared length.
 
-After a Debug simulator build, verify that all compiler-extracted radio error and probe strings are in the checked-in catalog:
+After a Debug simulator build, verify that all compiler-extracted radio error, Radio screen and probe strings are in the checked-in catalog:
 
 ```sh
 python3 ios/RadioFixtures/check-radio-strings.py <Debug-simulator-derivedDataPath>

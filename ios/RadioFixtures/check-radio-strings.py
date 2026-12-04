@@ -10,7 +10,7 @@ def main():
     strings = json.loads(catalog.read_text())["strings"]
     build = Path(sys.argv[1])
     missing = set()
-    for name in ("RadioStream", "RadioDebugView"):
+    for name in ("RadioStream", "RadioDebugView", "RadioView", "RadioOnAirView", "RadioStationsView", "RadioTapeView"):
         keys = {
             item["key"]
             for path in build.rglob(f"{name}.stringsdata")
@@ -21,7 +21,7 @@ def main():
         missing.update(keys - strings.keys())
     if missing:
         sys.exit("Missing from Localizable.xcstrings:\n" + "\n".join(sorted(missing)))
-    print("PASS: All extracted radio and probe strings are in Localizable.xcstrings")
+    print("PASS: All extracted radio, Radio screen and probe strings are in Localizable.xcstrings")
 
 
 if __name__ == "__main__":

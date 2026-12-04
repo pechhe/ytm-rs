@@ -17,6 +17,9 @@ struct YtmIOSApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear {
                     player.bind(store: store, client: client)
+                    #if DEBUG
+                    RadioSample.seed(store: store)
+                    #endif
                     radio.bind(store: store)
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
@@ -46,34 +49,45 @@ struct YtmIOSApp: App {
 }
 
 struct RootTabView: View {
+    enum Tab: Hashable { case radio, library, smart, search, settings }
+
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var client: YTMClient
     @State private var showNowPlaying = false
+    @State private var tab: Tab = .radio
+    @State private var searchQuery = ""
 
     var body: some View {
-        TabView {
-            #if DEBUG
-            // Design options for a Radio tab (`-YtmRadioMock a|b|c`), opened first.
-            if let option = RadioMock.option {
-                RadioMock.view(option)
-                    .tabItem { Label("Radio", systemImage: "dot.radiowaves.left.and.right") }
-            }
-            #endif
+        TabView(selection: $tab) {
+            RadioView(isActive: tab == .radio)
+                .miniPlayerSpace { showNowPlaying = true }
+                .tabItem { Label("Radio", systemImage: "dot.radiowaves.left.and.right") }
+                .tag(Tab.radio)
 
             LibraryView()
                 .miniPlayerSpace { showNowPlaying = true }
                 .tabItem { Label("Library", systemImage: "music.note.list") }
+                .tag(Tab.library)
 
             SmartPlaylistsView()
                 .miniPlayerSpace { showNowPlaying = true }
                 .tabItem { Label("Smart", systemImage: "sparkles") }
+                .tag(Tab.smart)
 
-            SearchView()
+            SearchView(query: $searchQuery)
                 .miniPlayerSpace { showNowPlaying = true }
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
+                .tag(Tab.search)
 
             SettingsView()
                 .miniPlayerSpace { showNowPlaying = true }
                 .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tag(Tab.settings)
+        }
+        .environment(\.searchFor) { query in
+            searchQuery = query
+            tab = .search
+            Task { await client.search(query: query) }
         }
         .miniPlayerAccessory { showNowPlaying = true }
         .tint(.pink)
@@ -83,6 +97,7 @@ struct RootTabView: View {
         }
         #if DEBUG
         .onAppear {
+            if Demo.isOn { tab = .library }
             if Demo.isOn, Demo.panel != "library" { showNowPlaying = true }
         }
         #endif
@@ -91,21 +106,21 @@ struct RootTabView: View {
 
 /// Where the mini player goes: the tab bar's accessory from iOS 26.1, which the system
 /// places above the floating tab bar (and folds into it); before that, a bar in each tab's
-/// bottom safe area, above the tab bar, which the tab's list scrolls clear of.
+/// bottom safe area, above the tab bar, which the tab's list scrolls clear of. It's the
+/// song's, or the station's while the radio is the player.
 private struct MiniPlayerPlacement: ViewModifier {
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var radio: RadioModel
     let asAccessory: Bool
     let open: () -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
             if asAccessory {
-                content.tabViewBottomAccessory(isEnabled: player.currentTrack != nil) {
-                    if let track = player.currentTrack {
-                        MiniPlayerBar(track: track, chrome: false)
-                            .contentShape(Rectangle())
-                            .onTapGesture(perform: open)
-                    }
+                content.tabViewBottomAccessory(isEnabled: player.currentTrack != nil || radio.currentStation != nil) {
+                    bar(chrome: false)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: open)
                 }
             } else {
                 content
@@ -114,13 +129,19 @@ private struct MiniPlayerPlacement: ViewModifier {
             content
         } else {
             content.safeAreaInset(edge: .bottom, spacing: 0) {
-                if let track = player.currentTrack {
-                    MiniPlayerBar(track: track, chrome: true)
-                        .onTapGesture(perform: open)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 6)
-                }
+                bar(chrome: true)
+                    .onTapGesture(perform: open)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
             }
+        }
+    }
+
+    @ViewBuilder private func bar(chrome: Bool) -> some View {
+        if radio.isThePlayer(over: player), let station = radio.currentStation {
+            RadioMiniPlayerBar(station: station, chrome: chrome)
+        } else if let track = player.currentTrack {
+            MiniPlayerBar(track: track, chrome: chrome)
         }
     }
 }
@@ -190,6 +211,71 @@ struct MiniPlayerBar: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, chrome ? 10 : 0)
+        .background {
+            if chrome {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+            }
+        }
+    }
+}
+
+/// The mini player for the radio: the station, Live or how far behind, play or pause,
+/// and "What's this song?" where the song's has next.
+struct RadioMiniPlayerBar: View {
+    @EnvironmentObject private var radio: RadioModel
+    let station: RadioStation
+    var chrome = true
+
+    var body: some View {
+        HStack(spacing: chrome ? 12 : 10) {
+            StationTile(name: station.name, on: true, size: chrome ? 42 : 32)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: station.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    if radio.isPaused {
+                        Text("Paused").foregroundStyle(.secondary)
+                    } else if radio.bufferRange != nil {
+                        BehindLabel().fontWeight(.semibold)
+                    }
+                    if let line = (radio.isAsking ? radio.captureStatus : nil) ?? radio.onAirLine {
+                        Text(verbatim: line).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption)
+                .lineLimit(1)
+            }
+
+            Spacer()
+
+            Button {
+                radio.isPaused ? radio.resume() : radio.pause()
+            } label: {
+                Image(systemName: radio.isPaused ? "play.fill" : "pause.fill")
+                    .font(.title3)
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(radio.isPaused ? "Play" : "Pause")
+
+            Button {
+                radio.identify()
+            } label: {
+                Image(systemName: "shazam.logo")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .symbolEffect(.variableColor.iterative, isActive: radio.isAsking)
+            }
+            .buttonStyle(.plain)
+            .disabled(radio.isAsking || radio.bufferRange == nil)
+            .accessibilityLabel("What's this song?")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, chrome ? 10 : 0)

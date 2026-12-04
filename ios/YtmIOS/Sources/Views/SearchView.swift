@@ -4,7 +4,7 @@ struct SearchView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
-    @State private var query = ""
+    @Binding var query: String
 
     private var localMatches: [TrackRecordDTO] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

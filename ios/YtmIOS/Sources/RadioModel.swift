@@ -26,9 +26,13 @@ public final class RadioModel: ObservableObject {
     @Published public private(set) var position: Int64?
     @Published public private(set) var captures: [RadioCapture] = []
     @Published public private(set) var captureState: CaptureState = .idle
+    /// The radio has the playback session: the mini player, Now Playing and the lock
+    /// screen are its, until a song takes over.
+    @Published public private(set) var ownsPlayback = false
 
     private weak var store: YtmCoreStore?
     private var imports: AnyCancellable?
+    private var ownership: AnyCancellable?
     private var network: Task<Void, Never>?
     private var poll: Task<Void, Never>?
     private var capture: Task<Void, Never>?
@@ -44,9 +48,12 @@ public final class RadioModel: ObservableObject {
         PlaybackSession.shared.register(.radio, .init(
             play: { [weak self] in self?.resume() }, pause: { [weak self] in self?.pause() },
             previous: { [weak self] in self?.rewind() }, next: { [weak self] in self?.goLive() },
-            yield: { [weak self] in self?.stop() },
+            // A song started over the radio pauses it in place: the station keeps
+            // recording, so its rewind is still there when it's played again.
+            yield: { [weak self] in self?.pause() },
             interruption: { [weak self] began, resume in self?.interruption(began: began, resume: resume) }
         ))
+        ownership = PlaybackSession.shared.$owner.sink { [weak self] in self?.ownsPlayback = $0 == .radio }
     }
 
     deinit { network?.cancel(); poll?.cancel(); capture?.cancel() }
