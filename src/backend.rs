@@ -719,6 +719,9 @@ pub struct ArtistPage {
     pub library: Vec<Card>,
     pub playlists: Vec<Card>,
     pub similar: Vec<Card>,
+    /// The photo's accent (`art::process`), which the page is tinted after; `None` without
+    /// a photo, or when it couldn't be read in time.
+    pub tint: Option<egui::Color32>,
 }
 
 pub struct Library {
@@ -1590,6 +1593,24 @@ impl Backend {
         self.api.clone()
     }
 
+    /// The accent of an artist's photo, from its smallest copy; given up on after a few
+    /// seconds, so a slow picture never holds up the page (it's shown untinted instead).
+    async fn photo_accent(&self, banner: &[Thumb]) -> Option<egui::Color32> {
+        let url = banner.iter().filter(|t| t.width >= 2 * crate::art::SIZE).min_by_key(|t| t.width).or_else(|| banner.iter().max_by_key(|t| t.width))?.url.clone();
+        let read = async {
+            let bytes = self.http().get(&url).send().await?.error_for_status()?.bytes().await?;
+            anyhow::Ok(tokio::task::spawn_blocking(move || crate::art::process(&bytes)).await??.accent)
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(3), read).await {
+            Ok(Ok(accent)) => Some(accent),
+            Ok(Err(e)) => {
+                log::warn!("artist photo colours: {e:#}");
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     /// The shared client (see `proxy::http`).
     pub fn http(&self) -> reqwest::Client {
         crate::proxy::http()
@@ -1951,7 +1972,11 @@ impl Backend {
                 Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false, account },
                 Req::Playlist { id, load, stream: false, .. } => Resp::Collection { load, c: ytm::playlist(api, &id, me, None).await?, more: false, account },
                 Req::Playlist { id, load, stream: true, .. } => self.stream_playlist(id, load, me, account).await?,
-                Req::Artist(id) => Resp::Artist(ytm::artist(api, &id, me).await?),
+                Req::Artist(id) => {
+                    let mut page = ytm::artist(api, &id, me).await?;
+                    page.tint = self.photo_accent(&page.banner).await;
+                    Resp::Artist(page)
+                }
                 Req::ArtistReleases { id, asked, shelf, source } => {
                     let page = ytm::artist_releases(api, &source, me).await;
                     if let Err(err) = &page {

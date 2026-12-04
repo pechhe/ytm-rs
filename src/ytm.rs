@@ -1137,6 +1137,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
         library: Vec::new(),
         playlists: Vec::new(),
         similar: Vec::new(),
+        tint: None,
         name,
     };
     for s in sections {
@@ -1954,6 +1955,7 @@ fn parse_upload_artist(v: &Value, id: &str) -> Option<(ArtistPage, Option<String
         library: Vec::new(),
         playlists: Vec::new(),
         similar: Vec::new(),
+        tint: None,
     };
     Some((page, shelf.and_then(continuation)))
 }

@@ -390,6 +390,27 @@ pub fn readable_dim(shown: f32) -> f32 {
     eased / shown
 }
 
+/// A page tinted after a picture (an artist's photo): its background, and the fill of what
+/// stands on it (buttons, cards).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageTint {
+    pub bg: Color32,
+    pub raised: Color32,
+}
+
+/// The page colours to a picture's `accent`: its hue kept, muted and dark on dark pages,
+/// pale on light ones, so the theme's text (white or near-black) reads on both at WCAG AA.
+/// A greyscale picture's neutral accent gives a neutral page.
+pub fn page_tint(accent: Color32, light: bool) -> PageTint {
+    let hsv = egui::ecolor::HsvaGamma::from(accent);
+    let tone = |sat: f32, cap: f32, v: f32| Color32::from(egui::ecolor::HsvaGamma { h: hsv.h, s: (hsv.s * sat).min(cap), v, a: 1.0 });
+    if light {
+        PageTint { bg: tone(0.3, 0.16, 0.95), raised: tone(0.42, 0.24, 0.89) }
+    } else {
+        PageTint { bg: tone(0.75, 0.5, 0.16), raised: tone(0.7, 0.42, 0.25) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{READABLE_CAP, READABLE_KNEE, from_cover_frame, process_rgb, readable_dim};
@@ -703,5 +724,37 @@ mod tests {
         // …and the darkening grows with it: barely over the knee, hardly any.
         assert!(readable_dim(READABLE_KNEE + 0.01) > 0.98);
         assert!(readable_dim(1.0) < 0.41);
+    }
+
+    /// The artist page's tint keeps the theme's text and dimmed text readable (WCAG AA,
+    /// 4.5:1) on the page and on its buttons and cards, for any hue, in both modes.
+    #[test]
+    fn a_page_tint_keeps_text_readable() {
+        use crate::theme::{TEXT, TEXT_DIM, TEXT_DIM_LIGHT, TEXT_LIGHT, contrast};
+        let accents = (0..24).map(|i| Color32::from(egui::ecolor::HsvaGamma { h: i as f32 / 24.0, s: 1.0, v: 1.0, a: 1.0 }))
+            .chain([Color32::from_gray(210), Color32::from_gray(140), Color32::from_rgb(90, 140, 90)]);
+        for accent in accents {
+            for (light, ink) in [(false, [TEXT, TEXT_DIM]), (true, [TEXT_LIGHT, TEXT_DIM_LIGHT])] {
+                let t = page_tint(accent, light);
+                for fill in [t.bg, t.raised] {
+                    for c in ink {
+                        assert!(contrast(c, fill) >= 4.5, "{accent:?} light {light}: {c:?} on {fill:?} is {}", contrast(c, fill));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tint is the picture's hue: a red photo's page is reddish, a grey one's neutral.
+    #[test]
+    fn a_page_tint_keeps_the_pictures_hue() {
+        for light in [false, true] {
+            let red = page_tint(Color32::from_rgb(220, 40, 40), light);
+            assert!(red.bg.r() > red.bg.g() && red.bg.r() > red.bg.b(), "{red:?}");
+            let grey = page_tint(Color32::from_gray(140), light);
+            assert!(grey.bg.r() == grey.bg.g() && grey.bg.g() == grey.bg.b(), "{grey:?}");
+            // Buttons stand apart from the page.
+            assert_ne!(red.raised, red.bg);
+        }
     }
 }
