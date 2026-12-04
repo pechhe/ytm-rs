@@ -215,7 +215,7 @@ fn result(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
             }
             row.add_space(4.0);
             if pill(&mut row, crate::tr!("radio-play-song"), Some(icon::PLAY), false).clicked() {
-                acts.push(Act::Play(t.clone()));
+                acts.push(Act::play(t));
             }
         }
         None => {

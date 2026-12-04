@@ -263,6 +263,20 @@ pub(super) fn media_key(app: &mut App, ev: &souvlaki::MediaControlEvent) -> bool
     Transport::of_media(ev).is_some_and(|cmd| to_station(app, cmd))
 }
 
+fn websocket_skip_command(cmd: &crate::remote::Cmd) -> Option<Transport> {
+    match cmd {
+        crate::remote::Cmd::Next => Some(Transport::Next),
+        crate::remote::Cmd::Prev => Some(Transport::Prev),
+        _ => None,
+    }
+}
+
+/// The WebSocket has already claimed playback on arrival. Its skips go to the bar owner,
+/// like the media keys, but the other WebSocket commands keep their existing behavior.
+pub(super) fn websocket_skip(app: &mut App, cmd: &crate::remote::Cmd) -> bool {
+    websocket_skip_command(cmd).is_some_and(|cmd| to_station(app, cmd))
+}
+
 /// `cmd` while the bar is the radio's, as the bar's own buttons: play or pause (or try
 /// again, once the stream has failed), Next goes live and Previous back 30 seconds.
 /// Whether it was the radio's.
@@ -791,12 +805,18 @@ fn add_station(app: &mut App, url: String, name: String) {
 
 /// What a captured song's buttons ask for.
 enum Act {
-    Play(Track),
+    App(Action),
     Like(Track, u64),
     AddTo(Track),
     Search(String),
     GoBack(i64),
     Remove(String),
+}
+
+impl Act {
+    fn play(track: &Track) -> Self {
+        Self::App(Action::PlayRadioCapture(track.clone()))
+    }
 }
 
 /// A song takes over: the station pauses where it is, still recording, and the bar is the
@@ -811,8 +831,8 @@ pub(super) fn pause_station(app: &mut App) {
 }
 
 pub(super) fn open_capture(app: &mut App, track: Track) {
-    pause_station(app);
     let epoch = app.drop_pending_play();
+    pause_station(app);
     // A failed load leaves its song in the queue but nothing in the player to resume.
     let generation = app.generation;
     if app.audio.status.paused_and_resumable(generation) && app.playing_song().is(&track.id) {
@@ -838,10 +858,7 @@ pub(super) fn finish_capture_resume(app: &mut App) -> bool {
 
 fn apply(app: &mut App, act: Act) {
     match act {
-        Act::Play(t) => {
-            pause_station(app);
-            app.play_list(vec![t], 0);
-        }
+        Act::App(action) => app.apply(action),
         Act::Like(t, epoch) => {
             if !app.liked.contains(&t.id) {
                 let id = t.id.clone();
@@ -1070,7 +1087,7 @@ fn capture_row(ui: &mut Ui, entry: &Capture, snap: &Snapshot, liked: &std::colle
                 acts.push(Act::Like(t.clone(), super::ratings::rating_epoch(ui)));
             }
             if widgets::icon_button(&mut row, icon::PLAY, 16.0, crate::tr!("radio-play-song"), false).clicked() {
-                acts.push(Act::Play(t.clone()));
+                acts.push(Act::play(t));
             }
         }
         None => {
@@ -1306,6 +1323,18 @@ mod tests {
     }
 
     #[test]
+    fn websocket_skips_go_live_and_back_when_the_station_owns_the_bar() {
+        use crate::remote::Cmd;
+        let action = |cmd, playing| websocket_skip_command(cmd).map(|cmd| RadioKey::of(cmd, playing));
+        for playing in [false, true] {
+            assert_eq!(action(&Cmd::Next, playing), Some(RadioKey::Live));
+            assert_eq!(action(&Cmd::Prev, playing), Some(RadioKey::Back));
+            assert_eq!(action(&Cmd::Toggle, playing), None);
+            assert_eq!(action(&Cmd::VolumeUp, playing), None);
+        }
+    }
+
+    #[test]
     fn a_failed_stream_plays_again_rather_than_pausing() {
         let station = crate::radio::stations::presets().into_iter().next();
         let failed_stream = |span: Option<(i64, i64)>, position_ms: Option<i64>| Snapshot {
@@ -1495,6 +1524,34 @@ mod tests {
         assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none(), "the retry would replace the queue Next skips in");
         assert!(!ui.capture_resume_pending());
         assert_eq!(rx.try_recv().unwrap(), crate::remote::Cmd::Next);
+    }
+
+    #[test]
+    fn capture_row_play_dispatches_the_resume_capable_action() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 100.0));
+        let mut entry = Capture::from(sample_capture("Rinse FM", 30, SONGS[0], true));
+        entry.track = Some(Track { id: "heard".into(), ..Default::default() });
+        let mut acts = Vec::new();
+        let mut button = pos2(0.0, 0.0);
+        for pressed in [None, Some(true), Some(false)] {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            if let Some(pressed) = pressed {
+                raw.events.push(egui::Event::PointerMoved(button));
+                raw.events.push(egui::Event::PointerButton {
+                    pos: button, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                // The row's fourth button from the right, after Remove, Add and Like.
+                if pressed.is_none() {
+                    button = pos2(ui.cursor().min.x + ui.available_width() - 122.0, ui.cursor().min.y + CAPTURE_ROW_H / 2.0 - 3.0);
+                }
+                capture_row(ui, &entry, &Snapshot::default(), &Default::default(), &mut acts);
+            });
+            frame.textures_delta.clear();
+        }
+        assert!(matches!(acts.as_slice(), [Act::App(Action::PlayRadioCapture(track))] if track.id == "heard"));
     }
 
     #[test]

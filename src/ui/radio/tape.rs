@@ -272,7 +272,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         match &entry.track {
             Some(t) => {
                 if widgets::icon_button(&mut b, icon::PLAY, 16.0, crate::tr!("radio-play-song"), false).clicked() {
-                    acts.push(Act::Play(t.clone()));
+                    acts.push(Act::play(t));
                 }
             }
             None => {

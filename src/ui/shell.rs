@@ -1903,6 +1903,73 @@ pub(super) fn bar_grid(chrome: &crate::preset::Chrome, full: Rect) -> BarGrid {
     }
 }
 
+const RIGHT_BUTTON_STEP: f32 = 40.0;
+const MIN_RIGHT_BUTTON_STEP: f32 = 23.0;
+const COMPACT_VOLUME_ROOM: f32 = 36.0;
+const FULL_VOLUME_ROOM: f32 = 140.0;
+
+fn transport_outer(tight: bool) -> f32 {
+    if tight { 108.0 } else { 124.0 }
+}
+
+fn transport_extent(chrome: &crate::preset::Chrome, tight: bool) -> f32 {
+    transport_outer(tight) * chrome.transport_gap.clamp(0.7, 1.5)
+        + (18.0 * chrome.icon_scale.clamp(0.75, 1.5) * chrome.transport_scale.clamp(0.75, 1.5) + 16.0) / 2.0
+}
+
+fn right_button_count(edit_transition: bool, tempo: bool) -> f32 {
+    // Now playing, mini player, queue, DJ, lyrics, and output; then the optional buttons.
+    (6 + u8::from(edit_transition) + u8::from(tempo)) as f32
+}
+
+#[derive(Debug, PartialEq)]
+struct SongBarRoom {
+    right_step: f32,
+    tight: bool,
+    compact_vol: bool,
+    time_fits: bool,
+}
+
+fn song_bar_room(chrome: &crate::preset::Chrome, grid: &BarGrid, right_count: f32, song_end: f32, time_w: f32) -> SongBarRoom {
+    let end = |tight| (grid.transport.x + transport_extent(chrome, tight)).max(song_end);
+    let ideal_right = grid.row.right() - RIGHT_BUTTON_STEP * right_count;
+    let tight = ideal_right - end(false) < FULL_VOLUME_ROOM + time_w;
+    // Hide the time before squeezing the buttons; only squeeze them to make room for
+    // the compact volume icon and the rest of the transport on the narrowest bars.
+    let right_step = ((grid.row.right() - end(tight) - COMPACT_VOLUME_ROOM) / right_count)
+        .clamp(MIN_RIGHT_BUTTON_STEP, RIGHT_BUTTON_STEP);
+    let free = grid.row.right() - right_step * right_count - end(tight);
+    let compact_vol = free < FULL_VOLUME_ROOM + time_w || chrome.volume_on_hover || chrome.hide_volume;
+    let time_fits = free >= if compact_vol { COMPACT_VOLUME_ROOM } else { FULL_VOLUME_ROOM } + time_w;
+    SongBarRoom { right_step, tight, compact_vol, time_fits }
+}
+
+fn song_title_width(grid: &BarGrid, room: f32) -> f32 {
+    (grid.row.width() * 0.3 - 110.0).max(80.0).min(room).max(10.0)
+}
+
+/// The artwork center, title start, and room for the title with the song in the middle.
+fn song_bar_place(chrome: &crate::preset::Chrome, grid: &BarGrid, song_text: f32, dislike: bool, right_count: f32) -> (f32, f32, f32) {
+    let row = grid.row;
+    let half_art = grid.art_side / 2.0;
+    let tail = if dislike { 116.0 } else { 80.0 };
+    let title_offset = half_art + 14.0 + chrome.disc_secs.map_or(0.0, |_| grid.art_side * 0.46);
+    let limit = |step| row.right() - step * right_count - COMPACT_VOLUME_ROOM - tail;
+    let art = if grid.song_middle {
+        let desired = row.center().x - (title_offset + song_text.min(song_title_width(grid, f32::INFINITY)) + tail - half_art) / 2.0;
+        let min = row.left() + if dislike { 290.0 } else { 300.0 };
+        desired.max(min)
+            .min(limit(RIGHT_BUTTON_STEP) - title_offset - 10.0)
+            .max(grid.transport.x + transport_extent(chrome, false) + half_art + 4.0)
+    } else {
+        row.left() + 30.0
+    };
+    let title = art + title_offset;
+    // Trim a long song title before making the buttons any smaller than necessary.
+    let room = (limit(RIGHT_BUTTON_STEP) - title).max(40.0).min(limit(MIN_RIGHT_BUTTON_STEP) - title);
+    (art, title, room)
+}
+
 /// One of the transport's buttons, round `at`; lit (with a dot under it) when `active`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transport_button(ui: &mut Ui, chrome: &crate::preset::Chrome, at: Pos2, glyph: char, name: &str, active: bool, size: f32, accent: Color32, dot_floor: f32) -> bool {
@@ -2226,7 +2293,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let art_side = grid.art_side;
     let show_dislike = app.rating_settings.player_button;
     let song_tail = if show_dislike { 116.0 } else { 80.0 };
-    let title_w = |room: f32| (row.width() * 0.3 - 110.0).max(80.0).min(room).max(10.0);
+    let title_w = |room: f32| song_title_width(&grid, room);
     // How wide the longer of the title and byline really is, buttons excluded: without the
     // album that follows the artists (see below), and with it when they leave room for some.
     let (plain_text, album_text) = track.as_ref().map_or((0.0, 0.0), |t| {
@@ -2240,48 +2307,28 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         });
         (plain, album)
     });
-    let right_button_step = 40.0;
-    let speed_w = if app.tempo_on { right_button_step } else { 0.0 };
-    // Where the song goes with its text `song_text` wide: (art's middle, text's left, room for
-    // it with the song in the middle, where its buttons end).
-    let place = |song_text: f32| {
-        let art_x = if song_middle {
-            // The song centred in the bar, never under the transport to its left.
-            let block = art_side + 14.0 + song_text.min(title_w(f32::INFINITY)) + song_tail;
-            let min = if show_dislike { 290.0 } else { 300.0 };
-            (row.center().x - block / 2.0 + art_side / 2.0).max(row.left() + min)
-        } else {
-            row.left() + 30.0
-        };
-        // A record peeking out of the thumbnail takes room before the title.
-        let song_x = art_x + art_side / 2.0 + 14.0 + chrome.disc_secs.map_or(0.0, |_| art_side * 0.46);
-        // Leave room for the right-hand controls even when volume has folded into its icon.
-        let middle_room = row.right() - 240.0 - speed_w - song_tail - song_x;
-        let song_end = song_x + if track.is_some() { song_text.min(title_w(middle_room)) + song_tail } else { 0.0 };
-        (art_x, song_x, middle_room, song_end)
-    };
-    // Room between the repeat button's edge (plus a gap) and the speed/output/lyrics/queue/expand/
-    // mini player buttons. The volume with its slider takes 140 px plus the time; the icon alone, 36.
-    // (Transport tightened, volume folded into its icon, room for the time.)
-    let fits = |song_end: f32| {
-        let free = |half: f32| row.right() - 200.0 - speed_w - if song_middle { song_end } else { row.center().x + half + 12.0 };
-        let tight = free(141.0) < 140.0 + time_w;
-        let half = if tight { 125.0 } else { 141.0 };
-        let compact_vol = free(half) < 140.0 + time_w || chrome.volume_on_hover || chrome.hide_volume;
-        (tight, compact_vol, free(half) >= if compact_vol { 36.0 } else { 140.0 } + time_w)
+    let dj_on = app.dj_on();
+    let edit_transition = dj_on || app.dj.panel.is_some();
+    let right_count = right_button_count(edit_transition, app.tempo_on);
+    let place = |text: f32| {
+        let (art, title, room) = song_bar_place(chrome, &grid, text, show_dislike, right_count);
+        let song_end = if song_middle && track.is_some() { title + text.min(title_w(room)).max(10.0) + song_tail } else { 0.0 };
+        (art, title, room, song_bar_room(chrome, &grid, right_count, song_end, time_w))
     };
     // The album only takes room that's free: never the volume slider's or the time's.
-    let album_fits = fits(place(album_text).3) == fits(place(plain_text).3);
-    let (art_x, song_x, middle_room, song_end) = place(if album_fits { album_text } else { plain_text });
-    let (tight, compact_vol, time_fits) = fits(song_end);
-    let half = if tight { 125.0 } else { 141.0 };
+    let plain = place(plain_text);
+    let album = place(album_text);
+    let album_fits = album.3 == plain.3;
+    let (art_x, song_x, middle_room, room) = if album_fits { album } else { plain };
+    let SongBarRoom { right_step, tight, compact_vol, time_fits } = room;
+    let shuffle_left = grid.transport.x - transport_extent(chrome, tight);
     let show_time = time_fits && !time_under && chrome.time_at != crate::preset::TimeAt::AboveProgress;
     // In a narrow window the thumbs-down folds into the song's menu (Dislike is there too)
     // rather than leave the title a few points: it was cut to "…" at the smallest size. Only
     // with the song on the left, where the room depends on the window's width alone. A disliked
     // song keeps it: the red thumb is all that shows it, and the menu can't take it back.
     let disliked = app.playing_track().is_some_and(|t| app.ratings.get(&t.id) == Some(crate::ytm::SongRating::Dislike));
-    let show_dislike = show_dislike && (song_middle || disliked || row.center().x - half - 32.0 - 116.0 - song_x >= MIN_TITLE_W);
+    let show_dislike = show_dislike && (song_middle || disliked || shuffle_left - 14.0 - 116.0 - song_x >= MIN_TITLE_W);
     let song_tail = if show_dislike { 116.0 } else { 80.0 };
 
     // Left: now playing
@@ -2292,7 +2339,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let block_slot = chrome.track_block.map(|_| ui.painter().add(egui::Shape::Noop));
         let x = song_x;
         // With the song on the left, its buttons end before the shuffle button.
-        let room = if song_middle { middle_room } else { row.center().x - half - 18.0 - 14.0 - song_tail - x };
+        let room = if song_middle { middle_room } else { shuffle_left - 14.0 - song_tail - x };
         let w = title_w(room);
         // Right click on the song has everything about it, like on any song's row. Registered
         // first, so the art, title and artist links above it keep their clicks; they get the
@@ -2504,7 +2551,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let at = center + vec2(dx * chrome.transport_gap.clamp(0.7, 1.5), 0.0);
         transport_button(ui, chrome, at, glyph, name, active, size, accent, dot_floor)
     };
-    let (outer, inner) = if tight { (108.0, 56.0) } else { (124.0, 64.0) };
+    let outer = transport_outer(tight);
+    let inner = if tight { 56.0 } else { 64.0 };
     if ctl(ui, -outer, icon::SHUFFLE, crate::tr!("ui-shuffle"), app.queue.shuffled(), 18.0) {
         app.toggle_shuffle();
     }
@@ -2546,13 +2594,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
 
     // Right: time, volume, lyrics, queue, expand
     let mut rx = row.right();
-    let size = 18.0 * bar_scale;
-    // The button is the icon's size plus 16: centred, whatever the theme scales it to. No
-    // wider than the step to the next, so a big icon doesn't take the next one's clicks.
-    let button_rect = |x| Rect::from_center_size(pos2(x - 18.0, cy), vec2((size + 16.0).min(right_button_step), size + 16.0));
+    let size = (18.0 * bar_scale).min(right_step - 16.0);
+    let button_rect = |x| Rect::from_center_size(pos2(x - right_step / 2.0 + 2.0, cy), Vec2::splat(size + 16.0));
     let mut right_btn = |ui: &mut Ui, glyph: char, name: &str, active: bool| -> egui::Response {
         let r = button_rect(rx);
-        rx -= right_button_step;
+        rx -= right_step;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         child.multiply_opacity(bar_rest);
         let resp = icon_button(&mut child, glyph, size, name, active);
@@ -2574,7 +2620,6 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // DJ mixing: a click turns it on for the session, or off (whichever turned it on);
     // a right-click opens Edit transition. While it's on, Edit transition has a button
     // of its own beside it.
-    let dj_on = app.dj_on();
     let dj_btn = right_btn(ui, icon::DISC_3, app.dj_tip(), dj_on);
     if dj_btn.clicked() {
         app.dj_click();
@@ -2582,7 +2627,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if dj_btn.secondary_clicked() {
         app.dj_open_panel(None);
     }
-    if dj_on || app.dj.panel.is_some() {
+    if edit_transition {
         let open = app.dj_panel_shown();
         let edit = right_btn(ui, ' ', crate::tr!("dj-edit-transition"), open);
         super::dj::edit_glyph(ui, &edit, size, open);
@@ -2623,7 +2668,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     }
     if app.tempo_on {
         tempo_button(app, ui, button_rect(rx), size, bar_rest, accent, dot_floor);
-        rx -= right_button_step;
+        rx -= right_step;
     }
     // Volume: a slider beside its icon, or in a narrow window the icon alone with the
     // slider in a small popup above it while the pointer is over either. A theme that
@@ -3028,6 +3073,50 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
 #[cfg(test)]
 mod tests {
     use super::{BG_BRIGHTNESS, BG_SPEED, QUEUE_W, autoplay_toggle, load_anim_speed, load_factor, fitted_sidebar_w, load_queue_w, logo_in_bar, parse_sidebar_w, save_anim_speed, search_box_layout, tempo_parts};
+
+    #[test]
+    fn song_bar_controls_clear_each_other_in_every_theme() {
+        use super::{bar_grid, right_button_count, song_bar_place, song_bar_room, song_title_width, transport_extent, COMPACT_VOLUME_ROOM, FULL_VOLUME_ROOM};
+        use egui::{Pos2, Rect, vec2};
+        for theme in crate::preset::all() {
+            let chrome = &theme.chrome;
+            for window in [760.0, 900.0, 1200.0] {
+                let width = if chrome.player_bar == crate::preset::PlayerBar::Floating {
+                    (window - 2.0 * chrome.bar_margin[0]).min(chrome.bar_max_px.unwrap_or(f32::INFINITY))
+                } else {
+                    window
+                };
+                let grid = bar_grid(chrome, Rect::from_min_size(Pos2::ZERO, vec2(width, chrome.bar_height)));
+                for edit in [false, true] {
+                    for tempo in [false, true] {
+                        for dislike in [false, true] {
+                            let at = format!("{} at {window} px (Edit: {edit}, speed: {tempo}, Dislike: {dislike})", theme.id);
+                            let count = right_button_count(edit, tempo);
+                            assert_eq!(count, 6.0 + if edit { 1.0 } else { 0.0 } + if tempo { 1.0 } else { 0.0 });
+                            let tail = if dislike { 116.0 } else { 80.0 };
+                            let (art, title, room) = song_bar_place(chrome, &grid, 2_000.0, dislike, count);
+                            let middle_end = if grid.song_middle { title + song_title_width(&grid, room) + tail } else { 0.0 };
+                            let time_w = if theme.app.all_bold { 88.0 } else { 76.0 };
+                            let plan = song_bar_room(chrome, &grid, count, middle_end, time_w);
+                            let extent = transport_extent(chrome, plan.tight);
+                            let transport_min = grid.transport.x - extent;
+                            let transport_max = grid.transport.x + extent;
+                            if grid.song_middle {
+                                assert!(transport_max <= art - grid.art_side / 2.0, "{at}: Repeat overlaps the cover");
+                            } else {
+                                let title_w = song_title_width(&grid, transport_min - 14.0 - tail - title);
+                                assert!(title + title_w + tail <= transport_min, "{at}: song buttons overlap Shuffle");
+                            }
+                            let time_right = grid.row.right() - count * plan.right_step
+                                - if plan.compact_vol { COMPACT_VOLUME_ROOM } else { FULL_VOLUME_ROOM };
+                            let time_left = time_right - if plan.time_fits { time_w } else { 0.0 };
+                            assert!(time_left + 0.01 >= transport_max.max(middle_end), "{at}: time or volume overlaps the song or Repeat ({plan:?})");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn tempo_tooltip_only_lists_changes_from_normal() {
