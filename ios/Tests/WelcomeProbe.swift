@@ -35,6 +35,33 @@ struct WelcomeProbe {
         for url in ["a", "b", "c", "b"] { picks = RadioPicks.toggled(picks, url) }
         check(picks == ["a", "c"], "picking again unpicks: \(picks)")
 
+        // A notification pressed (launching the app, or with the welcome up) puts it away
+        // for the run, not as seen: the next launch opens where it was left.
+        var state = WelcomeState(saved: "stations")
+        check(state.step == .stations, "left on Stations")
+        state.notificationOpened()
+        check(state.step == nil, "a notification puts it away")
+        check(WelcomeState(saved: state.saved).step == .stations, "back at the next launch")
+        var fresh = WelcomeState(saved: nil)
+        fresh.notificationOpened()
+        check(fresh.step == nil && WelcomeState(saved: fresh.saved).step == .welcome, "never shown: still to be shown")
+        fresh.restart()
+        check(fresh.step == .welcome, "shown again from Settings")
+        state.go(nil)
+        check(WelcomeState(saved: state.saved).step == nil, "finished: seen")
+
+        // The Shows step's stations, from the station list as the app has it (presets and
+        // the user's own): a station of the user's is there; picks no longer stations
+        // count for nothing, and with only those, the built-in stations' shows.
+        typealias S = (url: String, added: Bool, shows: Bool)
+        let stations: [S] = [("rinse", false, true), ("nts1", false, true), ("nts2", false, true), ("bbc6", false, true), ("wwfm", false, false), ("mine", true, true)]
+        let showsOf = { (picks: [String]) in WelcomeShows.stations(stations, picks: picks, url: \.url, added: \.added, listsShows: \.shows).map(\.url) }
+        check(showsOf([]) == ["rinse", "nts1", "nts2", "bbc6"], "none picked: \(showsOf([]))")
+        check(showsOf(["gone"]) == showsOf([]), "only a stale pick: \(showsOf(["gone"]))")
+        check(showsOf(["gone", "bbc6", "mine"]) == ["bbc6", "mine"], "stale among real: \(showsOf(["gone", "bbc6", "mine"]))")
+        check(showsOf(["wwfm"]) == [], "picked, but without a schedule")
+        check(RadioPicks.valid(["gone", "mine"], among: stations.map(\.url)) == ["mine"], "valid picks")
+
         // Each show once from now, a rerun the same show.
         let shows: [(String, Int64, Int64)] = [("Early", 0, 10), ("Morning Show", 10, 20), ("Late", 20, 30), ("Morning Show (R)", 30, 40), ("Night", 40, 50)]
         let listed = WelcomeShows.upcoming(shows, nowMs: 15, most: 10, title: { $0.0 }, endMs: { $0.2 }).map(\.0)

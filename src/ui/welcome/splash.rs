@@ -58,6 +58,11 @@ impl Clock {
         }
         Some(Phase { t, leaving: k })
     }
+
+    /// Gone at once, as for a notification pressed: nothing over its station.
+    pub(super) fn end(&mut self) {
+        self.gone = true;
+    }
 }
 
 /// How the mark turns at `t` seconds: one turn that slows into facing front, tipping

@@ -2128,6 +2128,8 @@ impl eframe::App for App {
         }
         // A followed show's notification, pressed: its station, live.
         if radio::notification_opened(self) {
+            // Its station, not the welcome over it: that's back at the next launch.
+            self.welcome.notification_opened();
             self.start_hidden = None;
             self.bring_back(ctx, wayland);
             self.actions.push(Action::Go(Page::Radio));

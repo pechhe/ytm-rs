@@ -1221,8 +1221,13 @@ pub(super) fn all_stations(app: &App) -> Vec<Station> {
 
 /// Every station, presets then those added, without the picks put first.
 pub(super) fn listed_stations(app: &App) -> Vec<Station> {
+    stations_with(&app.radio_ui.added)
+}
+
+/// The presets, then the user's own `added`.
+pub(super) fn stations_with(added: &[RadioStation]) -> Vec<Station> {
     let mut all = crate::radio::stations::presets();
-    all.extend(app.radio_ui.added.iter().map(|a| Station {
+    all.extend(added.iter().map(|a| Station {
         name: a.name.clone(),
         url: a.url.clone(),
         about: host_of(&a.url),
@@ -1230,6 +1235,13 @@ pub(super) fn listed_stations(app: &App) -> Vec<Station> {
         logo: a.logo.clone().filter(|l| !l.is_empty()),
     }));
     all
+}
+
+/// The user's own stations read again from the library, now, for a screen that lists
+/// them before Radio has been opened this run (the welcome's), and their logos looked for.
+pub(super) fn read_stations(app: &mut App) {
+    app.radio_ui.added = app.library_db.radio_stations().unwrap_or_default();
+    find_logos(app);
 }
 
 /// The stations picked (by address) first, in the order picked, then the rest as they

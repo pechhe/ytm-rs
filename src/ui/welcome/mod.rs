@@ -4,7 +4,9 @@
 //! app's root (`gate`) in the splash's look (`crate::splash`): the splash over whatever's
 //! drawn beneath it, the welcome in place of the app.
 //!
-//! Leaving partway keeps the step it was on, and it opens there at the next launch.
+//! Leaving partway keeps the step it was on, and it opens there at the next launch. A
+//! followed show's notification, pressed, puts it away for the rest of that run (and the
+//! splash with it), so the station it opens is what's seen; it's back at the next launch.
 
 mod splash;
 mod steps;
@@ -128,6 +130,13 @@ pub(super) struct Welcome {
     shows_since: Option<f64>,
     /// The step's height as last drawn, to centre it.
     last_height: Option<(Step, f32)>,
+    /// Put away for this run (a notification was pressed), where it was left kept.
+    hidden: bool,
+    /// The step whose screen has read what it shows (`steps::opening`).
+    read: Option<Step>,
+    /// Whether a Spotify sign-in is saved, as last read (only when asked: reading it
+    /// changes nothing, unlike reading the account, which drops one Spotify turns down).
+    spotify_saved: Option<bool>,
 }
 
 impl Welcome {
@@ -140,7 +149,7 @@ impl Welcome {
             Some(key) => Step::from_key(key).map_or(Progress::load(saved), Progress::At),
             None => Progress::load(saved),
         };
-        Self { progress, splash: splash::Clock::default(), opened: None, shows_since: None, last_height: None }
+        Self { progress, splash: splash::Clock::default(), opened: None, shows_since: None, last_height: None, hidden: false, read: None, spotify_saved: None }
     }
 
     pub(super) fn save(&self, storage: &mut dyn eframe::Storage) {
@@ -150,13 +159,24 @@ impl Welcome {
     }
 
     fn step(&self) -> Option<Step> {
-        self.progress.step()
+        if self.hidden { None } else { self.progress.step() }
+    }
+
+    /// A followed show's notification was pressed: the welcome (and the splash) make way
+    /// for its station for the rest of this run, without counting as seen.
+    pub(super) fn notification_opened(&mut self) {
+        self.hidden = true;
+        self.splash.end();
+        self.opened = None;
+        self.shows_since = None;
+        self.read = None;
     }
 
     fn go(&mut self, step: Step, now: f64) {
         let from = self.step().map_or(0, Step::index);
         self.opened = Some((now, if step.index() >= from { 1.0 } else { -1.0 }));
         self.progress = Progress::At(step);
+        self.read = None;
     }
 
     fn finish(&mut self) {
@@ -168,6 +188,8 @@ impl Welcome {
     /// Settings › Set up again: the welcome from its first step, now.
     pub(super) fn restart(&mut self) {
         self.progress = Progress::At(Step::Welcome);
+        self.hidden = false;
+        self.read = None;
         self.opened = None;
         self.shows_since = None;
     }
@@ -229,17 +251,23 @@ pub(super) fn gate(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) 
 fn facts(app: &App) -> Facts {
     Facts {
         signed_in: app.logged_in,
-        // Unknown is signed in, not read yet.
-        spotify: matches!(*app.transfer.account.lock().unwrap(), crate::transfer::Account::SignedIn { .. } | crate::transfer::Account::Unknown | crate::transfer::Account::Loading),
-        picked: !app.radio_ui.picked.is_empty(),
+        spotify: steps::spotify_connected(app),
+        picked: !valid_picks(&super::radio::listed_stations(app), &app.radio_ui.picked).is_empty(),
         followed: !app.radio.alerts.follows().is_empty(),
     }
 }
 
+/// The picks that are still stations, in the order picked: one removed since, or from
+/// another copy's settings, counts for nothing.
+fn valid_picks(all: &[Station], picked: &[String]) -> Vec<String> {
+    picked.iter().filter(|p| all.iter().any(|s| s.url == **p)).cloned().collect()
+}
+
 /// The stations whose shows the Shows step lists: those picked that list their shows, or,
-/// with none picked, every station that does.
+/// with none of the picks still a station, every built-in station that does.
 fn show_stations(all: &[Station], picked: &[String]) -> Vec<Station> {
     let listed = |s: &&Station| ytm_core::radio::shows::source(&s.url).is_some();
+    let picked = valid_picks(all, picked);
     if picked.is_empty() {
         return all.iter().filter(|s| !s.added).filter(listed).cloned().collect();
     }
@@ -337,6 +365,65 @@ mod tests {
         assert_eq!(urls(show_stations(&all, &[plain.into(), nts.into()])), [nts]);
         // None picked: the built-in stations with schedules.
         assert_eq!(urls(show_stations(&all, &[])), [rinse, nts]);
+    }
+
+    #[test]
+    fn a_notification_puts_the_welcome_away_until_the_next_launch() {
+        // Left on Stations last time; this launch (or while it's up) a followed show's
+        // notification is pressed, through the hook the OS's press goes through.
+        let mut w = Welcome::new(Some("stations"));
+        assert_eq!(w.step(), Some(Step::Stations));
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        {
+            assert!(crate::radio::alerts::dev_press("https://stream-relay-geo.ntslive.net/stream", "NTS 1"));
+            assert!(crate::radio::alerts::take_opened().iter().any(|(url, _)| url.ends_with("/stream")));
+        }
+        w.notification_opened();
+        // Not shown, nor the splash, for the rest of the run: the station is what's seen.
+        assert_eq!(w.step(), None);
+        assert_eq!(w.splash.phase(0.0, false, false), None);
+        // But not seen: the next launch opens where it was left.
+        assert_eq!(w.progress.saved(), Some("stations"));
+        assert_eq!(Welcome::new(w.progress.saved()).step(), Some(Step::Stations));
+        // Never shown before: still to be shown.
+        let mut fresh = Welcome::new(None);
+        fresh.notification_opened();
+        assert_eq!(fresh.step(), None);
+        assert_eq!(Welcome::new(fresh.progress.saved()).step(), Some(Step::Welcome));
+        // Asked for again from Settings, it shows.
+        fresh.restart();
+        assert_eq!(fresh.step(), Some(Step::Welcome));
+    }
+
+    #[test]
+    fn a_station_of_ones_own_in_the_library_is_there_to_pick() {
+        // As in a library copied from another Mac, before Radio has been opened.
+        let db = crate::library_db::LibraryDb::open(&std::env::temp_dir().join(format!("ytm-welcome-{}", uuid::Uuid::new_v4()))).unwrap();
+        let own = "https://example.com/my-station.mp3";
+        db.add_radio_station(own, "My Station").unwrap();
+        let all = super::super::radio::stations_with(&db.radio_stations().unwrap());
+        let mine = all.iter().find(|s| s.url == own).expect("the user's station is listed");
+        assert!(mine.added && mine.name == "My Station");
+        // The presets come first, and all of them.
+        assert_eq!(all.len(), crate::radio::stations::presets().len() + 1);
+        // Picked, it counts.
+        assert_eq!(valid_picks(&all, &[own.into()]), [own]);
+    }
+
+    #[test]
+    fn picks_no_longer_stations_count_for_nothing() {
+        let db = crate::library_db::LibraryDb::open(&std::env::temp_dir().join(format!("ytm-welcome-{}", uuid::Uuid::new_v4()))).unwrap();
+        let all = super::super::radio::stations_with(&db.radio_stations().unwrap());
+        let defaults = show_stations(&all, &[]);
+        assert!(!defaults.is_empty(), "the built-in stations list their shows");
+        // Only a stale pick (a station removed, or another copy's): the default shows.
+        let stale = ["https://example.com/removed.mp3".to_owned()];
+        assert!(valid_picks(&all, &stale).is_empty());
+        let urls = |v: Vec<Station>| v.into_iter().map(|s| s.url).collect::<Vec<_>>();
+        assert_eq!(urls(show_stations(&all, &stale)), urls(defaults));
+        // A stale pick beside a real one: the real one's.
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        assert_eq!(urls(show_stations(&all, &[stale[0].clone(), nts.into()])), [nts]);
     }
 
     #[test]

@@ -25,6 +25,24 @@ enum WelcomeProgress {
     static func saved(_ step: WelcomeStep?) -> String { step?.rawValue ?? seen }
 }
 
+/// The welcome this run: how far it's got, as saved, and whether a followed show's
+/// notification has put it away until the next launch (its station is what's seen then;
+/// the welcome isn't counted as seen).
+struct WelcomeState: Equatable {
+    var saved: String?
+    var hidden = false
+
+    var step: WelcomeStep? { hidden ? nil : WelcomeProgress.step(saved: saved) }
+
+    mutating func go(_ to: WelcomeStep?) { saved = WelcomeProgress.saved(to) }
+    mutating func notificationOpened() { hidden = true }
+    /// Settings › Show Welcome Again.
+    mutating func restart() {
+        hidden = false
+        go(.welcome)
+    }
+}
+
 /// The stations picked in the welcome, by address in the order picked, kept on this device
 /// only (not in the library, so not synced). They come first wherever stations are listed.
 enum RadioPicks {
@@ -39,6 +57,12 @@ enum RadioPicks {
             let pb = picks.firstIndex(of: url(b.element)) ?? Int.max
             return pa != pb ? pa < pb : a.offset < b.offset
         }.map(\.element)
+    }
+
+    /// The picks that are still stations, in the order picked: one removed since counts
+    /// for nothing.
+    static func valid(_ picks: [String], among urls: [String]) -> [String] {
+        picks.filter(urls.contains)
     }
 
     /// Picks `url`, or unpicks it, keeping the order picked.
@@ -57,6 +81,16 @@ enum WelcomeShows {
             if seen.insert(key(title(show))).inserted { out.append(show) }
         }
         return out
+    }
+
+    /// The stations whose shows the Shows step lists: those picked that list their shows,
+    /// in the order picked, or with none of the picks still a station, the built-in ones
+    /// that do.
+    static func stations<T>(_ all: [T], picks: [String], url: (T) -> String, added: (T) -> Bool, listsShows: (T) -> Bool) -> [T] {
+        let listed = all.filter(listsShows)
+        let picks = RadioPicks.valid(picks, among: all.map(url))
+        if picks.isEmpty { return listed.filter { !added($0) } }
+        return RadioPicks.pickedFirst(listed.filter { picks.contains(url($0)) }, picks: picks, url: url)
     }
 
     /// A title as compared: lower case, without what's in brackets at its end.

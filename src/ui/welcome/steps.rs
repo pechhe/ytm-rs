@@ -56,11 +56,17 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64) {
         let g = widgets::galley(ui, label, theme::semibold(13.5), theme::text_dim(), f32::INFINITY);
         let r = Rect::from_min_size(pos2(screen.right() - 28.0 - g.size().x, screen.top() + 28.0 - g.size().y / 2.0), g.size()).expand(6.0);
         let resp = ui.interact(r, egui::Id::unique("welcome-skip-setup"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = widgets::named(resp, label);
         let color = if resp.hovered() { theme::text() } else { theme::text_dim() };
         ui.painter().galley(r.min + vec2(6.0, 6.0), g, color);
         if resp.clicked() {
             go = Some(Go::Finish);
         }
+    }
+
+    if app.welcome.read != Some(step) {
+        opening(app, step);
+        app.welcome.read = Some(step);
     }
 
     // The step, sliding in from the side it came from.
@@ -111,7 +117,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64) {
         _ => (crate::tr!("welcome-skip"), false),
     };
     let mut right = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)));
-    if pill(&mut right, label, None, primary).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    if pill(&mut right, label, None, primary).clicked() || enter_is_next(&ctx) {
         go = Some(if step == Step::Done { Go::Finish } else { Go::Next });
     }
 
@@ -143,6 +149,28 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64) {
         let ms = if matches!(step, Step::Welcome | Step::Done) { 33 } else { 66 };
         ctx.request_repaint_after(std::time::Duration::from_millis(ms));
     }
+}
+
+/// Enter is Next (or Start listening) unless a control has the keyboard: then it's that
+/// control's (Back, say, pressed from the keyboard).
+fn enter_is_next(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Enter)) && ctx.memory(|m| m.focused().is_none())
+}
+
+/// As a step opens, what it shows read afresh: the stations from the library (Radio may
+/// not have been opened yet this run), and whether a Spotify sign-in is saved.
+fn opening(app: &mut App, step: Step) {
+    match step {
+        Step::Stations | Step::Shows | Step::Done => radio::read_stations(app),
+        Step::Spotify => app.welcome.spotify_saved = Some(app.transfer.saved()),
+        Step::Welcome | Step::YouTube => {}
+    }
+}
+
+/// Whether Spotify is connected, as far as is known without reading the account (which
+/// would drop a sign-in Spotify turns down): its account already read, or a sign-in saved.
+pub(super) fn spotify_connected(app: &App) -> bool {
+    matches!(*app.transfer.account.lock().unwrap(), Account::SignedIn { .. }) || app.welcome.spotify_saved == Some(true)
 }
 
 impl App {
@@ -249,36 +277,44 @@ fn spotify(app: &mut App, ui: &mut Ui) {
     title(ui, crate::tr!("welcome-spotify-title"));
     line(ui, crate::tr!("welcome-spotify-line"));
     ui.add_space(26.0);
-    let xfer = app.transfer.clone();
-    xfer.ensure_account(&app.backend);
-    let account = match &*xfer.account.lock().unwrap() {
-        Account::SignedIn { name, .. } => Some(Ok(name.clone())),
-        Account::Unknown | Account::Loading => None,
-        Account::Failed(e) => Some(Err(Some(e.clone()))),
-        Account::SignedOut => Some(Err(None)),
-    };
-    if xfer.signing_in.load(std::sync::atomic::Ordering::Relaxed) {
+    if app.transfer.signing_in.load(std::sync::atomic::Ordering::Relaxed) {
+        // Read again once the sign-in window closes.
+        app.welcome.read = None;
         widgets::loader(ui);
         ui.add_space(8.0);
         line(ui, crate::tr!("settings-sign-in-finish"));
         return;
     }
-    match account {
-        Some(Ok(name)) => {
-            ticked(ui, &crate::tr!("transfer-signed-in-as", name = name.as_str()), true);
-            ui.add_space(10.0);
-            line(ui, crate::tr!("welcome-spotify-after"));
-        }
-        None => widgets::loader(ui),
-        Some(Err(why)) => {
+    match spotify_status(&app.transfer.account.lock().unwrap(), app.welcome.spotify_saved == Some(true)) {
+        Connection::As(name) => ticked(ui, &crate::tr!("transfer-signed-in-as", name = name.as_str()), true),
+        Connection::Saved => ticked(ui, crate::tr!("welcome-done-spotify"), true),
+        Connection::Not => {
             if pill(ui, crate::tr!("transfer-sign-in-spotify"), Some(icon::LIST_MUSIC), true).clicked() {
                 app.start_spotify_sign_in(ui.ctx());
             }
-            if let Some(why) = why {
-                ui.add_space(10.0);
-                line(ui, &why);
-            }
+            return;
         }
+    }
+    ui.add_space(10.0);
+    line(ui, crate::tr!("welcome-spotify-after"));
+}
+
+/// What the Spotify step says.
+#[derive(Debug, PartialEq)]
+enum Connection {
+    /// Signed in, the account read (by Copy playlists, say): as whom.
+    As(String),
+    /// A sign-in saved, the account not read: the step doesn't read it, as that drops a
+    /// sign-in Spotify turns down; only Connect here (or signing out on Transfer) changes it.
+    Saved,
+    Not,
+}
+
+fn spotify_status(account: &Account, saved: bool) -> Connection {
+    match account {
+        Account::SignedIn { name, .. } => Connection::As(name.clone()),
+        _ if saved => Connection::Saved,
+        _ => Connection::Not,
     }
 }
 
@@ -450,7 +486,8 @@ fn done(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64, still: bool, dar
     }
     if facts.picked {
         ui.add_space(6.0);
-        ticked(ui, &crate::tr!("welcome-done-stations", count = app.radio_ui.picked.len()), true);
+        let picked = super::valid_picks(&radio::listed_stations(app), &app.radio_ui.picked).len();
+        ticked(ui, &crate::tr!("welcome-done-stations", count = picked), true);
     }
     if facts.followed {
         ui.add_space(6.0);
@@ -469,6 +506,59 @@ mod tests {
 
     fn show(title: &str, start: i64, end: i64) -> Show {
         Show { title: title.into(), start_ms: start, end_ms: end, ..Default::default() }
+    }
+
+    #[test]
+    fn showing_the_spotify_step_leaves_a_stale_sign_in_alone() {
+        let dir = std::env::temp_dir().join(format!("ytm-welcome-spotify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A sign-in Spotify would turn down (it expired, or was signed out elsewhere).
+        crate::vault::set(crate::transfer::VAULT, &dir, b"stale-sp_dc").unwrap();
+        let db = crate::library_db::LibraryDb::open(&std::env::temp_dir().join(format!("ytm-welcome-{}", uuid::Uuid::new_v4()))).unwrap();
+        let xfer = crate::transfer::Transfer::new(&dir, std::sync::Arc::new(|| {}), db);
+        // What the step reads, as it opens and each frame after.
+        let saved = xfer.saved();
+        for _ in 0..3 {
+            assert_eq!(spotify_status(&xfer.account.lock().unwrap(), saved), Connection::Saved);
+        }
+        // Nothing asked of Spotify, and the sign-in kept.
+        assert!(matches!(*xfer.account.lock().unwrap(), Account::Unknown));
+        assert_eq!(crate::vault::get(crate::transfer::VAULT, &dir).as_deref(), Some(&b"stale-sp_dc"[..]));
+        crate::vault::delete(crate::transfer::VAULT, &dir);
+        // None saved: Connect.
+        assert!(!xfer.saved());
+        assert_eq!(spotify_status(&Account::Unknown, false), Connection::Not);
+        assert_eq!(spotify_status(&Account::SignedIn { name: "Henry".into(), library: Default::default(), folders: Default::default() }, false), Connection::As("Henry".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One frame with Enter pressed or not, `focus` on a button there (Back) or not:
+    /// whether Enter was taken as Next.
+    fn frame(ctx: &egui::Context, enter: bool, focus: bool) -> bool {
+        let mut input = egui::RawInput::default();
+        if enter {
+            input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        let mut next = false;
+        let mut out = ctx.run_ui(input, |ui| {
+            let back = ui.button("Back");
+            if focus {
+                back.request_focus();
+            }
+            next = enter_is_next(ui.ctx());
+        });
+        out.textures_delta.clear();
+        next
+    }
+
+    #[test]
+    fn enter_is_next_only_when_no_control_has_the_keyboard() {
+        let ctx = egui::Context::default();
+        frame(&ctx, false, false);
+        assert!(frame(&ctx, true, false));
+        // Back focused (tabbed to): Enter presses Back, not Next.
+        frame(&ctx, false, true);
+        assert!(!frame(&ctx, true, true));
     }
 
     #[test]
