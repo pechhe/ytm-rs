@@ -165,6 +165,11 @@ impl Follow {
         out
     }
 
+    /// Every series ID it's known by: its own, and each it was kept as one with's.
+    pub fn ids(&self) -> Vec<String> {
+        self.known().into_iter().map(|k| k.id).collect()
+    }
+
     /// Itself, and each it was kept as one with, as followed.
     fn followed_as(&self) -> Vec<FollowedAs> {
         let mut out = vec![FollowedAs { key: self.key.clone(), title: self.title.clone() }];

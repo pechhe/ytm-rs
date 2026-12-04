@@ -1620,13 +1620,14 @@ impl LibraryDb {
         Self::read_radio_follows(&self.conn.lock().unwrap())
     }
 
-    /// One per show (`follow::canonical`), but none for a show kept by the ID of a row this
-    /// version can't read: that row (a later version's, perhaps a later change) has the say
-    /// over it here, until it's followed or unfollowed here.
+    /// One per show (`follow::canonical`), but none for a show known by any ID
+    /// (`Follow::ids`) of a row this version can't read: that row (a later version's,
+    /// perhaps a later change) has the say over it here, until it's followed or unfollowed
+    /// here.
     fn read_radio_follows(conn: &Connection) -> Result<Vec<crate::radio::follow::Follow>> {
         let (read, unread) = Self::radio_follow_rows(conn)?;
         let all = crate::radio::follow::canonical(read.into_iter().map(|(_, f)| f));
-        Ok(all.into_iter().filter(|f| !unread.contains(&f.id)).collect())
+        Ok(all.into_iter().filter(|f| !f.ids().iter().any(|id| unread.contains(id))).collect())
     }
 
     /// Each row kept that this version can read, by its ID, and the IDs of those it can't
@@ -1659,12 +1660,14 @@ impl LibraryDb {
     }
 
     /// Keeps `incoming` with what's kept, made again as a whole (`follow::canonical`): one
-    /// per show, the same whatever order they came in. Only the rows read are made again. One
-    /// this version can't read (a later one's, perhaps a later change) stays as it is; a show
-    /// that would be kept by its ID isn't, and the rows read for it stay as they were too,
-    /// unless it's the show of `local`, a follow or unfollow made here just now, which has
-    /// the say over it. A sync or the migration has none. Within `conn`'s transaction, so a
+    /// per show, the same whatever order they came in. Within `conn`'s transaction, so a
     /// failure leaves what was kept as it was. What's kept now, of what was made again.
+    ///
+    /// With a row this version can't read (a later version's, perhaps a later change), a
+    /// sync or the migration (`local` none) writes nothing at all: an older follow can't come
+    /// back past it, under any ID. A follow or unfollow made here (`local`) still has the say
+    /// over its show: it takes over every such row of an ID its show is known by; the rows of
+    /// other shows known by one stay as they were, as does the row itself.
     fn keep_radio_follows(
         conn: &Connection,
         incoming: &[crate::radio::follow::Follow],
@@ -1672,14 +1675,23 @@ impl LibraryDb {
     ) -> Result<Vec<crate::radio::follow::Follow>> {
         debug_assert!(!conn.is_autocommit(), "follows are rewritten within a transaction");
         let (rows, unread) = Self::radio_follow_rows(conn)?;
+        if local.is_none() && !unread.is_empty() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("radio follows: {} kept by a later version, so follows aren't synced or migrated here", unread.len()));
+            return Ok(Vec::new());
+        }
         let all = crate::radio::follow::canonical(rows.iter().map(|(_, f)| f.clone()).chain(incoming.iter().cloned()));
-        let (held, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| unread.contains(&f.id) && !local.is_some_and(|l| f.same_series(l)));
+        let theirs = |f: &crate::radio::follow::Follow| f.ids().iter().any(|id| unread.contains(id));
+        let (held, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| theirs(f) && !local.is_some_and(|l| f.same_series(l)));
         for (id, f) in &rows {
             if !held.iter().any(|h| h.same_series(f)) {
                 conn.execute("DELETE FROM radio_follows WHERE id = ?1", params![id])?;
             }
         }
         for f in &all {
+            for id in f.ids().iter().filter(|id| unread.contains(id)) {
+                conn.execute("DELETE FROM radio_follows WHERE id = ?1", params![id])?;
+            }
             conn.execute(
                 "INSERT OR REPLACE INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)",
                 params![f.id, serde_json::to_string(f)?, f.updated_at_ms],
@@ -2534,7 +2546,8 @@ mod tests {
     }
 
     /// The fifth review's case: a row this version can't read (a later one's) stays as it
-    /// is through an unrelated follow, unfollow, import and the migration.
+    /// is through an unrelated follow, unfollow, import and the migration; the import and the
+    /// migration write no follow at all meanwhile, and the rest of the sync goes on.
     #[test]
     fn a_follow_row_not_read_is_left_as_it_is() {
         use crate::radio::follow::Follow;
@@ -2553,20 +2566,137 @@ mod tests {
             // An unrelated follow imported, then one followed and unfollowed here.
             let other = LibraryDb::open_in_memory().unwrap();
             other.set_radio_follow(&Follow::new(nts, "NTS 1", &show("The Early Bird Show", "ebs"), 100).unwrap()).unwrap();
+            other.add_radio_station("https://example.test/stream", "Station").unwrap();
             db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
             assert_eq!(row(&db), Some(unknown.clone()));
+            assert!(db.radio_follows().unwrap().is_empty());
+            assert_eq!(db.radio_stations().unwrap().len(), 1);
             let f = Follow::new(nts, "NTS 1", &show("Rhythm Section", "rhythmsection"), 200).unwrap();
             assert!(db.set_radio_follow(&f).unwrap());
             assert!(db.set_radio_follow(&Follow { following: false, updated_at_ms: 300, ..f }).unwrap());
             assert_eq!(row(&db), Some(unknown.clone()));
-            assert_eq!(db.radio_follows().unwrap().len(), 2);
+            assert_eq!(db.radio_follows().unwrap().len(), 1);
             db.conn.lock().unwrap().execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v4'", []).unwrap();
         }
         // The migration, again.
         let db = LibraryDb::open(&dir).unwrap();
         assert_eq!(row(&db), Some(unknown.clone()));
         let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM radio_follows", [], |r| r.get(0)).unwrap();
-        assert_eq!(rows, 3);
+        assert_eq!(rows, 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The seventh review's cases: a row this version can't read, by one of the IDs a show
+    /// is known by. A snapshot can't bring the show back under another (its `also`), nor a
+    /// migration; a group known by it at all is hidden; with no such row, an import goes as
+    /// it always did; a follow made here still takes the ID over.
+    #[test]
+    fn a_follow_row_not_read_holds_its_show_under_any_id() {
+        use crate::radio::follow::{Ahead, Follow, Schedule, plan};
+        use crate::radio::shows::{Lineup, Show};
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let h = 3_600_000;
+        let airing = |title: &str, start: i64| Show { title: title.into(), key: Some("rhythmsection".into()), start_ms: start, end_ms: start + h, ..Default::default() };
+        let (long, short) = (airing("BRADLEY ZERO PRESENTS: RHYTHM SECTION", 10 * h), airing("Rhythm Section", 34 * h));
+        let schedule = Schedule { lineup: Lineup { shows: vec![long.clone(), short.clone()], ..Default::default() }, complete: true, ..Default::default() };
+        let planned = |db: &LibraryDb| plan(&db.radio_follows().unwrap(), &[Ahead { url: nts, name: "NTS 1", schedule: &schedule }], 0, false, 64).alerts.len();
+        let (long_id, short_id) = (Follow::new(nts, "NTS 1", &long, 0).unwrap().id, Follow::new(nts, "NTS 1", &short, 0).unwrap().id);
+        let unreadable = |id: &str| (id.to_owned(), format!(r#"{{"id":"{id}","following":false,"shape":"a later version's"}}"#), 9_999_i64);
+        let all_rows = |db: &LibraryDb| -> Vec<(String, String, i64)> {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT id, follow_json, updated_at_ms FROM radio_follows ORDER BY id").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+        let seed = |db: &LibraryDb, row: &(String, String, i64)| {
+            db.conn.lock().unwrap().execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)", params![row.0, row.1, row.2]).unwrap();
+        };
+        // The snapshot at 251: one follow called by the long title, the short one's ID in its `also`.
+        let mac = LibraryDb::open_in_memory().unwrap();
+        mac.set_radio_follow(&Follow::new(nts, "NTS 1", &long, 250).unwrap()).unwrap();
+        mac.set_radio_follow(&Follow::new(nts, "NTS 1", &short, 251).unwrap()).unwrap();
+        let merged = mac.export_sync_snapshot().unwrap();
+        assert_eq!(merged.radio_follows.len(), 1);
+        assert_eq!(merged.radio_follows[0].id, long_id);
+        assert!(merged.radio_follows[0].ids().contains(&short_id));
+
+        // The short title's tombstone unreadable at 9999: the snapshot is ignored entirely.
+        let phone = LibraryDb::open_in_memory().unwrap();
+        let held = unreadable(&short_id);
+        seed(&phone, &held);
+        let before = all_rows(&phone);
+        let exported = phone.export_sync_snapshot().unwrap().radio_follows;
+        phone.merge_sync_snapshot(&merged).unwrap();
+        assert_eq!(all_rows(&phone), before);
+        assert!(phone.radio_follows().unwrap().is_empty());
+        assert_eq!(planned(&phone), 0);
+        assert_eq!(phone.export_sync_snapshot().unwrap().radio_follows, exported);
+        // A group known by the held ID at all is hidden, called by whichever title: as
+        // here, kept before the row came.
+        let kept = LibraryDb::open_in_memory().unwrap();
+        kept.merge_sync_snapshot(&merged).unwrap();
+        assert_eq!(kept.radio_follows().unwrap().len(), 1);
+        seed(&kept, &held);
+        assert!(kept.radio_follows().unwrap().is_empty() && kept.export_sync_snapshot().unwrap().radio_follows.is_empty());
+        assert_eq!(planned(&kept), 0);
+        // A follow made here takes the ID over: kept as one, shown and alerting again.
+        assert!(kept.set_radio_follow(&Follow::new(nts, "NTS 1", &short, 10_000).unwrap()).unwrap());
+        let now = kept.radio_follows().unwrap();
+        assert!(now.len() == 1 && now[0].following && now[0].ids().contains(&long_id));
+        assert!(all_rows(&kept).iter().all(|(_, json, _)| serde_json::from_str::<Follow>(json).is_ok()));
+        assert_eq!(planned(&kept), 2);
+
+        // The other way round: the long title's held, the short one followed here. The
+        // snapshot that links them isn't imported, so the short one stays as it was, shown
+        // and alerting (for its own title's airings), as it was here before.
+        let reverse = LibraryDb::open_in_memory().unwrap();
+        reverse.set_radio_follow(&Follow::new(nts, "NTS 1", &short, 100).unwrap()).unwrap();
+        seed(&reverse, &unreadable(&long_id));
+        let before = all_rows(&reverse);
+        reverse.merge_sync_snapshot(&merged).unwrap();
+        assert_eq!(all_rows(&reverse), before);
+        let shown = reverse.radio_follows().unwrap();
+        assert!(shown.len() == 1 && shown[0].id == short_id && !shown[0].ids().contains(&long_id));
+        assert!(planned(&reverse) > 0);
+
+        // With no row it can't read, the same snapshot imports as it always did.
+        let clean = LibraryDb::open_in_memory().unwrap();
+        clean.set_radio_follow(&Follow::new(nts, "NTS 1", &short, 100).unwrap()).unwrap();
+        clean.merge_sync_snapshot(&merged).unwrap();
+        assert_eq!(clean.radio_follows().unwrap(), merged.radio_follows);
+        assert_eq!(planned(&clean), 2);
+    }
+
+    /// The migration, run again with a row this version can't read: no follow row written
+    /// or removed, the old way's left for a version that can read them all.
+    #[test]
+    fn the_follow_migration_waits_while_a_row_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("ytm-follows-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let rows = |db: &LibraryDb| -> Vec<(String, String, i64)> {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT id, follow_json, updated_at_ms FROM radio_follows ORDER BY id").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+        let before = {
+            let db = LibraryDb::open(&dir).unwrap();
+            let conn = db.conn.lock().unwrap();
+            for (id, key, title) in [("nts:early-bird-show-maria-somerville", "early-bird-show-maria-somerville", "The Early Bird Show"), ("nts:early-bird-show-jack-rollo", "early-bird-show-jack-rollo", "The Early Bird Show")] {
+                let json = serde_json::json!({"id": id, "network": "nts", "key": key, "title_key": "the early bird show", "title": title,
+                    "station_url": nts, "station_name": "NTS 1", "updated_at_ms": 100, "following": true});
+                conn.execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, 100)", params![id, json.to_string()]).unwrap();
+            }
+            conn.execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES ('nts:title:other', '{\"later\":true}', 9999)", []).unwrap();
+            conn.execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v4'", []).unwrap();
+            drop(conn);
+            rows(&db)
+        };
+        let db = LibraryDb::open(&dir).unwrap();
+        assert_eq!(rows(&db), before);
+        assert_eq!(before.len(), 3);
+        // Read all the same, as one.
+        assert_eq!(db.radio_follows().unwrap().len(), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
