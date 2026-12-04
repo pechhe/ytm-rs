@@ -61,7 +61,10 @@ fn station_chips(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for s in all_stations(app) {
             let on = on_url.as_deref() == Some(&s.url);
-            let response = widgets::chip(ui, &s.name, on);
+            // Its logo before its name, or its tile where it has none.
+            let response = widgets::chip_with_art(ui, &s.name, on, 20.0, |ui, r| {
+                station_art(ui, r, &s.name, Art::of(&s, on));
+            });
             if s.added {
                 widgets::right_click_menu(&response).show(|ui| {
                     widgets::menu_body(ui, 180.0);

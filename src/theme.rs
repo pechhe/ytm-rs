@@ -133,6 +133,40 @@ pub fn surface_fill() -> Color32 {
     filed(F_SURFACE).unwrap_or(if light() { Color32::from_rgb(252, 251, 253) } else { Color32::from_rgb(28, 24, 32) })
 }
 
+/// The quiet layer under a page card (`app.page_card`): top and bottom of its gradient, a
+/// peach-tinted grey in light mode, a deeper plum-black in dark.
+pub fn chrome() -> [Color32; 2] {
+    if light() { [Color32::from_rgb(238, 232, 230), Color32::from_rgb(226, 218, 216)] } else { [Color32::from_rgb(25, 21, 27), Color32::from_rgb(14, 11, 16)] }
+}
+
+/// The page card: near-white in light mode, raised above the chrome in dark.
+pub fn card() -> Color32 {
+    if light() { Color32::from_rgb(253, 252, 251) } else { Color32::from_rgb(32, 28, 35) }
+}
+
+/// What's raised out of a tray on the chrome: the selected area in the sidebar.
+pub fn raised() -> Color32 {
+    if light() { Color32::WHITE } else { Color32::from_rgb(60, 54, 64) }
+}
+
+/// The page card's hairline edge.
+pub fn card_edge() -> Color32 {
+    if light() { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(14) }
+}
+
+/// The shadow of a surface on the chrome (the page card, the player bar): faint, straight
+/// down and close in, so it reads as a sheet resting there rather than glowing over it.
+pub fn card_shadow() -> egui::epaint::Shadow {
+    let a = if light() { 14 } else { 70 };
+    egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(a) }
+}
+
+/// The player bar's own surface on the chrome: apart from both the sidebar's chrome and
+/// the page card.
+pub fn bar_surface() -> Color32 {
+    if light() { Color32::from_rgb(249, 246, 244) } else { Color32::from_rgb(39, 34, 43) }
+}
+
 fn luma(c: Color32) -> f32 {
     0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
 }

@@ -1774,6 +1774,9 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 if pill(ui, crate::tr!("nav-upload-music"), Some(icon::UPLOAD), true).clicked() {
                     app.pick_uploads(ui.ctx());
                 }
+                if pill(ui, crate::tr!("uploader-nav"), None, false).clicked() {
+                    app.actions.push(Action::Go(Page::Uploader));
+                }
                 if app.uploads.as_ref().is_some_and(|u| !u.is_empty()) && pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                     app.actions.push(Action::Shuffle(app.uploads.clone().unwrap_or_default()));
                 }
@@ -2608,6 +2611,17 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
     if busy && !filtering() {
         ui.add_space(6.0);
         widgets::note(ui, tr!("settings-sign-in-finish"), theme::regular(12.5), theme::text_dim());
+    }
+    // The Uploader's place, now that the sidebar hasn't got it.
+    if app.logged_in {
+        settings_section(ui, tr!("uploader-title"), None, None, |ui| {
+            setting_row(ui, tr!("uploader-nav"), Some(tr!("uploader-subtitle")), |ui| {
+                if pill(ui, tr!("nav-open-uploader"), Some(icon::UPLOAD), false).clicked() {
+                    app.settings_open = false;
+                    app.actions.push(Action::Go(Page::Uploader));
+                }
+            });
+        });
     }
     if sign_in {
         app.start_sign_in(ui.ctx());

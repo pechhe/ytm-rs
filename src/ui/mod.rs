@@ -1973,7 +1973,14 @@ impl App {
 
     fn bar_height(&self) -> f32 {
         let c = &self.look().chrome;
-        if c.player_bar == crate::preset::PlayerBar::Floating { c.bar_height + c.bar_margin[1] } else { c.bar_height }
+        if c.player_bar == crate::preset::PlayerBar::Floating {
+            c.bar_height + c.bar_margin[1]
+        } else if shell::card_on(self) {
+            // The bar's own surface stands off the window's bottom edge.
+            c.bar_height + shell::CARD_GAP
+        } else {
+            c.bar_height
+        }
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -2371,12 +2378,19 @@ impl eframe::App for App {
             return;
         }
         // Now playing all the way up paints over all of it, under the player bar too.
+        let card = shell::card_on(self);
         if np >= 1.0 {
             // Not drawn, but now playing's own backdrop runs on the same clock.
             shell::background_clock(self, now);
+        } else if card {
+            shell::chrome(self, ui, screen, now);
         } else {
             shell::background(self, ui, screen, now);
         }
+        // The page card's shadow goes under the sidebar, which is drawn before the card's
+        // place is known: a slot for it, filled in once it is.
+        let card_shadow = card.then(|| ui.painter().add(egui::Shape::Noop));
+        let root_painter = ui.painter().clone();
         if !self.fullscreen && !covered {
             // The top of the window, down to the search box's row: what's on it comes after.
             titlebar::drag_area(ui, egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), titlebar::HEIGHT)), "main");
@@ -2397,6 +2411,19 @@ impl eframe::App for App {
             let frame = if floating {
                 let [x, y] = look.chrome.bar_margin;
                 egui::Frame::new().inner_margin(egui::Margin { left: x as i8, right: x as i8, top: 0, bottom: y as i8 })
+            } else if card {
+                // On the chrome, a surface of its own below the sidebar and the card, which
+                // gives way to now playing as that comes up under it.
+                let gap = shell::CARD_GAP as i8;
+                let fade = 1.0 - np;
+                let mut shadow = theme::card_shadow();
+                shadow.color = shadow.color.gamma_multiply(fade);
+                egui::Frame::new()
+                    .fill(theme::bar_surface().gamma_multiply(fade))
+                    .stroke(egui::Stroke::new(1.0, theme::card_edge().gamma_multiply(fade)))
+                    .shadow(shadow)
+                    .corner_radius(shell::CARD_RADIUS)
+                    .outer_margin(egui::Margin { left: gap, right: gap, top: 0, bottom: gap })
             } else {
                 let fill = match look.chrome.bar_np_alpha.filter(|_| self.np_open) {
                     Some(a) => theme::shade(a),
@@ -2411,7 +2438,7 @@ impl eframe::App for App {
             egui::Panel::bottom("player").resizable(false)
                 .exact_size(self.bar_height())
                 // Over now playing its fill goes on the bar's own layer, with the rest of it.
-                .frame(if over_np.is_some() && !floating { egui::Frame::new() } else { frame })
+                .frame(if over_np.is_some() && !floating && !card { egui::Frame::new() } else { frame })
                 .show_separator_line(false)
                 .show(ui, |ui| {
                     if bar_light != light {
@@ -2426,7 +2453,9 @@ impl eframe::App for App {
                         Some(layer) => {
                             let r = ui.max_rect();
                             let mut bar = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(r));
-                            bar.painter().add(frame.paint(r));
+                            if !card {
+                                bar.painter().add(frame.paint(r));
+                            }
                             bar_layer_state(&ctx, layer, r);
                             shell::player_bar(self, &mut bar, now)
                         }
@@ -2450,6 +2479,8 @@ impl eframe::App for App {
             let side_margin = egui::Margin { left: 14, right: 14, top: titlebar::top_margin(16, 32.0) + below, bottom: 16 };
             let border = egui::Stroke::new(if app_style.sidebar_border > 0.0 { 1.0 } else { 0.0 }, theme::glass(app_style.sidebar_border));
             let side_frame = match app_style.sidebar {
+                // Straight on the chrome; its top row is the window buttons' (and the collapse button's).
+                _ if card => egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: if below > 0 { below + 4 } else { 12 }, bottom: 12 }),
                 SidebarStyle::Glass => egui::Frame::new().fill(theme::panel(side_alpha)).inner_margin(side_margin),
                 SidebarStyle::Transparent => egui::Frame::new().inner_margin(side_margin),
                 SidebarStyle::Solid => egui::Frame::new().fill(look.solid()).stroke(border).inner_margin(side_margin),
@@ -2506,7 +2537,8 @@ impl eframe::App for App {
                 let w = shell::queue_w(self, room);
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
-                    .frame(egui::Frame::new().fill(theme::panel(0.42)).inner_margin(egui::Margin::symmetric(14, 16)))
+                    // On the chrome, beside the card, it needs no fill of its own.
+                    .frame(egui::Frame::new().fill(if card { Color32::TRANSPARENT } else { theme::panel(0.42) }).inner_margin(egui::Margin::symmetric(14, 16)))
                     .show_separator_line(false)
                     .show(ui, |ui| shell::queue_drawer(self, ui));
                 // Once it's all the way out: the left edge drags.
@@ -2514,41 +2546,62 @@ impl eframe::App for App {
                     shell::queue_resize_handle(self, &ctx, panel.response.rect, room);
                 }
             }
-            let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 28, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
-                .show(ui, |ui| {
-                    let glass = crate::shader::glass_ready() && !light;
-                    let under_top = glass && app_style.glass.top_bar.is_some();
-                    let under_bar = glass && app_style.glass.bar.is_some() && floating_slot.is_some();
-                    // The page is one place in either arrangement, so where it's scrolled to (and
-                    // the rest of what it remembers) stays when a theme switches between them.
-                    let page_id = egui::Id::unique("main-page");
-                    if !under_top && !under_bar {
+            if card {
+                let gap = shell::CARD_GAP as i8;
+                // Its inner margin: the page's own, and the top bar's row inside the card's top.
+                let inner = egui::Margin { left: 28, right: 0, top: 8, bottom: 0 };
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::card()).corner_radius(shell::CARD_RADIUS).outer_margin(egui::Margin { left: 0, right: gap, top: gap, bottom: gap }).inner_margin(inner))
+                    .show(ui, |ui| {
+                        let card = ui.max_rect() + inner;
+                        if let Some(slot) = card_shadow {
+                            root_painter.set(slot, theme::card_shadow().as_shape(card, shell::CARD_RADIUS));
+                        }
+                        // What the page draws stays on the card.
+                        ui.set_clip_rect(card);
                         self.page_insets = [0.0, 0.0];
                         shell::top_bar(self, ui);
                         ui.add_space(6.0);
-                        ui.scope_builder(egui::UiBuilder::new().scope_id(page_id), |ui| pages::page(self, ui, now));
-                        return;
-                    }
-                    // The page first, running under the glass, then what's over it.
-                    let panel = ui.max_rect();
-                    let row_h = app_style.search_look.height.max(42.0) + 6.0;
-                    let top = if under_top { screen.top() } else { panel.top() + row_h };
-                    let bottom = if under_bar { screen.bottom() } else { panel.bottom() };
-                    let page_rect = egui::Rect::from_min_max(egui::pos2(panel.left(), top), egui::pos2(panel.right(), bottom));
-                    self.page_insets = [if under_top { panel.top() + row_h - screen.top() } else { 0.0 }, if under_bar { self.bar_height() } else { 0.0 }];
-                    let mut page_ui = ui.new_child(egui::UiBuilder::new().scope_id(page_id).max_rect(page_rect));
-                    page_ui.set_clip_rect(page_rect);
-                    pages::page(self, &mut page_ui, now);
-                    if under_top {
-                        // Dragging the window still works over what's scrolled up there.
-                        titlebar::drag_area(ui, egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), titlebar::HEIGHT)), "main-over");
-                    }
-                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(panel));
-                    row.set_clip_rect(egui::Rect::from_min_max(screen.min, panel.max));
-                    shell::top_bar(self, &mut row);
-                });
+                        ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("main-page")), |ui| pages::page(self, ui, now));
+                        shell::card_corners(ui, card);
+                    });
+            } else {
+                let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 28, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
+                    .show(ui, |ui| {
+                        let glass = crate::shader::glass_ready() && !light;
+                        let under_top = glass && app_style.glass.top_bar.is_some();
+                        let under_bar = glass && app_style.glass.bar.is_some() && floating_slot.is_some();
+                        // The page is one place in either arrangement, so where it's scrolled to (and
+                        // the rest of what it remembers) stays when a theme switches between them.
+                        let page_id = egui::Id::unique("main-page");
+                        if !under_top && !under_bar {
+                            self.page_insets = [0.0, 0.0];
+                            shell::top_bar(self, ui);
+                            ui.add_space(6.0);
+                            ui.scope_builder(egui::UiBuilder::new().scope_id(page_id), |ui| pages::page(self, ui, now));
+                            return;
+                        }
+                        // The page first, running under the glass, then what's over it.
+                        let panel = ui.max_rect();
+                        let row_h = app_style.search_look.height.max(42.0) + 6.0;
+                        let top = if under_top { screen.top() } else { panel.top() + row_h };
+                        let bottom = if under_bar { screen.bottom() } else { panel.bottom() };
+                        let page_rect = egui::Rect::from_min_max(egui::pos2(panel.left(), top), egui::pos2(panel.right(), bottom));
+                        self.page_insets = [if under_top { panel.top() + row_h - screen.top() } else { 0.0 }, if under_bar { self.bar_height() } else { 0.0 }];
+                        let mut page_ui = ui.new_child(egui::UiBuilder::new().scope_id(page_id).max_rect(page_rect));
+                        page_ui.set_clip_rect(page_rect);
+                        pages::page(self, &mut page_ui, now);
+                        if under_top {
+                            // Dragging the window still works over what's scrolled up there.
+                            titlebar::drag_area(ui, egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), titlebar::HEIGHT)), "main-over");
+                        }
+                        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(panel));
+                        row.set_clip_rect(egui::Rect::from_min_max(screen.min, panel.max));
+                        shell::top_bar(self, &mut row);
+                    });
+            }
         }
         if let Some(r) = floating_slot {
             let mut builder = egui::UiBuilder::new().max_rect(r);
@@ -2593,6 +2646,7 @@ impl eframe::App for App {
         recognize::inline(self, &ctx);
         shell::toast(self, &ctx, now);
         suggest::prompt(self, &ctx, now);
+        shell::drop_overlay(self, &ctx);
 
         // Full screen may have come or gone this frame, and the buttons go with it.
         titlebar::set_fullscreen(&ctx, self.fullscreen);

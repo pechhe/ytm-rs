@@ -134,7 +134,7 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
 
 /// Dev hook: `YTM_SCRIPT="<secs>:<step>;…"` drives a test window that has no mouse or
 /// keyboard, with seconds from the first frame. Steps: `m:x,y` moves the pointer, `c:x,y`
-/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `rd:x,y` and `ru:x,y` with the right button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits. In debug builds only, `n:<station address>|<name>` presses a followed show's notification for that station (short of the OS's click) and `l` logs the notifications pending and delivered.
+/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `rd:x,y` and `ru:x,y` with the right button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `h:path|path` drags those files over the window until `h:` with none (a drop it doesn't make), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits. In debug builds only, `n:<station address>|<name>` presses a followed show's notification for that station (short of the OS's click) and `l` logs the notifications pending and delivered.
 pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -147,6 +147,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         Wheel(f32),
         Swipe(egui::TouchPhase, f32),
         Shot(&'static str),
+        Hover(Vec<std::path::PathBuf>),
         #[cfg(debug_assertions)]
         Notification(&'static str),
         #[cfg(debug_assertions)]
@@ -187,6 +188,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     steps.push((at + 0.11, Step::Swipe(egui::TouchPhase::End, 0.0)));
                 }
                 ("s", _) => steps.push((at, Step::Shot(value))),
+                ("h", _) => steps.push((at, Step::Hover(value.split('|').filter(|p| !p.is_empty()).map(Into::into).collect()))),
                 #[cfg(debug_assertions)]
                 ("n", _) => steps.push((at, Step::Notification(value))),
                 #[cfg(debug_assertions)]
@@ -199,6 +201,8 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         steps
     });
     let now = START.get_or_init(Instant::now).elapsed().as_secs_f64();
+    // The files dragged over the window: the window says so every frame they're there.
+    static HOVERED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
     let mut next = NEXT.load(Ordering::Relaxed);
     while let Some((_, step)) = steps.get(next).filter(|(at, _)| *at <= now) {
         next += 1;
@@ -232,10 +236,15 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     }
                 });
             }
+            Step::Hover(files) => *HOVERED.lock().unwrap() = files.clone(),
             Step::Quit => std::process::exit(0),
         }
     }
     NEXT.store(next, Ordering::Relaxed);
+    let hovered = HOVERED.lock().unwrap();
+    if !hovered.is_empty() {
+        raw.hovered_files = hovered.iter().map(|p| egui::HoveredFile { path: Some(p.clone()), ..Default::default() }).collect();
+    }
     // A repaint asked for here wouldn't last the frame: an idle window has to be kept going.
     static TICKING: AtomicBool = AtomicBool::new(false);
     if !TICKING.swap(true, Ordering::Relaxed) {

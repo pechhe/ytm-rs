@@ -237,6 +237,63 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
     }
 }
 
+/// Whether the pages sit on a card over the chrome (`app.page_card`): not in full screen,
+/// which is now playing's.
+pub fn card_on(app: &App) -> bool {
+    app.look().app.page_card && !app.fullscreen
+}
+
+/// The page card's corners and its gap from the window's edges, the sidebar and the bar.
+pub const CARD_RADIUS: f32 = 13.0;
+pub const CARD_GAP: f32 = 8.0;
+
+/// The window's quiet chrome, under the sidebar, the player bar and the page card, in
+/// place of the pages' background.
+pub fn chrome(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
+    // Now playing's backdrop still runs on the background's clock.
+    background_clock(app, now);
+    let painter = ui.painter();
+    let [top, bottom] = theme::chrome();
+    vgradient(painter, screen, top, bottom);
+    // A little light from the top left, as off brushed metal.
+    let glow = crate::preset::Overlay { color: "white".into(), alpha: if theme::light() { 0.35 } else { 0.035 }, x: 0.0, y: 0.0, rx: 0.9, ry: 0.6 };
+    overlay_light(painter, screen, &glow, Color32::WHITE);
+}
+
+/// The chrome's colour at height `y` of `screen`, for what has to match it exactly.
+fn chrome_at(screen: Rect, y: f32) -> Color32 {
+    let [top, bottom] = theme::chrome();
+    theme::lerp_color(top, bottom, ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0))
+}
+
+/// Rounds off the page card's corners over whatever the page drew into them (egui clips
+/// only to rectangles), then draws its edge again over what ran up to it.
+pub fn card_corners(ui: &Ui, card: Rect) {
+    let screen = ui.ctx().content_rect();
+    let painter = ui.painter().with_clip_rect(card.expand(1.0));
+    let r = CARD_RADIUS;
+    const STEPS: usize = 10;
+    // Each corner: its square, less the quarter circle inside it.
+    for (corner, sx, sy) in [(card.left_top(), 1.0, 1.0), (card.right_top(), -1.0, 1.0), (card.left_bottom(), 1.0, -1.0), (card.right_bottom(), -1.0, -1.0)] {
+        let centre = corner + vec2(sx * r, sy * r);
+        let mut points = vec![corner];
+        for i in 0..=STEPS {
+            let a = i as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
+            points.push(centre - vec2(sx * r * a.cos(), sy * r * a.sin()));
+        }
+        let fill = chrome_at(screen, corner.y);
+        let mut mesh = egui::Mesh::default();
+        for p in &points {
+            mesh.colored_vertex(*p, fill);
+        }
+        for i in 1..points.len() as u32 - 1 {
+            mesh.add_triangle(0, i, i + 1);
+        }
+        painter.add(mesh);
+    }
+    painter.rect_stroke(card, r, egui::Stroke::new(1.0, theme::card_edge()), egui::StrokeKind::Inside);
+}
+
 /// A theme's soft light: an ellipse of colour fading out. Six triangles' worth of rings,
 /// so it costs next to nothing to draw.
 pub fn overlay_light(painter: &egui::Painter, area: Rect, o: &crate::preset::Overlay, accent: Color32) {
@@ -264,21 +321,94 @@ pub fn overlay_light(painter: &egui::Painter, area: Rect, o: &crate::preset::Ove
 
 // ------------------------------------------------------------------ sidebar
 
-/// The ☰ button at the top of the sidebar: collapses it to an icon rail and back.
-fn menu_button(app: &mut App, ui: &mut Ui) {
-    let (r, resp) = ui.allocate_exact_size(vec2(40.0, 32.0), Sense::click());
+/// The button that collapses the sidebar to an icon rail and back: a panel with its left
+/// side marked off (Lucide's panel-left), drawn as the icon font hasn't got it.
+fn collapse_button(app: &mut App, ui: &mut Ui, r: Rect) {
+    let resp = ui.interact(r, ui.scope_id().with("collapse-sidebar"), Sense::click());
     let label = if is_rail(app) { crate::tr!("nav-expand-sidebar") } else { crate::tr!("settings-collapse-sidebar") };
     let resp = named(resp, label).on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-    ui.painter().circle_filled(r.center(), 18.0, theme::glass(0.08 * h));
+    ui.painter().rect_filled(r, 8.0, theme::glass(0.07 * h));
+    widgets::focus_ring(ui, &resp, r, 8.0);
     let color = theme::lerp_color(theme::text_dim(), theme::text(), h);
-    for dy in [-5.5, 0.0, 5.5] {
-        let y = r.center().y + dy;
-        ui.painter().line_segment([pos2(r.center().x - 8.0, y), pos2(r.center().x + 8.0, y)], egui::Stroke::new(1.8, color));
-    }
+    let stroke = egui::Stroke::new(1.6, color);
+    let panel = Rect::from_center_size(r.center(), vec2(17.0, 15.0));
+    ui.painter().rect_stroke(panel, 3.0, stroke, egui::StrokeKind::Middle);
+    let x = panel.left() + 6.0;
+    ui.painter().line_segment([pos2(x, panel.top()), pos2(x, panel.bottom())], stroke);
     if resp.clicked() {
         app.sidebar_collapsed = !app.sidebar_collapsed;
     }
+}
+
+/// The four areas as one tray of icon buttons, the one you're in raised: in a row across
+/// the open sidebar, in a column down the rail, moving between the two as it collapses.
+/// Each says its name on hover. The page to go to, when one is clicked.
+fn areas(app: &App, ui: &mut Ui, t: f32) -> Option<Page> {
+    const PAD: f32 = 3.0;
+    const GAP: f32 = 2.0;
+    const BUTTON: Vec2 = vec2(44.0, 34.0);
+    let p = &app.page;
+    let items = [
+        (icon::HOUSE, crate::tr!("settings-home"), Page::Home, *p == Page::Home),
+        (icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::Mood(_))),
+        (icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_))),
+        (icon::RADIO, crate::tr!("radio-title"), Page::Radio, *p == Page::Radio),
+    ];
+    let n = items.len() as f32;
+    let w = ui.available_width();
+    let row = vec2(w, BUTTON.y + 2.0 * PAD);
+    let column = vec2(BUTTON.x + 2.0 * PAD, n * BUTTON.y + (n - 1.0) * GAP + 2.0 * PAD);
+    let (outer, _) = ui.allocate_exact_size(vec2(w, lerp(row.y..=column.y, t)), Sense::hover());
+    let row_tray = Rect::from_min_size(outer.min, row);
+    let column_tray = Rect::from_min_size(pos2(outer.center().x - column.x / 2.0, outer.top()), column);
+    let tray = row_tray.lerp_towards(&column_tray, t);
+    let across = (row.x - 2.0 * PAD - (n - 1.0) * GAP) / n;
+    let button = |i: usize| {
+        let i = i as f32;
+        let in_row = Rect::from_min_size(row_tray.min + vec2(PAD + i * (across + GAP), PAD), vec2(across, BUTTON.y));
+        let in_column = Rect::from_min_size(column_tray.min + vec2(PAD, PAD + i * (BUTTON.y + GAP)), BUTTON);
+        in_row.lerp_towards(&in_column, t)
+    };
+    let radius = 10.0;
+    ui.painter().rect_filled(tray, radius, theme::glass(0.055));
+    ui.painter().rect_stroke(tray, radius, egui::Stroke::new(1.0, theme::glass(0.04)), egui::StrokeKind::Inside);
+    // The raised one slides to the area picked, and fades out on a page in none of them.
+    let selected = items.iter().position(|it| it.3);
+    let last = egui::Id::unique("areas-selected");
+    let at = selected.or_else(|| ui.data(|d| d.get_temp::<usize>(last))).unwrap_or(0);
+    ui.data_mut(|d| d.insert_temp(last, at));
+    let slid = ui.ctx().animate_value_with_time(last.with("at"), at as f32, 0.22 * theme::speed());
+    let shown = theme::anim_bool(ui.ctx(), last.with("shown"), selected.is_some(), 0.15);
+    if shown > 0.0 {
+        let (lo, hi) = (slid.floor() as usize, (slid.ceil() as usize).min(items.len() - 1));
+        let raised = button(lo).lerp_towards(&button(hi), slid.fract());
+        let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(if theme::light() { 30 } else { 90 }) };
+        ui.painter().add(shadow.as_shape(raised, radius - PAD));
+        ui.painter().rect_filled(raised, radius - PAD, theme::with_alpha(theme::raised(), shown));
+        ui.painter().rect_stroke(raised, radius - PAD, egui::Stroke::new(1.0, theme::with_alpha(theme::card_edge(), shown)), egui::StrokeKind::Inside);
+    }
+    let mut go_to = None;
+    for (i, (glyph, label, page, on)) in items.into_iter().enumerate() {
+        let rect = button(i);
+        let resp = ui.interact(rect, ui.scope_id().with(("area", i)), Sense::click());
+        // Clicking the page you're on reloads it; say so where that loads anything.
+        let reloads = on && (matches!(page, Page::Home | Page::Explore) || (app.logged_in && matches!(page, Page::Library(_))));
+        let tip = if reloads { format!("{label}\n{}", crate::tr!("nav-refresh-shortcut")) } else { label.to_owned() };
+        let resp = named(resp, label).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+        if !on && h > 0.0 {
+            ui.painter().rect_filled(rect, radius - PAD, theme::glass(0.05 * h));
+        }
+        widgets::focus_ring(ui, &resp, rect, radius - PAD);
+        let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), on, 0.2);
+        let fg = theme::lerp_color(theme::text_dim(), theme::text(), h.max(s));
+        icon_at(ui, rect.center(), glyph, 18.0, fg);
+        if resp.clicked() {
+            go_to = Some(page);
+        }
+    }
+    go_to
 }
 
 /// How the theme draws nav items.
@@ -497,37 +627,17 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let shift = (rail_w - item.rail_px.max(60.0)).max(0.0) / 2.0 * t;
     let icon_x = ICON_X + shift;
 
-    // Menu button, logo. Laid out on its own, with only its height taken here: on the rail
-    // it's wider than the rail, and would widen every row under it past what's seen, their
-    // highlights cut off at the rail's edge.
-    let row_w = ui.available_width();
-    let head_rect = Rect::from_min_size(ui.cursor().min, vec2(row_w, ui.spacing().interact_size.y));
-    let mut head = ui.new_child(egui::UiBuilder::new().max_rect(head_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    {
-        let ui = &mut head;
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(4.0 + shift);
-        menu_button(app, ui);
-        ui.add_space(8.0);
-        ui.multiply_opacity(a);
-        let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        crate::appicon::get(crate::appicon::CLASSIC).paint_at(ui, r);
-        ui.add_space(8.0);
-        let logo = app.look().app.top_bar.clone();
-        let text_r = if logo.logo_text.is_empty() {
-            ui.label(egui::RichText::new(crate::APP_NAME).font(theme::bold(17.0)).color(theme::text())).rect
-        } else {
-            logo_name(ui, &logo, app.accent_color())
-        };
-        let resp = ui.interact(r.union(text_r), ui.scope_id().with("logo-home"), if collapsed { Sense::hover() } else { Sense::click() });
-        let resp = named(resp, crate::tr!("settings-home"));
-        let resp = if collapsed { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
-        if resp.clicked() && !collapsed {
-            app.actions.push(Action::Go(Page::Home));
-        }
-    }
-    ui.allocate_space(vec2(row_w, head.min_rect().height()));
-    ui.add_space(22.0);
+    // The collapse button: on macOS in the window buttons' row, at the open sidebar's end; on
+    // the rail, which has no room beside them, in a row of its own under them.
+    let lights = super::titlebar::lights_rect(ui.ctx());
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), if lights.is_some() { 36.0 * t } else { 36.0 }), Sense::hover());
+    let open_at = match lights {
+        Some(l) => pos2(ui.max_rect().right() - 14.0, l.center().y),
+        None => pos2(row.left() + icon_x, row.top() + 18.0),
+    };
+    let at = pos2(lerp(open_at.x..=row.center().x, t), lerp(open_at.y..=row.top() + 18.0, t));
+    collapse_button(app, ui, Rect::from_center_size(at, vec2(32.0, 28.0)));
+    ui.add_space(if lights.is_some() { 6.0 * t } else { 6.0 });
 
     let mut go_to: Option<Page> = None;
     let look = NavLook::of(app);
@@ -589,16 +699,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             *go_to = Some(page);
         }
     };
-    nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
-    nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::Mood(_)), &mut go_to);
-    nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
-    let jam_label = match app.jam.member_count() {
-        n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
-        _ => crate::tr!("nav-listen-together").to_owned(),
-    };
-    nav(ui, icon::RADIO, crate::tr!("radio-title"), Page::Radio, p == Page::Radio, &mut go_to);
-    nav(ui, icon::UPLOAD, crate::tr!("uploader-nav"), Page::Uploader, p == Page::Uploader, &mut go_to);
-    nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
+    if let Some(page) = areas(app, ui, t) {
+        go_to = Some(page);
+    }
 
     ui.add_space(14.0);
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1917,10 +2020,25 @@ fn transport_extent(chrome: &crate::preset::Chrome, tight: bool) -> f32 {
         + (18.0 * chrome.icon_scale.clamp(0.75, 1.5) * chrome.transport_scale.clamp(0.75, 1.5) + 16.0) / 2.0
 }
 
-fn right_button_count(edit_transition: bool, tempo: bool) -> f32 {
-    // Now playing, mini player, queue, DJ, lyrics, and output (on macOS, Devices: the paired
+fn right_button_count(edit_transition: bool, tempo: bool, jam: bool) -> f32 {
+    // Now playing, mini player, queue, DJ, lyrics and output (on macOS, Devices: the paired
     // iPhone, in the same slot); then the optional buttons.
-    (6 + u8::from(edit_transition) + u8::from(tempo)) as f32
+    (6 + u8::from(edit_transition) + u8::from(tempo) + u8::from(jam)) as f32
+}
+
+/// Whether the bar has Listen together's button: it folds away first on the narrowest
+/// bars, where the buttons would otherwise squeeze to their least. Listening together is
+/// in the command palette too.
+fn jam_button_fits(chrome: &crate::preset::Chrome, grid: &BarGrid, edit_transition: bool, tempo: bool) -> bool {
+    let count = right_button_count(edit_transition, tempo, true);
+    // Where the song ends when it's in the middle: at the longest, with Dislike.
+    let song_end = if grid.song_middle {
+        let (_, title, room) = song_bar_place(chrome, grid, 2_000.0, true, count);
+        title + song_title_width(grid, room) + 116.0
+    } else {
+        0.0
+    };
+    song_bar_room(chrome, grid, count, song_end, 0.0).right_step > MIN_RIGHT_BUTTON_STEP
 }
 
 #[derive(Debug, PartialEq)]
@@ -2288,7 +2406,9 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let time_g = (total > 0.0).then(|| time_galley(pos, app.time_left));
     // Room for the widest it gets, all the time left from the start, so neither a click on
     // the time nor its counting down folds it away or moves it.
-    let time_w = time_g.as_ref().map_or(0.0, |_| time_galley(0.0, true).size().x);
+    // None beside the volume when it goes over or under the progress line instead.
+    let time_beside = !time_under && chrome.time_at != crate::preset::TimeAt::AboveProgress;
+    let time_w = time_g.as_ref().filter(|_| time_beside).map_or(0.0, |_| time_galley(0.0, true).size().x);
     // Where the song starts: at the left, or just right of the left-hand transport, the
     // middle of what's left then being about the bar's.
     let art_side = grid.art_side;
@@ -2310,7 +2430,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     });
     let dj_on = app.dj_on();
     let edit_transition = dj_on || app.dj.panel.is_some();
-    let right_count = right_button_count(edit_transition, app.tempo_on);
+    let jam_button = jam_button_fits(chrome, &grid, edit_transition, app.tempo_on);
+    let right_count = right_button_count(edit_transition, app.tempo_on, jam_button);
     let place = |text: f32| {
         let (art, title, room) = song_bar_place(chrome, &grid, text, show_dislike, right_count);
         let song_end = if song_middle && track.is_some() { title + text.min(title_w(room)).max(10.0) + song_tail } else { 0.0 };
@@ -2323,7 +2444,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let (art_x, song_x, middle_room, room) = if album_fits { album } else { plain };
     let SongBarRoom { right_step, tight, compact_vol, time_fits } = room;
     let shuffle_left = grid.transport.x - transport_extent(chrome, tight);
-    let show_time = time_fits && !time_under && chrome.time_at != crate::preset::TimeAt::AboveProgress;
+    let show_time = time_fits && time_beside;
     // In a narrow window the thumbs-down folds into the song's menu (Dislike is there too)
     // rather than leave the title a few points: it was cut to "…" at the smallest size. Only
     // with the song on the left, where the room depends on the window's width alone. A disliked
@@ -2666,6 +2787,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let popup = widgets::menu_popup(&out).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
         super::pages::play_on_menu(app, out.clicked(), popup, 320.0);
     }
+    // Listen together: lit while a session is on, saying how many are in it.
+    let jam = match app.jam.member_count() {
+        n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
+        _ => crate::tr!("nav-listen-together").to_owned(),
+    };
+    if jam_button && right_btn(ui, icon::USERS, &jam, app.jam.active()).clicked() {
+        app.actions.push(Action::Go(Page::Jam));
+    }
     if app.tempo_on {
         tempo_button(app, ui, button_rect(rx), size, bar_rest, accent, dot_floor);
         rx -= right_step;
@@ -3001,6 +3130,56 @@ pub(super) fn toast_hovered(ctx: &egui::Context) -> bool {
     }))
 }
 
+/// While files are dragged over the window: what letting go of them will do. Dropped, they
+/// go up to the library, or onto the Uploader's list while that's open (see `logic`).
+pub fn drop_overlay(app: &App, ctx: &egui::Context) {
+    let files: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect());
+    let dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
+    let e = theme::anim_bool(ctx, "drop-overlay", dragging, 0.15);
+    if e <= 0.001 {
+        return;
+    }
+    // Kept while it fades out, once the files have gone.
+    let kept = egui::Id::unique("drop-overlay-files");
+    let (count, total) = if dragging {
+        let staging = app.page == Page::Uploader;
+        let n = files.iter().filter(|f| if staging { crate::uploader::is_supported_audio(f) } else { super::account::uploadable(f) }).count();
+        // A platform that doesn't say which files: as many as there are.
+        let counts = if files.is_empty() { ctx.input(|i| i.raw.hovered_files.len()) } else { n };
+        ctx.data_mut(|d| d.insert_temp(kept, (counts, files.len())));
+        (counts, files.len())
+    } else {
+        ctx.data(|d| d.get_temp::<(usize, usize)>(kept)).unwrap_or_default()
+    };
+    let (title, line) = if !app.logged_in && app.page != Page::Uploader {
+        (crate::tr!("nav-drop-upload", count = count.max(1)), crate::tr!("nav-drop-sign-in").to_owned())
+    } else if count == 0 && total > 0 {
+        (crate::tr!("nav-drop-upload", count = total), crate::tr!("nav-drop-not-audio").to_owned())
+    } else if app.page == Page::Uploader {
+        (crate::tr!("nav-drop-stage", count = count), crate::tr!("nav-drop-formats").to_owned())
+    } else {
+        (crate::tr!("nav-drop-upload", count = count), crate::tr!("nav-drop-formats").to_owned())
+    };
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("drop-overlay")).order(egui::Order::Foreground).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
+        ui.multiply_opacity(theme::ease_out(e));
+        let p = ui.painter();
+        p.rect_filled(screen, 0.0, theme::with_alpha(theme::chrome()[0], 0.82));
+        let accent = app.accent_color();
+        // The whole window takes the drop: its edge says so.
+        let zone = screen.shrink(CARD_GAP * 2.0);
+        p.rect_stroke(zone, CARD_RADIUS + 4.0, egui::Stroke::new(2.0, theme::with_alpha(accent, 0.7)), egui::StrokeKind::Inside);
+        p.rect_filled(zone.shrink(2.0), CARD_RADIUS + 2.0, theme::with_alpha(accent, 0.05));
+        let c = zone.center() - vec2(0.0, 30.0) + vec2(0.0, 8.0 * (1.0 - theme::ease_out(e)));
+        p.circle_filled(c, 34.0, theme::with_alpha(accent, 0.16));
+        icon_at(ui, c, icon::UPLOAD, 28.0, accent);
+        let title = widgets::galley(ui, &title, theme::semibold(20.0), theme::text(), zone.width() - 64.0);
+        p.galley(pos2(c.x - title.size().x / 2.0, c.y + 50.0), title, theme::text());
+        let line = widgets::galley(ui, &line, theme::regular(14.0), theme::text_dim(), zone.width() - 64.0);
+        p.galley(pos2(c.x - line.size().x / 2.0, c.y + 82.0), line, theme::text_dim());
+    });
+}
+
 pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
     let Some((msg, shown)) = &app.toast else { return };
     if *shown < 0.0 {
@@ -3078,13 +3257,16 @@ mod tests {
 
     #[test]
     fn song_bar_controls_clear_each_other_in_every_theme() {
-        use super::{bar_grid, right_button_count, song_bar_place, song_bar_room, song_title_width, transport_extent, COMPACT_VOLUME_ROOM, FULL_VOLUME_ROOM};
+        use super::{bar_grid, jam_button_fits, right_button_count, song_bar_place, song_bar_room, song_title_width, transport_extent, COMPACT_VOLUME_ROOM, FULL_VOLUME_ROOM};
         use egui::{Pos2, Rect, vec2};
         for theme in crate::preset::all() {
             let chrome = &theme.chrome;
             for window in [760.0, 900.0, 1200.0] {
                 let width = if chrome.player_bar == crate::preset::PlayerBar::Floating {
                     (window - 2.0 * chrome.bar_margin[0]).min(chrome.bar_max_px.unwrap_or(f32::INFINITY))
+                } else if theme.app.page_card {
+                    // On its own surface, inset from the window's sides.
+                    window - 2.0 * super::CARD_GAP
                 } else {
                     window
                 };
@@ -3093,8 +3275,12 @@ mod tests {
                     for tempo in [false, true] {
                         for dislike in [false, true] {
                             let at = format!("{} at {window} px (Edit: {edit}, speed: {tempo}, Dislike: {dislike})", theme.id);
-                            let count = right_button_count(edit, tempo);
-                            assert_eq!(count, 6.0 + if edit { 1.0 } else { 0.0 } + if tempo { 1.0 } else { 0.0 });
+                            let jam = jam_button_fits(chrome, &grid, edit, tempo);
+                            let count = right_button_count(edit, tempo, jam);
+                            assert_eq!(count, 6.0 + if edit { 1.0 } else { 0.0 } + if tempo { 1.0 } else { 0.0 } + if jam { 1.0 } else { 0.0 });
+                            if window >= 900.0 {
+                                assert!(jam, "{at}: no room for Listen together");
+                            }
                             let tail = if dislike { 116.0 } else { 80.0 };
                             let (art, title, room) = song_bar_place(chrome, &grid, 2_000.0, dislike, count);
                             let middle_end = if grid.song_middle { title + song_title_width(&grid, room) + tail } else { 0.0 };

@@ -637,10 +637,29 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 
 /// A chip at least `width` wide, its label in the middle: a row of them sharing a width.
 pub fn chip_at_least(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
+    chip_drawn(ui, label, selected, width, None)
+}
+
+/// A chip with a small picture before its label, `side` square, drawn by `art` (a
+/// station's logo).
+pub fn chip_with_art(ui: &mut Ui, label: &str, selected: bool, side: f32, art: impl Fn(&Ui, Rect)) -> Response {
+    chip_drawn(ui, label, selected, 0.0, Some((side, &art)))
+}
+
+/// Room before a chip's picture, and between it and the label: less than a label's own
+/// padding, so the picture sits snug in the chip's rounded end.
+const CHIP_ART_PAD: f32 = 7.0;
+
+/// A chip's picture: its side, and what draws it.
+type ChipArt<'a> = Option<(f32, &'a dyn Fn(&Ui, Rect))>;
+
+fn chip_drawn(ui: &mut Ui, label: &str, selected: bool, width: f32, art: ChipArt<'_>) -> Response {
     let chips = &crate::preset::active().app.chip_look;
     let weight = if selected { chips.selected_weight.unwrap_or(chips.weight) } else { chips.weight };
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::weighted(weight, 13.5), Color32::PLACEHOLDER);
-    let (rect, resp) = ui.allocate_exact_size(vec2((text.size().x + 28.0).max(width), chips.height), Sense::click());
+    // The picture and the gap after it, in place of the label's own room on its left.
+    let lead = art.map_or(0.0, |(side, _)| side);
+    let (rect, resp) = ui.allocate_exact_size(vec2((text.size().x + 28.0 + lead).max(width), chips.height), Sense::click());
     let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
@@ -686,7 +705,13 @@ pub fn chip_at_least(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Re
     }
     let off_fg = if chips.text_color.is_empty() || theme::light() { theme::text() } else { crate::preset::paint(&chips.text_color, accent) };
     let fg = theme::lerp_color(off_fg, on_fg, s);
-    ui.painter().galley(rect.center() - text.size() / 2.0, text, fg);
+    let mut at = rect.center() - text.size() / 2.0;
+    if let Some((side, art)) = art {
+        let r = Rect::from_min_size(pos2(rect.left() + CHIP_ART_PAD, rect.center().y - side / 2.0), Vec2::splat(side));
+        art(ui, r);
+        at.x = r.right() + CHIP_ART_PAD;
+    }
+    ui.painter().galley(at, text, fg);
     resp
 }
 
