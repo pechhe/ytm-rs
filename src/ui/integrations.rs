@@ -342,15 +342,25 @@ impl App {
         self.app_icon = id;
         let v = crate::appicon::get(id);
         crate::appicon::save(self.backend.data_dir(), id);
-        if cfg!(windows) {
-            crate::appicon::set_window_icon(v);
-        } else if let Some(icon) = v.icon_data() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
-        }
+        show_window_icon(ctx, v);
+        // `sync_window_icon` puts its art for while music plays back if it has any.
+        self.icon_playing = false;
         crate::appicon::sync_shortcuts(id, self.backend.data_dir());
         // `tray_window` makes it again with the new icon.
         self.tray = None;
         log::info!("app icon: {id}");
+    }
+
+    /// An icon with art for while music plays (sound bars) shows it on the window and taskbar,
+    /// or the Dock, then: a song or a station. "Playing" while a song is starting too, so it
+    /// holds between songs.
+    pub(super) fn sync_window_icon(&mut self, ctx: &egui::Context) {
+        let v = crate::appicon::get(self.app_icon);
+        let playing = v.has_playing_art() && (self.playing() || self.buffering || super::radio::heard(self));
+        if playing != self.icon_playing {
+            self.icon_playing = playing;
+            show_window_icon(ctx, &v.shown(playing));
+        }
     }
 
     /// Automatic update checks: shortly after launch, then every six hours.
@@ -568,25 +578,57 @@ impl App {
     pub(super) fn fetch_media_cover(&self, video_id: String, url: String) {
         let (slot, b) = (self.media_cover.clone(), self.backend.clone());
         let dir = self.backend.data_dir().join("media-cover");
+        let asked = MEDIA_COVERS.ask();
         self.backend.spawn(async move {
             let res = async {
                 let bytes = b.http().get(&url).send().await?.error_for_status()?.bytes().await?;
-                // A new name per song, so Windows doesn't show a cached older cover.
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir)?;
-                let path = dir.join(format!("{}.jpg", file_safe(&video_id)));
-                std::fs::write(&path, &bytes)?;
-                anyhow::Ok(path)
+                // Overtaken by a newer cover while downloading: the folder is the newer one's.
+                MEDIA_COVERS.store(asked, &dir, &video_id, &bytes, |path| *slot.lock().unwrap() = Some((video_id.clone(), format!("file://{}", path.display()))))
             }
             .await;
             match res {
-                Ok(path) => {
-                    *slot.lock().unwrap() = Some((video_id, format!("file://{}", path.display())));
-                    b.wake();
-                }
+                Ok(true) => b.wake(),
+                Ok(false) => {}
                 Err(e) => log::debug!("media cover: {e:#}"),
             }
         });
+    }
+}
+
+/// The covers downloaded for the OS's media controls, one at a time in their folder: a
+/// download finishing after a newer one was asked for is dropped before it touches the
+/// folder, so it can't delete the newer cover.
+struct MediaCovers {
+    latest: std::sync::atomic::AtomicU64,
+    files: std::sync::Mutex<()>,
+}
+
+static MEDIA_COVERS: MediaCovers = MediaCovers::new();
+
+impl MediaCovers {
+    const fn new() -> Self {
+        Self { latest: std::sync::atomic::AtomicU64::new(0), files: std::sync::Mutex::new(()) }
+    }
+
+    /// A new cover is asked for: what its download is known by.
+    fn ask(&self) -> u64 {
+        self.latest.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The cover `asked` for, downloaded, into the folder in place of the last, and handed
+    /// to `done`: unless a newer one has been asked for since (false).
+    fn store(&self, asked: u64, dir: &std::path::Path, id: &str, bytes: &[u8], done: impl FnOnce(&std::path::Path)) -> anyhow::Result<bool> {
+        let _files = self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.latest.load(Ordering::SeqCst) != asked {
+            return Ok(false);
+        }
+        // A new name per song, so Windows doesn't show a cached older cover.
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{}.jpg", file_safe(id)));
+        std::fs::write(&path, bytes)?;
+        done(&path);
+        Ok(true)
     }
 }
 
@@ -626,6 +668,15 @@ fn file_safe(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
 }
 
+/// `v` on the window and taskbar, or a Mac's Dock.
+fn show_window_icon(ctx: &egui::Context, v: &crate::appicon::Variant) {
+    if cfg!(any(windows, target_os = "macos")) {
+        crate::appicon::set_window_icon(v);
+    } else if let Some(icon) = v.icon_data() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,6 +687,21 @@ mod tests {
         assert_eq!(window_title(Some(("Get Lucky", String::new()))), "Get Lucky");
         assert_eq!(window_title(Some(("", String::new()))), "Peach Music");
         assert_eq!(window_title(None), "Peach Music");
+    }
+
+    #[test]
+    fn a_late_cover_leaves_the_newer_one_alone() {
+        let dir = std::env::temp_dir().join(format!("ytm-media-cover-test-{}", std::process::id()));
+        let covers = MediaCovers::new();
+        let (show, song) = (covers.ask(), covers.ask());
+        let mut handed = Vec::new();
+        assert!(covers.store(song, &dir, "song", b"new", |p| handed.push(p.to_owned())).unwrap());
+        // The show's picture, asked for first, arrives last: dropped, the song's kept.
+        assert!(!covers.store(show, &dir, "show", b"old", |p| handed.push(p.to_owned())).unwrap());
+        assert_eq!(handed, [dir.join("song.jpg")]);
+        assert_eq!(std::fs::read(dir.join("song.jpg")).unwrap(), b"new");
+        assert!(!dir.join("show.jpg").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

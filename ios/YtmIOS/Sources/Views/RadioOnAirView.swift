@@ -6,6 +6,8 @@ import SwiftUI
 struct RadioOnAirView: View {
     @EnvironmentObject private var radio: RadioModel
     @State private var addingStream = false
+    /// The show's picture in the hero, once it's there to see.
+    @State private var pictured: String?
 
     var body: some View {
         ScrollView {
@@ -31,6 +33,9 @@ struct RadioOnAirView: View {
                         .foregroundStyle(.secondary)
                         .padding(.top, 8)
                 }
+                if let station = radio.currentStation {
+                    ShowSchedule(station: station)
+                }
                 CaptureList().padding(.top, 6)
                 stations
             }
@@ -42,10 +47,12 @@ struct RadioOnAirView: View {
     }
 
     private func hero(_ station: RadioStation) -> some View {
-        HStack(alignment: .center, spacing: 16) {
-            StationTile(name: station.name, logo: station.logo, on: true, size: 112)
+        // Failed, the station stays the title, with what went wrong under it.
+        let show = radio.streamProblem == nil ? radio.heardShow : nil
+        let line = show.map(RadioFormat.title) ?? RadioFormat.worthShowing(radio.nowPlaying)
+        return HStack(alignment: .center, spacing: 16) {
+            StationArt(name: station.name, logo: station.logo, image: show?.image, size: 112) { pictured = $0 }
             VStack(alignment: .leading, spacing: 4) {
-                let show = RadioFormat.worthShowing(radio.nowPlaying)
                 HStack(spacing: 6) {
                     if radio.isLive {
                         Circle().fill(.pink).frame(width: 7, height: 7)
@@ -53,12 +60,17 @@ struct RadioOnAirView: View {
                     } else if radio.isPaused && !radio.needsRetry {
                         Text("Paused").foregroundStyle(.secondary)
                     }
-                    if show != nil {
+                    if line != nil {
+                        // The show's picture in the station's place: the station's own
+                        // beside its name, once the picture is there to see.
+                        if let image = show?.image, pictured == image {
+                            StationTile(name: station.name, logo: station.logo, on: true, size: 22).padding(.leading, 2)
+                        }
                         Text(verbatim: station.name).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .font(.subheadline.weight(.semibold))
-                Text(verbatim: show ?? station.name)
+                Text(verbatim: line ?? station.name)
                     .font(.title.bold())
                     .lineLimit(2)
                     .minimumScaleFactor(0.7)
@@ -66,6 +78,15 @@ struct RadioOnAirView: View {
                     ProblemText(text: problem).font(.subheadline).lineLimit(2)
                 } else if radio.health == .connecting {
                     Text("Connecting…").font(.subheadline).foregroundStyle(.secondary)
+                } else if let show {
+                    Text(verbatim: RadioFormat.when(show)).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    if let about = show.about {
+                        Text(verbatim: about).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if let next = radio.nextShow {
+                        Text("Next: \(RadioFormat.title(next)) at \(RadioFormat.clock(next.start_ms))")
+                            .font(.footnote.weight(.semibold)).lineLimit(1)
+                    }
                 } else if !station.about.isEmpty {
                     Text(verbatim: station.about).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -100,6 +121,49 @@ struct RadioOnAirView: View {
             }
         }
         .padding(.top, 6)
+    }
+}
+
+/// Today's line-up on the station on, from the show on now, each with its picture (the
+/// station's own where a show has none, so every row has one, even when none has); late
+/// at night, the first few of tomorrow's under it, said to be tomorrow's. Days are the
+/// device's own, ending at its local midnight. The Mac's.
+private struct ShowSchedule: View {
+    @EnvironmentObject private var radio: RadioModel
+    let station: RadioStation
+
+    var body: some View {
+        let now = RadioRing.now
+        let (today, tomorrow) = RadioFormat.restOfDay(radio.lineup, now: now)
+        if !today.isEmpty || !tomorrow.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(today.isEmpty ? "Tomorrow on \(station.name)" : "Today on \(station.name)").font(.title3.bold())
+                ForEach(today, id: \.start_ms) { row($0, now: now) }
+                if !today.isEmpty && !tomorrow.isEmpty {
+                    Text("Tomorrow").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 4)
+                }
+                ForEach(tomorrow, id: \.start_ms) { row($0, now: now) }
+            }
+            .padding(.top, 6)
+        }
+    }
+
+    private func row(_ show: RadioShow, now: Int64) -> some View {
+        let on = show.isOn(at: now)
+        return HStack(spacing: 12) {
+            Text(verbatim: RadioFormat.clock(show.start_ms))
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(on ? Color.pink : .secondary)
+                .frame(width: 46, alignment: .leading)
+            StationArt(name: station.name, logo: station.logo, image: show.image, size: 40, on: false)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: RadioFormat.title(show)).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(verbatim: show.about ?? RadioFormat.hours(show)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6).padding(.horizontal, 8)
+        .background(on ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 

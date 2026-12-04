@@ -150,6 +150,12 @@ bool ytm_radio_logo_too_big_gone(const char *asked, const char *answered, const 
 bool ytm_radio_logo_page_answered(const char *homepage, const char *answered);
 uint64_t ytm_radio_logo_retry_secs(uint32_t attempt);
 char *ytm_radio_logo_limits_json(void);
+// What to fetch for a station's shows: a JSON array of URLs; NULL with no schedule source.
+char *ytm_radio_show_requests_json(const char *station_url, int64_t now_ms);
+// responses: [{"url": ..., "body": ...}]. Returns {"shows": [...], "refresh_at_ms": ...,
+// "more_requests": [...]}: fetch those next and call again with every response. NULL if
+// none could be read.
+char *ytm_radio_lineup_json(const char *station_url, const char *responses, int64_t now_ms);
 
 char *ytm_core_radio_stations_json(const YtmCoreHandle *handle);
 bool ytm_core_radio_save_station(const YtmCoreHandle *handle, const char *url, const char *name);
