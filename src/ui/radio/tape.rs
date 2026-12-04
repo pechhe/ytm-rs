@@ -94,7 +94,7 @@ fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let art = Rect::from_min_size(rect.min, vec2(64.0, 64.0));
     let name = station_name(snap);
-    station_art(ui, art, &name, mark_of(snap));
+    on_air_art(ui, art, snap, shows::heard(snap));
     let x = art.right() + 18.0;
     let compact = rect.width() < 655.0;
     let tw = rect.right() - x - if compact { 0.0 } else { 450.0 };
@@ -135,14 +135,17 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         nothing_held(ui, snap);
         return;
     };
-    let (panel, _) = ui.allocate_exact_size(vec2(ui.available_width(), 300.0), Sense::hover());
+    let start = live - HOLDS_MS;
+    // The station's shows get a lane of their own under the clock.
+    let show_lane = if shows::on_tape(snap, start, live) { 34.0 } else { 0.0 };
+    let (panel, _) = ui.allocate_exact_size(vec2(ui.available_width(), 300.0 + show_lane), Sense::hover());
     widgets::fill_rounded(ui, panel, theme::card_radius().max(14.0), theme::glass_panel(0.04));
     let inner = panel.shrink2(vec2(24.0, 18.0));
-    let start = live - HOLDS_MS;
-    // Lanes, top to bottom: pins, the band, the clock.
+    // Lanes, top to bottom: pins, the band, the clock, the shows.
     let pins = Rect::from_min_max(inner.min, pos2(inner.right(), inner.top() + 150.0));
     let band = Rect::from_min_max(pos2(inner.left(), pins.bottom() + 8.0), pos2(inner.right(), pins.bottom() + 72.0));
-    let axis = Rect::from_min_max(pos2(inner.left(), band.bottom() + 8.0), inner.max);
+    let axis = Rect::from_min_max(pos2(inner.left(), band.bottom() + 8.0), pos2(inner.right(), inner.bottom() - show_lane));
+    let lane = Rect::from_min_max(pos2(inner.left(), axis.bottom() + 4.0), inner.max);
     let x_of = |ms: i64| band.left() + band.width() * ((ms - start) as f32 / HOLDS_MS as f32).clamp(0.0, 1.0);
     let ms_at = |x: f32| (start + (((x - band.left()) / band.width()).clamp(0.0, 1.0) * HOLDS_MS as f32) as i64).max(from);
     let resp = ui.interact(band.union(axis), ui.scope_id().with("radio-tape"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
@@ -193,12 +196,18 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
     }
 
+    let mut acts = Vec::new();
+    if show_lane > 0.0
+        && let Some(at) = shows::tape_lane(ui, lane, band, snap, (start, live, from, pos), x_of)
+    {
+        acts.push(Act::GoBack(at));
+    }
+
     // Pins: each song's cover on a stem down to the band, staggered where they'd touch.
     let size = 46.0;
     let hover = ui.input(|i| i.pointer.hover_pos());
     let result = snap.identified.as_deref();
     let mut lanes: [f32; 2] = [f32::MIN, f32::MIN];
-    let mut acts = Vec::new();
     let mut tip = None;
     let mut held_tip = None;
     let hover_id = ui.scope_id().with("tape-hover-pin");
@@ -292,6 +301,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         if pill(ui, crate::tr!("radio-back-30"), Some(icon::HISTORY), false).clicked() {
             rewind_30(app, snap);
         }
+        shows::start_pill(app, ui, snap, pos);
         let behind = live - pos;
         if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
             go_live(app);

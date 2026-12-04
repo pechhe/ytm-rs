@@ -53,6 +53,13 @@ struct RadioStationsView: View {
             }
         }
         .addStreamAlert($addingStream)
+        // What's on each station, for its row, while they're shown.
+        .task {
+            while !Task.isCancelled {
+                radio.wantShows(radio.stations.map(\.url))
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
     }
 
     private func search() {
@@ -139,7 +146,8 @@ private struct StationCell: View {
             }
             .aspectRatio(1, contentMode: .fit)
             Text(verbatim: station.name).font(.caption.weight(.semibold)).lineLimit(1)
-            Text(verbatim: station.about).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            // What's on now, where the station has a schedule, else what it is.
+            Text(verbatim: radio.showOnNow(station.url).map(RadioFormat.title) ?? station.about).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .contentShape(Rectangle())
         .onTapGesture { radio.pick(station) }

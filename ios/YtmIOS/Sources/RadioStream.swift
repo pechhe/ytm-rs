@@ -20,6 +20,28 @@ public struct RadioCapture: Codable, Hashable, Identifiable {
     public let sure: Bool
 }
 
+/// A show on a station, from its own schedule (the Rust `radio::shows::Show`).
+public struct RadioShow: Codable, Hashable {
+    public let title: String
+    public let hosts: String?
+    /// Milliseconds since the Unix epoch.
+    public let start_ms: Int64
+    public let end_ms: Int64
+    public let about: String?
+    /// Its picture, square, about 640 px.
+    public let image: String?
+
+    func isOn(at ms: Int64) -> Bool { start_ms <= ms && ms < end_ms }
+}
+
+/// A station's line-up as `ytm_radio_lineup_json` reads it: the shows, when to read it
+/// again, and what to fetch next for what the listings left out.
+struct RadioLineup: Decodable {
+    let shows: [RadioShow]
+    let refresh_at_ms: Int64
+    let more_requests: [String]
+}
+
 enum RadioError: LocalizedError {
     case unsupported, badResponse(Int), decode(OSStatus), noAudio, rateLimited, storage
 
@@ -190,7 +212,8 @@ enum RadioStream {
         return response
     }
 
-    private static func download(_ url: URL, client: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {
+    /// `url`'s body, refused once it's more than `limit` bytes, said or found.
+    static func download(_ url: URL, client: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {
         let (body, response) = try await client.bytes(from: url)
         do {
             let http = try checked(response)
