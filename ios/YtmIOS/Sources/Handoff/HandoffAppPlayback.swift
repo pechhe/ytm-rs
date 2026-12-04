@@ -79,7 +79,7 @@ final class HandoffAppPlayback: HandoffPlayback {
 
     private static func track(_ t: TrackRecordDTO) -> HandoffTrack {
         HandoffTrack(video_id: t.video_id, title: t.title, artists: t.artist.isEmpty ? [] : [t.artist], album: t.album,
-                     artwork_url: t.art_url, duration_ms: UInt64(t.duration_secs ?? 0) * 1_000)
+                     artwork_url: t.art_url, duration_ms: UInt64(t.duration_secs ?? 0) * 1_000, artist_id: t.artist_id)
     }
 
     func apply(_ command: HandoffCommand) {
@@ -158,7 +158,7 @@ final class HandoffAppPlayback: HandoffPlayback {
                        duration_secs: t.duration_ms > 0 ? UInt32(t.duration_ms / 1_000) : nil, art_url: t.artwork_url,
                        is_upload: false, liked_at: nil, first_seen_at: 0, play_count: 0, skip_count: 0, last_played_at: nil,
                        release_year: nil, bpm: nil, musical_key: nil, beat_offset_ms: nil, outro_cue_ms: nil, intro_cue_ms: nil,
-                       source: "handoff", spotify_uri: nil)
+                       source: "handoff", spotify_uri: nil, artist_id: t.artistID)
     }
 }
 

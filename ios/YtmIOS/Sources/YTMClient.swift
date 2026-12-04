@@ -166,6 +166,8 @@ public final class YTMClient: ObservableObject {
         recentEdits = []
         ownPlaylistIds = nil
         searchResults = []
+        artistResults = []
+        searchedQuery = ""
         lastStatus = nil
         notice = nil
         if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
@@ -260,11 +262,10 @@ public final class YTMClient: ObservableObject {
     public func search(query: String) async {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         searchedQuery = q
-        guard !q.isEmpty else {
-            searchResults = []
-            artistResults = []
-            return
-        }
+        // The last search's rows go at once: none of them is an answer to this one.
+        searchResults = []
+        artistResults = []
+        guard !q.isEmpty else { return }
         let scope = smartPlaylistAccountScope
         // Songs and, alongside, as Apple Music's search leads with them, artists: each
         // shown as it comes, and whether or not the other does.

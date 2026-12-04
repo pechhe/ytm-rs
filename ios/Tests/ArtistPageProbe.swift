@@ -1,13 +1,14 @@
 // Build the host Rust core with cargo build -p ytm-core --locked, then run:
 // mkdir -p /tmp/ytm-artist-probe-scratch
 // swiftc -I crates/ytm-core/include -L "$CARGO_TARGET_DIR/debug" -lytm_core \
-//   ios/YtmIOS/Sources/{YTMClient,YTMAPI,YtmCoreBridge,SmartPlaylistDTO,RadioStream,RadioAlertPlan,ArtistTint}.swift \
+//   ios/YtmIOS/Sources/{YTMClient,YTMAPI,YtmCoreBridge,SmartPlaylistDTO,RadioStream,RadioAlertPlan,RadioRecognition,RadioDecoder,ArtistTint}.swift \
 //   ios/Tests/ArtistPageProbe.swift -o /tmp/ytm-artist-probe-scratch/probe
 // /tmp/ytm-artist-probe-scratch/probe
 //
 // Artist pages on iPhone, against responses saved from YouTube Music (signed out, trimmed to
-// a few rows each, in ios/Tests/ArtistFixtures): the ids parsed from them, a subscription
-// YouTube Music refuses, searches answered out of order, and the page colours' contrast.
+// a few rows each, in ios/Tests/ArtistFixtures): the ids parsed from them, a credit only partly
+// linked, a radio capture's, a subscription YouTube Music refuses, searches answered out of
+// order or replaced, and the page colours' contrast.
 import Foundation
 
 private let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("ArtistFixtures")
@@ -78,6 +79,8 @@ private final class ArtistStub: URLProtocol, @unchecked Sendable {
 struct ArtistPageProbe {
     @MainActor static func main() async throws {
         parsedIds()
+        partlyLinked()
+        try captured()
         storedIds()
         tintContrast()
 
@@ -188,6 +191,54 @@ struct ArtistPageProbe {
         check(await client.setSubscribed(artist, true) == false, "signed out: nothing to subscribe with")
     }
 
+    /// "DJ Fresh & Diplo" as the fixture has it, but with DJ Fresh's link gone: the song has
+    /// no artist id (never Diplo's), and DJ Fresh stays first in its credit, so a name
+    /// lookup finds them, in a search row and in a queue.
+    @MainActor static func partlyLinked() {
+        func unlinked(_ node: Any, _ name: String) -> Any {
+            if var dict = node as? [String: Any] {
+                if dict["text"] as? String == name { dict["navigationEndpoint"] = nil }
+                return dict.mapValues { unlinked($0, name) }
+            }
+            if let arr = node as? [Any] { return arr.map { unlinked($0, name) } }
+            return node
+        }
+        let fixtureSongs = YTMAPI.tracks(in: fixture("search-songs-earfquake"))
+        let songs = YTMAPI.tracks(in: unlinked(fixture("search-songs-earfquake"), "DJ Fresh"))
+        let diplo = fixtureSongs.first { $0.artist == "DJ Fresh & Diplo" }
+        check(diplo != nil && songs.contains { $0.videoId == diplo!.videoId }, "partly linked: the fixture's DJ Fresh & Diplo song")
+        let song = songs.first { $0.videoId == diplo?.videoId }
+        check(song?.artist == "DJ Fresh & Diplo" && song?.artistId == nil, "partly linked search row: no id, not Diplo's (\(song?.artistId ?? "none"))")
+        check(YTMClient.input(song!).artist_id == nil, "partly linked: the store keeps no id")
+        let fresh = ["text": "DJ Fresh"] as [String: Any]
+        let diploRun: [String: Any] = ["text": "Diplo", "navigationEndpoint": ["browseEndpoint": ["browseId": "UCdiplo",
+            "browseEndpointContextSupportedConfigs": ["browseEndpointContextMusicConfig": ["pageType": "MUSIC_PAGE_TYPE_ARTIST"]]]]]
+        let freshRun: [String: Any] = ["text": "DJ Fresh", "navigationEndpoint": ["browseEndpoint": ["browseId": "UCfresh",
+            "browseEndpointContextSupportedConfigs": ["browseEndpointContextMusicConfig": ["pageType": "MUSIC_PAGE_TYPE_ARTIST"]]]]]
+        let credit = YTMAPI.credit(in: [fresh, ["text": " & "], diploRun, ["text": " • "], ["text": "Earthquake"]])
+        check(credit.names == ["DJ Fresh", "Diplo"] && credit.artistId == nil, "partly linked queue byline: DJ Fresh first, no id")
+        check(YTMAPI.credit(in: [freshRun, ["text": " & "], diploRun]).artistId == "UCfresh", "both linked: the first one's id")
+        var queue = fixture("next-earfquake")
+        queue = unlinked(queue, YTMAPI.panelTracks(in: queue).first?.artist ?? "") as! [String: Any]
+        let first = YTMAPI.panelTracks(in: queue).first
+        check(first?.artistId == nil && first?.artist.isEmpty == false, "queue (next) with the first credit unlinked: its name, no id")
+    }
+
+    /// A radio capture's song carries its first artist's id when the match has one, as the
+    /// desktop Track's artist link, and none when it doesn't.
+    static func captured() throws {
+        let earfquake = YTMAPI.tracks(in: fixture("search-songs-earfquake"))[0]
+        let json = try RadioRecognition.capture(earfquake)
+        let track = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        let artists = track?["artists"] as? [[String: Any]]
+        check(artists?.first?["name"] as? String == "Tyler, The Creator" && artists?.first?["id"] as? String == "UCo1DYcm1IZ9v3UPkpiAcgtg",
+              "radio capture: EARFQUAKE's artist with Tyler's id")
+        var unlinked = earfquake
+        unlinked.artistId = nil
+        let none = try JSONSerialization.jsonObject(with: Data(try RadioRecognition.capture(unlinked).utf8)) as? [String: Any]
+        check((none?["artists"] as? [[String: Any]])?.first?["id"] == nil, "radio capture: no id, none sent")
+    }
+
     /// A search answered after a newer one doesn't replace it, and songs failing leaves the
     /// artists found.
     @MainActor static func searches(_ client: YTMClient) async {
@@ -199,6 +250,14 @@ struct ArtistPageProbe {
         for request in [first, second] { request.reply(Data("{}".utf8)) }
         await slow.value
         check(client.searchResults.first?.title == "EARFQUAKE" && client.artistResults.first?.name == "Phoenix", "an older search answered late is dropped")
+
+        // A new search: the last one's rows go at once, before it's answered.
+        let replacing = Task { await client.search(query: "slow") }
+        let pending = [await held.next()!, await held.next()!]
+        check(client.searchResults.isEmpty && client.artistResults.isEmpty && client.searchedQuery == "slow",
+              "a new search: none of the last search's rows stay to tap")
+        for request in pending { request.reply(try! JSONSerialization.data(withJSONObject: fixture("search-songs-earfquake"))) }
+        await replacing.value
 
         await client.search(query: "songs fail")
         check(client.searchResults.isEmpty, "songs failing: no songs (not the last search's)")

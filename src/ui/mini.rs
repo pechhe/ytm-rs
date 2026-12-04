@@ -2072,7 +2072,7 @@ fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown
             pick = Some(t.clone());
         }
         let album = t.album.as_ref().and_then(|a| a.id.clone());
-        let artist = t.first_artist_id().map(str::to_owned);
+        let artist = widgets::go_to_artist(&t);
         if album.is_some() || artist.is_some() {
             widgets::menu_divider(ui);
         }
@@ -2082,11 +2082,11 @@ fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown
             app.actions.push(Action::Mini(false));
             app.actions.push(Action::Open(crate::model::Target::Album(id)));
         }
-        if let Some(id) = artist
+        if let Some(go) = artist
             && widgets::menu_action(ui, Some(icon::USER), crate::tr!("player-go-to-artist"))
         {
             app.actions.push(Action::Mini(false));
-            app.actions.push(Action::Open(crate::model::Target::Artist(id)));
+            app.actions.push(go);
         }
     });
     // Its icons close the menu as they're clicked: open again, as the list.

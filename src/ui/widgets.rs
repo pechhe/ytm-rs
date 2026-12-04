@@ -8,6 +8,17 @@ use crate::model::{Card, CoverKind, Link, Target, Thumb, Track, pick_thumb, size
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
 
+/// Where Go to Artist goes: the first credited artist's page, or, when only a later one of
+/// them is linked ("DJ Fresh & Diplo" with Diplo's link alone), a search for the first one's
+/// name, never the other artist's page. A credit with no links has nowhere to go.
+pub fn go_to_artist(t: &Track) -> Option<Action> {
+    let first = t.artists.first()?;
+    match &first.id {
+        Some(id) => Some(Action::Open(Target::Artist(id.clone()))),
+        None => t.artists[1..].iter().any(|a| a.id.is_some()).then(|| Action::Go(super::Page::Search(first.name.clone()))),
+    }
+}
+
 /// The pointer is over `resp` with no other layer on top there. egui's own `contains_pointer`
 /// looks past the edge of a thin target on a higher layer (the progress line's, just above
 /// the player bar), so whatever's under it would light up as if pointed at.
@@ -1465,7 +1476,8 @@ pub fn song_actions_rest(ui: &mut Ui, t: &Track, album: Option<&str>, acts: &mut
         acts.push(Action::Radio(t.clone()));
     }
     let album = go_to_album(t, album);
-    if album.is_some() || t.first_artist_id().is_some() {
+    let artist = go_to_artist(t);
+    if album.is_some() || artist.is_some() {
         menu_divider(ui);
     }
     if let Some(id) = album
@@ -1473,10 +1485,11 @@ pub fn song_actions_rest(ui: &mut Ui, t: &Track, album: Option<&str>, acts: &mut
     {
         acts.push(Action::Open(Target::Album(id)));
     }
-    if let Some(id) = t.first_artist_id()
-        && menu_action(ui, Some(icon::USER), crate::tr!("player-go-to-artist")) {
-            acts.push(Action::Open(Target::Artist(id.to_owned())));
-        }
+    if let Some(go) = artist
+        && menu_action(ui, Some(icon::USER), crate::tr!("player-go-to-artist"))
+    {
+        acts.push(go);
+    }
     if crate::jam::is_video_id(&t.id) && menu_action(ui, Some(icon::MUSIC), crate::tr!("ui-song-info")) {
         acts.push(Action::SongInfo(t.clone()));
     }
@@ -2929,5 +2942,28 @@ mod go_to_album_tests {
     fn without_an_album_there_is_no_go_to_album() {
         let t = Track { id: "F9apex1lPEw".into(), video: true, ..Default::default() };
         assert_eq!(go_to_album(&t, None), None);
+    }
+}
+
+#[cfg(test)]
+mod go_to_artist_tests {
+    use super::go_to_artist;
+    use crate::model::{Link, Target, Track};
+    use crate::ui::{Action, Page};
+
+    fn credit(artists: &[(&str, Option<&str>)]) -> Track {
+        Track { artists: artists.iter().map(|(n, id)| Link { name: (*n).into(), id: id.map(Into::into) }).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn go_to_artist_is_the_first_credited_artist_never_a_later_one() {
+        let linked = credit(&[("DJ Fresh", Some("UCfresh")), ("Diplo", Some("UCdiplo"))]);
+        assert!(matches!(go_to_artist(&linked), Some(Action::Open(Target::Artist(id))) if id == "UCfresh"));
+        // Only Diplo linked: DJ Fresh by name, not Diplo's page.
+        let partly = credit(&[("DJ Fresh", None), ("Diplo", Some("UCdiplo"))]);
+        assert!(matches!(go_to_artist(&partly), Some(Action::Go(Page::Search(q))) if q == "DJ Fresh"));
+        assert_eq!(partly.first_artist_id(), None);
+        assert!(go_to_artist(&credit(&[("A local file", None)])).is_none());
+        assert!(go_to_artist(&credit(&[])).is_none());
     }
 }

@@ -506,9 +506,26 @@ public final class YTMAPI: @unchecked Sendable {
                         setVideoId: setVideoId, artistId: artistId(in: cols.indices.dropFirst().flatMap { col($0) }))
     }
 
-    /// The first artist page (`UC…`) a row's runs open: a song's credit names it.
-    static func artistId(in runs: [[String: Any]]) -> String? {
-        runs.lazy.compactMap { browse($0) }.first { $0.type == "MUSIC_PAGE_TYPE_ARTIST" && $0.id.hasPrefix("UC") }?.id
+    /// The first credited artist's page (`UC…`) in a row's runs, if they're linked.
+    static func artistId(in runs: [[String: Any]]) -> String? { credit(in: runs).artistId }
+
+    /// The artists a song's credit names, in order, linked or not, and the first one's page
+    /// (`UC…`) only if that one is linked: the part of the runs between "•"s with an artist's
+    /// link in it. "DJ Fresh & Diplo" with only Diplo linked has no id, never Diplo's. As the
+    /// core's `credit_links`, a run between names (",", "&", or a word between two linked
+    /// names) isn't one.
+    static func credit(in runs: [[String: Any]]) -> (names: [String], artistId: String?) {
+        let isArtist = { (run: [String: Any]) in browse(run)?.type == "MUSIC_PAGE_TYPE_ARTIST" }
+        let parts = runs.split { ($0["text"] as? String)?.trimmingCharacters(in: .whitespaces) == "•" }
+        guard let part = parts.first(where: { $0.contains(where: isArtist) }).map(Array.init) else { return ([], nil) }
+        let linked = { (i: Int) in part.indices.contains(i) && part[i]["navigationEndpoint"] != nil }
+        let names = part.indices.filter { i in
+            let text = part[i]["text"] as? String ?? ""
+            let joins = !linked(i) && (!text.contains { $0.isLetter || $0.isNumber } || (linked(i - 1) && linked(i + 1)))
+            return !joins && !text.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        let id = names.first.flatMap { isArtist(part[$0]) ? browse(part[$0])?.id : nil }.flatMap { $0.hasPrefix("UC") ? $0 : nil }
+        return (names.compactMap { (part[$0]["text"] as? String)?.trimmingCharacters(in: .whitespaces) }, id)
     }
 
     /// The playlists in a library page (Liked Music among them).
@@ -794,14 +811,16 @@ extension YTMAPI {
             guard let v = (row["playlistPanelVideoRenderer"] ?? dig(row, ["playlistPanelVideoWrapperRenderer", "primaryRenderer", "playlistPanelVideoRenderer"])) as? [String: Any],
                   let id = v["videoId"] as? String else { return nil }
             let byline = (dig(v, ["longBylineText", "runs"]) as? [[String: Any]]) ?? []
-            let artist = byline.filter { browse($0)?.type == "MUSIC_PAGE_TYPE_ARTIST" }.compactMap { $0["text"] as? String }.joined(separator: ", ")
+            // The whole credit, linked or not: an unlinked first name stays first.
+            let credit = credit(in: byline)
+            let artist = credit.names.joined(separator: ", ")
             let album = byline.first { browse($0)?.type == "MUSIC_PAGE_TYPE_ALBUM" }?["text"] as? String
             return YtmTrack(
                 videoId: id, title: runsText(v["title"]),
                 artist: artist.isEmpty ? (byline.first?["text"] as? String ?? "") : artist,
                 album: album, durationSecs: secs(runsText(v["lengthText"])),
                 artURL: (dig(v, ["thumbnail", "thumbnails"]) as? [[String: Any]])?.last?["url"] as? String, setVideoId: nil,
-                artistId: artistId(in: byline)
+                artistId: credit.artistId
             )
         }
     }

@@ -475,6 +475,13 @@ impl LibraryDb {
                 Self::index_capture(&tx, &c, true)?;
             }
         }
+        // Songs kept before artists' ids were, whose captures have one: theirs, while the
+        // credit is still the one it was for. Once; it's idempotent besides.
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('capture_artist_ids_v1')", [])? != 0 {
+            for input in Self::read_radio_captures(&tx, i64::MAX)?.iter().filter_map(|c| c.track_json.as_deref().and_then(capture_input)) {
+                Self::fill_artist_id(&tx, &input)?;
+            }
+        }
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('spotify_match_flags_v1')", [])? != 0 {
             Self::repair_spotify_matches(&tx)?;
         }
@@ -1094,6 +1101,15 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Gives a song kept without its artist's id the one `input` has, while the song's credit
+    /// is the one that id was for; any other song, or one with an id, stays as it is.
+    fn fill_artist_id(conn: &Connection, input: &TrackInput) -> Result<()> {
+        if let Some(id) = input.artist_id.as_deref().filter(|_| !input.artist.trim().is_empty()) {
+            conn.execute("UPDATE tracks SET artist_id = ?2 WHERE video_id = ?1 AND artist_id IS NULL AND artist = ?3", params![input.video_id, id, input.artist])?;
+        }
+        Ok(())
+    }
+
     /// A sure capture's song, indexed as from its station.
     fn index_capture(conn: &Connection, c: &RadioCapture, backfill: bool) -> Result<()> {
         let Some(input) = c.track_json.as_deref().filter(|_| c.sure).and_then(capture_input) else { return Ok(()) };
@@ -1101,6 +1117,8 @@ impl LibraryDb {
         // when the origin index does not know about its station yet.
         if !backfill || !conn.prepare("SELECT 1 FROM tracks WHERE video_id = ?1")?.exists([&input.video_id])? {
             Self::write_track(conn, &input, None)?;
+        } else {
+            Self::fill_artist_id(conn, &input)?;
         }
         conn.execute("INSERT OR IGNORE INTO track_origins (video_id, source, name, at) VALUES (?1, 'radio', ?2, ?3)", params![input.video_id, c.station.trim(), c.heard_at_ms / 1000])?;
         Ok(())
@@ -3113,6 +3131,39 @@ mod tests {
         assert_eq!((existing.title.as_str(), existing.artist.as_str()), ("Current title", "Current artist"));
         assert_eq!(lib.tracks.iter().find(|t| t.video_id == "missing").unwrap().title, "Capture title");
         for id in ["existing", "missing"] { assert_eq!(lib.origins[id][0].name, "Radio"); }
+    }
+
+    /// A song kept before artists' ids were gets its id from a capture of it on the next
+    /// open, while its credit is the one the capture names; a credit since changed, or an
+    /// id already there, stays. Opening again changes nothing.
+    #[test]
+    fn songs_without_artist_ids_get_their_captures_ids_once() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let capture = |id: &str, video: &str, artist: &str, artist_id: Option<&str>| RadioCapture {
+            id: id.into(), station: "NTS 1".into(), heard_at_ms: 1000, title: "Song".into(), artist: artist.into(), sure: true,
+            track_json: Some(serde_json::json!({ "id": video, "title": "Song", "artists": [{ "name": artist, "id": artist_id }] }).to_string()),
+        };
+        db.add_radio_capture(&capture("c1", "same", "Tyler, The Creator", Some("UCtyler"))).unwrap();
+        db.add_radio_capture(&capture("c2", "renamed", "Old Name", Some("UCold"))).unwrap();
+        db.add_radio_capture(&capture("c3", "kept", "Phoenix", Some("UCwrong"))).unwrap();
+        db.add_radio_capture(&capture("c4", "unlinked", "DJ Fresh", None)).unwrap();
+        // As stored before ids: none, and one credit changed since.
+        db.conn.lock().unwrap().execute_batch("UPDATE tracks SET artist_id = NULL WHERE video_id != 'kept';
+            UPDATE tracks SET artist_id = 'UCphoenix' WHERE video_id = 'kept';
+            UPDATE tracks SET artist = 'New Name' WHERE video_id = 'renamed';
+            DELETE FROM library_migrations WHERE name = 'capture_artist_ids_v1';").unwrap();
+        let ids = |db: &LibraryDb| {
+            let mut ids: Vec<_> = db.all_tracks().unwrap().into_iter().map(|t| (t.video_id, t.artist_id)).collect();
+            ids.sort();
+            ids
+        };
+        let want = [("kept".into(), Some("UCphoenix".into())), ("renamed".into(), None), ("same".into(), Some("UCtyler".into())), ("unlinked".into(), None)];
+        let reopen = |db: Arc<LibraryDb>| LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
+        let db = reopen(db);
+        assert_eq!(ids(&db), want);
+        // Again, even with the migration's mark gone: the same.
+        db.conn.lock().unwrap().execute_batch("DELETE FROM library_migrations WHERE name = 'capture_artist_ids_v1';").unwrap();
+        assert_eq!(ids(&reopen(db)), want);
     }
 
     #[test]

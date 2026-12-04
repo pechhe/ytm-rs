@@ -95,6 +95,7 @@ fn wire_track(track: &model::Track) -> Track {
         album: track.album.as_ref().map(|link| bounded(&link.name, 128)),
         artwork_url: crate::backend::art_url(track).filter(|url| url.len() <= 512),
         duration_ms: u64::from(track.duration.unwrap_or(0)) * 1000,
+        artist_id: track.first_artist_id().map(str::to_owned),
     }
 }
 
@@ -269,7 +270,13 @@ fn display_track(track: &Track) -> model::Track {
     model::Track {
         id: track.video_id.clone(),
         title: track.title.clone(),
-        artists: track.artists.iter().map(|name| model::Link { id: None, name: name.clone() }).collect(),
+        // The id is the first artist's: the others' names stand alone.
+        artists: track
+            .artists
+            .iter()
+            .enumerate()
+            .map(|(i, name)| model::Link { id: track.artist_id.clone().filter(|_| i == 0), name: name.clone() })
+            .collect(),
         album: track.album.as_ref().map(|name| model::Link { id: None, name: name.clone() }),
         duration: u32::try_from(track.duration_ms / 1000).ok().filter(|s| *s > 0),
         thumbs: track
@@ -423,7 +430,7 @@ fn paused_remote_track_is_eligible_with_play_available() {
     };
     assert!(!remote_media(&state));
     state.track = Some(Track {
-        video_id: "dQw4w9WgXcQ".into(), title: "Paused fixture".into(), artists: Vec::new(), album: None, artwork_url: None, duration_ms: 0,
+        video_id: "dQw4w9WgXcQ".into(), title: "Paused fixture".into(), artists: Vec::new(), album: None, artwork_url: None, duration_ms: 0, artist_id: None,
     });
     state.idle = false;
     assert!(show_remote(&state, false, true));
@@ -498,6 +505,24 @@ pub(super) fn remote_toggle(app: &mut App) -> bool {
     } else {
         false
     }
+}
+
+/// A song handed over keeps its first artist's page, and only theirs: a later artist's id
+/// never stands in for the first's ("DJ Fresh & Diplo" with only Diplo linked).
+#[test]
+fn a_handed_over_song_keeps_its_first_artists_id() {
+    let song = |links: [Option<&str>; 2]| model::Track {
+        id: "dQw4w9WgXcQ".into(),
+        title: "Earthquake".into(),
+        artists: ["DJ Fresh", "Diplo"].into_iter().zip(links).map(|(name, id)| model::Link { name: name.into(), id: id.map(Into::into) }).collect(),
+        ..Default::default()
+    };
+    let there = |t: &model::Track| {
+        let json = serde_json::to_string(&wire_track(t)).unwrap();
+        playable(&serde_json::from_str(&json).unwrap()).unwrap().artists.into_iter().map(|l| (l.name, l.id)).collect::<Vec<_>>()
+    };
+    assert_eq!(there(&song([Some("UCfresh"), Some("UCdiplo")])), [("DJ Fresh".into(), Some("UCfresh".into())), ("Diplo".into(), None)]);
+    assert_eq!(there(&song([None, Some("UCdiplo")])), [("DJ Fresh".into(), None), ("Diplo".into(), None)]);
 }
 
 fn play_command(playing: bool) -> Command {

@@ -11,7 +11,7 @@ pub use pairing::{
 };
 pub use session::{Effect, Event, Session, TransferFailure, Transport, Update};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -83,6 +83,19 @@ pub struct Track {
     pub album: Option<String>,
     pub artwork_url: Option<String>,
     pub duration_ms: u64,
+    /// The first credited artist's page (`UC…`), if the sender knows it: names can be
+    /// shared. Added after the first release: an older peer neither sends nor reads it, and
+    /// one sent without it, or with something that isn't an id, reads as none.
+    #[serde(default, skip_serializing_if = "unsendable_id", deserialize_with = "artist_id")]
+    pub artist_id: Option<String>,
+}
+
+fn unsendable_id(id: &Option<String>) -> bool {
+    !id.as_deref().is_some_and(valid_id)
+}
+
+fn artist_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|id| valid_id(id)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +260,47 @@ mod wire {
         for odd in ["file:///etc/hosts", "javascript:alert(1)", ""] {
             assert_eq!(Radio { logo: Some(odd.into()), ..got.clone() }.logo_url(), None, "{odd}");
         }
+    }
+
+    /// The current song's and the queue's artist ids go across and come back; one that
+    /// isn't an id is left out rather than read.
+    #[test]
+    fn artist_ids_go_across_with_the_song_and_the_queue() {
+        let mut state = tests::state();
+        state.track.as_mut().unwrap().artist_id = Some("UCwgX_dLqGYna_7Fm8ecf4Ng".into());
+        state.upcoming = vec![Track { video_id: "next".into(), artist_id: Some("UCdiplo".into()), ..state.track.clone().unwrap() }];
+        let got: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(got, state);
+        assert_eq!(got.upcoming[0].artist_id.as_deref(), Some("UCdiplo"));
+        let mut json = serde_json::to_value(&state).unwrap();
+        state.track.as_mut().unwrap().artist_id = Some("not an id/../".into());
+        assert!(serde_json::to_value(&state).unwrap()["track"].get("artist_id").is_none(), "not sent");
+        json["upcoming"][0]["artist_id"] = "../../".into();
+        assert_eq!(serde_json::from_value::<State>(json).unwrap().upcoming[0].artist_id, None, "not read");
+    }
+
+    /// A State from a peer from before artist ids, without the field, still reads; and an
+    /// older peer's Track ignores the field.
+    #[test]
+    fn a_song_from_before_artist_ids_still_reads() {
+        let mut old = serde_json::to_value(tests::state()).unwrap();
+        old["track"].as_object_mut().unwrap().remove("artist_id");
+        old["upcoming"] = serde_json::json!([{"video_id": "next", "title": "Next", "artists": ["A"], "album": null, "artwork_url": null, "duration_ms": 0}]);
+        let state: State = serde_json::from_value(old).unwrap();
+        assert_eq!(state.track.unwrap().artist_id, None);
+        assert_eq!(state.upcoming[0].artist_id, None);
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Old {
+            video_id: String,
+            title: String,
+            artists: Vec<String>,
+            album: Option<String>,
+            artwork_url: Option<String>,
+            duration_ms: u64,
+        }
+        let sent = serde_json::to_string(&Track { artist_id: Some("UCdiplo".into()), ..tests::state().track.unwrap() }).unwrap();
+        assert!(sent.contains("UCdiplo") && serde_json::from_str::<Old>(&sent).is_ok());
     }
 
     #[test]

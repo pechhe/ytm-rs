@@ -2574,7 +2574,7 @@ fn two_row(r: &Value) -> Option<Card> {
         Target::Song(Track {
             id: video_id.to_owned(),
             title: title.clone(),
-            artists: artist_links(&r["subtitle"]),
+            artists: credit_links(&r["subtitle"]),
             album: None,
             duration: None,
             thumbs: thumbs.clone(),
@@ -2804,7 +2804,7 @@ fn panel_item(r: &Value) -> Option<Track> {
     let id = r["videoId"].as_str()?.to_owned();
     let title = text(&r["title"])?;
     let byline = &r["longBylineText"];
-    let mut artists = artist_links(byline);
+    let mut artists = credit_links(byline);
     if artists.is_empty()
         && let Some(name) = runs(byline).next().and_then(|r| r["text"].as_str())
     {
@@ -2833,6 +2833,22 @@ fn artist_links(v: &Value) -> Vec<Link> {
     runs(v)
         .filter(|run| matches!(upload_page(run).or_else(|| page_type(run)), Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL")))
         .map(|run| Link { name: run["text"].as_str().unwrap_or_default().to_owned(), id: browse_id(run) })
+        .collect()
+}
+
+/// The artists a song's byline credits, in order, linked or not: the part of it between
+/// "•"s with an artist's link in it. A first name without a link stays first, without an
+/// id ("DJ Fresh & Diplo" with only Diplo linked), so its artist is never taken for the next.
+fn credit_links(v: &Value) -> Vec<Link> {
+    let all = arr(&v["runs"]);
+    let artist = |run: &Value| matches!(upload_page(run).or_else(|| page_type(run)), Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL"));
+    let Some(part) = all.split(|run| run["text"].as_str().is_some_and(|t| t.trim() == "•")).find(|part| part.iter().any(artist)) else { return Vec::new() };
+    (0..part.len())
+        .filter(|&i| !joins_names(part, i))
+        .filter_map(|i| {
+            let name = part[i]["text"].as_str()?.trim();
+            (!name.is_empty()).then(|| Link { name: name.to_owned(), id: browse_id(&part[i]).filter(|_| artist(&part[i])) })
+        })
         .collect()
 }
 
@@ -3601,6 +3617,35 @@ mod tests {
         let t = panel_item(&v["playlistPanelVideoRenderer"]).unwrap();
         assert!(!t.id.is_empty() && !t.title.is_empty());
         assert!(!t.artists.is_empty() && t.album.is_some() && t.duration.is_some());
+    }
+
+    /// "DJ Fresh & Diplo" with only Diplo linked: DJ Fresh stays first, without an id, in a
+    /// row, a radio panel and a card, so their artist is looked up by name rather than
+    /// taken for Diplo; the store keeps no id for the song.
+    #[test]
+    fn a_partly_linked_credit_keeps_its_first_artist_first() {
+        let artist = |name: &str, id: &str| json!({"text": name, "navigationEndpoint": {"browseEndpoint": {"browseId": id,
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}});
+        let album = json!({"text": "Earthquake", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_x",
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}});
+        let credit = json!([{"text": "DJ Fresh"}, {"text": " & "}, artist("Diplo", "UCdiplo"), {"text": " • "}, album, {"text": " • "}, {"text": "3:10"}]);
+        let want = [("DJ Fresh".to_owned(), None), ("Diplo".to_owned(), Some("UCdiplo".to_owned()))];
+        let pairs = |t: &Track| t.artists.iter().map(|a| (a.name.clone(), a.id.clone())).collect::<Vec<_>>();
+        let row = json!({"playlistItemData": {"videoId": "v"}, "flexColumns": [
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Earthquake"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": credit}}}]});
+        let t = list_item(&row).unwrap();
+        assert_eq!(pairs(&t), want);
+        assert_eq!(crate::library_db::track_input(&t, false).artist_id, None);
+        let panel = json!({"videoId": "v", "title": {"runs": [{"text": "Earthquake"}]}, "longBylineText": {"runs": credit}});
+        assert_eq!(pairs(&panel_item(&panel).unwrap()), want);
+        let card = json!({"title": {"runs": [{"text": "Earthquake"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "v"}},
+            "subtitle": {"runs": [{"text": "Song"}, {"text": " • "}, {"text": "DJ Fresh"}, {"text": " & "}, artist("Diplo", "UCdiplo")]}});
+        assert!(matches!(two_row(&card).unwrap().target, Target::Song(t) if pairs(&t) == want));
+        // Linked first, its id is the song's.
+        let linked = json!([artist("DJ Fresh", "UCfresh"), {"text": " & "}, artist("Diplo", "UCdiplo")]);
+        let panel = json!({"videoId": "v", "title": {"runs": [{"text": "Earthquake"}]}, "longBylineText": {"runs": linked}});
+        assert_eq!(crate::library_db::track_input(&panel_item(&panel).unwrap(), false).artist_id.as_deref(), Some("UCfresh"));
     }
 
     #[test]

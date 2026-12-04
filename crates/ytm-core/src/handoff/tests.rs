@@ -43,6 +43,7 @@ pub(crate) fn state() -> State {
             album: None,
             artwork_url: None,
             duration_ms: 60_000,
+            artist_id: None,
         }),
         upcoming: vec![],
         current_index: Some(0),

@@ -73,8 +73,10 @@ impl Track {
         self.video || self.music_video
     }
 
+    /// The first credited artist's id, if they're linked: never a later one's ("DJ Fresh &
+    /// Diplo" with only Diplo linked is no id, not Diplo's).
     pub fn first_artist_id(&self) -> Option<&str> {
-        self.artists.iter().find_map(|a| a.id.as_deref())
+        self.artists.first()?.id.as_deref()
     }
 }
 
