@@ -48,20 +48,7 @@ define_class!(
         /// Pressed: the app opens on its station (see `take_opened`).
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn did_receive(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse, done: &block2::DynBlock<dyn Fn()>) {
-            let info = response.notification().request().content().userInfo();
-            let get = |key: &str| {
-                let key = NSString::from_str(key);
-                // SAFETY: an NSString is an object, as the dictionary's keys are.
-                let key: &AnyObject = unsafe { &*(&*key as *const NSString).cast::<AnyObject>() };
-                info.objectForKey(key).and_then(|v| v.downcast::<NSString>().ok()).map(|s| s.to_string())
-            };
-            if let Some(url) = get(URL_KEY) {
-                log::info!("radio alerts: opened, for {url}");
-                OPENED.lock().unwrap().push((url, get(NAME_KEY).unwrap_or_default()));
-                if let Some(wake) = WAKE.get() {
-                    wake();
-                }
-            }
+            pressed(&response.notification().request().content().userInfo());
             done.call(());
         }
 
@@ -87,6 +74,58 @@ pub fn install() {
     std::mem::forget(delegate);
 }
 
+/// A notification pressed, by what it carries (`add`'s `userInfo`): its station is opened.
+fn pressed(info: &NSDictionary) {
+    let get = |key: &str| {
+        let key = NSString::from_str(key);
+        // SAFETY: an NSString is an object, as the dictionary's keys are.
+        let key: &AnyObject = unsafe { &*(&*key as *const NSString).cast::<AnyObject>() };
+        info.objectForKey(key).and_then(|v| v.downcast::<NSString>().ok()).map(|s| s.to_string())
+    };
+    let Some(url) = get(URL_KEY) else { return };
+    log::info!("radio alerts: opened, for {url}");
+    OPENED.lock().unwrap().push((url, get(NAME_KEY).unwrap_or_default()));
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
+}
+
+/// What a notification for `alert` carries, to open its station when pressed.
+fn user_info(alert: &Alert) -> Retained<NSDictionary> {
+    let keys = [NSString::from_str(URL_KEY), NSString::from_str(NAME_KEY)];
+    let values = [NSString::from_str(&alert.station_url), NSString::from_str(&alert.station_name)];
+    let info: Retained<NSDictionary<NSString, NSString>> = NSDictionary::from_retained_objects(&[&*keys[0], &*keys[1]], &values);
+    // SAFETY: strings both, as property-list values must be.
+    unsafe { Retained::cast_unchecked(info) }
+}
+
+/// Dev hook: a notification for `alert` pressed, as the delegate has it, short of macOS's
+/// own click (see `YTM_SCRIPT`'s `n:` step).
+pub fn dev_press(alert: &Alert) {
+    pressed(&user_info(alert));
+}
+
+/// Dev hook: logs what's waiting to show and what has shown.
+pub fn dev_report() {
+    let Some(center) = center() else { return };
+    let pending = RcBlock::new(|list: NonNull<NSArray<UNNotificationRequest>>| {
+        // SAFETY: the center passes a valid array for the duration of the call.
+        for r in unsafe { list.as_ref() }.iter() {
+            let c = r.content();
+            log::info!("radio alerts: pending {} {:?} {:?}", r.identifier(), c.title().to_string(), c.body().to_string());
+        }
+    });
+    center.getPendingNotificationRequestsWithCompletionHandler(&pending);
+    let delivered = RcBlock::new(|list: NonNull<NSArray<UNNotification>>| {
+        // SAFETY: as above.
+        for n in unsafe { list.as_ref() }.iter() {
+            let r = n.request();
+            log::info!("radio alerts: delivered {} {:?} at {}", r.identifier(), r.content().title().to_string(), n.date().timeIntervalSince1970());
+        }
+    });
+    center.getDeliveredNotificationsWithCompletionHandler(&delivered);
+}
+
 pub fn take_opened() -> Vec<(String, String)> {
     std::mem::take(&mut *OPENED.lock().unwrap())
 }
@@ -98,11 +137,19 @@ pub fn denied() -> bool {
 /// Asks to show notifications, the first time a show is followed (macOS asks once).
 pub fn ask() {
     let Some(center) = center() else { return };
-    let done = RcBlock::new(|granted: Bool, _e: *mut NSError| {
-        log::info!("radio alerts: notifications {}", if granted.as_bool() { "allowed" } else { "not allowed" });
+    let done = RcBlock::new(|granted: Bool, e: *mut NSError| {
+        // SAFETY: null, or an error valid for the call.
+        let why = unsafe { e.as_ref() }.map(|e| format!(": {}", e.localizedDescription())).unwrap_or_default();
+        log::info!("radio alerts: notifications {}{why}", if granted.as_bool() { "allowed" } else { "not allowed" });
         ALLOWED.store(if granted.as_bool() { 1 } else { 2 }, Ordering::Relaxed);
     });
-    center.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound, &done);
+    let mut options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
+    // Dev hook, in debug builds: YTM_ALERTS_PROVISIONAL=1 asks for quiet delivery, which
+    // macOS grants without asking, for checks no one is there to answer.
+    if cfg!(debug_assertions) && std::env::var_os("YTM_ALERTS_PROVISIONAL").is_some() {
+        options = UNAuthorizationOptions::Provisional;
+    }
+    center.requestAuthorizationWithOptions_completionHandler(options, &done);
 }
 
 /// The IDs of the notifications waiting to show; none if the center doesn't answer.
@@ -139,11 +186,8 @@ pub fn add(alert: &Alert, title: &str, body: &str) {
     content.setSound(Some(&UNNotificationSound::defaultSound()));
     // One thread per station, so a station's alerts group together.
     content.setThreadIdentifier(&NSString::from_str(&alert.station_url));
-    let keys = [NSString::from_str(URL_KEY), NSString::from_str(NAME_KEY)];
-    let values = [NSString::from_str(&alert.station_url), NSString::from_str(&alert.station_name)];
-    let info: Retained<NSDictionary<NSString, NSString>> = NSDictionary::from_retained_objects(&[&*keys[0], &*keys[1]], &values);
     // SAFETY: strings both, as property-list values must be.
-    unsafe { content.setUserInfo(info.cast_unchecked::<AnyObject, AnyObject>()) };
+    unsafe { content.setUserInfo(&user_info(alert)) };
     // At the moment itself, however long until then (the clock's, not the app's).
     let secs = ((alert.fire_at_ms - super::now_ms()) as f64 / 1_000.0).max(1.0);
     let trigger = UNTimeIntervalNotificationTrigger::triggerWithTimeInterval_repeats(secs, false);

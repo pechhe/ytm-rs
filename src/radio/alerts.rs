@@ -56,6 +56,28 @@ pub fn take_opened() -> Vec<(String, String)> {
     Vec::new()
 }
 
+/// Dev hook: a followed show's notification for the station streaming from `url` (named
+/// `name`) pressed, as the OS hands it to the app. Whether notifications are made here.
+pub fn dev_press(url: &str, name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let alert = Alert { id: String::new(), station_url: url.to_owned(), station_name: name.to_owned(), title: String::new(), hosts: None, start_ms: 0, fire_at_ms: 0, heads_up: false };
+        mac::dev_press(&alert);
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (url, name);
+        false
+    }
+}
+
+/// Dev hook: logs the notifications pending and delivered.
+pub fn dev_report() {
+    #[cfg(target_os = "macos")]
+    mac::dev_report();
+}
+
 /// Whether the person has turned notifications off for the app (System Settings).
 pub fn denied() -> bool {
     #[cfg(target_os = "macos")]
@@ -71,6 +93,8 @@ struct State {
     /// Each station's shows ahead, by address.
     ahead: HashMap<String, Arc<Lineup>>,
     names: HashMap<String, String>,
+    /// The stations with a show followed on their network, as of the last read.
+    wanted: Vec<String>,
     reading: bool,
     /// When to read the schedules ahead again, in ms since the epoch.
     due_ms: i64,
@@ -186,6 +210,7 @@ impl Alerts {
                 st.names.insert(u.clone(), n.clone());
             }
             let urls: Vec<String> = follow::stations_to_read(&st.follows, stations.iter().map(|(u, _)| u.as_str())).into_iter().map(str::to_owned).collect();
+            st.wanted = urls.clone();
             drop(st);
             let (this, http, wake) = (self.clone(), backend.http(), backend.clone());
             backend.spawn(async move {
@@ -212,7 +237,9 @@ impl Alerts {
             return;
         }
         let stale = st.applied.as_ref().is_none_or(|(_, h)| *h != st.heads_up);
-        if st.reading || st.applying || !stale {
+        // Not until every station with a show followed has been read: planning without
+        // one would take its notifications away.
+        if st.reading || st.applying || !stale || !st.wanted.iter().all(|u| st.ahead.contains_key(u)) {
             return;
         }
         // Without notifications here, the schedules ahead still say when each is next on.

@@ -101,6 +101,7 @@ pub(super) fn list(app: &mut App, ui: &mut Ui) {
         let tw = rect.width() - 60.0;
         widgets::text_at(ui, pos2(x, rect.top() + 9.0), &f.title, theme::semibold(14.5), theme::text(), tw);
         let line = match app.radio.alerts.next(&f.id) {
+            Some((start, _, station)) if start <= now_ms() => crate::tr!("radio-following-now", station = station.as_str()),
             Some((start, _, station)) => crate::tr!("radio-following-next", station = station.as_str(), when = when(start).as_str()),
             None if crate::radio::alerts::available() && app.radio.alerts.reading() => crate::tr!("radio-following-looking").to_owned(),
             None if crate::radio::alerts::available() => crate::tr!("radio-following-not-soon").to_owned(),
@@ -117,6 +118,11 @@ pub(super) fn list(app: &mut App, ui: &mut Ui) {
     if let Some(id) = unfollow {
         app.radio.alerts.unfollow(&id);
     }
-    ui.add_space(4.0);
-    super::super::pages::toggle(ui, &mut app.radio_ui.heads_up, crate::tr!("radio-following-heads-up"));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let label = crate::tr!("radio-following-heads-up");
+        super::super::pages::toggle(ui, &mut app.radio_ui.heads_up, label);
+        ui.label(egui::RichText::new(label).font(theme::regular(13.5)).color(theme::text()));
+    });
 }

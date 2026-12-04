@@ -315,6 +315,7 @@ radio-unfollow-tip = Stop notifications for { $show }
 radio-following-title = Following
 radio-following-none = Follow a show from On air to get a notification when it starts.
 radio-following-next = Next: { $when } on { $station }
+radio-following-now = On now on { $station }
 radio-following-looking = Looking for its next airing
 radio-following-not-soon = Not on in the next two weeks
 radio-following-heads-up = Also notify me 5 minutes before

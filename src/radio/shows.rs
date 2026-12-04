@@ -117,8 +117,13 @@ pub(super) fn dev_fake(url: &str, lineup: &mut Lineup) {
         && station == url
     {
         let mut shows = std::mem::take(&mut lineup.shows);
-        // In place of what it overlaps.
-        shows.retain(|s| s.end_ms <= show.start_ms || s.start_ms >= show.end_ms);
+        // In place of what it overlaps: the show on before it ends when it starts.
+        shows.retain(|s| s.end_ms <= show.start_ms || s.start_ms >= show.end_ms || s.start_ms < show.start_ms);
+        for s in &mut shows {
+            if s.start_ms < show.start_ms && s.end_ms > show.start_ms {
+                s.end_ms = show.start_ms;
+            }
+        }
         shows.push(show.clone());
         *lineup = Lineup::new(shows);
     }
