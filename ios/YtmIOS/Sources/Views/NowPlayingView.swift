@@ -322,7 +322,9 @@ private struct Scrubber: View {
 }
 
 /// A slim seek bar with elapsed and remaining time. `seek` runs when a drag ends, or for
-/// each VoiceOver adjustment.
+/// each VoiceOver adjustment. Until the length is known (a song still loading, or the
+/// Mac's with none to give) there's only the empty track and the time elapsed, and no
+/// seeking.
 struct SeekBar: View {
     let position: Double
     let duration: Double
@@ -330,17 +332,19 @@ struct SeekBar: View {
     @State private var dragging: Double?
 
     var body: some View {
-        let duration = max(1, duration)
-        let position = min(dragging ?? position, duration)
+        let known = duration > 0
+        let position = known ? min(dragging ?? position, duration) : max(0, position)
         VStack(spacing: 6) {
             GeometryReader { geo in
-                let x = geo.size.width * position / duration
+                let x = known ? geo.size.width * position / duration : 0
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.25)).frame(height: 4)
-                    Capsule().fill(.white).frame(width: max(0, x), height: 4)
-                    Circle().fill(.white)
-                        .frame(width: dragging == nil ? 12 : 16, height: dragging == nil ? 12 : 16)
-                        .offset(x: x - (dragging == nil ? 6 : 8))
+                    if known {
+                        Capsule().fill(.white).frame(width: max(0, x), height: 4)
+                        Circle().fill(.white)
+                            .frame(width: dragging == nil ? 12 : 16, height: dragging == nil ? 12 : 16)
+                            .offset(x: x - (dragging == nil ? 6 : 8))
+                    }
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -350,24 +354,35 @@ struct SeekBar: View {
                         .onEnded { _ in
                             if let to = dragging { seek(to) }
                             dragging = nil
-                        }
+                        },
+                    including: known ? .all : .none
                 )
             }
             .frame(height: 20)
             HStack {
                 Text(Self.time(position))
                 Spacer()
-                Text("-" + Self.time(duration - position))
+                if known {
+                    Text("-" + Self.time(duration - position))
+                }
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.white.opacity(0.7))
         }
-        // VoiceOver gets a standard slider: swiping up or down seeks.
+        // A drag cut off by the length going away doesn't come back as a seek.
+        .onChange(of: known) { _, known in if !known { dragging = nil } }
+        // VoiceOver gets a standard slider: swiping up or down seeks. Without a length,
+        // only where it is.
         .accessibilityRepresentation {
-            Slider(value: Binding(get: { position }, set: { seek(min(max(0, $0), duration)) }), in: 0...duration) {
+            if known {
+                Slider(value: Binding(get: { position }, set: { seek(min(max(0, $0), duration)) }), in: 0...duration) {
+                    Text("Position")
+                }
+                .accessibilityValue("\(Self.time(position)) of \(Self.time(duration))")
+            } else {
                 Text("Position")
+                    .accessibilityValue(Self.time(position))
             }
-            .accessibilityValue("\(Self.time(position)) of \(Self.time(duration))")
         }
     }
 
