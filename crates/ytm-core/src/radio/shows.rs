@@ -119,6 +119,18 @@ impl Source {
         request == WWFM_PAGE || is_nts_episode(request)
     }
 
+    /// Whether `request`'s shows, which only fill in, are a line-up of their own when
+    /// there's nothing else: Worldwide FM's page has its shows' names and times too.
+    fn stands_in(request: &str) -> bool {
+        request == WWFM_PAGE
+    }
+
+    /// Whether `request`'s shows have the last word on what's on when they say: NTS's live
+    /// listing, ahead of the week's schedule, which can lag behind it.
+    fn has_last_word(&self, request: &str) -> bool {
+        matches!(self, Source::Nts { .. }) && request.ends_with("/api/v2/live")
+    }
+
     /// The shows in one response to [`Self::requests`]' or [`Lineup::more_requests`]'
     /// `request`.
     pub fn parse(&self, request: &str, body: &str) -> Result<Vec<Show>, String> {
@@ -167,27 +179,49 @@ impl Lineup {
     }
 
     /// Every response's shows for `source`; responses that fail to read are left out,
-    /// unless all do.
+    /// unless all do. Whatever order they came back in, a listing that has the last word
+    /// on what's on (NTS's live one, for the show on and the next) wins over a plainer
+    /// one for the hours it covers. A page that only fills in pictures stands in for the
+    /// schedule it fills in, if that couldn't be read.
     pub fn from_responses<'a>(source: &Source, responses: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Self, String> {
-        let (mut shows, mut extra) = (Vec::new(), Vec::new());
+        let (mut firm, mut plain, mut extra, mut stand_in) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut why = None;
-        let mut read = false;
         for (request, body) in responses {
             match source.parse(request, body) {
-                Ok(s) if Source::fills_in(request) => extra.extend(s),
-                Ok(s) => {
-                    read = true;
-                    shows.extend(s);
+                Ok(s) if Source::fills_in(request) => {
+                    if Source::stands_in(request) {
+                        stand_in.extend(s.iter().cloned());
+                    }
+                    extra.extend(s);
                 }
+                Ok(s) if source.has_last_word(request) => firm.push(s),
+                Ok(s) => plain.push(s),
                 Err(e) => why = Some(e),
             }
         }
+        let read = !firm.is_empty() || !plain.is_empty();
+        let firm: Vec<Show> = firm.into_iter().flatten().collect();
+        // What a plainer listing has where the firm one has its own shows is out of date.
+        let plain = plain.into_iter().flatten().filter(|p| !firm.iter().any(|f| p.start_ms < f.end_ms && f.start_ms < p.end_ms));
+        let mut lineup = Self::new(firm.iter().cloned().chain(plain));
         if !read {
-            return Err(why.unwrap_or_else(|| "nothing fetched".into()));
+            lineup = Self::new(stand_in);
+            if lineup.shows.is_empty() {
+                return Err(why.unwrap_or_else(|| "nothing fetched".into()));
+            }
         }
-        let mut lineup = Self::new(shows);
         lineup.fill_in(extra);
         Ok(lineup)
+    }
+
+    /// What's left of today at `now_ms`, today ending at `day_end_ms` (see [`day_end_ms`]):
+    /// the show on and those after it, at most `most`; and while fewer than `least` of
+    /// today's are left, the first of tomorrow's to make them up, apart, as they're not
+    /// today's.
+    pub fn rest_of_day(&self, now_ms: i64, day_end_ms: i64, most: usize, least: usize) -> (Vec<&Show>, Vec<&Show>) {
+        let today: Vec<&Show> = self.between(now_ms, day_end_ms).take(most).collect();
+        let tomorrow = self.shows.iter().filter(|s| s.start_ms >= day_end_ms).take(least.saturating_sub(today.len())).collect();
+        (today, tomorrow)
     }
 
     /// What else to fetch, with what [`Source::requests`] fetched, for the line-up around
@@ -242,6 +276,25 @@ impl Lineup {
 /// When to try again after `failures` failed fetches in a row: soon at first, then less often.
 pub fn retry_in_ms(failures: u32) -> i64 {
     (60_000_i64 << failures.saturating_sub(1).min(4)).min(REFRESH_MS)
+}
+
+/// When the day after the one `now_ms` falls on begins in `tz`, the device's own zone in
+/// the app: its local midnight, found on the calendar so a day the clocks change on is as
+/// long as it is (23 or 25 hours in London), not a fixed 24.
+pub fn day_end_ms<Tz: TimeZone>(tz: &Tz, now_ms: i64) -> Option<i64> {
+    let tomorrow = tz.timestamp_millis_opt(now_ms).single()?.date_naive().succ_opt()?;
+    // Where a clock change skips midnight itself, the day starts at the first hour it has.
+    (0..3).find_map(|h| tz.from_local_datetime(&tomorrow.and_hms_opt(h, 0, 0)?).earliest()).map(|t| t.timestamp_millis())
+}
+
+/// The most of a schedule response that's read: the biggest (Rinse FM's week) is under
+/// half a megabyte.
+pub const MAX_BODY_BYTES: usize = 4 << 20;
+
+/// The episode an NTS episode address is about, its alias (the last part): what's read of
+/// it doesn't change, so it's read once, whichever channel or refresh asks again.
+pub fn episode_alias(url: &str) -> Option<&str> {
+    is_nts_episode(url).then(|| url.trim_end_matches('/').rsplit('/').next()).flatten().filter(|a| !a.is_empty())
 }
 
 // ---- Reading each source ----------------------------------------------------------------
@@ -510,25 +563,40 @@ const WWFM_PAGE: &str = "https://www.worldwidefm.net/schedule";
 /// "name":…,"picture":…}, …]`, in London time.
 fn wwfm_page(html: &str) -> Option<Vec<Show>> {
     const PUSH: &str = "self.__next_f.push([1,";
-    let at = html.find("scheduleItems")?;
-    let from = html[..at].rfind(PUSH)? + PUSH.len();
-    let text: String = serde_json::Deserializer::from_str(&html[from..]).into_iter::<String>().next()?.ok()?;
     const KEY: &str = "\"scheduleItems\":";
-    let list = &text[text.find(KEY)? + KEY.len()..];
-    let items: Vec<Value> = serde_json::Deserializer::from_str(list).into_iter::<Vec<Value>>().next()?.ok()?;
-    Some(
-        items
-            .iter()
-            .filter_map(|i| {
-                let day = NaiveDate::parse_from_str(s(i, "date")?, "%Y-%m-%d").ok()?;
-                let time = NaiveTime::parse_from_str(s(i, "show_time")?, "%H:%M").ok()?;
-                let start_ms = london_to_utc(day.and_time(time))?;
-                let minutes = i.get("duration")?.as_i64().filter(|m| *m > 0)?;
-                let image = s(i, "picture").filter(|p| p.starts_with("https://")).map(imgix_square);
-                Some(Show { title: clean(s(i, "name")?), hosts: None, start_ms, end_ms: start_ms + minutes * 60_000, about: None, image, details: None })
-            })
-            .collect(),
-    )
+    // Every chunk of the script's data, and in each every list by that name, until one
+    // holds episodes: the name can come up elsewhere first (another component's empty
+    // list, a script's file name), and shouldn't hide the real one.
+    let mut rest = html;
+    while let Some(at) = rest.find(PUSH) {
+        rest = &rest[at + PUSH.len()..];
+        let Some(Ok(text)) = serde_json::Deserializer::from_str(rest).into_iter::<String>().next() else { continue };
+        let mut tail = text.as_str();
+        while let Some(k) = tail.find(KEY) {
+            tail = &tail[k + KEY.len()..];
+            if let Some(Ok(items)) = serde_json::Deserializer::from_str(tail).into_iter::<Vec<Value>>().next() {
+                let shows = wwfm_items(&items);
+                if !shows.is_empty() {
+                    return Some(shows);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn wwfm_items(items: &[Value]) -> Vec<Show> {
+    items
+        .iter()
+        .filter_map(|i| {
+            let day = NaiveDate::parse_from_str(s(i, "date")?, "%Y-%m-%d").ok()?;
+            let time = NaiveTime::parse_from_str(s(i, "show_time")?, "%H:%M").ok()?;
+            let start_ms = london_to_utc(day.and_time(time))?;
+            let minutes = i.get("duration")?.as_i64().filter(|m| *m > 0)?;
+            let image = s(i, "picture").filter(|p| p.starts_with("https://")).map(imgix_square);
+            Some(Show { title: clean(s(i, "name")?), hosts: None, start_ms, end_ms: start_ms + minutes * 60_000, about: None, image, details: None })
+        })
+        .collect()
 }
 
 /// An imgix picture (Worldwide FM's) cropped square at [`IMAGE_PX`].
@@ -747,8 +815,7 @@ mod tests {
             alone.shows.iter_mut().for_each(|s| s.image = lineup.shows.iter().find(|l| l.start_ms == s.start_ms).unwrap().image.clone());
             alone
         });
-        // The page alone, or a page without its schedule, is no line-up.
-        assert!(Lineup::from_responses(&src, [(reqs[1].as_str(), WWFM)]).is_err());
+        // A page without its schedule is none; Radiocult's schedule still is.
         assert!(wwfm_page("<html></html>").is_none());
         assert!(Lineup::from_responses(&src, [(reqs[0].as_str(), RADIOCULT), (reqs[1].as_str(), "<html>")]).is_ok());
         assert_eq!(doc_text(&serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Deep cuts"}]},{"type":"paragraph","content":[{"type":"text","text":"and more"}]}]})).as_deref(), Some("Deep cuts and more"));
@@ -771,6 +838,157 @@ mod tests {
         assert_eq!(split_hosts("PLATOS COMBINADOS W/ JOE COTCH"), ("PLATOS COMBINADOS".into(), Some("JOE COTCH".into())));
         assert_eq!(split_hosts("dj vodka"), ("dj vodka".into(), None));
         assert_eq!(split_hosts("w/ nobody"), ("w/ nobody".into(), None));
+    }
+
+    #[test]
+    fn worldwide_fm_page_stands_in_when_radiocult_fails() {
+        let src = Source::Radiocult { station: "worldwide-fm".into() };
+        let reqs = src.requests(at("2026-12-04T10:45:00Z"));
+        // Radiocult down (an error page, or nothing at all): the page's own shows, with
+        // their pictures, rather than none.
+        for radiocult in [Some("<html>502 Bad Gateway</html>"), None] {
+            let responses: Vec<(&str, &str)> = radiocult.map(|b| (reqs[0].as_str(), b)).into_iter().chain([(reqs[1].as_str(), WWFM)]).collect();
+            let lineup = Lineup::from_responses(&src, responses).unwrap();
+            assert_eq!(lineup.shows.len(), 12);
+            let on = lineup.on_at(at("2026-12-04T10:45:00Z")).unwrap();
+            assert_eq!(on.title, "Miche (Live From DJOON)");
+            assert!(on.image.as_deref().unwrap().starts_with("https://imgix.cosmicjs.com/"));
+        }
+        // Both down is none.
+        assert!(Lineup::from_responses(&src, [(reqs[0].as_str(), "oops"), (reqs[1].as_str(), "<html>")]).is_err());
+    }
+
+    #[test]
+    fn worldwide_fm_page_finds_its_schedule_past_another_mention() {
+        let real = wwfm_page(WWFM).unwrap();
+        // The name in a script's address before any data, and an earlier chunk of data
+        // with an empty list and one that isn't a list: the episodes are still found.
+        let decoys = [
+            r#"<script src="/_next/static/chunks/scheduleItems-4f2a.js"></script>"#,
+            r#"<script>self.__next_f.push([1,"{\"scheduleItems\":[]}"])</script>"#,
+            r#"<script>self.__next_f.push([1,"[\"$\",\"$L1\",null,{\"scheduleItems\":\"$undefined\"}]"])</script>"#,
+            r#"<script>self.__next_f.push([1,"{\"scheduleItems\":[{\"name\":\"no times\"}]}"])</script>"#,
+        ];
+        for decoy in decoys {
+            let html = WWFM.replacen("<script", &format!("{decoy}<script"), 1);
+            assert!(html.find(decoy).unwrap() < html.find("\\\"scheduleItems\\\":[{\\\"show_key").unwrap());
+            assert_eq!(wwfm_page(&html).as_ref(), Some(&real), "{decoy}");
+        }
+    }
+
+    #[test]
+    fn nts_live_has_the_last_word_whatever_comes_back_first() {
+        let src = Source::Nts { channel: 1 };
+        let reqs = src.requests(0);
+        let now = at("2026-12-04T10:45:00Z");
+        // A schedule that hasn't caught up: another show in the live one's slot, and one
+        // straddling the next show's start.
+        let mut stale: Value = serde_json::from_str(NTS_SCHEDULE).unwrap();
+        let day = stale["results"].as_array_mut().unwrap().iter_mut().find(|d| d.to_string().contains("2026-12-04T09:00:00Z")).unwrap();
+        let broadcasts = day["broadcasts"].as_array_mut().unwrap();
+        let slot = broadcasts.iter_mut().find(|b| s(b, "start_timestamp").is_some_and(|t| time_ms(Some(t)) == Some(at("2026-12-04T09:00:00Z")))).unwrap();
+        slot["broadcast_title"] = "STALE SHOW".into();
+        let mut straddle = slot.clone();
+        straddle["broadcast_title"] = "STALE STRADDLE".into();
+        straddle["start_timestamp"] = "2026-12-04T10:30:00Z".into();
+        straddle["end_timestamp"] = "2026-12-04T11:30:00Z".into();
+        broadcasts.push(straddle);
+        let stale = stale.to_string();
+        for order in [[(reqs[1].as_str(), stale.as_str()), (reqs[0].as_str(), NTS_LIVE)], [(reqs[0].as_str(), NTS_LIVE), (reqs[1].as_str(), stale.as_str())]] {
+            let lineup = Lineup::from_responses(&src, order).unwrap();
+            assert_eq!(lineup.on_at(now).unwrap().title, "THE NTS BREAKFAST SHOW");
+            assert_eq!(lineup.next_after(now).unwrap().title, "SOUP TO NUTS");
+            assert!(lineup.shows.iter().all(|s| !s.title.starts_with("STALE")));
+            // The schedule's earlier hours are still there for the tape.
+            assert!(lineup.on_at(at("2026-12-04T08:30:00Z")).is_some());
+        }
+    }
+
+    #[test]
+    fn episode_details_are_known_by_their_alias() {
+        assert_eq!(episode_alias("https://www.nts.live/api/v2/shows/guests/episodes/fierceness-academy-4th-december-2026"), Some("fierceness-academy-4th-december-2026"));
+        assert_eq!(episode_alias("https://www.nts.live/api/v2/live"), None);
+        assert_eq!(episode_alias("https://example.com/api/v2/shows/x/episodes/y"), None);
+    }
+
+    /// London's clock for the tests, without a time zone database: GMT, and BST in summer.
+    #[derive(Clone, Copy, Debug)]
+    struct London;
+
+    impl TimeZone for London {
+        type Offset = chrono::FixedOffset;
+        fn from_offset(_: &chrono::FixedOffset) -> Self {
+            London
+        }
+        fn offset_from_local_date(&self, local: &NaiveDate) -> chrono::MappedLocalTime<chrono::FixedOffset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(0, 0, 0).unwrap())
+        }
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> chrono::MappedLocalTime<chrono::FixedOffset> {
+            let fits: Vec<chrono::FixedOffset> = [0, 3_600]
+                .into_iter()
+                .filter_map(chrono::FixedOffset::east_opt)
+                .filter(|o| self.offset_from_utc_datetime(&(*local - chrono::TimeDelta::seconds(i64::from(o.local_minus_utc())))) == *o)
+                .collect();
+            match fits[..] {
+                [one] => chrono::MappedLocalTime::Single(one),
+                [a, b] => chrono::MappedLocalTime::Ambiguous(b, a),
+                _ => chrono::MappedLocalTime::None,
+            }
+        }
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> chrono::FixedOffset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+        }
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> chrono::FixedOffset {
+            chrono::FixedOffset::east_opt(if is_bst(utc.and_utc().timestamp_millis()) { 3_600 } else { 0 }).unwrap()
+        }
+    }
+
+    #[test]
+    fn today_ends_at_local_midnight_on_the_days_the_clocks_change() {
+        let end = |now: &str| day_end_ms(&London, at(now)).unwrap();
+        // An ordinary winter day, and summer's: midnight in London.
+        assert_eq!(end("2026-12-04T10:45:00Z"), at("2026-12-05T00:00:00Z"));
+        assert_eq!(end("2026-07-04T10:45:00Z"), at("2026-07-04T23:00:00Z"));
+        // Just after midnight in summer is already the next day.
+        assert_eq!(end("2026-07-04T23:30:00Z"), at("2026-07-05T23:00:00Z"));
+        // The clocks go forward: a 23-hour day, ending at midnight BST, 23:00 UTC (a
+        // fixed 24 hours from its start would run on to 01:00).
+        assert_eq!(end("2026-03-29T00:30:00Z"), at("2026-03-29T23:00:00Z"));
+        assert_eq!(end("2026-03-29T20:00:00Z"), at("2026-03-29T23:00:00Z"));
+        // The clocks go back: a 25-hour day, ending at midnight GMT (a fixed 24 hours
+        // would end it at 23:00).
+        assert_eq!(end("2026-10-24T23:30:00Z"), at("2026-10-26T00:00:00Z"));
+        assert_eq!(end("2026-10-25T22:30:00Z"), at("2026-10-26T00:00:00Z"));
+    }
+
+    #[test]
+    fn the_rest_of_today_then_tomorrows_apart() {
+        let h = 3_600_000;
+        let day = |d: &str| at(&format!("{d}T00:00:00Z"));
+        // The 25-hour day the clocks go back: shows every two hours from 18:00 GMT.
+        let base = day("2026-10-25") + 18 * h;
+        let lineup = Lineup::new((0..6).map(|i| show(&format!("S{i}"), base + i * 2 * h, base + (i + 1) * 2 * h)));
+        let end = day_end_ms(&London, base + 3 * h).unwrap();
+        assert_eq!(end, day("2026-10-26"));
+        let titles = |v: Vec<&Show>| v.into_iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+        // At 19:00, three of today's left: those alone.
+        let (today, tomorrow) = lineup.rest_of_day(base + h, end, 6, 3);
+        assert_eq!((titles(today), titles(tomorrow)), (vec!["S0".to_owned(), "S1".into(), "S2".into()], vec![]));
+        // At 21:00: two of today's left (the one on, 22:00), and one of tomorrow's apart.
+        let (today, tomorrow) = lineup.rest_of_day(base + 3 * h, end, 6, 3);
+        assert_eq!((titles(today), titles(tomorrow)), (vec!["S1".to_owned(), "S2".into()], vec!["S3".to_owned()]));
+        let (today, tomorrow) = lineup.rest_of_day(base + 5 * h, end, 6, 3);
+        assert_eq!((titles(today), titles(tomorrow)), (vec!["S2".to_owned()], vec!["S3".to_owned(), "S4".into()]));
+        // At 23:30 on the 23-hour spring day: midnight BST is 23:00 UTC, so 23:00 UTC's show
+        // is tomorrow's.
+        let spring = day("2026-03-29") + 20 * h;
+        let lineup = Lineup::new((0..4).map(|i| show(&format!("P{i}"), spring + i * h, spring + (i + 1) * h)));
+        let end = day_end_ms(&London, spring + 2 * h + h / 2).unwrap();
+        let (today, tomorrow) = lineup.rest_of_day(spring + 2 * h + h / 2, end, 6, 3);
+        assert_eq!((titles(today), titles(tomorrow)), (vec!["P2".to_owned()], vec!["P3".to_owned()]));
+        // A show running over midnight is today's.
+        let late = Lineup::new([show("Late", end - h, end + h)]);
+        assert_eq!(late.rest_of_day(end - h / 2, end, 6, 3).0.len(), 1);
     }
 
     fn show(title: &str, start: i64, end: i64) -> Show {
