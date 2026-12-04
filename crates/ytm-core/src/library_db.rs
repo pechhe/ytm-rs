@@ -84,22 +84,29 @@ pub struct TrackInput {
 }
 
 /// Whether `credit` names `first` first: all of it, or it then a break ("Diplo, …", "Diplo &
-/// …", "Diplo feat. …"), not a longer name ("Diplomat"), case and Unicode form aside. A
-/// song's kept first artist counts only while its credit does this: an older build that
-/// changes the credit leaves the name beside it as it was.
+/// …", "Diplo feat. …"), not a longer name ("Diplomat", "İ" for "I", which goes on with a
+/// mark), case and Unicode form aside (`folded`). A song's kept first artist counts only
+/// while its credit does this: an older build that changes the credit leaves the name
+/// beside it as it was. The iPhone's `ArtistName.starts` is the same rule, and both run
+/// `testdata/artist_names.json`.
 pub fn credit_starts_with(credit: &str, first: &str) -> bool {
     let (credit, first) = (folded(credit), folded(first));
-    !first.is_empty() && credit.starts_with(&first) && credit[first.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric())
+    let goes_on = |c: char| c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c);
+    !first.is_empty() && credit.starts_with(&first) && !credit[first.len()..].chars().next().is_some_and(goes_on)
 }
 
-/// Whether two artists' names are the same one, case and Unicode form aside.
+/// Whether two artists' names are the same one, case and Unicode form aside (`folded`).
 pub fn same_name(a: &str, b: &str) -> bool {
     folded(a) == folded(b)
 }
 
+/// A name with case and Unicode form set aside: trimmed, decomposed, each character lower-,
+/// upper- then lower-cased by its own full mapping, without context ("ß", "ẞ" and "SS" are
+/// all "ss", final "ς" is "σ"), then composed. Every step is a Unicode table both Rust and Swift
+/// carry, so the iPhone folds a name to the same characters.
 fn folded(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    s.trim().nfc().collect::<String>().to_lowercase()
+    s.trim().nfd().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase).nfc().collect()
 }
 
 impl TrackRecord {
@@ -3017,6 +3024,21 @@ mod tests {
         other.upsert_track(&song("Someone Else", Some("UCother")), None).unwrap();
         db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
         assert_eq!(id(&db).as_deref(), Some("UCother"));
+    }
+
+    /// Names match by the table the iPhone's probe runs too, so both agree on which first
+    /// artist a credit keeps.
+    #[test]
+    fn artist_names_match_as_the_shared_table_says() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../testdata/artist_names.json")).unwrap();
+        let rows = |k: &str| table[k].as_array().unwrap().iter().map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap(), r[2].as_bool().unwrap())).collect::<Vec<_>>();
+        for (credit, first, want) in rows("starts") {
+            assert_eq!(credit_starts_with(credit, first), want, "{credit:?} starts with {first:?}");
+        }
+        for (a, b, want) in rows("same") {
+            assert_eq!((same_name(a, b), same_name(b, a)), (want, want), "{a:?} is {b:?}");
+        }
+        assert!(rows("starts").len() >= 20 && rows("same").len() >= 5);
     }
 
     /// A partly linked credit's first artist's name is kept beside it, follows the credit as

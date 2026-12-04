@@ -80,11 +80,6 @@ enum SongActions {
         ]
         return [account, queue].filter { !$0.isEmpty }
     }
-
-    /// The page "Go to Artist" opens: the first credited artist of a song from YouTube Music.
-    static func artist(of track: TrackInputDTO) -> ArtistRoute? {
-        ArtistRoute.of(track)
-    }
 }
 
 /// The song menu as menu items: a song row's long-press and its "…" button.
@@ -105,7 +100,7 @@ struct SongMenuItems: View {
                 ForEach(groups[i]) { item($0) }
             }
         }
-        if let openArtist, let route = SongActions.artist(of: track) {
+        if let openArtist, let route = ArtistRoute.of(track) {
             Section {
                 Button { openArtist(route) } label: { Label("Go to Artist", systemImage: "music.mic") }
             }
@@ -163,7 +158,7 @@ struct SongActionSheet: View {
                         ForEach(groups[i]) { row($0) }
                     }
                 }
-                if let openArtist, let route = SongActions.artist(of: track) {
+                if let openArtist, let route = ArtistRoute.of(track) {
                     Section {
                         Button { openArtist(route) } label: {
                             Label("Go to Artist", systemImage: "music.mic").symbolRenderingMode(.monochrome)

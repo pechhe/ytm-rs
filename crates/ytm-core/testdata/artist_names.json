@@ -1,0 +1,39 @@
+{
+  "about": "Artist-name matching cases run by both the core (library_db credit_starts_with, same_name) and the iPhone (ArtistPageProbe: ArtistName.starts, ArtistName.same). Each starts row is [credit, first artist, whether the credit names them first]; each same row is [a, b, whether they're one name].",
+  "starts": [
+    ["Diplo & DJ Fresh", "Diplo", true],
+    ["Diplo, DJ Fresh", "diplo", true],
+    ["Diplo feat. DJ Fresh", "DIPLO", true],
+    ["Diplo x DJ Fresh", "Diplo", true],
+    ["Diplo", "Diplo", true],
+    ["  Diplo & DJ Fresh ", " Diplo ", true],
+    ["Diplo & DJ Fresh", "Diplo & DJ Fresh", true],
+    ["Diplomat", "Diplo", false],
+    ["Diplo2 & DJ Fresh", "Diplo", false],
+    ["DJ Fresh & Diplo", "Diplo", false],
+    ["Diplo", "", false],
+    ["Diplo", "Diplo & DJ Fresh", false],
+    ["\u0130 & DJ Fresh", "I", false],
+    ["I & DJ Fresh", "\u0130", false],
+    ["\u0130 & DJ Fresh", "\u0130", true],
+    ["\u0130 & DJ Fresh", "i\u0307", true],
+    ["Stra\u00dfe & DJ Fresh", "STRASSE", true],
+    ["STRASSE x DJ Fresh", "stra\u00dfe", true],
+    ["Stra\u1e9ee feat. DJ Fresh", "strasse", true],
+    ["Beyonc\u00e9 & Jay-Z", "BEYONCE\u0301", true],
+    ["Beyonce\u0301 & Jay-Z", "Beyonc\u00e9", true],
+    ["Beyonc\u00e9 & Jay-Z", "Beyonce", false],
+    ["Diplo\u0332 & DJ Fresh", "Diplo", false],
+    ["\u039c\u03ac\u03c1\u03c9 & DJ Fresh", "\u039c\u0386\u03a1\u03a9", true],
+    ["\ufb01re & DJ Fresh", "FIRE", true]
+  ],
+  "same": [
+    ["Stra\u00dfe", "STRASSE", true],
+    ["\u0130", "I", false],
+    ["\u0130", "i\u0307", true],
+    ["Beyonc\u00e9", "Beyonce\u0301", true],
+    ["\u03c3\u03bf\u03c6\u03bf\u03c2", "\u03a3\u039f\u03a6\u039f\u03a3", true],
+    ["Diplo", "Diplomat", false],
+    [" Diplo ", "diplo", true]
+  ]
+}

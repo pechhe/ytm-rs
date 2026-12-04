@@ -83,6 +83,8 @@ struct ArtistPageProbe {
         parsedIds()
         partlyLinked()
         try captured()
+        try capturedToMenu()
+        try namesAsTheCoreMatches()
         storedIds()
         try firstArtistKept()
         handedOver()
@@ -360,6 +362,54 @@ struct ArtistPageProbe {
         unlinked.artistId = nil
         let none = try JSONSerialization.jsonObject(with: Data(try RadioRecognition.capture(unlinked).utf8)) as? [String: Any]
         check((none?["artists"] as? [[String: Any]])?.first?["id"] == nil, "radio capture: no id, none sent")
+    }
+
+    /// Go to Artist on a song heard on the radio (the song menu's `ArtistRoute.of` on the
+    /// capture's `song`) goes to the first artist the capture kept, while its credit starts
+    /// with them; else the core's fallbacks, as its `capture_input` reads a capture.
+    static func capturedToMenu() throws {
+        func route(_ json: String) -> ArtistRoute? {
+            RadioCapture(id: "c", station: "S", heard_at_ms: 0, title: "Earthquake", artist: "Diplo & DJ Fresh", track_json: json, sure: true)
+                .song.flatMap(ArtistRoute.of)
+        }
+        // Heard here: the credit kept whole, only DJ Fresh linked, Diplo beside it.
+        let heard = try RadioRecognition.capture(YtmTrack(videoId: "earthquake1", title: "Earthquake", artist: "Diplo & DJ Fresh", album: nil,
+                                                          durationSecs: nil, artURL: nil, setVideoId: nil, artistId: nil, firstArtist: "Diplo"))
+        let diplo = route(heard)
+        check(diplo?.name == "Diplo" && diplo?.browseId == nil, "capture to menu: Diplo, not DJ Fresh or the whole credit (\(diplo?.name ?? "none"))")
+        let cases: [(String, String?, String?, String)] = [
+            (#"{"id":"e","title":"E","artists":[{"name":"Diplo & DJ Fresh"}],"first_artist":"Diplo"}"#, "Diplo", nil, "the name kept"),
+            (#"{"id":"e","title":"E","artists":[{"name":"Someone Else"}],"first_artist":"Diplo"}"#, "Someone Else", nil, "a name the credit doesn't start with: the credit"),
+            (#"{"id":"e","title":"E","artists":[{"name":"Diplomat"}],"first_artist":"Diplo"}"#, "Diplomat", nil, "Diplo isn't Diplomat"),
+            (#"{"id":"e","title":"E","artists":[{"name":"Diplo","id":"UCdiplo"},{"name":"DJ Fresh","id":"UCfresh"}]}"#, nil, "UCdiplo", "Mac's, linked: the first's id"),
+            (#"{"id":"e","title":"E","artists":[{"name":"Diplo"},{"name":"DJ Fresh","id":"UCfresh"}]}"#, "Diplo", nil, "Mac's, partly linked: the first's name"),
+            (#"{"id":"e","title":"E","artists":[{"name":"Diplo & DJ Fresh"}]}"#, "Diplo & DJ Fresh", nil, "an older capture: the credit"),
+            (#"{"id":"e","title":"E","artists":[{"name":"Diplo & DJ Fresh","id":"UCdiplo"}],"first_artist":"Diplo"}"#, nil, "UCdiplo", "with the first's id: the id"),
+        ]
+        for (json, name, id, what) in cases {
+            let got = route(json)
+            check(got != nil && (id != nil ? got?.browseId == id : got?.browseId == nil && got?.name == name),
+                  "capture to menu, \(what): \(got?.browseId ?? got?.name ?? "none")")
+        }
+        let shown = RadioCapture(id: "c", station: "S", heard_at_ms: 0, title: "E", artist: "A", track_json: heard, sure: true).song
+        check(shown?.artist == "Diplo & DJ Fresh" && shown?.first_artist == "Diplo", "capture to menu: the credit shown as heard, Diplo beside it")
+    }
+
+    /// Names match by the table the core's tests run too (`crates/ytm-core/testdata`), so a
+    /// credit keeps the same first artist on both.
+    static func namesAsTheCoreMatches() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../crates/ytm-core/testdata/artist_names.json")
+        let table = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let starts = table["starts"] as! [[Any]], same = table["same"] as! [[Any]]
+        for row in starts {
+            let (credit, first, want) = (row[0] as! String, row[1] as! String, row[2] as! Bool)
+            check(ArtistName.starts(credit, with: first) == want, "names: \(credit.debugDescription) starts with \(first.debugDescription): \(want)")
+        }
+        for row in same {
+            let (a, b, want) = (row[0] as! String, row[1] as! String, row[2] as! Bool)
+            check(ArtistName.same(a, b) == want && ArtistName.same(b, a) == want, "names: \(a.debugDescription) is \(b.debugDescription): \(want)")
+        }
+        check(starts.count >= 20 && same.count >= 5, "names: the shared table read")
     }
 
     /// A search answered after a newer one doesn't replace it, and songs failing leaves the
