@@ -35,9 +35,13 @@ enum ShellStyle: String, CaseIterable, Identifiable {
 /// the station), and the buttons; the system sets the accessory's size, so the
 /// text stops growing where two lines would no longer fit it.
 struct AccessoryMetrics {
-    /// The title and the line under it at the default text size: subheadline and footnote.
-    static let title: CGFloat = 14
-    static let subtitle: CGFloat = 13
+    /// The title (semibold) and the line under it at the default text size, scaling as
+    /// subheadline and footnote do. Measured against the design reference's minimized
+    /// player at the same scale: its title's capitals are 9.1 pt tall and the line under
+    /// it 8.8 pt (x-height 6.8 pt), which SF's 0.705 cap height and 0.53 x-height make
+    /// 13 and 12.5 pt. Its art measures 30 pt, as `inlineArt`.
+    static let title: CGFloat = 13
+    static let subtitle: CGFloat = 12.5
     /// The art's side, inline and expanded, and its corners.
     static let inlineArt: CGFloat = 30
     static let expandedArt: CGFloat = 32
@@ -59,6 +63,9 @@ struct AccessoryMetrics {
     /// (`largestText`, xLarge: 15 to 17 pt, 13 to 15 pt).
     static let largestTitleScale: CGFloat = 17 / 15
     static let largestSubtitleScale: CGFloat = 15 / 13
+    /// About an average title character's width, in ems (0.48 to 0.52 measured in the
+    /// simulator; a little over, for capitals and wide letters).
+    static let averageCharacter: CGFloat = 0.55
     /// A line's height for a font of size `size` (the system's leading, about 1.2).
     static func lineHeight(_ size: CGFloat) -> CGFloat { (size * 1.2).rounded(.up) }
 
@@ -70,6 +77,9 @@ struct AccessoryMetrics {
     var subtitleSize: CGFloat { Self.subtitle * subtitleScale }
     /// The two lines' height.
     var titlesHeight: CGFloat { Self.lineHeight(titleSize) + Self.lineHeight(subtitleSize) }
+
+    /// About how many characters of the title show in `room` points.
+    func titleCharacters(room: CGFloat) -> Int { Int(room / (titleSize * Self.averageCharacter)) }
 
     /// How wide the titles can be in an accessory this wide, with the second button or not.
     static func titlesRoom(width: CGFloat, inline: Bool, second: Bool) -> CGFloat {

@@ -31,7 +31,7 @@ struct ShellLayoutProbe {
         let normal = AccessoryMetrics(titleScale: 1, subtitleScale: 1)
         let largest = AccessoryMetrics(titleScale: AccessoryMetrics.largestTitleScale,
                                        subtitleScale: AccessoryMetrics.largestSubtitleScale)
-        check(normal.titleSize == 14 && normal.subtitleSize == 13, "14 pt title, 13 pt line under it")
+        check(normal.titleSize == 13 && normal.subtitleSize == 12.5, "13 pt title, 12.5 pt line under it")
         for (name, metrics) in [("default", normal), ("largest", largest)] {
             for height in [AccessoryMetrics.inlineHeight, AccessoryMetrics.expandedHeight] {
                 check(metrics.titlesHeight <= height - 8,
@@ -43,9 +43,13 @@ struct ShellLayoutProbe {
               "the art keeps 8 pt above and below it")
 
         // iPhone SE, radio, minimized: play/pause and "What's this song?" beside the titles,
-        // which keep room for about eight characters at the largest text.
+        // which keep room for about ten characters at the default text and eight at the largest.
         let seRadio = AccessoryMetrics.titlesRoom(width: seInline, inline: true, second: true)
-        check(seRadio >= 8 * largest.titleSize * 0.6, "SE radio inline: the titles keep \(seRadio) pt")
+        check(normal.titleCharacters(room: seRadio) >= 10 && largest.titleCharacters(room: seRadio) >= 8,
+              "SE radio inline: the titles keep \(seRadio) pt")
+        print("SE radio inline: \(seRadio) pt for the titles, about \(normal.titleCharacters(room: seRadio)) characters "
+              + "at the default text (\(normal.titleSize) pt), \(largest.titleCharacters(room: seRadio)) at the largest "
+              + "(\(largest.titleSize) pt)")
         let seSong = AccessoryMetrics.titlesRoom(width: seInline, inline: true, second: false)
         check(seSong >= 100, "SE song inline: the titles keep \(seSong) pt")
         let seExpandedRadio = AccessoryMetrics.titlesRoom(width: seExpanded, inline: false, second: true)
