@@ -473,7 +473,7 @@ impl LibraryDb {
             // Follows kept by their host's NTS ID, their Radiocult slot's, a title with
             // what's in brackets after it, or one show's titles apart before: one per show,
             // by its ID as made now, knowing every way it was followed.
-            Self::keep_radio_follows(&tx, &[])?;
+            Self::keep_radio_follows(&tx, &[], None)?;
         }
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM smart_playlists", [], |r| r.get(0))?;
         if count == 0 {
@@ -1620,16 +1620,29 @@ impl LibraryDb {
         Self::read_radio_follows(&self.conn.lock().unwrap())
     }
 
+    /// One per show (`follow::canonical`), but none for a show kept by the ID of a row this
+    /// version can't read: that row (a later version's, perhaps a later change) has the say
+    /// over it here, until it's followed or unfollowed here.
     fn read_radio_follows(conn: &Connection) -> Result<Vec<crate::radio::follow::Follow>> {
-        Ok(crate::radio::follow::canonical(Self::radio_follow_rows(conn)?.into_iter().map(|(_, f)| f)))
+        let (read, unread) = Self::radio_follow_rows(conn)?;
+        let all = crate::radio::follow::canonical(read.into_iter().map(|(_, f)| f));
+        Ok(all.into_iter().filter(|f| !unread.contains(&f.id)).collect())
     }
 
-    /// Each row kept that this version can read, by its ID; one a later version wrote
-    /// differently is skipped rather than failing the rest.
-    fn radio_follow_rows(conn: &Connection) -> Result<Vec<(String, crate::radio::follow::Follow)>> {
+    /// Each row kept that this version can read, by its ID, and the IDs of those it can't
+    /// (a later version wrote them differently), skipped rather than failing the rest.
+    #[allow(clippy::type_complexity)]
+    fn radio_follow_rows(conn: &Connection) -> Result<(Vec<(String, crate::radio::follow::Follow)>, Vec<String>)> {
         let mut stmt = conn.prepare("SELECT id, follow_json FROM radio_follows ORDER BY updated_at_ms ASC, id ASC")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows.into_iter().filter_map(|(id, j)| Some((id, serde_json::from_str(&j).ok()?))).collect())
+        let (mut read, mut unread) = (Vec::new(), Vec::new());
+        for (id, json) in rows {
+            match serde_json::from_str(&json) {
+                Ok(f) => read.push((id, f)),
+                Err(_) => unread.push(id),
+            }
+        }
+        Ok((read, unread))
     }
 
     /// Keeps `follow` (a follow or an unfollow) as one with whatever's kept for its show
@@ -1639,23 +1652,32 @@ impl LibraryDb {
         let follow = follow.clone().canonical();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let kept = Self::keep_radio_follows(&tx, std::slice::from_ref(&follow))?;
+        let kept = Self::keep_radio_follows(&tx, std::slice::from_ref(&follow), Some(&follow))?;
         tx.commit()?;
         let one = kept.iter().find(|k| k.same_series(&follow));
         Ok(one.is_some_and(|k| (k.updated_at_ms, k.following) == (follow.updated_at_ms, follow.following)))
     }
 
     /// Keeps `incoming` with what's kept, made again as a whole (`follow::canonical`): one
-    /// per show, the same whatever order they came in. Only the rows read are made again: one
-    /// this version can't read (a later one's) stays as it is, unless a follow made here is
-    /// kept by its ID, which the change made here has the say over. Within `conn`'s
-    /// transaction, so a failure leaves what was kept as it was. What's kept now.
-    fn keep_radio_follows(conn: &Connection, incoming: &[crate::radio::follow::Follow]) -> Result<Vec<crate::radio::follow::Follow>> {
+    /// per show, the same whatever order they came in. Only the rows read are made again. One
+    /// this version can't read (a later one's, perhaps a later change) stays as it is; a show
+    /// that would be kept by its ID isn't, and the rows read for it stay as they were too,
+    /// unless it's the show of `local`, a follow or unfollow made here just now, which has
+    /// the say over it. A sync or the migration has none. Within `conn`'s transaction, so a
+    /// failure leaves what was kept as it was. What's kept now, of what was made again.
+    fn keep_radio_follows(
+        conn: &Connection,
+        incoming: &[crate::radio::follow::Follow],
+        local: Option<&crate::radio::follow::Follow>,
+    ) -> Result<Vec<crate::radio::follow::Follow>> {
         debug_assert!(!conn.is_autocommit(), "follows are rewritten within a transaction");
-        let (read, kept): (Vec<String>, Vec<crate::radio::follow::Follow>) = Self::radio_follow_rows(conn)?.into_iter().unzip();
-        let all = crate::radio::follow::canonical(kept.into_iter().chain(incoming.iter().cloned()));
-        for id in &read {
-            conn.execute("DELETE FROM radio_follows WHERE id = ?1", params![id])?;
+        let (rows, unread) = Self::radio_follow_rows(conn)?;
+        let all = crate::radio::follow::canonical(rows.iter().map(|(_, f)| f.clone()).chain(incoming.iter().cloned()));
+        let (held, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| unread.contains(&f.id) && !local.is_some_and(|l| f.same_series(l)));
+        for (id, f) in &rows {
+            if !held.iter().any(|h| h.same_series(f)) {
+                conn.execute("DELETE FROM radio_follows WHERE id = ?1", params![id])?;
+            }
         }
         for f in &all {
             conn.execute(
@@ -1940,7 +1962,7 @@ impl LibraryDb {
             let tx = conn.transaction()?;
             // One per show, whatever ID or title the other device kept it by; only a later
             // change wins (an older follow doesn't undo an unfollow made since).
-            Self::keep_radio_follows(&tx, &snap.radio_follows)?;
+            Self::keep_radio_follows(&tx, &snap.radio_follows, None)?;
             tx.commit()?;
         }
         if !snap.radio_captures.is_empty() || !snap.radio_stations.is_empty() {
@@ -2499,7 +2521,7 @@ mod tests {
         let tx_failed = {
             let mut conn = db.conn.lock().unwrap();
             let tx = conn.transaction().unwrap();
-            let failed = LibraryDb::keep_radio_follows(&tx, &[]).is_err();
+            let failed = LibraryDb::keep_radio_follows(&tx, &[], None).is_err();
             drop(tx);
             failed
         };
@@ -2545,6 +2567,56 @@ mod tests {
         assert_eq!(row(&db), Some(unknown.clone()));
         let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM radio_follows", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 3);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sixth review's cases: a row this version can't read, a later unfollow at 9999,
+    /// by the ID an older follow would be kept by. Neither a sync bringing that follow at
+    /// 250 nor the migration run again with it kept the old way replaces the row or brings
+    /// the follow back; a follow or unfollow made here does.
+    #[test]
+    fn a_follow_row_not_read_has_the_say_over_its_id_but_here() {
+        use crate::radio::follow::Follow;
+        use crate::radio::shows::Show;
+        let dir = std::env::temp_dir().join(format!("ytm-follows-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let rhythm = Show { title: "Rhythm Section".into(), key: Some("rhythmsection".into()), ..Default::default() };
+        let id = Follow::new(nts, "NTS 1", &rhythm, 0).unwrap().id;
+        let later = (id.clone(), format!(r#"{{"id":"{id}","following":false,"shape":"a later version's"}}"#), 9_999_i64);
+        let row = |db: &LibraryDb, id: &str| -> Option<(String, String, i64)> {
+            db.conn.lock().unwrap().query_row("SELECT id, follow_json, updated_at_ms FROM radio_follows WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
+        };
+        let legacy_id = "nts:rhythmsection";
+        {
+            let db = LibraryDb::open(&dir).unwrap();
+            db.conn.lock().unwrap().execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)", params![later.0, later.1, later.2]).unwrap();
+            // A sync bringing the follow, older, at 250.
+            let other = LibraryDb::open_in_memory().unwrap();
+            other.set_radio_follow(&Follow::new(nts, "NTS 1", &rhythm, 250).unwrap()).unwrap();
+            db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
+            assert_eq!(row(&db, &id), Some(later.clone()));
+            assert!(db.radio_follows().unwrap().is_empty());
+            // Kept the old way, by NTS's ID, at 250, and not migrated yet.
+            let json = serde_json::json!({"id": legacy_id, "network": "nts", "key": "rhythmsection", "title_key": "rhythm section",
+                "title": "Rhythm Section", "station_url": nts, "station_name": "NTS 1", "updated_at_ms": 250, "following": true});
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, 250)", params![legacy_id, json.to_string()]).unwrap();
+            conn.execute("DELETE FROM library_migrations WHERE name = 'radio_follow_series_v4'", []).unwrap();
+        }
+        let db = LibraryDb::open(&dir).unwrap();
+        assert_eq!(row(&db, &id), Some(later.clone()));
+        assert!(row(&db, legacy_id).is_some(), "what's read for it stays as it was too");
+        assert!(db.radio_follows().unwrap().is_empty());
+        assert!(db.export_sync_snapshot().unwrap().radio_follows.is_empty());
+        // Followed here: that has the say, and it's kept as one with the old way's.
+        let here = Follow::new(nts, "NTS 1", &rhythm, 10_000).unwrap();
+        assert!(db.set_radio_follow(&here).unwrap());
+        let (_, json, at) = row(&db, &id).unwrap();
+        assert_eq!((serde_json::from_str::<Follow>(&json).unwrap().following, at), (true, 10_000));
+        assert!(row(&db, legacy_id).is_none());
+        assert_eq!(db.radio_follows().unwrap().len(), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
