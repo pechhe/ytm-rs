@@ -11,6 +11,7 @@
 #   beside the old one and swapped in by rename, to that exact path only. The old app is
 #   deleted once the new one is confirmed in place; if that fails, the old app is put back,
 #   or, if its place is taken, kept and its path and the command to restore it printed.
+# - One install at a time: a second refuses, before it builds, while the first is running.
 # Set YTM_CODESIGN_IDENTITY to sign with another identity (`-` for ad hoc), CARGO_TARGET_DIR
 # to build elsewhere, BWS_PROJECT_ID for another project, and YTM_INSTALL_DEST to install
 # somewhere other than /Applications (a scratch app path, for testing).
@@ -21,6 +22,80 @@ root=$(dirname "$here")
 identity=${YTM_CODESIGN_IDENTITY:-"Apple Development: hfpetch@gmail.com (CC8KSUMMMG)"}
 project=${BWS_PROJECT_ID:-35d68e18-c282-4ca8-9a21-b42800d428f6}
 dest=${YTM_INSTALL_DEST:-"/Applications/Peach Music.app"}
+
+# One install at a time, from start to finish: a lock beside the destination, taken before
+# anything else. The worktrees share one target folder, so a second install that built
+# before finding the lock would overwrite the binary the first is about to install. Its
+# folder holds the holder's pid; the EXIT trap removes it.
+lock="$(dirname "$dest")/.$(basename "$dest" .app).install-lock"
+out='' stage='' aside='' installed=no locked=no pending=
+# Renames $1 to exactly $2, refusing a $2 that exists, even an empty folder. Not mv: BSD mv
+# has no -T, and even -n moves into a folder that appears at $2. YTM_INSTALL_RENAME, if set,
+# is a command the rename runs under (the tests use it to inject faults).
+rename_exact() {
+  if [ -e "$2" ] || [ -L "$2" ]; then
+    echo "$2 is taken: something else put it there." >&2
+    return 1
+  fi
+  # Perl ignores signals once it starts, so its exit status always says whether it renamed.
+  # shellcheck disable=SC2016 # Perl's variables, not the shell's.
+  ${YTM_INSTALL_RENAME:+"$YTM_INSTALL_RENAME"} /usr/bin/perl -e '
+    $SIG{INT} = $SIG{TERM} = $SIG{HUP} = "IGNORE";
+    rename($ARGV[0], $ARGV[1]) or die "Cannot rename $ARGV[0] to $ARGV[1]: $!\n";' "$1" "$2"
+}
+# Single-quoted for the shell, so a printed command can be pasted as it is.
+quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+cleanup() {
+  status=$?
+  [ -z "$pending" ] || status=$pending
+  # Finish cleaning up even if interrupted again.
+  trap '' INT TERM HUP
+  [ -z "$out" ] || rm -rf "$out" || true
+  if [ "$installed" = no ] && [ -n "$aside" ] && { [ -e "$aside" ] || [ -L "$aside" ]; }; then
+    if rename_exact "$aside" "$dest"; then
+      echo "Put the old $dest back." >&2
+    else
+      rm -rf "$stage/new.app" 2>/dev/null || true
+      printf '\n\033[1;31m!!! The old app could not be put back. It is kept at:\n    %s\nTo put it back, first move away anything now at %s, then run:\n    mv %s %s\033[0m\n\n' \
+        "$aside" "$dest" "$(quote "$aside")" "$(quote "$dest")" >&2
+      stage=''
+      [ "$status" -ne 0 ] || status=1
+    fi
+  fi
+  [ -z "$stage" ] || rm -rf "$stage" || true
+  if [ "$locked" = yes ] && ! rm -rf "$lock"; then
+    echo "Couldn't remove the install lock $lock: remove it before installing again." >&2
+  fi
+  exit "$status"
+}
+# A signal exits at once, through cleanup, except while the lock is taken and during the
+# swap, which defer it until what they did is recorded.
+on_signals() {
+  if [ "$1" = exit ]; then
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  else
+    trap 'pending=129' HUP; trap 'pending=130' INT; trap 'pending=143' TERM
+  fi
+}
+trap cleanup EXIT
+# A signal between making the lock and recording it would leave a lock nobody removes.
+on_signals defer
+if mkdir "$lock" 2>/dev/null; then
+  locked=yes
+  echo $$ > "$lock/pid"
+elif [ -d "$lock" ]; then
+  echo "Another install is running (pid $(cat "$lock/pid" 2>/dev/null || echo unknown)): it holds $lock." >&2
+  echo "If no install is running, the lock is stale: remove it and try again: rm -r $(quote "$lock")" >&2
+  exit 1
+else
+  echo "Couldn't make the install lock $lock: is $(quote "$(dirname "$dest")") there and writable?" >&2
+  exit 1
+fi
+on_signals exit
+[ -z "$pending" ] || exit "$pending"
+
 # The worktrees share one target folder, as the earlier installs did.
 if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -d "$root/../.targets/main" ]; then
   CARGO_TARGET_DIR="$root/../.targets/main"
@@ -92,70 +167,7 @@ unset url token
 # exist: it is atomic, and it never moves into a folder (onto a non-empty one it fails, onto
 # a file too). The old app is deleted only once the new one is in place; if that never
 # happens, it goes back if its place is free, and otherwise stays in the stage, with how to
-# restore it printed. A lock beside the destination lets one install at a time do this, and
-# a signal during the swap waits until what has been moved is recorded.
-lock="$(dirname "$dest")/.$(basename "$dest" .app).install-lock"
-out='' stage='' aside='' installed=no locked=no pending=
-# Renames $1 to exactly $2, refusing a $2 that exists, even an empty folder. Not mv: BSD mv
-# has no -T, and even -n moves into a folder that appears at $2. YTM_INSTALL_RENAME, if set,
-# is a command the rename runs under (the tests use it to inject faults).
-rename_exact() {
-  if [ -e "$2" ] || [ -L "$2" ]; then
-    echo "$2 is taken: something else put it there." >&2
-    return 1
-  fi
-  # Perl ignores signals once it starts, so its exit status always says whether it renamed.
-  # shellcheck disable=SC2016 # Perl's variables, not the shell's.
-  ${YTM_INSTALL_RENAME:+"$YTM_INSTALL_RENAME"} /usr/bin/perl -e '
-    $SIG{INT} = $SIG{TERM} = $SIG{HUP} = "IGNORE";
-    rename($ARGV[0], $ARGV[1]) or die "Cannot rename $ARGV[0] to $ARGV[1]: $!\n";' "$1" "$2"
-}
-# Single-quoted for the shell, so a printed command can be pasted as it is.
-quote() {
-  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
-cleanup() {
-  status=$?
-  [ -z "$pending" ] || status=$pending
-  # Finish cleaning up even if interrupted again.
-  trap '' INT TERM HUP
-  [ -z "$out" ] || rm -rf "$out" || true
-  if [ "$installed" = no ] && [ -n "$aside" ] && { [ -e "$aside" ] || [ -L "$aside" ]; }; then
-    if rename_exact "$aside" "$dest"; then
-      echo "Put the old $dest back." >&2
-    else
-      rm -rf "$stage/new.app" 2>/dev/null || true
-      printf '\n\033[1;31m!!! The old app could not be put back. It is kept at:\n    %s\nTo put it back, first move away anything now at %s, then run:\n    mv %s %s\033[0m\n\n' \
-        "$aside" "$dest" "$(quote "$aside")" "$(quote "$dest")" >&2
-      stage=''
-      [ "$status" -ne 0 ] || status=1
-    fi
-  fi
-  [ -z "$stage" ] || rm -rf "$stage" || true
-  if [ "$locked" = yes ] && ! rm -rf "$lock"; then
-    echo "Couldn't remove the install lock $lock: remove it before installing again." >&2
-  fi
-  exit "$status"
-}
-# A signal exits at once, through cleanup, except during the swap, which defers it.
-on_signals() {
-  if [ "$1" = exit ]; then
-    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
-  else
-    trap 'pending=129' HUP; trap 'pending=130' INT; trap 'pending=143' TERM
-  fi
-}
-trap cleanup EXIT
-on_signals exit
-
-if ! mkdir "$lock" 2>/dev/null; then
-  echo "Another install holds $lock (pid $(cat "$lock/pid" 2>/dev/null || echo unknown))." >&2
-  echo "If none is running, remove it and try again: rm -r $(quote "$lock")" >&2
-  exit 1
-fi
-locked=yes
-echo $$ > "$lock/pid"
-
+# restore it printed. A signal during the swap waits until what has been moved is recorded.
 out=$(mktemp -d "${TMPDIR:-/tmp}/peach-install.XXXXXX")
 YTM_CODESIGN_IDENTITY=$identity sh "$here/bundle.sh" "$target/release/ytm-rs" "$version" "$out"
 codesign --verify --strict "$out/Peach Music.app"
