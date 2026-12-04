@@ -257,6 +257,23 @@ pub unsafe extern "C" fn ytm_radio_logo_no_picture_gone(asked: *const c_char, an
     })
 }
 
+/// `content_type`: the answer's `Content-Type`, or NULL if it gave none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_too_big_gone(asked: *const c_char, answered: *const c_char, content_type: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(asked), Some(answered)) = (cstr_to_str(asked), cstr_to_str(answered)) else { return false };
+        radio::logo::too_big_gone(asked, answered, cstr_to_str(content_type))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_page_answered(homepage: *const c_char, answered: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(homepage), Some(answered)) = (cstr_to_str(homepage), cstr_to_str(answered)) else { return false };
+        radio::logo::page_answered(homepage, answered)
+    })
+}
+
 /// Seconds to wait before looking again, or 0 for not this run.
 #[unsafe(no_mangle)]
 pub extern "C" fn ytm_radio_logo_retry_secs(attempt: u32) -> u64 {

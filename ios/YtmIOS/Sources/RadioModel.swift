@@ -630,7 +630,16 @@ enum RadioLogos {
         var unsure = false
         var html: String?
         if let page = lead.homepage {
-            do { html = String(decoding: try await fetch(page, cap: limits.max_page_bytes, whole: false).body, as: UTF8.self) } catch {
+            do {
+                let (body, answered) = try await fetch(page, cap: limits.max_page_bytes, whole: false)
+                if page.withCString({ p in answered.withCString { ytm_radio_logo_page_answered(p, $0) } }) {
+                    html = String(decoding: body, as: UTF8.self)
+                } else {
+                    // Another site answered for it: a sign-in page in the way, most likely. Its
+                    // pictures aren't the station's, and this look can't say there's none.
+                    unsure = true
+                }
+            } catch {
                 // Its icons weren't asked about.
                 unsure = unsure || error as? Miss != .gone
             }
@@ -868,13 +877,18 @@ enum RadioLogos {
                 || address.withCString { a in answered.withCString { ytm_radio_logo_gone(UInt16(clamping: http.statusCode), a, $0) } }
             throw gone ? Miss.gone : Miss.unsure
         }
-        if whole, http.expectedContentLength > cap { throw Miss.gone }
+        // Too big: a miss if its site said so, else it may be a sign-in page in the way.
+        let kind = http.value(forHTTPHeaderField: "Content-Type")
+        let tooBig = address.withCString { a in answered.withCString { b in
+            cString(kind) { ytm_radio_logo_too_big_gone(a, b, $0) }
+        } } ? Miss.gone : Miss.unsure
+        if whole, http.expectedContentLength > cap { throw tooBig }
         var data = Data()
         data.reserveCapacity(min(max(Int(http.expectedContentLength), 0), cap))
         do {
             for try await byte in bytes {
                 if data.count == cap {
-                    if whole { throw Miss.gone }
+                    if whole { throw tooBig }
                     break
                 }
                 data.append(byte)

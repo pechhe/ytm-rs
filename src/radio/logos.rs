@@ -67,7 +67,13 @@ async fn look(http: &reqwest::Client, dir: &Path, lookups: &[String], url: &str,
     let mut unsure = false;
     let html = match &lead.homepage {
         Some(page) => match fetch(http, page, logo::MAX_PAGE_BYTES, false).await {
-            Ok((body, _)) => Some(String::from_utf8_lossy(&body).into_owned()),
+            Ok((body, answered)) if logo::page_answered(page, answered.as_str()) => Some(String::from_utf8_lossy(&body).into_owned()),
+            Ok(_) => {
+                // Another site answered for it: a sign-in page in the way, most likely. Its
+                // pictures aren't the station's, and this look can't say there's none.
+                unsure = true;
+                None
+            }
             Err(miss) => {
                 // Its icons weren't asked about.
                 unsure |= miss == Miss::Unsure;
@@ -251,8 +257,8 @@ fn client() -> Result<reqwest::Client, Miss> {
 }
 
 /// `url`'s body, read as it comes, within [`logo::DEADLINE_SECS`] all told, and where it
-/// came from (where its redirects ended). One longer than `cap` is a miss if it has to be
-/// `whole`, else its first `cap` bytes.
+/// came from (where its redirects ended). One longer than `cap`, if it has to be `whole`,
+/// is a miss when its own site said so ([`logo::too_big_gone`]); else its first `cap` bytes.
 async fn fetch(http: &reqwest::Client, url: &str, cap: usize, whole: bool) -> Result<(Vec<u8>, reqwest::Url), Miss> {
     let asked = url;
     let url = reqwest::Url::parse(url).map_err(|_| Miss::Gone)?;
@@ -265,14 +271,17 @@ async fn fetch(http: &reqwest::Client, url: &str, cap: usize, whole: bool) -> Re
         if !res.status().is_success() {
             return Err(if logo::gone(res.status().as_u16(), asked, answered.as_str()) { Miss::Gone } else { Miss::Unsure });
         }
+        let kind = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|k| k.to_str().ok()).map(str::to_owned);
+        // Too big: a miss if its site said so, else it may be a sign-in page in the way.
+        let too_big = || if logo::too_big_gone(asked, answered.as_str(), kind.as_deref()) { Miss::Gone } else { Miss::Unsure };
         if whole && res.content_length().is_some_and(|n| n > cap as u64) {
-            return Err(Miss::Gone);
+            return Err(too_big());
         }
         let mut body = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(miss)? {
             if body.len() + chunk.len() > cap {
                 if whole {
-                    return Err(Miss::Gone);
+                    return Err(too_big());
                 }
                 body.extend_from_slice(&chunk[..cap - body.len()]);
                 break;
@@ -383,7 +392,8 @@ mod tests {
     }
 
     /// A web server for one test, answering each path (given its own address too) as
-    /// `answer` says: its status, its `Location` (for a redirect) and its body.
+    /// `answer` says: its status, its `Location` (for a redirect) and its body, said to be
+    /// a web page if it starts as one.
     async fn server(answer: fn(&str, &str) -> (u16, String, Vec<u8>)) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -403,7 +413,8 @@ mod tests {
                     let asked = String::from_utf8_lossy(&asked);
                     let path = asked.split_whitespace().nth(1).unwrap_or("/").to_owned();
                     let (status, location, body) = answer(&path, &web);
-                    let head = format!("HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let kind = if body.starts_with(b"<html") { "text/html; charset=utf-8" } else { "application/octet-stream" };
+                    let head = format!("HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                     let _ = socket.write_all(head.as_bytes()).await;
                     let _ = socket.write_all(&body).await;
                 });
@@ -462,6 +473,11 @@ mod tests {
             let (status, body) = match path {
                 "/dir/down" => (502, Vec::new()),
                 "/dir/none" => (200, b"[]".to_vec()),
+                // A listing with just a homepage, /<the rest>.
+                p if p.starts_with("/dir/home/") => {
+                    let row = serde_json::json!([{"name": "Kiosk", "url": "https://kiosk.example/stream", "homepage": format!("{web}/{}", &p[10..])}]);
+                    (200, row.to_string().into_bytes())
+                }
                 p if p.starts_with("/dir/") => {
                     let row = serde_json::json!([{"name": "Kiosk", "url": "https://kiosk.example/stream", "favicon": format!("{web}/{}", &p[5..])}]);
                     (200, row.to_string().into_bytes())
@@ -479,6 +495,16 @@ mod tests {
                 "/portal-says-no.png" => return (302, web.replace("127.0.0.1", "localhost") + "/forbidden", Vec::new()),
                 "/moved.png" => return (302, format!("{web}/welcome"), Vec::new()),
                 "/sign-in" | "/welcome" => (200, b"<html>Sign in to use the Wi-Fi</html>".to_vec()),
+                // Too big to be a logo: a picture from its own site, a page, or another
+                // site's sign-in page, too big as well.
+                "/huge.png" => (200, vec![0; logo::MAX_BYTES + 1]),
+                "/huge-page.png" | "/big-sign-in" => (200, [&b"<html>Sign in"[..], &vec![b' '; logo::MAX_BYTES]].concat()),
+                "/portal-big.png" => return (302, web.replace("127.0.0.1", "localhost") + "/big-sign-in", Vec::new()),
+                // Homepages: the station's own, one it moved to https, and a sign-in page
+                // answering for it; its usual icon (/apple-touch-icon.png) isn't there.
+                "/home" => (200, b"<html><head><title>Kiosk</title></head></html>".to_vec()),
+                "/home-moved" => return (302, format!("{web}/home"), Vec::new()),
+                "/home-portal" => return (302, web.replace("127.0.0.1", "localhost") + "/sign-in", Vec::new()),
                 "/forbidden" => (403, Vec::new()),
                 _ => (404, Vec::new()),
             };
@@ -506,6 +532,12 @@ mod tests {
         assert_eq!(find(&["portal.png"]).await, Err(Miss::Unsure), "a sign-in page in the way");
         assert_eq!(find(&["portal-says-no.png"]).await, Err(Miss::Unsure), "a sign-in page's site saying no");
         assert_eq!(find(&["moved.png"]).await, Err(Miss::Unsure), "a page a redirect led to");
+        assert_eq!(find(&["huge.png"]).await, Ok(None), "its picture is too big to be a logo");
+        assert_eq!(find(&["portal-big.png"]).await, Err(Miss::Unsure), "a big sign-in page in the way");
+        assert_eq!(find(&["huge-page.png"]).await, Err(Miss::Unsure), "a page that big, where its picture should be");
+        assert_eq!(find(&["home/home"]).await, Ok(None), "its website has no logo");
+        assert_eq!(find(&["home/home-moved"]).await, Ok(None), "nor once it's moved itself");
+        assert_eq!(find(&["home/home-portal"]).await, Err(Miss::Unsure), "a sign-in page answered for its website");
         let logo = format!("{web}/logo.png");
         assert_eq!(find(&["logo.png"]).await, Ok(Some(logo.clone())));
         let kept = read_kept(&crate::images::disk_path(&dir, &logo)).unwrap();

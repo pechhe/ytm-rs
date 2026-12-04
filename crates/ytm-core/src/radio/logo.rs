@@ -4,10 +4,11 @@
 //! website's own icons. Nothing here goes online: each app fetches what [`lookups`] and
 //! [`candidates`] name within [`MAX_BYTES`], [`MAX_REDIRECTS`] and [`DEADLINE_SECS`], and
 //! keeps the first picture [`usable`] says is good enough, at most [`KEPT_SIDE`] a side.
-//! Only definite misses ([`gone`], [`no_picture_gone`], or a picture that isn't a logo)
-//! settle on none; a failure that may pass is asked again after [`retry_after`]. A Wi-Fi
-//! sign-in page put in the way (by a redirect, or a proxy) is one that may pass. The presets come with
-//! theirs (see `presets`).
+//! Only definite misses, each from the site asked ([`gone`], [`no_picture_gone`],
+//! [`too_big_gone`], or a picture that isn't a logo), settle on none, and only when the
+//! station's own website answered for itself ([`page_answered`]); a failure that may pass
+//! is asked again after [`retry_after`]. A Wi-Fi sign-in page put in the way (by a
+//! redirect, or a proxy) is one that may pass. The presets come with theirs (see `presets`).
 
 use url::Url;
 
@@ -57,8 +58,38 @@ pub fn no_picture_gone(asked: &str, answered: &str) -> bool {
     matches!((Url::parse(asked), Url::parse(answered)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Whether a download stopped at its cap ([`MAX_BYTES`], say) says for sure that what's at
+/// `asked` is too big to be a logo: only when `asked`'s own site answered (`answered` is
+/// where its redirects ended), and not with a web page (`content_type`, as it said). A page
+/// that big, or anything from another site, may be a sign-in page in the way.
+pub fn too_big_gone(asked: &str, answered: &str, content_type: Option<&str>) -> bool {
+    same_site(asked, answered) && !content_type.is_some_and(is_page)
+}
+
+/// Whether the station's website answered for itself when its `homepage` was asked for:
+/// `answered`, where the redirects ended, is on the same site. If not (a Wi-Fi sign-in page
+/// in the way, most likely), the page isn't the station's, so its pictures aren't tried,
+/// and a look that finds no logo can't say there's none: it's asked again later, even if
+/// every other picture was a sure miss.
+pub fn page_answered(homepage: &str, answered: &str) -> bool {
+    same_site(homepage, answered)
+}
+
+/// Whether `b` is `a`'s site: the same host, give or take a leading `www.`, and port, over
+/// `http` or `https`. A site that moves itself to `https` or `www.` is still itself; a
+/// sign-in page in the way is on a host of its own.
 fn same_site(a: &str, b: &str) -> bool {
-    matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if a.origin() == b.origin())
+    let site = |u: &str| {
+        let u = Url::parse(u).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+        let host = u.host_str()?;
+        Some((host.strip_prefix("www.").unwrap_or(host).to_owned(), u.port()))
+    };
+    matches!((site(a), site(b)), (Some(a), Some(b)) if a == b)
+}
+
+fn is_page(content_type: &str) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    kind.eq_ignore_ascii_case("text/html") || kind.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
 /// How long to wait, in seconds, before looking again for a logo whose last look failed in
@@ -394,6 +425,33 @@ mod tests {
         assert!(!no_picture_gone(at, "https://kexp.org/welcome"), "nor any page a redirect led to");
         assert!(no_picture_gone(at, at), "the site's own page where its picture should be");
         assert!(!no_picture_gone(at, "not an address"));
+        // The site moving itself to https, or to www., is still the site.
+        assert!(gone(404, "http://kexp.org/favicon.png", "https://www.kexp.org/favicon.png"));
+        assert!(!gone(404, at, "https://kexp.org:8443/favicon.png"), "another port");
+        assert!(!gone(404, at, "https://kexp.org.hotspot.example/"), "another host");
+    }
+
+    #[test]
+    fn an_icon_redirected_to_a_big_sign_in_page_is_no_miss() {
+        let at = "https://kexp.org/favicon.png";
+        let portal = "http://login.hotspot.example/?from=kexp";
+        assert!(!too_big_gone(at, portal, Some("image/png")), "too big, but from elsewhere");
+        assert!(!too_big_gone(at, portal, None));
+        assert!(!too_big_gone(at, at, Some("text/html; charset=utf-8")), "a page that big, even its own");
+        assert!(!too_big_gone(at, at, Some("Application/XHTML+XML")));
+        assert!(too_big_gone(at, at, Some("image/png")), "its own picture, too big to be a logo");
+        assert!(too_big_gone(at, at, None));
+        assert!(too_big_gone(at, "https://www.kexp.org/icons/huge.png", Some("image/jpeg")), "moved on its own site");
+    }
+
+    #[test]
+    fn a_homepage_redirected_to_a_sign_in_page_settles_nothing() {
+        let home = "http://kexp.org/";
+        assert!(!page_answered(home, "http://login.hotspot.example/?from=kexp"), "a sign-in page answered for it");
+        assert!(!page_answered(home, "http://192.168.1.1/login"));
+        assert!(page_answered(home, home));
+        assert!(page_answered(home, "https://www.kexp.org/"), "it moved itself to https and www.");
+        assert!(!page_answered(home, "not an address"));
     }
 
     #[test]
