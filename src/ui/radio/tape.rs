@@ -141,10 +141,11 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let pins = Rect::from_min_max(inner.min, pos2(inner.right(), inner.top() + 150.0));
     let band = Rect::from_min_max(pos2(inner.left(), pins.bottom() + 8.0), pos2(inner.right(), pins.bottom() + 72.0));
     let axis = Rect::from_min_max(pos2(inner.left(), band.bottom() + 8.0), inner.max);
-    // The tape's one mapping from a moment to x: three hours back from the steadied live end
-    // (`drawn`), so the pins, the playhead, the clock and anything else laid along the tape
-    // move together. The raw span (`from`, `live`) only bounds where a drag may seek.
-    let x_of = |ms: i64| band.left() + band.width() * ((ms - start) as f32 / HOLDS_MS as f32).clamp(0.0, 1.0);
+    // The tape's one mapping from a moment to x (`Shown::hours`): three hours back from the
+    // steadied live end, so the pins, the playhead, the clock and anything else laid along
+    // the tape (the shows' blocks) move together, and the playhead only goes forward as it
+    // plays. The raw span (`from`, `live`) only bounds where a drag may seek.
+    let x_of = |ms: i64| band.left() + band.width() * drawn.hours(ms);
     let ms_at = |x: f32| (start + (((x - band.left()) / band.width()).clamp(0.0, 1.0) * HOLDS_MS as f32) as i64).max(from);
     let resp = ui.interact(band.union(axis), ui.scope_id().with("radio-tape"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let pos = drag(app, &resp, ms_at).unwrap_or(drawn.pos);

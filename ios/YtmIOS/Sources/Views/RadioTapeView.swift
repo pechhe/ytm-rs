@@ -133,7 +133,9 @@ private struct TapeStrip: View {
             let live = radio.shown?.live ?? range.upperBound
             let oldest = range.lowerBound
             let height = hourHeight * 3
-            let y = { (ms: Int64) in CGFloat(Double(live - ms) / 3_600_000) * hourHeight }
+            // `Shown.ago`: how far before the steadied live end, so the playhead only goes up
+            // the tape as it plays.
+            let y = { (ms: Int64) in CGFloat(Double(radio.shown?.ago(ms) ?? live - ms) / 3_600_000) * hourHeight }
             let at = { (py: CGFloat) in max(oldest, min(live, live - Int64(Double(max(0, py) / hourHeight) * 3_600_000))) }
             let heldBottom = y(radio.shown?.from ?? oldest)
             let position = scrub ?? radio.shown?.position ?? radio.position ?? live

@@ -19,8 +19,14 @@ struct RadioTimeline {
         /// off): drawn there without animating the way.
         let jumped: Bool
 
-        /// Where `ms` is along a bar of what's held, from 0 at its oldest to 1 live.
+        /// Where `ms` is along a bar of what's held, from 0 at its oldest to 1 live: the
+        /// player card's mapping.
         func ratio(_ ms: Int64) -> Double { RadioTimeline.along(from, live, ms) }
+
+        /// How far before the live end `ms` is: On Air's and the Tape's one mapping, three
+        /// hours back from the steadied live end, for the playhead, what's held, the songs and
+        /// the clock alike. It only shrinks for the playhead as it plays.
+        func ago(_ ms: Int64) -> Int64 { live - ms }
     }
 
     /// One steadied value.
@@ -30,12 +36,21 @@ struct RadioTimeline {
         /// How quickly a moving value eases toward its readings, and a still one settles.
         static let easeS = 2.0
         static let settleS = 0.25
+        /// A moving reading that hasn't changed for this long isn't taken to have run on
+        /// further: longer than an HLS station's segments.
+        static let runsOnS = 8.0
 
         private var last: (value: Double, at: Double)?
+        /// The last reading, and when it was first read.
+        private var read: (value: Int64, at: Double)?
 
         /// The value to draw at `now` from `reading`, and whether it was taken at once.
         mutating func follow(_ reading: Int64, now: Double, moving: Bool) -> (Int64, jumped: Bool) {
-            let reading = Double(reading)
+            var since = 0.0
+            if let read, read.value == reading { since = now - read.at } else { read = (reading, now) }
+            // Moving, a reading that steps (each chunk, each segment) has run on since it was
+            // read: eased toward where it'll be by now, it doesn't sway with each step.
+            let reading = Double(reading) + (moving ? min(Self.runsOnS, max(0, since)) * 1_000 : 0)
             var value = reading
             var jumped = true
             if let last {
@@ -78,9 +93,10 @@ struct RadioTimeline {
     private var position = Steady()
     /// A seek to there, or (`nil`) live, and since when it's been drawn (`nil` until it is).
     private var seek: (to: Int64?, since: Double?)?
-    /// Where the knob was along the bar last time, while it played behind live: it doesn't
-    /// go back from there.
-    private var knob: Double?
+    /// Where the playhead was last time along both kinds of bar, while it played behind
+    /// live: what's held (`ratio`) and the last three hours (how far behind live it was). It
+    /// doesn't go back from there on either.
+    private var knob: (ratio: Double, behind: Int64)?
     private var started = false
 
     /// A seek: the playhead goes to `at` (or live) at once, and is drawn there until the
@@ -120,7 +136,18 @@ struct RadioTimeline {
                 pinned = true
                 there = liveNow
             }
-            if there || now - (s.since ?? now) >= Self.confirmS { seek = nil }
+            if there {
+                seek = nil
+            } else if now - (s.since ?? now) >= Self.confirmS, let reading {
+                // It never got there (refused, or paused before it did): what's read is what's
+                // heard, from here on. (Nothing read yet, it waits for a reading.)
+                seek = nil
+                fresh = true
+                jumped = true
+                position.set(reading, now: now)
+                at = reading
+                pinned = false
+            }
         } else if liveNow {
             // Followed to the live end, so it eases off it rather than hopping when it unpins.
             position.set(liveAt, now: now)
@@ -150,21 +177,23 @@ struct RadioTimeline {
             at = position.coast(now: now, moving: false) ?? liveAt
         }
         at = min(liveAt, max(fromAt, at))
-        // While it plays behind live, the knob only goes forward along the bar: the live end
-        // easing onto a step can outrun the playhead for a moment, and after a pause it's
-        // drawn where it stopped while playback starts from a little before. Within a step
-        // of the reading; further off is a real change (a stall), drawn as it is.
+        // While it plays behind live, the playhead only goes forward along either kind of
+        // bar: along what's held (the player card) and along the last three hours (On Air and
+        // the Tape), which is how far behind live it is. The ends easing onto a step can
+        // outrun it for a moment, and after a pause it's drawn where it stopped while playback
+        // starts from a little before. Within a step of the reading; further off is a real
+        // change (a stall), drawn as it is.
         if moving && !pinned && !fresh && !jumped && seek == nil {
-            if let last = knob, Self.along(fromAt, liveAt, at) < last {
-                var want = fromAt + Int64((last * Double(liveAt - fromAt)).rounded(.up))
-                while want < liveAt && Self.along(fromAt, liveAt, want) < last { want += 1 }
-                want = min(liveAt, want)
-                if Double(want - (reading ?? at)) <= Steady.jumpMs {
+            if let last = knob {
+                var want = fromAt + Int64((last.ratio * Double(liveAt - fromAt)).rounded(.up))
+                while want < liveAt && Self.along(fromAt, liveAt, want) < last.ratio { want += 1 }
+                want = min(liveAt, max(want, liveAt - last.behind))
+                if want > at && Double(want - (reading ?? at)) <= Steady.jumpMs {
                     at = want
                     position.set(want, now: now)
                 }
             }
-            knob = Self.along(fromAt, liveAt, at)
+            knob = (Self.along(fromAt, liveAt, at), liveAt - at)
         } else {
             knob = nil
         }

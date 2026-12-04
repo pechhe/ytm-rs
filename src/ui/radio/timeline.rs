@@ -24,18 +24,33 @@ const SETTLE_S: f64 = 0.25;
 const CONFIRM_MS: i64 = 1_500;
 const CONFIRM_S: f64 = 2.0;
 
+/// A moving reading that hasn't changed for this long isn't taken to have run on further:
+/// longer than an HLS station's segments, so a stalled stream doesn't run on for ever.
+const RUNS_ON_S: f64 = 8.0;
+
 /// One steadied value, in ms since the epoch.
 #[derive(Clone, Copy, Debug, Default)]
 struct Steady {
     /// The value drawn last, and when (in seconds on the UI's clock).
     last: Option<(f64, f64)>,
+    /// The last reading, and when it was first read.
+    read: Option<(i64, f64)>,
 }
 
 impl Steady {
     /// The value to draw at `now`, from `reading`. `moving`: it runs a second a second, and
     /// so doesn't go back.
     fn follow(&mut self, reading: i64, now: f64, moving: bool) -> i64 {
-        let reading = reading as f64;
+        let since = match self.read {
+            Some((r, t)) if r == reading => now - t,
+            _ => {
+                self.read = Some((reading, now));
+                0.0
+            }
+        };
+        // Moving, a reading that steps (each chunk, each segment) has run on since it was
+        // read: eased toward where it'll be by now, it doesn't sway with each step.
+        let reading = reading as f64 + if moving { since.clamp(0.0, RUNS_ON_S) * 1000.0 } else { 0.0 };
         let v = match self.last {
             Some((v, t)) => {
                 let dt = (now - t).max(0.0);
@@ -86,9 +101,17 @@ pub(super) struct Shown {
 }
 
 impl Shown {
-    /// Where `ms` is along a bar of what's held, from 0 at its oldest to 1 live.
+    /// Where `ms` is along a bar of what's held, from 0 at its oldest to 1 live: the
+    /// player bar's mapping.
     pub fn ratio(&self, ms: i64) -> f32 {
         along(self.from, self.live, ms) as f32
+    }
+
+    /// Where `ms` is along a bar of the three hours the buffer can hold, from 0 three hours
+    /// before the live end to 1 at it: On air's and the Tape's one mapping, for the playhead,
+    /// what's held, the songs, the clock and the shows alike.
+    pub fn hours(&self, ms: i64) -> f32 {
+        ((ms - (self.live - HOLDS_MS)) as f32 / HOLDS_MS as f32).clamp(0.0, 1.0)
     }
 
     /// How fast the playhead moves along a bar `width` wide, in points a second, so it can
@@ -121,9 +144,16 @@ pub(super) struct Timeline {
     live: Steady,
     pos: Steady,
     seek: Option<Seek>,
-    /// Where the knob was along the bar last frame, while it played behind live: it doesn't
-    /// go back from there.
-    knob: Option<f64>,
+    /// Where the playhead was last frame along both kinds of bar, while it played behind
+    /// live: what's held (`ratio`) and the last three hours (how far behind live it was). It
+    /// doesn't go back from there on either.
+    knob: Option<Knob>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Knob {
+    ratio: f64,
+    behind: i64,
 }
 
 impl Timeline {
@@ -171,10 +201,21 @@ impl Timeline {
                 Some(_) => snap.position_ms.is_some_and(|p| (p - pos).abs() <= CONFIRM_MS),
                 None => live_now,
             };
-            if there || now - seek.since.unwrap_or(now) >= CONFIRM_S {
+            if there {
                 self.seek = None;
+                (pos, seek.to.is_none())
+            } else if now - seek.since.unwrap_or(now) >= CONFIRM_S
+                && let Some(p) = snap.position_ms
+            {
+                // It never got there (refused, or paused before it did): what's read is
+                // what's heard, from here on. (Nothing read yet, it waits for a reading.)
+                self.seek = None;
+                fresh = true;
+                self.pos.set(p, now);
+                (p, false)
+            } else {
+                (pos, seek.to.is_none())
             }
-            (pos, seek.to.is_none())
         } else if live_now {
             // Followed to the live end, so it eases off it rather than hopping when it unpins.
             self.pos.set(live_at, now);
@@ -203,23 +244,25 @@ impl Timeline {
             (pos, false)
         };
         let mut pos = pos.clamp(from_at, live_at);
-        // While it plays behind live, the knob only goes forward along the bar: the live end
-        // easing onto a step can outrun the playhead for a frame, and after a pause it's
-        // drawn where it stopped while playback starts from a little before. Within a step
-        // of the reading; further off is a real change (a stall), drawn as it is.
+        // While it plays behind live, the playhead only goes forward along either kind of
+        // bar: along what's held (the player bar) and along the last three hours (On air and
+        // the Tape), which is how far behind live it is. The ends easing onto a step can
+        // outrun it for a frame, and after a pause it's drawn where it stopped while playback
+        // starts from a little before. Within a step of the reading; further off is a real
+        // change (a stall), drawn as it is.
         if moving && !pinned && !fresh && self.seek.is_none() {
-            if let Some(last) = self.knob.filter(|&last| along(from_at, live_at, pos) < last) {
-                let mut want = from_at + (last * (live_at - from_at) as f64).ceil() as i64;
-                while want < live_at && along(from_at, live_at, want) < last {
+            if let Some(last) = self.knob {
+                let mut want = from_at + (last.ratio * (live_at - from_at) as f64).ceil() as i64;
+                while want < live_at && along(from_at, live_at, want) < last.ratio {
                     want += 1;
                 }
-                let want = want.min(live_at);
-                if (want - snap.position_ms.unwrap_or(pos)) as f64 <= JUMP_MS {
+                let want = want.max(live_at - last.behind).min(live_at);
+                if want > pos && (want - snap.position_ms.unwrap_or(pos)) as f64 <= JUMP_MS {
                     pos = want;
                     self.pos.set(want, now);
                 }
             }
-            self.knob = Some(along(from_at, live_at, pos));
+            self.knob = Some(Knob { ratio: along(from_at, live_at, pos), behind: live_at - pos });
         } else {
             self.knob = None;
         }
@@ -284,8 +327,17 @@ mod tests {
                 let dx = (b.ratio(b.pos) - a.ratio(a.pos)) * 500.0;
                 assert!(dx >= 0.0, "{chunk} ms chunks: the knob went back {dx} points ({a:?} → {b:?})");
                 assert!(dx < 0.5, "{chunk} ms chunks: the knob hopped {dx} points ({a:?} → {b:?})");
+                // Along On air's and the Tape's three hours too: never back.
+                let hx = b.hours(b.pos) - a.hours(a.pos);
+                assert!(hx >= 0.0, "{chunk} ms chunks: the three-hour playhead went back ({a:?} → {b:?})");
+                assert!(b.live - b.pos <= a.live - a.pos, "{chunk} ms chunks: it fell further behind live ({a:?} → {b:?})");
             }
-            // And it keeps up: about where it's heard.
+            // And it keeps up: about where it's heard, every frame (it runs a little ahead of
+            // the frame being read, never by much).
+            for (i, s) in shown.iter().enumerate().skip(60) {
+                let heard = reading(i as f64 / 60.0, 30_000, chunk, None).position_ms.unwrap();
+                assert!((s.pos - heard).abs() < 400, "{chunk} ms chunks: drawn {} ms from where it's heard", s.pos - heard);
+            }
             let last = shown.last().unwrap();
             let read = reading(29.98, 30_000, chunk, None);
             assert!((last.pos - read.position_ms.unwrap()).abs() < 1_000, "{chunk} ms chunks: {last:?}");
@@ -359,6 +411,20 @@ mod tests {
             assert!(w[1].pos >= w[0].pos, "after the seek it went back ({:?} → {:?})", w[0], w[1]);
             assert!(w[1].ratio(w[1].pos) >= w[0].ratio(w[0].pos), "the knob went back ({:?} → {:?})", w[0], w[1]);
         }
+    }
+
+    #[test]
+    fn a_seek_the_output_never_reaches_gives_way_to_what_is_read() {
+        // Playing 30 s behind, then 6 s forward; paused before the output gets there, so the
+        // readings stay at the old playhead.
+        let mut tl = Timeline::default();
+        run(&mut tl, 0.0, 5.0, |t| reading(t, 30_000, 900, None));
+        let old = reading(5.0, 30_000, 900, Some(5.0)).position_ms.unwrap();
+        tl.jump(Some(old + 6_000));
+        let shown = run(&mut tl, 5.0, 20.0, |t| reading(t, 30_000, 900, Some(5.0)));
+        assert_eq!(shown[0].pos, old + 6_000, "drawn where it went, at once");
+        // Within 2 s it's what's read again, and stays so.
+        assert!(shown[(CONFIRM_S * 60.0) as usize + 1..].iter().all(|s| s.pos == old), "{:?}", shown.last());
     }
 
     #[test]

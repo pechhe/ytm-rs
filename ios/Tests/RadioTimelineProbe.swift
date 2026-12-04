@@ -48,9 +48,13 @@ struct RadioTimelineProbe {
                 check(dx >= 0, "\(chunk) ms chunks: the knob went back \(dx) points")
                 check(dx < 0.5, "\(chunk) ms chunks: the knob hopped \(dx) points")
                 check(!b.jumped, "\(chunk) ms chunks: playing on is no jump")
+                // On Air's and the Tape's three hours: never further behind live, so never back.
+                check(b.ago(b.position) <= a.ago(a.position), "\(chunk) ms chunks: the three-hour playhead went back (\(a) → \(b))")
             }
-            let read = reading(29.98, behind: 30_000, chunk: chunk).1
-            check(abs(shown.last!.position - read) < 1_000, "\(chunk) ms chunks: keeps up with where it's heard")
+            for (i, s) in shown.enumerated().dropFirst(60) {
+                let heard = reading(Double(i) / 60, behind: 30_000, chunk: chunk).1
+                check(abs(s.position - heard) < 400, "\(chunk) ms chunks: drawn \(s.position - heard) ms from where it's heard")
+            }
         }
 
         // Paused behind live: where it was drawn, every frame.
@@ -89,6 +93,17 @@ struct RadioTimelineProbe {
         seek.jump(to: nil)
         let golive = run(&seek, from: 8.4, secs: 0.2, behind: 32_500, chunk: 900, pinned: false)
         check(golive.first!.jumped && golive.allSatisfy { $0.pinned && $0.position == $0.live }, "going live pins at once")
+
+        // 6 s forward, then paused before the output got there: the readings stay at the old
+        // playhead. Within 2 s it's drawn where it's heard again, and stays so.
+        var stranded = RadioTimeline()
+        _ = run(&stranded, from: 0, secs: 5, behind: 30_000, chunk: 900, pinned: false)
+        let heard = reading(5, behind: 30_000, chunk: 900, paused: 5).1
+        stranded.jump(to: heard + 6_000)
+        let waited = run(&stranded, from: 5, secs: 20, behind: 30_000, chunk: 900, pinned: false, paused: 5)
+        check(waited.first!.position == heard + 6_000, "a seek is drawn where it went at once")
+        check(waited.dropFirst(Int(RadioTimeline.confirmS * 60) + 1).allSatisfy { $0.position == heard },
+              "a seek the output never reached gives way to what's read: \(waited.last!)")
 
         if failures.isEmpty {
             print("PASS: the rewind bars' playhead is pinned while live, stays put paused, goes to a seek at once, and otherwise never goes back or hops")
