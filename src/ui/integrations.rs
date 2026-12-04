@@ -574,7 +574,10 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
-    /// Download the media controls' cover through our own client, into a file.
+    /// Download the media controls' cover through our own client, into a file named for
+    /// `video_id` (a song's ID, or the radio's short key for a picture: see
+    /// `radio::media_cover`). Said in `media_cover` once there, or, with no file, once it
+    /// has failed, unless a newer cover was asked for meanwhile.
     pub(super) fn fetch_media_cover(&self, video_id: String, url: String) {
         let (slot, b) = (self.media_cover.clone(), self.backend.clone());
         let dir = self.backend.data_dir().join("media-cover");
@@ -583,13 +586,19 @@ impl App {
             let res = async {
                 let bytes = b.http().get(&url).send().await?.error_for_status()?.bytes().await?;
                 // Overtaken by a newer cover while downloading: the folder is the newer one's.
-                MEDIA_COVERS.store(asked, &dir, &video_id, &bytes, |path| *slot.lock().unwrap() = Some((video_id.clone(), format!("file://{}", path.display()))))
+                MEDIA_COVERS.store(asked, &dir, &video_id, &bytes, |path| *slot.lock().unwrap() = Some((video_id.clone(), Some(format!("file://{}", path.display())))))
             }
             .await;
             match res {
                 Ok(true) => b.wake(),
                 Ok(false) => {}
-                Err(e) => log::debug!("media cover: {e:#}"),
+                Err(e) => {
+                    log::debug!("media cover: {e:#}");
+                    if MEDIA_COVERS.latest.load(Ordering::SeqCst) == asked {
+                        *slot.lock().unwrap() = Some((video_id, None));
+                        b.wake();
+                    }
+                }
             }
         });
     }

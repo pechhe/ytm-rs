@@ -20,9 +20,10 @@ use super::{Action, App, Dialog, HomeState, LibTab, MixCancel, MixingIn, Page, P
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
         let cover = self.media_cover.lock().unwrap().take();
-        // The listed track's art, or the show's on the radio.
+        // The listed track's art, or the radio's picture (None: its download failed).
         if let Some((id, file)) = cover
-            && !super::radio::media_cover_fetched(self, &id, &file)
+            && !super::radio::media_cover_fetched(self, &id, file.as_deref())
+            && let Some(file) = file
             && self.current().is_some_and(|t| t.id == id)
             && let Some(m) = &mut self.media
         {

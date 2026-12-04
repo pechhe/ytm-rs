@@ -488,6 +488,10 @@ pub struct Channels {
 type ProxyTest = Option<Option<(bool, String)>>;
 type PickedCover = (String, anyhow::Result<Vec<u8>>);
 
+/// Where a media-controls cover download says it's done: (video id, `file://` path, or
+/// None when it failed).
+type MediaCoverSlot = Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
 pub struct App {
     backend: Backend,
     audio: AudioHandle,
@@ -999,9 +1003,10 @@ pub struct App {
     proxy_test: Arc<std::sync::Mutex<ProxyTest>>,
     /// Close and start again (the proxy changed).
     restart_app: bool,
-    /// The media controls' cover as a local file (video id, `file://` path), fetched
-    /// through the proxy: Windows would otherwise download the URL itself, directly.
-    media_cover: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// The media controls' cover as a local file (video id, `file://` path, or None when
+    /// its download failed), fetched through the proxy: Windows would otherwise download
+    /// the URL itself, directly.
+    media_cover: MediaCoverSlot,
 
     // window
     /// Clicking × hides the window to the tray instead of quitting.

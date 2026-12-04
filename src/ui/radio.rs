@@ -63,9 +63,8 @@ pub struct RadioUi {
     finding: bool,
     sample: Option<Sample>,
     pending_capture: Option<PendingCapture>,
-    /// The show picture fetched for the OS's media controls, where the OS can't fetch it
-    /// itself: its address, and the file once there.
-    media_cover: Option<(String, Option<String>)>,
+    /// The picture fetched for the OS's media controls, where the OS can't fetch it itself.
+    media_cover: Option<MediaCover>,
 }
 
 struct PendingCapture {
@@ -371,24 +370,98 @@ fn media_cover(app: &mut App, image: Option<&str>) -> Option<String> {
     if matches!(crate::proxy::active(), crate::proxy::Setting::System) {
         return Some(url.to_owned());
     }
-    match &app.radio_ui.media_cover {
-        Some((asked, file)) if asked == url => file.clone(),
-        _ => {
-            app.radio_ui.media_cover = Some((url.to_owned(), None));
-            app.fetch_media_cover(url.to_owned(), url.to_owned());
+    let now = std::time::Instant::now();
+    match MediaCover::next(&mut app.radio_ui.media_cover, url, now, |file| file.strip_prefix("file://").is_some_and(|p| std::path::Path::new(p).is_file())) {
+        CoverStep::Use(file) => Some(file),
+        CoverStep::Fetch(key) => {
+            app.fetch_media_cover(key, url.to_owned());
             None
         }
+        CoverStep::Wait => None,
     }
 }
 
-/// A picture `media_cover` asked for has been downloaded to `file`: whether it was its.
-pub(super) fn media_cover_fetched(app: &mut App, url: &str, file: &str) -> bool {
-    match &mut app.radio_ui.media_cover {
-        Some((asked, got)) if asked == url => {
-            *got = Some(file.to_owned());
-            true
+/// A picture `media_cover` asked for has been downloaded to `file`, or failed (None):
+/// whether it was its.
+pub(super) fn media_cover_fetched(app: &mut App, key: &str, file: Option<&str>) -> bool {
+    MediaCover::fetched(&mut app.radio_ui.media_cover, key, file, std::time::Instant::now())
+}
+
+/// A picture for the OS's media controls, downloaded through the app's own client: its
+/// address, the short key its file is named by (a long signed address is too long for a
+/// file name), and the file once there. One song's cover replaces another's in their
+/// folder, so a file kept is checked before it's handed over again, and fetched again if
+/// it's gone. A download that failed is tried again a little later, a few times.
+struct MediaCover {
+    url: String,
+    key: String,
+    file: Option<String>,
+    /// When its download began, while it's under way. One overtaken by another cover's
+    /// says nothing, so after a while it's taken to have ended.
+    fetching: Option<std::time::Instant>,
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CoverStep {
+    /// Hand this file to the OS.
+    Use(String),
+    /// Download the picture, into a file named by this key.
+    Fetch(String),
+    /// None to hand over yet: downloading, waiting to try again, or given up.
+    Wait,
+}
+
+impl MediaCover {
+    /// Downloads of one picture tried before giving up on it (until it's asked for again
+    /// after another).
+    const TRIES: u32 = 4;
+    /// How long a download is waited for before it's taken to have ended.
+    const FETCH_WAIT: Duration = Duration::from_secs(30);
+
+    /// The short key for a picture's address: `radio-` and its SHA-256.
+    fn key(url: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("radio-{:x}", Sha256::digest(url.as_bytes()))
+    }
+
+    /// What to do for `url` now, given which files are still there (`exists`).
+    fn next(slot: &mut Option<Self>, url: &str, now: std::time::Instant, exists: impl Fn(&str) -> bool) -> CoverStep {
+        let cover = match slot {
+            Some(c) if c.url == url => c,
+            _ => slot.insert(Self { url: url.to_owned(), key: Self::key(url), file: None, fetching: None, failures: 0, retry_at: None }),
+        };
+        if let Some(file) = &cover.file {
+            if exists(file) {
+                return CoverStep::Use(file.clone());
+            }
+            // Gone (another cover took its folder): fetched again.
+            cover.file = None;
         }
-        _ => false,
+        if cover.fetching.is_some_and(|since| now < since + Self::FETCH_WAIT) || cover.failures >= Self::TRIES || cover.retry_at.is_some_and(|at| now < at) {
+            return CoverStep::Wait;
+        }
+        cover.fetching = Some(now);
+        CoverStep::Fetch(cover.key.clone())
+    }
+
+    /// The download for `key` ended: in `file`, or failed (None). Whether it was this one's.
+    fn fetched(slot: &mut Option<Self>, key: &str, file: Option<&str>, now: std::time::Instant) -> bool {
+        let Some(cover) = slot.as_mut().filter(|c| c.key == key) else { return false };
+        cover.fetching = None;
+        match file {
+            Some(file) => {
+                cover.file = Some(file.to_owned());
+                cover.failures = 0;
+                cover.retry_at = None;
+            }
+            None => {
+                cover.failures += 1;
+                cover.retry_at = Some(now + Duration::from_secs(2 << cover.failures.min(4)));
+            }
+        }
+        true
     }
 }
 
@@ -1488,6 +1561,62 @@ fn length(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_whose_file_went_is_fetched_again() {
+        let now = std::time::Instant::now();
+        let (logo, song) = ("https://kiosk.example/logo.png", "https://covers.example/song.jpg");
+        let files = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
+        let exists = |f: &str| files.borrow().contains(f);
+        let mut slot = None;
+        // The logo, downloaded and handed over.
+        let CoverStep::Fetch(key) = MediaCover::next(&mut slot, logo, now, exists) else { panic!("the logo is fetched") };
+        assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Wait, "one download at a time");
+        let later = now + MediaCover::FETCH_WAIT;
+        assert_eq!(MediaCover::next(&mut slot, logo, later, exists), CoverStep::Fetch(key.clone()), "one that never answered (overtaken) is asked again");
+        files.borrow_mut().insert("file:///covers/logo.jpg".into());
+        assert!(MediaCover::fetched(&mut slot, &key, Some("file:///covers/logo.jpg"), now));
+        assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Use("file:///covers/logo.jpg".into()));
+        // A song's cover takes the folder: the logo's file goes.
+        let CoverStep::Fetch(song_key) = MediaCover::next(&mut slot, song, now, exists) else { panic!("the cover is fetched") };
+        files.borrow_mut().clear();
+        files.borrow_mut().insert("file:///covers/song.jpg".into());
+        assert!(MediaCover::fetched(&mut slot, &song_key, Some("file:///covers/song.jpg"), now));
+        // The same logo again: fetched again, not the file that's gone.
+        assert_eq!(MediaCover::next(&mut slot, logo, now, exists), CoverStep::Fetch(key.clone()));
+        // A late answer for another picture changes nothing.
+        assert!(!MediaCover::fetched(&mut slot, &song_key, Some("file:///covers/song.jpg"), now));
+    }
+
+    #[test]
+    fn a_long_signed_address_gets_a_short_file_name_and_a_failed_download_is_tried_again() {
+        let signed = format!("https://cdn.example/logo.png?X-Amz-Credential={}&X-Amz-Signature={}", "A".repeat(200), "f".repeat(128));
+        let key = MediaCover::key(&signed);
+        assert_eq!(key.len(), "radio-".len() + 64);
+        assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "safe as a file name as it is");
+        assert_ne!(key, MediaCover::key("https://cdn.example/logo.png"));
+        // Kept in a real folder, where the address itself was too long a name.
+        let dir = std::env::temp_dir().join(format!("ytm-radio-cover-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{key}.jpg")), b"jpg").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let now = std::time::Instant::now();
+        let mut slot = None;
+        let never = |_: &str| false;
+        let mut at = now;
+        for tried in 1..=MediaCover::TRIES {
+            assert_eq!(MediaCover::next(&mut slot, &signed, at, never), CoverStep::Fetch(key.clone()), "try {tried}");
+            assert!(MediaCover::fetched(&mut slot, &key, None, at));
+            assert_eq!(MediaCover::next(&mut slot, &signed, at, never), CoverStep::Wait, "not again at once");
+            at += Duration::from_secs(60);
+        }
+        assert_eq!(MediaCover::next(&mut slot, &signed, at, never), CoverStep::Wait, "given up after a few");
+        // Asked for again after another picture: tried afresh.
+        let _ = MediaCover::next(&mut slot, "https://kiosk.example/show.jpg", at, never);
+        assert_eq!(MediaCover::next(&mut slot, &signed, at, never), CoverStep::Fetch(key));
+    }
 
     #[test]
     fn the_media_controls_show_the_song_then_the_show_then_the_stations_logo() {
