@@ -158,6 +158,11 @@ fn unsealed(file: &[u8]) -> Option<&[u8]> {
 /// disk, then put in its place in one step, so a write cut short (or two at once) never
 /// leaves part of a logo there.
 fn keep(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    keep_with(dir, file, bytes, |part, file| std::fs::rename(part, file))
+}
+
+/// [`keep`], putting the whole, flushed logo in its place with `put`.
+fn keep_with(dir: &Path, file: &Path, bytes: &[u8], put: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
     let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -165,7 +170,7 @@ fn keep(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let written = std::fs::File::create(&part).and_then(|mut f| {
         f.write_all(&sealed(bytes))?;
         f.sync_all()?;
-        std::fs::rename(&part, file)
+        put(&part, file)
     });
     if written.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -579,6 +584,25 @@ mod tests {
         let blocked = dir.join("a-file");
         std::fs::write(&blocked, b"").unwrap();
         assert!(keep(&blocked, &blocked.join("logo"), &png(256, 256)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_cut_off_before_its_put_in_place_changes_nothing() {
+        let dir = scratch("cut-off");
+        let file = crate::images::disk_path(&dir, "https://kiosk.example/logo.png");
+        keep(&dir, &file, &png(256, 256)).unwrap();
+        let mut beside = None;
+        let cut_off = keep_with(&dir, &file, &png(300, 300), |part, _| {
+            beside = Some(std::fs::read(part).unwrap());
+            Err(std::io::Error::other("the app quit"))
+        });
+        assert!(cut_off.is_err());
+        assert_eq!(beside, Some(sealed(&png(300, 300))), "written whole beside it first");
+        assert_eq!(std::fs::read(&file).unwrap(), sealed(&png(256, 256)), "the kept one as it was");
+        assert_eq!(read_kept(&file).as_deref(), Some(&png(256, 256)[..]));
+        let names = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name()).collect::<Vec<_>>();
+        assert_eq!(names, [file.file_name().unwrap()], "nothing half-written left beside it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
