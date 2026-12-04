@@ -4,7 +4,7 @@
 //! (lock-free reads for the progress bar) plus a `Finished` event for auto-advance.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -50,9 +50,8 @@ pub enum AudioCmd {
     SeekFailed { generation: u64, seek: u64, event: AudioEvent },
     Pause,
     Resume,
-    /// Resume a capture only if its heard deck is still live. Dropping the UI's
-    /// reply slot supersedes the request, even if the command is already queued.
-    ResumeGeneration { generation: u64, reply: Weak<OnceLock<bool>> },
+    /// Resume this heard deck only while the capture still owns playback.
+    ResumeGeneration { generation: u64, epoch: u64, reply: Weak<OnceLock<bool>> },
     Stop,
     /// Another song is on its way: with crossfade on, fade this one out instead of
     /// stopping it, and fade the next one in when it starts.
@@ -140,6 +139,9 @@ pub struct AudioStatus {
     started_gen: AtomicU64,
     /// Generation whose heard deck can continue in place (0 = none).
     resumable_gen: AtomicU64,
+    /// Serialize ownership changes with the capture resume's final commit, not device setup.
+    ownership: Mutex<u64>,
+    render: Arc<Mutex<()>>,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
     stream_ms: AtomicU64,
     /// f32 bits
@@ -314,18 +316,32 @@ impl AudioStatus {
         self.resumable_gen.store(Self::resumable_generation(current, player, preroll, fading, rewind), Ordering::Release);
     }
 
-    fn resume_decision(&self, cmd: AudioCmd, current: u64, player: &Player, preroll: Option<&DjPreroll>, fading: &[Fading], rewind: Option<Duration>) -> (bool, Option<Arc<OnceLock<bool>>>) {
-        match cmd {
-            AudioCmd::Resume => (current != 0 || preroll.is_some(), None),
-            AudioCmd::ResumeGeneration { generation, reply } => {
-                let reply = reply.upgrade();
-                // The pause fade can drain A after we last published the UI's hint.
-                let resume = reply.is_some() && self.has_started(generation)
-                    && Self::resumable_generation(current, player, preroll, fading, rewind) == generation;
-                (resume, reply)
-            }
-            _ => unreachable!(),
+    fn can_resume_capture(&self, generation: u64, current: u64, player: &Player, preroll: Option<&DjPreroll>, fading: &[Fading], rewind: Option<Duration>) -> bool {
+        self.hushed.load(Ordering::Relaxed) && self.has_started(generation)
+            && Self::resumable_generation(current, player, preroll, fading, rewind) == generation
+    }
+
+    fn capture_commit(&self, epoch: u64, prepare_output: impl FnOnce(), validate: impl FnOnce() -> bool) -> Option<(MutexGuard<'_, ()>, MutexGuard<'_, u64>)> {
+        if *self.ownership.lock().unwrap() != epoch {
+            return None;
         }
+        // Reopening can take time. A can drain or Radio can take over while we wait.
+        prepare_output();
+        // Only freeze frames after device setup. A render can be blocked on a stream
+        // read, so don't block the engine on it; allow the in-flight frame to finish,
+        // then fall back to reloading if playback can't be safely resumed in place.
+        let until = Instant::now() + Duration::from_millis(2);
+        let render = loop {
+            if let Ok(render) = self.render.try_lock() {
+                break render;
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::yield_now();
+        };
+        let owner = self.ownership.lock().unwrap();
+        (*owner == epoch && validate()).then_some((render, owner))
     }
 
     /// The length the song asked for as `generation` has by its stream, once started.
@@ -685,7 +701,21 @@ impl AudioHandle {
     }
 
     pub fn send(&self, cmd: AudioCmd) {
+        if matches!(cmd, AudioCmd::Resume | AudioCmd::Pause | AudioCmd::Stop | AudioCmd::Handoff | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. }) {
+            self.claim_playback();
+        }
         let _ = self.tx.send(cmd);
+    }
+
+    /// Supersede any capture resume, including one the engine has already picked up.
+    pub fn claim_playback(&self) -> u64 {
+        let mut owner = self.status.ownership.lock().unwrap();
+        *owner += 1;
+        *owner
+    }
+
+    pub fn owns_playback(&self, epoch: u64) -> bool {
+        *self.status.ownership.lock().unwrap() == epoch
     }
 
     pub fn volume(&self) -> f32 {
@@ -1992,6 +2022,7 @@ fn alsa_rank(id: &str) -> Option<u8> {
 /// keeps it; gives the mixer back when the device's stream drops it.
 struct Bridge {
     inner: Option<MixerSource>,
+    render: Arc<Mutex<()>>,
     slot: Arc<std::sync::Mutex<Option<MixerSource>>>,
     /// A frame is taken from the mixer whole, so crossfeed, mono and balance can mix its
     /// sides, and the mixer's always given back on a frame boundary (else the next device
@@ -2019,7 +2050,7 @@ impl Bridge {
         let reverb = reverb::Reverb::new(status.reverb.clone(), rate);
         let stereo = stereo.then(|| stereo::Stereo::new(status.stereo.clone(), rate));
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
-        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter, dj_live: status.dj_live.clone() }
+        Self { inner: Some(source), slot, render: status.render.clone(), frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter, dj_live: status.dj_live.clone() }
     }
 }
 
@@ -2029,8 +2060,17 @@ impl Iterator for Bridge {
         let channel = self.at;
         self.at = (self.at + 1) % self.frame.len();
         if channel == 0 {
+            // A capture resume checks the decks and lifts their pause as one step.
+            // The audio callback must never wait for that step or pull half a frame.
+            if let Ok(_render) = self.render.try_lock() {
+                for s in &mut self.frame {
+                    *s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
+                }
+            } else {
+                self.frame.fill(0.0);
+            }
             for (c, s) in self.frame.iter_mut().enumerate() {
-                *s = self.eq.process(self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0), c);
+                *s = self.eq.process(*s, c);
             }
             if self.dj_live.load(Ordering::Relaxed) != 0 {
                 self.limiter.boost();
@@ -2221,17 +2261,39 @@ fn run(
         let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
         let cmd = rx.recv_timeout(timeout);
         let seeking = matches!(cmd, Ok(AudioCmd::Seek(_) | AudioCmd::SeekLive { .. }));
+        let capture = match &cmd {
+            Ok(AudioCmd::ResumeGeneration { generation, epoch, reply }) => reply.upgrade().map(|reply| (*generation, *epoch, reply)),
+            _ => None,
+        };
+        let resume = matches!(cmd, Ok(AudioCmd::Resume)) && (current != 0 || dj_preroll.is_some());
+        let mut prepare_output = || {
+            output.remote_retry = true;
+            if !output.is_open() || output.default_changed() {
+                output.open(tx.clone(), &status);
+            }
+        };
+        if resume {
+            prepare_output();
+        }
+        let capture_commit = capture.as_ref().and_then(|(generation, epoch, _)| status.capture_commit(*epoch, prepare_output, || {
+            // Gapless may already have switched before GaplessStarted is handled.
+            !queued.as_ref().is_some_and(|q| q.started.load(Ordering::Acquire))
+                && status.can_resume_capture(*generation, current, &player, dj_preroll.as_ref(), &fading, rewind)
+        }));
+        // Keep the outgoing deck, not an installed but unheard B that could start
+        // as soon as the hush is lifted. Use the same rollback as a seek back into A.
+        let capture_rollback = capture_commit.is_some() && dj_preroll.as_ref().is_some_and(|p| !p.link.heard());
         let cancel = match &cmd {
             Ok(AudioCmd::CancelDjPreroll { generation }) => Some(*generation),
             Ok(AudioCmd::DjPrerollExhausted { generation }) => Some(Some(*generation)),
-            _ if seeking => Some(None),
+            _ if seeking || capture_rollback => Some(None),
             _ => None,
         };
         if let Some(generation) = cancel
             && let Some(mut old) = dj_preroll.as_ref().and_then(|p| p.cancel(generation, &status, &mut fading))
         {
             let p = dj_preroll.take().unwrap();
-            if seeking {
+            if seeking || capture_rollback {
                 p.request.rearm(&status);
             }
             dj_waiting = None;
@@ -2575,17 +2637,10 @@ fn run(
                 // So the UI (and the system media controls it syncs) see it even when idle.
                 wake();
             }
-            Ok(cmd @ (AudioCmd::Resume | AudioCmd::ResumeGeneration { .. })) => {
-                let (resume, reply) = status.resume_decision(cmd, current, &player, dj_preroll.as_ref(), &fading, rewind);
-                // A gapless source can have switched before its GaplessStarted is handled.
-                let resume = resume && (reply.is_none() || !queued.as_ref().is_some_and(|q| q.started.load(Ordering::Acquire)));
+            Ok(AudioCmd::Resume | AudioCmd::ResumeGeneration { .. }) => {
+                let resume = resume || (capture_commit.is_some() && (!capture_rollback || dj_preroll.is_none()));
                 if resume {
                     log::debug!("audio: resume (generation {current})");
-                    output.remote_retry = true;
-                    // Headphones may have come back (or gone) while paused.
-                    if !output.is_open() || output.default_changed() {
-                        output.open(tx.clone(), &status);
-                    }
                     output.resume_held(&mut held);
                     // The speaker never played what it dropped at the pause: back to there.
                     if let Some(pos) = rewind.take() {
@@ -2606,10 +2661,11 @@ fn run(
                     fading.iter().for_each(|f| f.player.play());
                     status.playing.store(true, Ordering::Relaxed);
                 }
-                if let Some(reply) = &reply {
+                drop(capture_commit);
+                if let Some((_, _, reply)) = &capture {
                     let _ = reply.set(resume);
                 }
-                if resume || reply.is_some() {
+                if resume || capture.is_some() {
                     wake();
                 }
             }
@@ -3829,19 +3885,19 @@ mod tests {
         assert!(!status.paused_and_resumable(2), "running out of A does not commit B");
     }
 
-    #[test]
-    fn capture_resume_rechecks_the_deck_after_eof_during_the_pause_fade() {
-        let status = AudioStatus::default();
+    fn paused_capture_decks(status: &AudioStatus) -> (Player, Vec<Fading>, DjPreroll, Bridge) {
         status.started_gen.store(1, Ordering::Release);
+        status.wanted_gen.store(2, Ordering::Relaxed);
         status.hushed.store(true, Ordering::Relaxed);
-        let (mixer, mut samples) = rodio::mixer::mixer(rodio::nz!(2), rodio::nz!(48_000));
+        let (mixer, source) = rodio::mixer::mixer(rodio::nz!(2), rodio::nz!(48_000));
+        let samples = Bridge::new(source, Default::default(), status, false);
         let link = dj::DjLink::for_plan(None, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
         let preroll = DjPreroll {
             request: DjRequest { out_gen: 1, in_gen: 2, armed: None, automatic: true },
             link: link.clone(), slot: dj::DeckSlot::default(), length: None, tail: None,
             position_start: Duration::ZERO, seekable: false, prepared_seek: Prepared::default(),
         };
-        let fading = [mixing_out_at(&mixer, &link, 500)];
+        let fading = vec![mixing_out_at(&mixer, &link, 500)];
         let player = Player::connect_new(&mixer);
         let source = rodio::buffer::SamplesBuffer::new(rodio::nz!(2), rodio::nz!(48_000), vec![0.25; 1024]);
         preroll.request.arm_cut(&link, 120.0);
@@ -3849,27 +3905,93 @@ mod tests {
             .incoming(dj::DeckJob { link: link.clone(), incoming: true, factor: None }));
         status.publish_resumable(2, &player, Some(&preroll), &fading, None);
         assert!(status.paused_and_resumable(1), "the click asks to resume A");
-        let reply = Arc::new(OnceLock::new());
-        let command = || AudioCmd::ResumeGeneration { generation: 1, reply: Arc::downgrade(&reply) };
-        assert!(status.resume_decision(command(), 2, &player, Some(&preroll), &fading, None).0);
+        (player, fading, preroll, samples)
+    }
 
+    fn drain_capture_outgoing(samples: &mut Bridge, outgoing: &Player) {
         // Pull the last of A while the fade is still running, without a new UI status sample.
         for _ in 0..192_000 {
-            if fading[0].player.empty() {
+            if outgoing.empty() {
                 break;
             }
             samples.next();
         }
-        assert!(fading[0].player.empty());
+        assert!(outgoing.empty());
+    }
+
+    #[test]
+    fn capture_resume_rechecks_the_deck_after_eof_during_the_pause_fade() {
+        let status = AudioStatus::default();
+        let (player, fading, preroll, mut samples) = paused_capture_decks(&status);
+        let validate = || status.can_resume_capture(1, 2, &player, Some(&preroll), &fading, None);
+        assert!(validate());
+        drain_capture_outgoing(&mut samples, &fading[0].player);
         assert!(!player.empty());
-        release_lonely_dj_deck(&link, &fading);
-        assert!(link.begun() && !link.heard());
+        release_lonely_dj_deck(&preroll.link, &fading);
+        assert!(preroll.link.begun() && !preroll.link.heard());
         assert!(status.paused_and_resumable(1), "the published hint is stale");
-        let (resume, result) = status.resume_decision(command(), 2, &player, Some(&preroll), &fading, None);
-        assert!(!resume, "lifting the hush now would play B instead of A");
-        assert!(result.is_some_and(|r| Arc::ptr_eq(&r, &reply)), "the refusal goes to this click");
-        assert!((0..128).all(|_| samples.next() == Some(0.0)));
-        assert!(!link.heard());
+        assert!(status.capture_commit(0, || {}, validate).is_none(), "lifting the hush now would play B instead of A");
+        // Check the decks, not any output effects carrying the tail of A.
+        assert!((0..128).all(|_| samples.inner.as_mut().unwrap().next() == Some(0.0)));
+        assert!(!preroll.link.heard());
+    }
+
+    #[test]
+    fn capture_resume_does_not_commit_if_a_drains_while_preparing_output() {
+        let status = AudioStatus::default();
+        let (player, fading, preroll, mut samples) = paused_capture_decks(&status);
+        let validate = || status.can_resume_capture(1, 2, &player, Some(&preroll), &fading, None);
+        assert!(validate(), "the old early check would accept A");
+        let commit = status.capture_commit(0, || {
+            drain_capture_outgoing(&mut samples, &fading[0].player);
+            release_lonely_dj_deck(&preroll.link, &fading);
+        }, validate);
+        assert!(commit.is_none());
+        assert!(status.hushed.load(Ordering::Relaxed));
+        assert!(!player.empty());
+        assert!(!preroll.link.heard());
+    }
+
+    #[test]
+    fn capture_resume_commit_holds_a_and_retires_unheard_b() {
+        let status = AudioStatus::default();
+        let (player, mut fading, preroll, mut samples) = paused_capture_decks(&status);
+        let commit = status.capture_commit(0, || {}, || status.can_resume_capture(1, 2, &player, Some(&preroll), &fading, None)).unwrap();
+        // Enough pulls to drain all of A if allowed. The callback cannot move the
+        // decks between validation and rollback, even when the pause fade is in flight.
+        for _ in 0..192_000 {
+            samples.next();
+        }
+        let a = preroll.cancel(None, &status, &mut fading).unwrap();
+        assert!(!a.player.empty());
+        status.hushed.store(false, Ordering::Relaxed);
+        a.player.play();
+        drop(commit);
+        // Leave the canceled incoming source connected: it still may not sound.
+        assert!((0..128).all(|_| samples.inner.as_mut().unwrap().next() == Some(0.5)));
+        assert!(!preroll.link.heard());
+    }
+
+    #[test]
+    fn capture_resume_loses_to_a_tune_after_the_engine_picks_it_up() {
+        let audio = AudioHandle::disconnected();
+        let status = &audio.status;
+        let (player, fading, preroll, _samples) = paused_capture_decks(status);
+        let epoch = audio.claim_playback();
+        let ui_reply = Arc::new(OnceLock::<bool>::new());
+        let engine_reply = Arc::downgrade(&ui_reply).upgrade().unwrap();
+        let validate = || status.can_resume_capture(1, 2, &player, Some(&preroll), &fading, None);
+        let commit = status.capture_commit(epoch, || {
+            // Tuning can see music already paused and therefore send no Pause command.
+            audio.claim_playback();
+            drop(ui_reply);
+            assert!(!status.playing.load(Ordering::Relaxed));
+        }, validate);
+        assert!(validate(), "A is still available; only the newer owner prevents the resume");
+        assert!(commit.is_none());
+        assert!(engine_reply.get().is_none(), "the engine still holds the slot the UI dropped");
+        assert!(status.hushed.load(Ordering::Relaxed));
+        assert!(!preroll.link.heard());
     }
 
     #[test]
@@ -4234,7 +4356,7 @@ mod tests {
         let slot = Arc::new(std::sync::Mutex::new(None));
         let (eq, stereo, limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), Some(stereo::Stereo::new(status.stereo.clone(), 48_000)), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let reverb = reverb::Reverb::new(status.reverb.clone(), 48_000);
-        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter, dj_live: status.dj_live.clone() };
+        let bridge = Bridge { inner: Some(source), render: Default::default(), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter, dj_live: status.dj_live.clone() };
         let (mut eq, mut limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let want = samples.iter().enumerate().map(|(n, s)| limiter.process(eq.process(*s, n % 2), n % 2));
         assert!(bridge.take(samples.len()).map(f32::to_bits).eq(want.map(f32::to_bits)));

@@ -98,11 +98,11 @@ impl App {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
                 MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
                 MediaControlEvent::Play => {
-                    self.radio_ui.cancel_capture_resume();
+                    self.radio_ui.cancel_capture_resume(&self.audio);
                     self.audio.send(AudioCmd::Resume);
                 }
                 MediaControlEvent::Pause | MediaControlEvent::Stop => {
-                    self.radio_ui.cancel_capture_resume();
+                    self.radio_ui.cancel_capture_resume(&self.audio);
                     self.audio.send(AudioCmd::Pause);
                 }
                 MediaControlEvent::Toggle => self.toggle(),
