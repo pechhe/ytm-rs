@@ -320,8 +320,11 @@ mod tests {
                 checkpoint,
                 SequenceCheckpoint {
                     sent: 1,
-                    received_transient: sent + 1,
+                    sent_transient: 1,
+                    received_transient: 1,
                     received_window: 1_u128.to_le_bytes(),
+                    received_latest: sent + 1,
+                    received_play_state: sent + 1,
                     ..Default::default()
                 }
             );

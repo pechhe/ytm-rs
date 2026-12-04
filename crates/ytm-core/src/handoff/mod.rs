@@ -34,6 +34,7 @@ pub enum Error {
     FrameTooLarge,
     AuthenticationFailed,
     Replay,
+    Superseded,
     StaleFrame,
     SequenceExhausted,
     InvalidState,

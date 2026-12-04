@@ -4,7 +4,8 @@
 binary WebSocket at `wss://<worker-host>/r/<64-hex-room-id>` with
 `Authorization: Bearer <token>`. The apps pair on LAN and derive the 256-bit
 room ID from the pairing key; this service never sees the pairing code or key.
-It rejects missing or incorrect tokens before looking up a Durable Object.
+Clients must refuse redirects and never forward the bearer token on a redirect.
+The relay rejects missing or incorrect tokens before looking up a Durable Object.
 A missing or invalid Worker secret fails closed. Use the SQLite-backed Durable Object migration and
 WebSocket hibernation, available on Cloudflare's free plan. No accounts, stats
 endpoint, or Worker observability logs are enabled.

@@ -4,8 +4,8 @@ The core does no networking, playback, storage, or clock reads. It supports one
 Mac/iPhone pair. Use stable random device IDs (e.g. UUID strings, 1–64 ASCII
 letters/digits/`_`/`-`) and names of 1–128 UTF-8 bytes. Both apps still need their
 own account credentials; handoff never sends music account credentials or audio.
-Update both development clients together and re-pair: the pre-review pairing,
-pull, and checkpoint shapes are not supported.
+Update both development clients together and re-pair: earlier development
+pairing, frame payload, and checkpoint shapes are not supported.
 
 ## Pair once on the LAN
 
@@ -51,8 +51,9 @@ and the Worker secret: 64 hexadecimal characters. Pass `None` for LAN-only
 pairing. Persist `Pairing { key, peer_device_id, peer_name, peer_kind, relay }`
 in iOS Keychain and Mac secure storage (or a 0600 app-private file). On both apps,
 append `/r/<room_id>` to the origin and send `Authorization: Bearer <access_token>`
-in the WebSocket upgrade. Never put the token in the URL, forward it to a
-redirect, or log it, the key, PIN, room URL, or pairing JSON. If the relay token
+in the WebSocket upgrade. Relay clients must refuse redirects: never forward
+the bearer token to a redirect or put it in the URL. Never log the token, key,
+PIN, room URL, or pairing JSON. If the relay token
 or origin changes, configure the Mac and re-pair. The room is lower-case hex of
 32 bytes from HKDF-SHA256 Expand with the pairing key as PRK and info
 `peach-handoff room`.
@@ -62,12 +63,17 @@ or origin changes, configure the Mac and re-pair. The room is lower-case hex of
 Use **one** `FrameCodec` and one `Session` per pairing across both LAN and relay.
 Seal each outbound `Message` once and fan out the same bytes over the available
 links. `FrameCodec::open` rejects tampering and stale frames. State freshness
-has its own high-water mark, so a newer heartbeat cannot discard an older
-command or acknowledgment. Other messages deduplicate within the last 128
-sequence numbers ending at the highest accepted transient sequence; earlier
-ones and duplicates are rejected. Transient messages may arrive out of order.
-Don't assume an individual command was delivered. Pass only accepted messages
-to the session.
+uses the routing-header sequence. Other messages deduplicate within the last
+128 numbers of an independent transient counter, so State heartbeats cannot
+displace commands or acknowledgments. Duplicates and frames outside their
+replay window return `Replay`. Within the window, one-shot commands and
+acknowledgments may arrive out of order. Set commands use last-writer-wins by
+sender sequence: `SeekTo` is the seek class, and `Pause` and `Resume` share
+the play-state class. `TogglePlay`, `Next`, `Prev`, and transfer requests are
+not set commands. There are no volume or track-selection commands yet.
+An older command in the same intent class returns `Superseded`; so does an
+unseen `Bye` that isn't newer than every accepted frame from that sender.
+Don't assume delivery. Pass only accepted messages to the session.
 
 Wire layout, up to 64 KiB total:
 
@@ -78,7 +84,10 @@ Wire layout, up to 64 KiB total:
 
 Flag `1` marks a cacheable `State`, `0` is transient. The entire header is
 ChaCha20-Poly1305 associated data; the ciphertext is UTF-8 JSON `{sent_at_ms,
-message}`. The AEAD key is HKDF-SHA256 Expand with info `peach-handoff frame v1`.
+transient_sequence, message}`. The header sequence advances on every sealed
+frame. The encrypted `transient_sequence` is zero for State and advances by one
+for each successfully sealed non-State frame. The AEAD key is HKDF-SHA256 Expand
+with info `peach-handoff frame v1`.
 The relay can see connection metadata, room ID, opaque device IDs, sequence
 numbers, and traffic timing/size. It cannot read or forge playback messages.
 The relay access token admits connections; room IDs route them. Possessing
@@ -88,13 +97,15 @@ grant playback control.
 Supply Unix epoch milliseconds from synced clocks. Frames 20 seconds old or
 more, or more than 5 seconds ahead of the recipient clock, are rejected; an old
 relay cache entry must not resurrect presence. `SequenceCheckpoint` starts at
-zero only when freshly paired. Save the entire updated
-`{sent, received_state, received_transient, received_window}` checkpoint
-atomically with the pairing **before** sending bytes or acting on decrypted
-messages. `received_window` is a 16-byte little-endian bitmap: bit N records
-`received_transient - N`. Persist all fields together; serialize access to
-codec/session. If storage is reset or you have a pre-review development
-checkpoint (`{sent, received}`), re-pair instead of resetting counters.
+zero only when freshly paired. Save the entire updated checkpoint atomically
+with the pairing **before** sending bytes or acting on decrypted messages.
+Persist `sent`, `sent_transient`, `received_state`, `received_transient`,
+`received_window`, `received_latest`, `received_seek`, and `received_play_state`
+together. `received_window` is a 16-byte little-endian bitmap: bit N records
+`received_transient - N`. Serialize codec access, checkpoint writes, and
+session dispatch. If storage is lost or the checkpoint predates this format,
+re-pair instead of resetting counters. Phase 2 must test atomic checkpoint
+persistence, including that a failed write prevents sending or dispatching.
 
 ## Session and playback
 
@@ -140,8 +151,9 @@ schema. `Device.kind` is `mac` or `iphone`.
   thing that yields `PauseLocal { playback_generation }`. A changed track,
   station, or generation cancels the outstanding source transfer. A mismatch,
   failure, or timeout never pauses the source. Apply the pause on the playback
-  owner only if that generation is still current at execution time. A
-  target-side `TransferFailed` with the pending start's ID means
+  owner only if that generation is still current at execution time. Phase 2
+  must test this on the playback owner by changing generations after the effect
+  is produced but before it is executed. A target-side `TransferFailed` with the pending start's ID means
   cancel that start. Do not send a late ack. If the target started and its ack
   was lost, both may be playing; this two-message handshake deliberately favors
   preserving source playback on an uncertain outcome.
@@ -150,8 +162,10 @@ schema. `Device.kind` is `mac` or `iphone`.
 
 Use the `ytm_core_handoff_*` declarations in `include/ytm_core.h`; free returned
 strings with `ytm_core_free_string`. Invalid input, version, stale frames, and
-replays return `NULL`; the pairing drive reports a rejected PIN in its update.
-Destroy handles once, after all calls finish. The Mac starts the PIN holder via
+replays or superseded frames return `NULL`; the pairing drive reports a
+rejected PIN in its update. The pairing result contains plaintext secrets
+in `pairing`: forward only `outbound`, store `pairing` securely, and never log
+the full result. Destroy handles once, after all calls finish. The Mac starts the PIN holder via
 Rust directly. Data passed to/from C:
 
 | Function suffix | JSON input | Output |
@@ -160,7 +174,7 @@ Rust directly. Data passed to/from C:
 | `pairing_receive_json` | `PairingMessage` | `{outbound, pairing, error}` (nullable slots) |
 | `codec_new_json` | `{local: Device, pairing: Pairing, checkpoint: SequenceCheckpoint}` | codec handle |
 | `seal_json` / `open_json` | `Message` / base64 JSON string | base64 JSON string / `Message` |
-| `checkpoint_json` | none | `SequenceCheckpoint` (all four fields above) |
+| `checkpoint_json` | none | `SequenceCheckpoint` (all eight fields above) |
 | `session_new_json` | `{local: Device, pairing: Pairing}` | session handle |
 | `session_apply_json` | `Event` | `{outbound: Message[], effects: Effect[]}` |
 | `peer_json` | none | `{present, state, position_ms, last_transport}` |
