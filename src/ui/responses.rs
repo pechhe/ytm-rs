@@ -97,8 +97,14 @@ impl App {
             match ev {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
                 MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
-                MediaControlEvent::Play => self.audio.send(AudioCmd::Resume),
-                MediaControlEvent::Pause | MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
+                MediaControlEvent::Play => {
+                    self.radio_ui.cancel_capture_resume();
+                    self.audio.send(AudioCmd::Resume);
+                }
+                MediaControlEvent::Pause | MediaControlEvent::Stop => {
+                    self.radio_ui.cancel_capture_resume();
+                    self.audio.send(AudioCmd::Pause);
+                }
                 MediaControlEvent::Toggle => self.toggle(),
                 MediaControlEvent::Next => self.next(),
                 MediaControlEvent::Previous => self.prev(),

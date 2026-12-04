@@ -4,7 +4,7 @@
 //! (lock-free reads for the progress bar) plus a `Finished` event for auto-advance.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -50,6 +50,9 @@ pub enum AudioCmd {
     SeekFailed { generation: u64, seek: u64, event: AudioEvent },
     Pause,
     Resume,
+    /// Resume a capture only if its heard deck is still live. Dropping the UI's
+    /// reply slot supersedes the request, even if the command is already queued.
+    ResumeGeneration { generation: u64, reply: Weak<OnceLock<bool>> },
     Stop,
     /// Another song is on its way: with crossfade on, fade this one out instead of
     /// stopping it, and fade the next one in when it starts.
@@ -291,8 +294,8 @@ impl AudioStatus {
             && self.hushed.load(Ordering::Relaxed) && !self.playing.load(Ordering::Relaxed)
     }
 
-    fn publish_resumable(&self, current: u64, player: &Player, preroll: Option<&DjPreroll>, fading: &[Fading], rewind: Option<Duration>) {
-        let generation = if let Some(p) = preroll.filter(|p| !p.link.heard()) {
+    fn resumable_generation(current: u64, player: &Player, preroll: Option<&DjPreroll>, fading: &[Fading], rewind: Option<Duration>) -> u64 {
+        if let Some(p) = preroll.filter(|p| !p.link.heard()) {
             // A can stay paused while B is downloading or installed. The same A deck
             // can be retained at EOF for seek recovery, but Resume can't continue it.
             if fading.iter().any(|f| f.dj.as_ref().is_some_and(|l| Arc::ptr_eq(l, &p.link)) && !f.player.empty()) {
@@ -304,8 +307,25 @@ impl AudioStatus {
             current
         } else {
             0
-        };
-        self.resumable_gen.store(generation, Ordering::Release);
+        }
+    }
+
+    fn publish_resumable(&self, current: u64, player: &Player, preroll: Option<&DjPreroll>, fading: &[Fading], rewind: Option<Duration>) {
+        self.resumable_gen.store(Self::resumable_generation(current, player, preroll, fading, rewind), Ordering::Release);
+    }
+
+    fn resume_decision(&self, cmd: AudioCmd, current: u64, player: &Player, preroll: Option<&DjPreroll>, fading: &[Fading], rewind: Option<Duration>) -> (bool, Option<Arc<OnceLock<bool>>>) {
+        match cmd {
+            AudioCmd::Resume => (current != 0 || preroll.is_some(), None),
+            AudioCmd::ResumeGeneration { generation, reply } => {
+                let reply = reply.upgrade();
+                // The pause fade can drain A after we last published the UI's hint.
+                let resume = reply.is_some() && self.has_started(generation)
+                    && Self::resumable_generation(current, player, preroll, fading, rewind) == generation;
+                (resume, reply)
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// The length the song asked for as `generation` has by its stream, once started.
@@ -2555,9 +2575,12 @@ fn run(
                 // So the UI (and the system media controls it syncs) see it even when idle.
                 wake();
             }
-            Ok(AudioCmd::Resume) => {
-                log::debug!("audio: resume (generation {current})");
-                if current != 0 || dj_preroll.is_some() {
+            Ok(cmd @ (AudioCmd::Resume | AudioCmd::ResumeGeneration { .. })) => {
+                let (resume, reply) = status.resume_decision(cmd, current, &player, dj_preroll.as_ref(), &fading, rewind);
+                // A gapless source can have switched before its GaplessStarted is handled.
+                let resume = resume && (reply.is_none() || !queued.as_ref().is_some_and(|q| q.started.load(Ordering::Acquire)));
+                if resume {
+                    log::debug!("audio: resume (generation {current})");
                     output.remote_retry = true;
                     // Headphones may have come back (or gone) while paused.
                     if !output.is_open() || output.default_changed() {
@@ -2582,6 +2605,11 @@ fn run(
                     player.play();
                     fading.iter().for_each(|f| f.player.play());
                     status.playing.store(true, Ordering::Relaxed);
+                }
+                if let Some(reply) = &reply {
+                    let _ = reply.set(resume);
+                }
+                if resume || reply.is_some() {
                     wake();
                 }
             }
@@ -3799,6 +3827,49 @@ mod tests {
         assert!(status.has_started(1));
         assert!(!status.paused_and_resumable(1), "the exhausted deck cannot resume");
         assert!(!status.paused_and_resumable(2), "running out of A does not commit B");
+    }
+
+    #[test]
+    fn capture_resume_rechecks_the_deck_after_eof_during_the_pause_fade() {
+        let status = AudioStatus::default();
+        status.started_gen.store(1, Ordering::Release);
+        status.hushed.store(true, Ordering::Relaxed);
+        let (mixer, mut samples) = rodio::mixer::mixer(rodio::nz!(2), rodio::nz!(48_000));
+        let link = dj::DjLink::for_plan(None, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+        let preroll = DjPreroll {
+            request: DjRequest { out_gen: 1, in_gen: 2, armed: None, automatic: true },
+            link: link.clone(), slot: dj::DeckSlot::default(), length: None, tail: None,
+            position_start: Duration::ZERO, seekable: false, prepared_seek: Prepared::default(),
+        };
+        let fading = [mixing_out_at(&mixer, &link, 500)];
+        let player = Player::connect_new(&mixer);
+        let source = rodio::buffer::SamplesBuffer::new(rodio::nz!(2), rodio::nz!(48_000), vec![0.25; 1024]);
+        preroll.request.arm_cut(&link, 120.0);
+        player.append(dj::DjDeck::new(source, Arc::default(), dj::DeckSlot::default())
+            .incoming(dj::DeckJob { link: link.clone(), incoming: true, factor: None }));
+        status.publish_resumable(2, &player, Some(&preroll), &fading, None);
+        assert!(status.paused_and_resumable(1), "the click asks to resume A");
+        let reply = Arc::new(OnceLock::new());
+        let command = || AudioCmd::ResumeGeneration { generation: 1, reply: Arc::downgrade(&reply) };
+        assert!(status.resume_decision(command(), 2, &player, Some(&preroll), &fading, None).0);
+
+        // Pull the last of A while the fade is still running, without a new UI status sample.
+        for _ in 0..192_000 {
+            if fading[0].player.empty() {
+                break;
+            }
+            samples.next();
+        }
+        assert!(fading[0].player.empty());
+        assert!(!player.empty());
+        release_lonely_dj_deck(&link, &fading);
+        assert!(link.begun() && !link.heard());
+        assert!(status.paused_and_resumable(1), "the published hint is stale");
+        let (resume, result) = status.resume_decision(command(), 2, &player, Some(&preroll), &fading, None);
+        assert!(!resume, "lifting the hush now would play B instead of A");
+        assert!(result.is_some_and(|r| Arc::ptr_eq(&r, &reply)), "the refusal goes to this click");
+        assert!((0..128).all(|_| samples.next() == Some(0.0)));
+        assert!(!link.heard());
     }
 
     #[test]

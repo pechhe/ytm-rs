@@ -1,7 +1,7 @@
 //! Radio's shared state and actions. The three views arrange the same station, buffer,
 //! capture history, and directory search without owning any playback state.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod on_air;
 mod stations;
@@ -47,6 +47,20 @@ pub struct RadioUi {
     /// The search / add-stream panel is open.
     finding: bool,
     sample: Option<Sample>,
+    pending_capture: Option<PendingCapture>,
+}
+
+struct PendingCapture {
+    track: Track,
+    // One reply slot per click: completion of an older request can't affect this one.
+    resumed: Arc<OnceLock<bool>>,
+}
+
+impl PendingCapture {
+    fn take_retry(pending: &mut Option<Self>) -> Option<Track> {
+        let request = pending.take_if(|p| p.resumed.get().is_some())?;
+        (request.resumed.get() == Some(&false)).then_some(request.track)
+    }
 }
 
 /// Every frame, wherever the app is: the radio and the song player take turns, and the
@@ -78,6 +92,14 @@ impl RadioUi {
     pub(super) fn enter(&mut self) {
         self.view = View::default();
         self.scrub = None;
+    }
+
+    pub(super) fn cancel_capture_resume(&mut self) {
+        self.pending_capture = None;
+    }
+
+    pub(super) fn capture_resume_pending(&self) -> bool {
+        self.pending_capture.is_some()
     }
 }
 
@@ -344,6 +366,7 @@ impl Sample {
 // ---- What the options do, to the radio or the sample -----------------------------------
 
 fn seek(app: &mut App, at: i64) {
+    app.radio_ui.cancel_capture_resume();
     if let Some(s) = &mut app.radio_ui.sample {
         s.seek(at, now_ms());
         return;
@@ -353,6 +376,7 @@ fn seek(app: &mut App, at: i64) {
 }
 
 fn go_live(app: &mut App) {
+    app.radio_ui.cancel_capture_resume();
     if let Some(s) = &mut app.radio_ui.sample {
         s.behind_ms = 0;
         s.paused_at = None;
@@ -363,6 +387,7 @@ fn go_live(app: &mut App) {
 }
 
 fn toggle_pause(app: &mut App, snap: &Snapshot) {
+    app.radio_ui.cancel_capture_resume();
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
         match s.paused_at.take() {
@@ -404,6 +429,7 @@ fn ask(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
 }
 
 fn tune(app: &mut App, station: Station) {
+    app.radio_ui.cancel_capture_resume();
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
         s.show = station.about.clone();
@@ -428,6 +454,7 @@ fn pick_station(app: &mut App, snap: &Snapshot, s: Station) {
 }
 
 fn stop(app: &mut App) {
+    app.radio_ui.cancel_capture_resume();
     if let Some(s) = &mut app.radio_ui.sample {
         s.stopped = true;
         return;
@@ -473,10 +500,25 @@ fn pause_station_for_capture(app: &mut App) {
 
 pub(super) fn open_capture(app: &mut App, track: Track) {
     pause_station_for_capture(app);
+    app.drop_pending_play();
     // A failed load leaves its song in the queue but nothing in the player to resume.
-    if app.audio.status.paused_and_resumable(app.generation) && app.playing_song().is(&track.id) {
-        app.toggle();
+    let generation = app.generation;
+    if app.audio.status.paused_and_resumable(generation) && app.playing_song().is(&track.id) {
+        // Media keys must come through the UI while a fallback can still be superseded.
+        if let Some(m) = &app.media {
+            m.set_direct(false);
+        }
+        let resumed = Arc::new(OnceLock::new());
+        let reply = Arc::downgrade(&resumed);
+        app.radio_ui.pending_capture = Some(PendingCapture { track, resumed });
+        app.audio.send(crate::audio::AudioCmd::ResumeGeneration { generation, reply });
     } else {
+        app.play_list(vec![track], 0);
+    }
+}
+
+pub(super) fn finish_capture_resume(app: &mut App) {
+    if let Some(track) = PendingCapture::take_retry(&mut app.radio_ui.pending_capture) {
         app.play_list(vec![track], 0);
     }
 }
@@ -861,6 +903,31 @@ fn behind_label(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_resume_failure_retries_only_the_current_request() {
+        let mut ui = RadioUi::default();
+        let request = |id: &str| PendingCapture {
+            track: Track { id: id.into(), ..Default::default() },
+            resumed: Arc::new(OnceLock::new()),
+        };
+        let first = request("a");
+        let late_reply = first.resumed.clone(); // The engine took it before a newer click.
+        ui.pending_capture = Some(first);
+        ui.cancel_capture_resume();
+        ui.pending_capture = Some(request("b"));
+        late_reply.set(false).unwrap();
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture).is_none());
+        ui.pending_capture.as_ref().unwrap().resumed.set(false).unwrap();
+        assert_eq!(PendingCapture::take_retry(&mut ui.pending_capture).unwrap().id, "b");
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture).is_none());
+
+        let resumed = request("a");
+        resumed.resumed.set(true).unwrap();
+        ui.pending_capture = Some(resumed);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture).is_none());
+        assert!(!ui.capture_resume_pending());
+    }
 
     #[test]
     fn capture_history_keeps_rows_and_orders_only_pins_in_the_active_buffer() {

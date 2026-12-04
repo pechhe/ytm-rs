@@ -2041,7 +2041,7 @@ impl eframe::App for App {
         let playing = self.playing() || self.buffering;
         if let Some(m) = &mut self.media {
             // Play and pause from the OS skip the frame while they'd do what `toggle` does.
-            m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest());
+            m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest() && !self.radio_ui.capture_resume_pending());
             // Not for a song shown without loading, while the last one may still be stopping.
             if self.resume_at.is_none() {
                 m.sync_length(self.audio.status.stream_duration(self.generation));
@@ -2097,6 +2097,8 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);
         }
+        // New playback actions take precedence over a capture retry from the audio thread.
+        radio::finish_capture_resume(self);
         self.sync_dj_preroll();
         jam::tick(self);
         self.poll_offline_play();

@@ -194,6 +194,7 @@ impl App {
         if self.explicit_hidden(&t) {
             return;
         }
+        self.radio_ui.cancel_capture_resume();
         // Radio from the song playing: it goes on playing, and the radio replaces what
         // was to come, as YouTube Music's Start radio does. Clicking its card (which
         // starts a song's radio) does the same rather than starting it over.
@@ -261,6 +262,7 @@ impl App {
 
     /// Whatever was about to play doesn't: something else does.
     pub(super) fn drop_pending_play(&mut self) {
+        self.radio_ui.cancel_capture_resume();
         self.play_pending = None;
         self.offline_play_pending = None;
         self.link_pending.take_if(|l| matches!(l, Link::Song { .. }));
@@ -535,6 +537,7 @@ impl App {
 
     /// `Swap`: the same play going on as its song version or its music video, from `at`.
     fn start_current(&mut self, at: Duration, report: bool, start: Start) {
+        self.radio_ui.cancel_capture_resume();
         let kept = matches!(start, Start::Kept);
         let swap = (std::mem::take(&mut self.resume_as_song) && !kept) || matches!(start, Start::Swap);
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
@@ -1079,6 +1082,7 @@ impl App {
     }
 
     pub(super) fn next(&mut self) {
+        self.radio_ui.cancel_capture_resume();
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
         }
@@ -1123,6 +1127,7 @@ impl App {
             self.next();
         }
         if self.generation == generation && self.mixing_in.is_none() {
+            self.radio_ui.cancel_capture_resume();
             // Nothing to advance to yet. Cancel a buffered play too, and carry on
             // if more of the playlist or an autoplay queue arrives.
             self.note_where_left();
@@ -1141,6 +1146,7 @@ impl App {
     }
 
     pub(super) fn prev(&mut self) {
+        self.radio_ui.cancel_capture_resume();
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Prev);
         }
@@ -1154,6 +1160,7 @@ impl App {
     }
 
     pub(super) fn seek_to(&mut self, at: Duration) {
+        self.radio_ui.cancel_capture_resume();
         self.seek_wheel_seeked(at.as_secs_f32());
         if self.resume_at.is_some() {
             // Restored but not loaded yet (nothing for the player to seek): move the start point instead.
@@ -1173,6 +1180,7 @@ impl App {
     }
 
     pub(super) fn toggle(&mut self) {
+        self.radio_ui.cancel_capture_resume();
         self.offline_play_pending = None;
         if self.queue.index.is_none() {
             return;
