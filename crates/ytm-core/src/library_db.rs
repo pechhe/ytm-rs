@@ -2134,10 +2134,12 @@ impl LibraryDb {
     }
 }
 
-/// `s` in one case, Unicode-wide: what case-insensitive comparison goes by ("ß" as "SS",
-/// a final "ς" as "σ").
+/// `s` in one case and one form, Unicode-wide: what case-insensitive comparison goes by
+/// ("ß" as "SS", a final "ς" as "σ", an "É" typed as "E" and an accent as the one "É").
+/// Canonical forms only, as Swift's `caseInsensitiveCompare`: "ﬁ" stays apart from "fi".
 fn fold_case(s: &str) -> String {
-    s.to_uppercase().to_lowercase()
+    use unicode_normalization::UnicodeNormalization;
+    s.nfd().collect::<String>().to_uppercase().to_lowercase().nfc().collect()
 }
 
 pub fn now_unix() -> i64 {
@@ -3223,6 +3225,12 @@ mod tests {
         assert_eq!(near("FIP", "ÉLAN", "ÓLAFUR ARNALDS", t).as_deref(), Some("élan"));
         assert_eq!(near("FIP", "STRASSE", "σοφια", t + 60_000).as_deref(), Some("straße"));
         assert_eq!(near("FIP", "Elan", "Olafur Arnalds", t).as_deref(), None, "an accent is still a different letter");
+        // Either side in another normal form (NFD: "E" then a combining acute), as stored by
+        // an older version or as Shazam or the iPhone spells it.
+        assert_eq!(near("FIP", "E\u{301}LAN", "O\u{301}LAFUR ARNALDS", t).as_deref(), Some("élan"));
+        db.add_radio_capture(&RadioCapture { id: "nfd".into(), station: "FIP".into(), heard_at_ms: t + 2 * 60_000, title: "Cafe\u{301}".into(), artist: "Zoe\u{308}".into(), track_json: None, sure: true }).unwrap();
+        assert_eq!(near("FIP", "CAFÉ", "zoë", t + 2 * 60_000).as_deref(), Some("nfd"), "a stored row in NFD still matches");
+        assert_eq!(near("FIP", "Cafe", "Zoe", t + 2 * 60_000).as_deref(), None, "an accent apart is still a different letter");
     }
 
     #[test]

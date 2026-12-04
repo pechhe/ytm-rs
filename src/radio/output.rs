@@ -136,7 +136,7 @@ fn run(rx: &Receiver<Cmd>, ran_out: &Arc<AtomicU64>) {
                 // About two seconds ahead, in decoded frames of 20 to 50 ms.
                 let (tx, pcm) = bounded(64);
                 let ending = stop.clone();
-                let _ = std::thread::Builder::new().name("radio-decode".into()).spawn(move || decode(&buffer, from, &ending, &tx));
+                let _ = std::thread::Builder::new().name("radio-decode".into()).spawn(move || decode(&buffer, from, &ending, &tx, || {}));
                 decoding = Some(stop);
                 player.clear();
                 if paused { player.pause(); }
@@ -174,8 +174,9 @@ fn run(rx: &Receiver<Cmd>, ran_out: &Arc<AtomicU64>) {
 
 /// Decodes from `from` on, as far ahead as the channel holds: from the chunk it's in, less
 /// the sound before it, so it's heard from there exactly (an HLS station's chunk is a whole
-/// segment, seconds long).
-fn decode(buffer: &Timeshift, from: From, stop: &AtomicBool, tx: &Sender<(i64, Pcm)>) {
+/// segment, seconds long). `out_of_patience` is called if tuning in live stops waiting
+/// for the station's first burst with no sound at all yet (tests wait on it).
+fn decode(buffer: &Timeshift, from: From, stop: &AtomicBool, tx: &Sender<(i64, Pcm)>, out_of_patience: impl FnOnce()) {
     let codec = loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -202,7 +203,20 @@ fn decode(buffer: &Timeshift, from: From, stop: &AtomicBool, tx: &Sender<(i64, P
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            buffer.live_at(super::ingest::now_ms()).unwrap_or(i64::MIN)
+            // Out of patience with no audio at all yet (its header can come well before
+            // its first sound): wait on that, and play from live once it's here.
+            if buffer.edges().is_none() {
+                out_of_patience();
+            }
+            loop {
+                if let Some(live) = buffer.live_at(super::ingest::now_ms()) {
+                    break live;
+                }
+                if stop.load(Ordering::Relaxed) || buffer.ended() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     };
     let mut seq = buffer.seq_before(target).unwrap_or(0);
@@ -326,6 +340,35 @@ impl rodio::Source for Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A station whose header arrives at once but whose first sound comes only after the
+    /// decoder has run out of patience: it waits for that sound, and plays it, from live.
+    #[test]
+    fn first_audio_after_the_prebuffer_timeout_is_waited_for_and_played() {
+        let buffer = Arc::new(Timeshift::default());
+        buffer.set_codec(ytm_core::radio::Codec::Mp3);
+        let (stop, (tx, rx)) = (Arc::new(AtomicBool::new(false)), bounded(64));
+        let (gave_up, given_up) = bounded(1);
+        let decoding = {
+            let (buffer, stop) = (buffer.clone(), stop.clone());
+            std::thread::spawn(move || decode(&buffer, From::Live, &stop, &tx, move || gave_up.send(()).unwrap()))
+        };
+        // Until it has run out of patience (an MP3 station's is 1.2 s) with nothing held.
+        given_up.recv_timeout(Duration::from_secs(30)).expect("the decoder runs out of patience with no sound held");
+        assert!(!decoding.is_finished(), "still waiting for the first sound");
+        let mp3 = include_bytes!("../../ios/RadioFixtures/test.mp3");
+        let now = super::super::ingest::now_ms();
+        for (i, part) in mp3.chunks(mp3.len().div_ceil(4)).enumerate() {
+            buffer.push(now - 3_000 + i as i64 * 1_000, 1_000, bytes::Bytes::copy_from_slice(part));
+        }
+        let (at, pcm) = rx.recv_timeout(Duration::from_secs(10)).expect("the first sound is decoded and sent");
+        let (oldest, newest, _) = buffer.edges().unwrap();
+        assert!(!pcm.samples.is_empty());
+        assert!((oldest..=newest).contains(&at), "heard from a moment held: {at} not in {oldest}..={newest}");
+        stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        decoding.join().expect("the decoder finishes without a panic");
+    }
 
     /// A play has played out only once its decoder is done and every frame it sent has
     /// been heard: not while the last of them is still playing, nor while it waits on more.

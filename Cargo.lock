@@ -8254,6 +8254,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "spake2",
+ "unicode-normalization",
  "url",
  "uuid 1.27.0",
  "zeroize",
