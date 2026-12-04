@@ -194,6 +194,7 @@ final class HandoffModel: ObservableObject {
         published = nil
         paired = nil
         confirmed = nil
+        phoneOwnsUntil = nil
         playIntent = nil
         showRemote()
         status = .offline
@@ -215,6 +216,7 @@ final class HandoffModel: ObservableObject {
             ticker?.invalidate()
             ticker = nil
             confirmed = nil
+            phoneOwnsUntil = nil
             playIntent = nil
             showRemote()
             // Let the Bye leave before the links close.
@@ -341,7 +343,7 @@ final class HandoffModel: ObservableObject {
 
     private func refreshPlayer() {
         if let until = phoneOwnsUntil {
-            if confirmed?.playing == true, now() < until {
+            if now() < until {
                 if remoteIsThePlayer { remoteIsThePlayer = false }
                 return
             }
@@ -402,13 +404,16 @@ final class HandoffModel: ObservableObject {
     // MARK: Frames
 
     func receive(_ frame: Data, via transport: HandoffTransport) {
+        // A frame queued during the ack save can be processed after the ack, but it
+        // can't confirm the Mac paused in response to it.
+        let takeoverAtArrival = phoneOwnsUntil
         // A local change goes out before anything else is processed.
         publishLocal()
         serially { [self] in
             // NULL from open means drop this frame; the link stays up.
             guard let codec, let message = codec.open(frame, nowMs: now()) else { return }
             guard await persistCheckpoint() else { return }
-            await dispatchNow(HandoffEvent.inbound(message, via: transport))
+            await dispatchNow(HandoffEvent.inbound(message, via: transport), takeoverAtArrival: takeoverAtArrival)
         }
     }
 
@@ -425,10 +430,10 @@ final class HandoffModel: ObservableObject {
         }
     }
 
-    private func dispatchNow(_ event: Data) async {
+    private func dispatchNow(_ event: Data, takeoverAtArrival: UInt64? = nil) async {
         guard let session, let update = session.apply(event, nowMs: now()) else { return }
         for message in update.outbound { await seal(message) }
-        for effect in update.effects { handle(effect) }
+        for effect in update.effects { handle(effect, takeoverAtArrival: takeoverAtArrival) }
     }
 
     private func seal(_ message: Data) async {
@@ -459,7 +464,7 @@ final class HandoffModel: ObservableObject {
 
     /// Carries out one effect, reading playback as it is now, not as it was when the
     /// effect was produced.
-    func handle(_ effect: HandoffEffect) {
+    func handle(_ effect: HandoffEffect, takeoverAtArrival: UInt64? = nil) {
         switch effect {
         case .apply(let command):
             playback?.apply(command)
@@ -476,9 +481,13 @@ final class HandoffModel: ObservableObject {
             }
             endTransfer()
         case .peerState(let state):
+            if !state.playing, let takeoverAtArrival, takeoverAtArrival == phoneOwnsUntil {
+                phoneOwnsUntil = nil
+            }
             confirm(state.idle ? nil : state)
             refreshStatus()
         case .peerGone:
+            phoneOwnsUntil = nil
             confirm(nil)
             refreshStatus()
         case let .transferFailed(transferID, reason):
@@ -581,7 +590,7 @@ final class HandoffModel: ObservableObject {
         pending.watch?.cancel()
         links.send(frame)
         // This iPhone has taken it over, paused or playing.
-        phoneOwnsUntil = confirmed?.playing == true ? committedAt + Self.sourcePauseGrace : nil
+        phoneOwnsUntil = committedAt + Self.sourcePauseGrace
         macPlayedLast = false
         endTransfer()
         for effect in update.effects { handle(effect) }

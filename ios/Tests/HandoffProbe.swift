@@ -269,6 +269,7 @@ enum Probe {
         await ackSaveFailuresNeverPauseTheMac()
         await ownershipOnlyChangesOnConfirmedPlayback()
         await takeoverHoldsForSourcePause()
+        await pausedTakeoverHoldsForSourcePause()
         await onlyChangesAnswerTaps()
         await queueWithNullsFitsInAFrame()
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
@@ -685,6 +686,44 @@ enum Probe {
                 model.now = { ackAt + 3_001 }
                 check(await until { model.remoteIsThePlayer }, "takeover: if no pause arrives, confirmed playback wins after three seconds")
             }
+        }
+    }
+
+    static func pausedTakeoverHoldsForSourcePause() async {
+        for queuePauseDuringSave in [false, true] {
+            let playback = FakePlayback(HandoffState.idle(phone))
+            let (model, links, vault, mac) = await pair(playback)
+            await deliver(mac, model, playing: false)
+            check(model.remote?.playing == false && model.remoteIsThePlayer, "paused takeover: Mac is confirmed paused and selected")
+            for frame in mac.apply(HandoffEvent.push).frames { model.receive(frame, via: .lan) }
+            await settle(model)
+            guard await holdAck(model, vault, playback) else { return check(false, "paused takeover: ack saving") }
+            let ackAt = HandoffClock.nowMs()
+            model.now = { ackAt }
+            if queuePauseDuringSave {
+                for frame in mac.apply(mac.state(playing: false, title: "Paused before ack"), nowMs: ackAt).frames {
+                    model.receive(frame, via: .lan)
+                }
+            }
+            // The Mac resumed during the save, but that State won't arrive until after the ack.
+            let delayedPlay = mac.apply(mac.state(playing: true), nowMs: ackAt).frames
+            vault.release()
+            await settle(model)
+            mac.drain(links, nowMs: ackAt)
+            check(mac.saw("pause_local") && model.transfer == nil && !playback.state.playing && !model.remoteIsThePlayer,
+                  "paused takeover: Mac got the ack and the paused iPhone is selected")
+            if queuePauseDuringSave {
+                check(model.remote?.track?.title == "Paused before ack", "paused takeover: queued pause was processed after ack")
+            }
+            for frame in delayedPlay { model.receive(frame, via: .lan) }
+            await settle(model)
+            check(model.remote?.playing == true && !model.remoteIsThePlayer,
+                  "paused takeover: delayed pre-ack playing State updates the Mac but doesn't steal Now Playing")
+            await deliver(mac, model, playing: false)
+            check(model.remote?.playing == false && !model.remoteIsThePlayer,
+                  "paused takeover: ack-driven Mac pause leaves Now Playing on iPhone")
+            await deliver(mac, model, playing: true)
+            check(model.remoteIsThePlayer, "paused takeover: fresh Mac play edge can own Now Playing")
         }
     }
 
