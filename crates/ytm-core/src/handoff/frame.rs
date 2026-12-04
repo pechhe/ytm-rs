@@ -33,12 +33,17 @@ pub struct SequenceCheckpoint {
     /// Last accepted routing-header sequence of each set-style intent.
     pub received_seek: u64,
     pub received_play_state: u64,
+    /// Routing-header sequence of the last accepted Bye, or zero before any Bye.
+    pub received_bye: u64,
 }
 
 impl SequenceCheckpoint {
     fn record(&mut self, seq: u64, transient_seq: u64, message: &Message) -> Result<(), Error> {
         if seq == 0 {
             return Err(Error::Replay);
+        }
+        if seq < self.received_bye {
+            return Err(Error::Superseded);
         }
         if matches!(message, Message::State(_)) {
             if seq <= self.received_state {
@@ -59,12 +64,17 @@ impl SequenceCheckpoint {
             self.received_window = (seen | (1 << offset)).to_le_bytes();
 
             let last_intent = match message {
-                Message::Bye if seq <= self.received_latest => return Err(Error::Superseded),
+                Message::Bye => {
+                    if seq <= self.received_latest {
+                        return Err(Error::Superseded);
+                    }
+                    self.received_bye = seq;
+                    None
+                }
                 Message::Command(command) => match command {
                     Command::SeekTo(_) => Some(&mut self.received_seek),
                     Command::Pause | Command::Resume => Some(&mut self.received_play_state),
-                    Command::TogglePlay
-                    | Command::Next
+                    Command::Next
                     | Command::Prev
                     | Command::TransferTo { .. }
                     | Command::PullRequest => None,
@@ -317,29 +327,31 @@ mod tests {
         let mut sender = FrameCodec::new(&mac(), &a, SequenceCheckpoint::default()).unwrap();
         let mut receiver = FrameCodec::new(&phone(), &b, SequenceCheckpoint::default()).unwrap();
         let seek = Message::Command(Command::SeekTo(8_000));
-        let resume = Message::Command(Command::Resume);
-        let toggle = Message::Command(Command::TogglePlay);
+        let pause = Message::Command(Command::Pause);
+        let next = Message::Command(Command::Next);
         let ack = Message::HandoffStarted {
             transfer_id: "id".into(),
         };
         let older_seek = sender
             .seal(Message::Command(Command::SeekTo(2_000)), 100)
             .unwrap();
-        let older_pause = sender.seal(Message::Command(Command::Pause), 100).unwrap();
-        let toggle_frame = sender.seal(toggle.clone(), 100).unwrap();
+        let older_resume = sender
+            .seal(Message::Command(Command::Resume), 100)
+            .unwrap();
+        let next_frame = sender.seal(next.clone(), 100).unwrap();
         let ack_frame = sender.seal(ack.clone(), 100).unwrap();
         let latest_seek = sender.seal(seek.clone(), 101).unwrap();
-        let latest_resume = sender.seal(resume.clone(), 101).unwrap();
+        let latest_pause = sender.seal(pause.clone(), 101).unwrap();
 
-        assert_eq!(receiver.open(&latest_resume, 101), Ok(resume));
+        assert_eq!(receiver.open(&latest_pause, 101), Ok(pause));
         assert_eq!(receiver.open(&latest_seek, 101), Ok(seek));
         let checkpoint = receiver.checkpoint();
         let mut receiver = FrameCodec::new(&phone(), &b, checkpoint).unwrap();
         assert_eq!(receiver.open(&older_seek, 102), Err(Error::Superseded));
-        assert_eq!(receiver.open(&older_pause, 102), Err(Error::Superseded));
+        assert_eq!(receiver.open(&older_resume, 102), Err(Error::Superseded));
         assert_eq!(receiver.checkpoint(), checkpoint);
         assert_eq!(receiver.open(&latest_seek, 102), Err(Error::Replay));
-        assert_eq!(receiver.open(&toggle_frame, 102), Ok(toggle));
+        assert_eq!(receiver.open(&next_frame, 102), Ok(next));
         assert_eq!(receiver.open(&ack_frame, 102), Ok(ack));
     }
 
@@ -370,6 +382,34 @@ mod tests {
             assert_eq!(receiver.open(&fresh_bye, 103), Ok(Message::Bye));
             assert_eq!(receiver.open(&fresh_bye, 103), Err(Error::Replay));
         }
+    }
+
+    #[test]
+    fn bye_fences_delayed_state_and_transients_across_restart() {
+        let (a, b) = paired();
+        let mut sender = FrameCodec::new(&mac(), &a, SequenceCheckpoint::default()).unwrap();
+        let mut receiver = FrameCodec::new(&phone(), &b, SequenceCheckpoint::default()).unwrap();
+        let state = Message::State(state());
+        let delayed_state = sender.seal(state.clone(), 100).unwrap();
+        let delayed_next = sender.seal(Message::Command(Command::Next), 100).unwrap();
+        let bye = sender.seal(Message::Bye, 101).unwrap();
+        let reconnect = sender.seal(state.clone(), 102).unwrap();
+
+        assert_eq!(receiver.open(&bye, 101), Ok(Message::Bye));
+        let checkpoint = receiver.checkpoint();
+        assert_eq!(checkpoint.received_bye, 3);
+        assert_eq!(receiver.open(&delayed_state, 101), Err(Error::Superseded));
+        assert_eq!(receiver.open(&delayed_next, 101), Err(Error::Superseded));
+        assert_eq!(receiver.checkpoint(), checkpoint);
+
+        let persisted = serde_json::to_vec(&checkpoint).unwrap();
+        let mut receiver =
+            FrameCodec::new(&phone(), &b, serde_json::from_slice(&persisted).unwrap()).unwrap();
+        assert_eq!(receiver.open(&delayed_state, 102), Err(Error::Superseded));
+        assert_eq!(receiver.open(&delayed_next, 102), Err(Error::Superseded));
+        assert_eq!(receiver.checkpoint(), checkpoint);
+        assert_eq!(receiver.open(&reconnect, 102), Ok(state));
+        assert_eq!(receiver.open(&delayed_next, 102), Err(Error::Superseded));
     }
 
     #[test]

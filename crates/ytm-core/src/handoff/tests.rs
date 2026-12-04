@@ -16,7 +16,7 @@ pub(crate) fn phone() -> Device {
     }
 }
 
-pub(super) fn paired() -> (Pairing, Pairing) {
+pub(crate) fn paired() -> (Pairing, Pairing) {
     fn pair(device: Device) -> Pairing {
         Pairing {
             key: [42; 32],

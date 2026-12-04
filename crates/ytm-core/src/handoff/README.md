@@ -22,8 +22,11 @@ an opaque joiner and a `Join` to send. Drive the two handles with `receive`:
 4. Mac → iPhone: `Accepted` carries the Mac's keyed proof and encrypted relay
    config; `Rejected` signals a failed attempt. Forward `PairingUpdate.outbound`
    even when `error` is set. Both apps get a `Pairing` after verifying their
-   peer's proof; the iPhone must also authenticate the config. If the final
-   message is lost, discard the incomplete link and pair again with a fresh PIN.
+   peer's proof; the iPhone must also authenticate the config. A successful
+   update includes `initial_checkpoint` alongside `pairing`. Persist the
+   checkpoint as an opaque blob atomically with the pairing; don't construct it
+   by hand. If the final message is lost, discard the incomplete link and pair
+   again with a fresh PIN.
 
 Plain pairing JSON is `{ "version": 1, "type": "join" | "offer" | "proof" |
 "accepted" | "rejected", ... }`; byte fields are integer arrays. Use a small
@@ -69,10 +72,12 @@ displace commands or acknowledgments. Duplicates and frames outside their
 replay window return `Replay`. Within the window, one-shot commands and
 acknowledgments may arrive out of order. Set commands use last-writer-wins by
 sender sequence: `SeekTo` is the seek class, and `Pause` and `Resume` share
-the play-state class. `TogglePlay`, `Next`, `Prev`, and transfer requests are
-not set commands. There are no volume or track-selection commands yet.
+the play-state class. `Next`, `Prev`, and transfer requests are not set commands.
+There are no volume or track-selection commands yet.
 An older command in the same intent class returns `Superseded`; so does an
 unseen `Bye` that isn't newer than every accepted frame from that sender.
+An accepted `Bye` fences out all older frames (including `State`), even after a
+restart. A newer `State` can mark the peer present again.
 Don't assume delivery. Pass only accepted messages to the session.
 
 Wire layout, up to 64 KiB total:
@@ -96,15 +101,19 @@ grant playback control.
 
 Supply Unix epoch milliseconds from synced clocks. Frames 20 seconds old or
 more, or more than 5 seconds ahead of the recipient clock, are rejected; an old
-relay cache entry must not resurrect presence. `SequenceCheckpoint` starts at
-zero only when freshly paired. Save the entire updated checkpoint atomically
-with the pairing **before** sending bytes or acting on decrypted messages.
+relay cache entry must not resurrect presence. Initialize a fresh codec with the
+`initial_checkpoint` returned from successful pairing. `codec_new_json` rejects
+null or omitted checkpoints: treating either as zero after checkpoint loss or
+rollback would allow replay. Save the entire updated checkpoint atomically with
+the pairing **before** sending bytes or acting on decrypted messages.
 Persist `sent`, `sent_transient`, `received_state`, `received_transient`,
-`received_window`, `received_latest`, `received_seek`, and `received_play_state`
-together. `received_window` is a 16-byte little-endian bitmap: bit N records
-`received_transient - N`. Serialize codec access, checkpoint writes, and
-session dispatch. If storage is lost or the checkpoint predates this format,
-re-pair instead of resetting counters. Phase 2 must test atomic checkpoint
+`received_window`, `received_latest`, `received_seek`, `received_play_state`,
+and `received_bye` together. `received_window` is a 16-byte little-endian bitmap:
+bit N records `received_transient - N`. `received_bye` is the last accepted
+Bye's routing-header sequence (zero before any Bye). Serialize codec access,
+checkpoint writes, and session dispatch. Old checkpoint shapes fail closed:
+re-pair instead of zero-filling missing fields. Also re-pair if storage is lost
+or after a known checkpoint rollback. Phase 2 must test atomic checkpoint
 persistence, including that a failed write prevents sending or dispatching.
 
 ## Session and playback
@@ -132,9 +141,12 @@ schema. `Device.kind` is `mac` or `iphone`.
   clamps known-duration media; it does not advance live radio or paused media.
   Cap `upcoming` at 200 and trim/degrade metadata as needed to fit 64 KiB even
   with the `Handoff` wrapper. `FrameTooLarge` means no sequence was used.
-- `Command`: `TogglePlay`, `Pause`, `Resume`, `Next`, `Prev`, `SeekTo(ms)`,
-  `TransferTo { target_device_id }`, `PullRequest`. Use `SendCommand` for remote
-  controls. Normal controls produce `ApplyCommand` on the receiver.
+- `Command`: `Pause`, `Resume`, `Next`, `Prev`, `SeekTo(ms)`,
+  `TransferTo { target_device_id }`, `PullRequest`. There is no toggle on the
+  wire: for a local toggle control targeting the peer, use the last known
+  remote `State` to send `Pause` if playing or `Resume` otherwise. Use
+  `SendCommand` for remote controls. Normal controls produce `ApplyCommand` on
+  the receiver.
 - To push, supply local `Event::Push`. To pull, use `SendCommand(PullRequest)` (or
   `TransferTo { target_device_id: your_local_id }` via `SendCommand`). The session
   sends a correlated `Message::PullRequest { transfer_id, deadline_ms }` rather
@@ -162,19 +174,20 @@ schema. `Device.kind` is `mac` or `iphone`.
 
 Use the `ytm_core_handoff_*` declarations in `include/ytm_core.h`; free returned
 strings with `ytm_core_free_string`. Invalid input, version, stale frames, and
-replays or superseded frames return `NULL`; the pairing drive reports a
-rejected PIN in its update. The pairing result contains plaintext secrets
-in `pairing`: forward only `outbound`, store `pairing` securely, and never log
-the full result. Destroy handles once, after all calls finish. The Mac starts the PIN holder via
-Rust directly. Data passed to/from C:
+replays or superseded frames return `NULL`. A `NULL` from `open_json` means
+drop this frame; never tear down the connection because of it. The pairing
+drive reports a rejected PIN in its update. The pairing result contains
+plaintext secrets in `pairing`: forward only `outbound`, store `pairing`
+securely, and never log the full result. Destroy handles once, after all calls
+finish. The Mac starts the PIN holder via Rust directly. Data passed to/from C:
 
 | Function suffix | JSON input | Output |
 | --- | --- | --- |
 | `join_json` | `{local: Device, code: string}` | joiner handle; out pointer gets first `PairingMessage` |
-| `pairing_receive_json` | `PairingMessage` | `{outbound, pairing, error}` (nullable slots) |
+| `pairing_receive_json` | `PairingMessage` | `{outbound, pairing, initial_checkpoint, error}` (nullable slots; checkpoint only on success) |
 | `codec_new_json` | `{local: Device, pairing: Pairing, checkpoint: SequenceCheckpoint}` | codec handle |
 | `seal_json` / `open_json` | `Message` / base64 JSON string | base64 JSON string / `Message` |
-| `checkpoint_json` | none | `SequenceCheckpoint` (all eight fields above) |
+| `checkpoint_json` | none | `SequenceCheckpoint` (all nine fields above) |
 | `session_new_json` | `{local: Device, pairing: Pairing}` | session handle |
 | `session_apply_json` | `Event` | `{outbound: Message[], effects: Effect[]}` |
 | `peer_json` | none | `{present, state, position_ms, last_transport}` |
