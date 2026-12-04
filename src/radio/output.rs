@@ -109,6 +109,10 @@ fn run(rx: &Receiver<Cmd>, ran_out: &Arc<AtomicU64>) {
                 if let Some(old) = decoding.take() {
                     old.store(true, Ordering::Relaxed);
                 }
+                // Tests play nothing: they never open the sound card.
+                if cfg!(test) {
+                    continue;
+                }
                 if sink.is_none() {
                     match rodio::DeviceSinkBuilder::open_default_sink() {
                         Ok(mut s) => {
