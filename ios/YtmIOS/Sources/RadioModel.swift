@@ -1,7 +1,9 @@
 import AVFoundation
 import Combine
+import CryptoKit
 import ImageIO
 import MediaPlayer
+import UIKit
 import YtmCoreC
 
 @MainActor
@@ -57,8 +59,8 @@ public final class RadioModel: ObservableObject {
     /// there, what's left to hear is what's held after it, not after the old playhead.
     private var seeking: (to: Int64, at: ContinuousClock.Instant)?
     private let recognition = RadioRecognition()
-    /// Stations whose logo is being looked for, or was this run (once a run is enough).
-    private var logosAsked = Set<String>()
+    /// Stations (and which time they were added) whose logo is being looked for, or was this run.
+    private var logosAsked = Set<YtmCoreStore.RadioLogoWanted>()
 
     public init() {
         stations = radioJSON([RadioStation].self, ytm_core_radio_stations_json(nil)) ?? []
@@ -82,23 +84,40 @@ public final class RadioModel: ObservableObject {
         findLogos()
         imports = store.$radioImportRevision.dropFirst().sink { [weak self, weak store] _ in
             guard let self, let store else { return }
-            self.stations = store.radioStations()
+            self.stationsChanged(store.radioStations())
             self.captures = store.radioCaptures()
             self.findLogos()
         }
     }
 
+    /// The station list, read again: the station on takes a logo found for it since it
+    /// was tuned in, for On air, the tape and the player.
+    private func stationsChanged(_ list: [RadioStation]) {
+        stations = list
+        if let on = currentStation, on.logo == nil, let logo = list.first(where: { $0.url == on.url })?.logo {
+            currentStation?.logo = logo
+        }
+    }
+
     /// Looks for the logos of the user's stations that have none yet, off the main thread.
+    /// A look that couldn't tell (offline, say) is tried again a little later, then next
+    /// launch; what's found is kept only for the station it was begun for.
     private func findLogos() {
         guard let store else { return }
-        for wanted in store.radioLogosWanted() where logosAsked.insert(wanted.url).inserted {
+        for wanted in store.radioLogosWanted() where logosAsked.insert(wanted).inserted {
             Task { [weak self] in
-                let found: String?
-                do { found = try await RadioLogos.find(url: wanted.url, name: wanted.name) } catch {
-                    return  // Offline, most likely: looked for again next launch.
+                for attempt in UInt32(1)... {
+                    let found: String?
+                    do { found = try await RadioLogos.find(url: wanted.url, name: wanted.name) } catch {
+                        let wait = ytm_radio_logo_retry_secs(attempt)
+                        if wait == 0 || Task.isCancelled { return }
+                        try? await Task.sleep(for: .seconds(Double(wait)))
+                        continue
+                    }
+                    guard let self, let store = self.store, store.setRadioLogo(wanted, logo: found ?? "") else { return }
+                    self.stationsChanged(store.radioStations())
+                    return
                 }
-                guard let self, let store = self.store, store.setRadioLogo(url: wanted.url, logo: found ?? "") else { return }
-                self.stations = store.radioStations()
             }
         }
     }
@@ -131,7 +150,7 @@ public final class RadioModel: ObservableObject {
         }
         if let existing = stations.first(where: { !$0.added && $0.url == url.absoluteString }) { return existing }
         guard let store, store.saveRadioStation(url: url.absoluteString, name: name) else { throw RadioError.storage }
-        stations = store.radioStations()
+        stationsChanged(store.radioStations())
         findLogos()
         return stations.first { $0.url == url.absoluteString } ?? .init(name: name, url: url.absoluteString, about: "", added: true)
     }
@@ -554,57 +573,254 @@ public final class RadioModel: ObservableObject {
     }
 }
 
-/// A logo for a station the user added: the shared core (`radio::logo`) says where to look
-/// and which pictures to try, best first; this fetches them. The first picture that loads
-/// and is big and square enough wins, or none does. Throws when the station directory
-/// couldn't be asked.
+/// Station logos: looking for one for a station the user added, and the pictures
+/// themselves. The shared core (`radio::logo`) says where to look, which pictures to try,
+/// best first, and the bounds on each download; this fetches them. Each picture is
+/// downloaded once, read as it comes, checked to be a logo (its size before it's decoded
+/// whole), kept on disk under a budget (made `kept_side` a side if it's bigger), and drawn
+/// from there through a memory cache with limits of its own.
 enum RadioLogos {
+    /// Why a download, or a picture, gave no logo.
+    enum Miss: Error {
+        /// It isn't there, or isn't a logo: asking again won't change that.
+        case gone
+        /// Offline, a timeout, a server's error: it may be there next time.
+        case unsure
+    }
+
     private struct Lead: Decodable {
         let favicon: String?
         let homepage: String?
     }
 
+    private struct Limits: Decodable {
+        let max_bytes: Int
+        let max_page_bytes: Int
+        let max_answer_bytes: Int
+        let max_redirects: Int
+        let deadline_secs: Double
+        let kept_side: Int
+    }
+
+    private static let limits = radioJSON(Limits.self, ytm_radio_logo_limits_json())
+        ?? Limits(max_bytes: 2 << 20, max_page_bytes: 1 << 20, max_answer_bytes: 4 << 20, max_redirects: 5, deadline_secs: 15, kept_side: 1024)
+    /// The kept logos may take this much disk; the least recently drawn go first.
+    private static let diskBudget = 16 << 20
+    private static let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("station-logos", isDirectory: true)
+
+    /// A logo for a station the user added: the first picture that's one, or nil once every
+    /// place to look has said so for sure. Throws `Miss.unsure` when one couldn't say
+    /// (offline, most likely), so it's looked for again later. What's found is kept, so it's
+    /// drawn without being downloaded again.
     static func find(url: String, name: String) async throws -> String? {
         let lookups = url.withCString { u in name.withCString { radioJSON([String].self, ytm_radio_logo_lookups_json(u, $0)) } } ?? []
         var lead: Lead?
         for lookup in lookups {
-            let body = String(decoding: try await fetch(lookup, cap: 4 << 20), as: UTF8.self)
-            lead = body.withCString { b in url.withCString { u in name.withCString { radioJSON(Lead.self, ytm_radio_logo_lead_json(b, u, $0)) } } }
+            let body: Data
+            do { body = try await fetch(lookup, cap: limits.max_answer_bytes, whole: true) } catch Miss.gone { continue }
+            // Not the directory's answer (a Wi-Fi sign-in page, say): it couldn't say.
+            guard (try? JSONSerialization.jsonObject(with: body)) is [Any] else { throw Miss.unsure }
+            let text = String(decoding: body, as: UTF8.self)
+            lead = text.withCString { b in url.withCString { u in name.withCString { radioJSON(Lead.self, ytm_radio_logo_lead_json(b, u, $0)) } } }
             if lead != nil { break }
         }
         guard let lead else { return nil }
-        // Only its <head> matters, which comes first.
+        var unsure = false
         var html: String?
-        if let page = lead.homepage, let body = try? await fetch(page, cap: 1 << 20) {
-            html = String(decoding: body, as: UTF8.self)
+        if let page = lead.homepage {
+            do { html = String(decoding: try await fetch(page, cap: limits.max_page_bytes, whole: false), as: UTF8.self) } catch {
+                // Its icons weren't asked about.
+                unsure = unsure || error as? Miss != .gone
+            }
         }
         let candidates = cString(lead.homepage) { h in cString(html) { p in cString(lead.favicon) { f in
             radioJSON([String].self, ytm_radio_logo_candidates_json(h, p, f))
         } } } ?? []
         for candidate in candidates {
-            guard let data = try? await fetch(candidate, cap: 4 << 20),
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
-                  ytm_radio_logo_usable(UInt32(clamping: width), UInt32(clamping: height))
-            else { continue }
-            return candidate
+            do {
+                _ = try await picture(candidate)
+                return candidate
+            } catch {
+                unsure = unsure || error as? Miss != .gone
+            }
+        }
+        if unsure { throw Miss.unsure }
+        return nil
+    }
+
+    // MARK: Drawing
+
+    /// Decoded logos in memory, apart from covers: a few dozen at most.
+    @MainActor private final class Memory {
+        static let shared = Memory()
+        let images = NSCache<NSString, UIImage>()
+        var loading: [String: Task<Result<UIImage, Miss>, Never>] = [:]
+        /// Addresses that are no logo, not asked for again this run; and when one that may
+        /// come failed, not asked for again for a minute.
+        var gone = Set<String>()
+        var failed: [String: ContinuousClock.Instant] = [:]
+
+        init() {
+            images.countLimit = 64
+            images.totalCostLimit = 32 << 20
+        }
+    }
+
+    /// The logo at `address`, if it's in memory.
+    @MainActor static func cached(_ address: String) -> UIImage? {
+        Memory.shared.images.object(forKey: address as NSString)
+    }
+
+    /// The logo at `address`: from memory, the disk, or downloaded and checked first. Nil if
+    /// it's no logo, or can't be had now.
+    @MainActor static func image(_ address: String) async -> UIImage? {
+        let memory = Memory.shared
+        if let hit = cached(address) { return hit }
+        if memory.gone.contains(address) { return nil }
+        if let at = memory.failed[address], at.duration(to: .now) < .seconds(60) { return nil }
+        let task = memory.loading[address] ?? Task.detached(priority: .userInitiated) {
+            do {
+                guard let image = UIImage(data: try await picture(address)) else { return .failure(.gone) }
+                return .success(image.preparingForDisplay() ?? image)
+            } catch {
+                return .failure(error as? Miss ?? .unsure)
+            }
+        }
+        memory.loading[address] = task
+        let result = await task.value
+        memory.loading[address] = nil
+        switch result {
+        case let .success(image):
+            let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+            memory.images.setObject(image, forKey: address as NSString, cost: cost)
+            return image
+        case .failure(.gone):
+            memory.gone.insert(address)
+        case .failure(.unsure):
+            memory.failed[address] = .now
         }
         return nil
     }
 
-    /// Whether a picture `width` × `height` px is big and square enough to be a logo.
-    static func usable(width: CGFloat, height: CGFloat) -> Bool {
-        ytm_radio_logo_usable(UInt32(clamping: Int(width.rounded())), UInt32(clamping: Int(height.rounded())))
+    // MARK: Pictures
+
+    /// The logo at `address`, from the disk if it's been kept, else downloaded, checked and kept.
+    private static func picture(_ address: String) async throws -> Data {
+        let file = directory.appendingPathComponent(SHA256.hash(data: Data(address.utf8)).map { String(format: "%02x", $0) }.joined())
+        if let data = try? Data(contentsOf: file) {
+            // Touched, so trimming drops logos that aren't drawn any more.
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+            return data
+        }
+        let kept = try kept(await fetch(address, cap: limits.max_bytes, whole: true))
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if (try? kept.write(to: file, options: .atomic)) != nil { trim() }
+        return kept
     }
 
-    private static func fetch(_ address: String, cap: Int) async throws -> Data {
-        guard let url = URL(string: address) else { throw RadioError.unsupported }
-        var request = URLRequest(url: url, timeoutInterval: 10)
-        request.setValue(RadioStream.agent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { throw RadioError.badResponse(http.statusCode) }
-        return data.prefix(cap)
+    /// Keeps the kept logos under their budget, the least recently drawn going first.
+    private static func trim() {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) else { return }
+        let kept = files.compactMap { file -> (at: Date, size: Int, file: URL)? in
+            guard let values = try? file.resourceValues(forKeys: keys) else { return nil }
+            return (values.contentModificationDate ?? .distantPast, values.fileSize ?? 0, file)
+        }
+        var total = kept.reduce(0) { $0 + $1.size }
+        for old in kept.sorted(by: { $0.at < $1.at }) where total > diskBudget {
+            if (try? FileManager.default.removeItem(at: old.file)) != nil { total -= old.size }
+        }
+    }
+
+    /// The picture to keep for a logo, if `data` is one: as it came if it's small enough,
+    /// else made `kept_side` a side. Its size is read before it's decoded, so a huge one
+    /// never is.
+    private static func kept(_ data: Data) throws -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
+              ytm_radio_logo_usable(UInt32(clamping: width), UInt32(clamping: height))
+        else { throw Miss.gone }
+        // Decoded whole (made smaller, if it's big), so one that's broken is no logo.
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(max(width, height), limits.kept_side),
+        ]
+        guard let picture = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw Miss.gone }
+        if max(width, height) <= limits.kept_side { return data }
+        guard let png = UIImage(cgImage: picture).pngData() else { throw Miss.gone }
+        return png
+    }
+
+    // MARK: Downloads
+
+    /// Nothing kept by the system (logos are kept above), and each download within
+    /// `deadline_secs` all told.
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = limits.deadline_secs
+        config.httpAdditionalHeaders = ["User-Agent": RadioStream.agent]
+        return URLSession(configuration: config)
+    }()
+
+    /// Follows one download's redirects only to `http` or `https`, and `max_redirects` of
+    /// them at most: one it won't follow ends the download with the redirect's answer.
+    private final class Redirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private var hops = 0
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            hops += 1
+            guard hops <= RadioLogos.limits.max_redirects, let scheme = request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https"
+            else { return nil }
+            return request
+        }
+    }
+
+    /// `address`'s body, read as it comes. One longer than `cap` is a miss if it has to be
+    /// `whole`, else its first `cap` bytes.
+    private static func fetch(_ address: String, cap: Int, whole: Bool) async throws -> Data {
+        guard let url = URL(string: address), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { throw Miss.gone }
+        let bytes: URLSession.AsyncBytes, response: URLResponse
+        do { (bytes, response) = try await session.bytes(from: url, delegate: Redirects()) } catch { throw miss(error) }
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw Miss.gone }
+        guard (200..<300).contains(http.statusCode) else {
+            // A redirect left unfollowed (off the web, or one too many) is a miss for good.
+            let gone = (300..<400).contains(http.statusCode) || ytm_radio_logo_gone(UInt16(clamping: http.statusCode))
+            throw gone ? Miss.gone : Miss.unsure
+        }
+        if whole, http.expectedContentLength > cap { throw Miss.gone }
+        var data = Data()
+        data.reserveCapacity(min(max(Int(http.expectedContentLength), 0), cap))
+        do {
+            for try await byte in bytes {
+                if data.count == cap {
+                    if whole { throw Miss.gone }
+                    break
+                }
+                data.append(byte)
+            }
+        } catch let error as Miss {
+            throw error
+        } catch {
+            throw miss(error)
+        }
+        return data
+    }
+
+    private static func miss(_ error: Error) -> Miss {
+        switch (error as? URLError)?.code {
+        case .badURL?, .unsupportedURL?, .httpTooManyRedirects?, .redirectToNonExistentLocation?: .gone
+        default: .unsure
+        }
     }
 
     private static func cString<T>(_ string: String?, _ body: (UnsafePointer<CChar>?) -> T) -> T {

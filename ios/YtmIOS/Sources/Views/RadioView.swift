@@ -294,11 +294,12 @@ struct CaptureMenu: View {
 
 // MARK: - Shared pieces
 
-/// A station's tile: its logo, once that has loaded and proved big enough, else its short
-/// name, in pink while it's the one on.
+/// A station's art, at any size, a badge's to Now Playing's: its logo, once that has loaded
+/// and proved big enough (see `RadioLogos`), else its short name on a tile, in pink while
+/// it's the one on. Every station's art is drawn by this, so `logo` is always given.
 struct StationTile: View {
     let name: String
-    var logo: String? = nil
+    let logo: String?
     var on = false
     var size: CGFloat = 64
 
@@ -318,8 +319,8 @@ struct StationTile: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
         Group {
-            if let loaded, loaded.url == logo {
-                logoTile(loaded.image, shape: shape)
+            if let logo, let image = loaded?.url == logo ? loaded?.image : RadioLogos.cached(logo) {
+                logoTile(image, shape: shape)
             } else if let logo, failed != logo {
                 // Still loading: the tile, without a name that would flash before the logo.
                 shape.fill(Color.primary.opacity(0.09)).frame(width: size, height: size)
@@ -363,15 +364,10 @@ struct StationTile: View {
     }
 
     private func load() async {
-        guard let logo, let url = URL(string: logo) else { return }
-        var image = ArtworkLoader.shared.cachedLogo(url)
-        if image == nil { image = await ArtworkLoader.shared.logo(url) }
+        guard let logo else { return }
+        let image = await RadioLogos.image(logo)
         guard !Task.isCancelled else { return }
-        if let image, RadioLogos.usable(width: image.size.width * image.scale, height: image.size.height * image.scale) {
-            loaded = (logo, image)
-        } else {
-            failed = logo
-        }
+        if let image { loaded = (logo, image) } else { failed = logo }
     }
 }
 

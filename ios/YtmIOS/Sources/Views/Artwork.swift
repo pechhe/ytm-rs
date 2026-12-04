@@ -32,9 +32,6 @@ final class ArtworkLoader {
 
     private let images = NSCache<NSURL, UIImage>()
     private var loading: [URL: Task<UIImage?, Never>] = [:]
-    /// Station logos, kept whole: apart from covers, which are cropped square.
-    private let logos = NSCache<NSURL, UIImage>()
-    private var loadingLogos: [URL: Task<UIImage?, Never>] = [:]
     private let colors = NSCache<NSURL, UIColor>()
 
     init() {
@@ -57,38 +54,17 @@ final class ArtworkLoader {
         if let hit = cached(url) { return hit }
         if let task = loading[url] { return await task.value }
         let task = Task<UIImage?, Never>.detached(priority: .userInitiated) {
-            await Self.download(url).map { Self.squared($0).preparingForDisplay() ?? Self.squared($0) }
+            guard let (data, response) = try? await URLSession.shared.data(from: url),
+                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+                  let image = UIImage(data: data)
+            else { return nil }
+            return Self.squared(image).preparingForDisplay() ?? Self.squared(image)
         }
         loading[url] = task
         let image = await task.value
         loading[url] = nil
         if let image { images.setObject(image, forKey: url as NSURL, cost: Self.cost(image)) }
         return image
-    }
-
-    func cachedLogo(_ url: URL) -> UIImage? {
-        logos.object(forKey: url as NSURL)
-    }
-
-    /// A station's logo, whole: one that isn't square keeps its name.
-    func logo(_ url: URL) async -> UIImage? {
-        if let hit = cachedLogo(url) { return hit }
-        if let task = loadingLogos[url] { return await task.value }
-        let task = Task<UIImage?, Never>.detached(priority: .userInitiated) { await Self.download(url).map { $0.preparingForDisplay() ?? $0 } }
-        loadingLogos[url] = task
-        let image = await task.value
-        loadingLogos[url] = nil
-        if let image { logos.setObject(image, forKey: url as NSURL, cost: Self.cost(image)) }
-        return image
-    }
-
-    /// `url`'s picture. URLSession's shared cache keeps a small one on disk, as long as its
-    /// server allows.
-    private nonisolated static func download(_ url: URL) async -> UIImage? {
-        guard let (data, response) = try? await URLSession.shared.data(from: url),
-              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true
-        else { return nil }
-        return UIImage(data: data)
     }
 
     /// The cover's main colour, toned for white text on top of it.
