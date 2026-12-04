@@ -136,6 +136,10 @@ bool ytm_core_radio_save_station(const YtmCoreHandle *handle, const char *url, c
 bool ytm_core_radio_remove_station(const YtmCoreHandle *handle, const char *url);
 char *ytm_core_radio_captures_json(const YtmCoreHandle *handle, size_t limit);
 bool ytm_core_radio_save_capture_json(const YtmCoreHandle *handle, const char *body);
+/* The capture of `title` by `artist` on `station` heard within `within_ms` of `at_ms` (the
+ * nearest), as JSON; NULL if there's none. Free with ytm_core_free_string. */
+char *ytm_core_radio_capture_near_json(const YtmCoreHandle *handle, const char *station, const char *title,
+                                       const char *artist, int64_t at_ms, int64_t within_ms);
 bool ytm_core_radio_remove_capture(const YtmCoreHandle *handle, const char *id);
 
 #ifdef __cplusplus

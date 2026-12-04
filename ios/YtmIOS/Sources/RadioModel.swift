@@ -391,8 +391,8 @@ public final class RadioModel: ObservableObject {
                 outcome = .named
                 // Asked again about the song already caught (still on, or gone back to):
                 // that entry, not a second one.
-                if let again = self.flatMap({ Self.heardBefore(in: $0.captures, station: station.name, title: heard.title,
-                                                               artist: heard.subtitle ?? "", at: from) }) {
+                if let again = self?.store?.radioCapture(near: from, station: station.name, title: heard.title,
+                                                         artist: heard.subtitle ?? "", withinMs: Self.sameSongMs) {
                     self?.captureState = .saved(again)
                     return
                 }
@@ -513,18 +513,6 @@ public final class RadioModel: ObservableObject {
     /// The same song heard again within this long is the same airing: the Mac's `SAME_SONG`.
     static let sameSongMs: Int64 = 15 * 60_000
 
-    /// The song identified again: the capture of this song on this station in the same
-    /// airing, the nearest if there are more, whatever was caught in between. The Mac's rule.
-    static func heardBefore(in captures: [RadioCapture], station: String, title: String, artist: String, at: Int64) -> RadioCapture? {
-        captures
-            .filter {
-                $0.station == station && abs(at - $0.heard_at_ms) < sameSongMs
-                    && $0.title.caseInsensitiveCompare(title) == .orderedSame
-                    && $0.artist.caseInsensitiveCompare(artist) == .orderedSame
-            }
-            .min { abs(at - $0.heard_at_ms) < abs(at - $1.heard_at_ms) }
-    }
-
     private func interruption(began: Bool, resume: Bool) {
         interrupted = began || !resume
         guard !began else { return }
@@ -567,17 +555,27 @@ public final class RadioModel: ObservableObject {
     }
 
     /// Asking again about a song caught before another: A, then B, then rewound to A. It's
-    /// A's capture, not a second one; and only on that station, within the airing.
+    /// A's capture, not a second one, however many were caught since (600 here, of other
+    /// stations and songs, more than any page of the newest); and only on that station,
+    /// within the airing. In a library of its own, through the bridge the model asks.
     static func dedupeProbe() -> Bool {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("radio-dedupe-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = YtmCoreStore(directory: dir)
         let t: Int64 = 1_700_000_000_000
-        func caught(_ id: String, _ title: String, _ at: Int64) -> RadioCapture {
-            RadioCapture(id: id, station: "Rinse FM", heard_at_ms: at, title: title, artist: "Artist", track_json: nil, sure: true)
+        func caught(_ id: String, _ station: String, _ title: String, _ at: Int64) -> Bool {
+            store.saveRadioCapture(RadioCapture(id: id, station: station, heard_at_ms: at, title: title, artist: "Artist", track_json: nil, sure: true))
         }
-        let captures = [caught("b", "Song B", t + 4 * 60_000), caught("a", "Song A", t)]
-        return heardBefore(in: captures, station: "Rinse FM", title: "song a", artist: "ARTIST", at: t + 30_000)?.id == "a"
-            && heardBefore(in: captures, station: "Rinse FM", title: "Song B", artist: "Artist", at: t + 4 * 60_000 + 10_000)?.id == "b"
-            && heardBefore(in: captures, station: "NTS 1", title: "Song A", artist: "Artist", at: t + 30_000) == nil
-            && heardBefore(in: captures, station: "Rinse FM", title: "Song A", artist: "Artist", at: t + 16 * 60_000) == nil
+        guard caught("a", "Rinse FM", "Song A", t), caught("b", "Rinse FM", "Song B", t + 4 * 60_000),
+              (0..<600).allSatisfy({ caught("other-\($0)", $0 % 2 == 0 ? "NTS 1" : "Rinse FM", "Other \($0)", t + 5 * 60_000 + Int64($0)) }),
+              !store.radioCaptures().contains(where: { $0.id == "a" }) else { return false }
+        func near(_ station: String, _ title: String, _ artist: String, _ at: Int64) -> String? {
+            store.radioCapture(near: at, station: station, title: title, artist: artist, withinMs: sameSongMs)?.id
+        }
+        return near("Rinse FM", "song a", "ARTIST", t + 30_000) == "a"
+            && near("Rinse FM", "Song B", "Artist", t + 4 * 60_000 + 10_000) == "b"
+            && near("NTS 1", "Song A", "Artist", t + 30_000) == nil
+            && near("Rinse FM", "Song A", "Artist", t + 16 * 60_000) == nil
     }
 
     /// Exercise the model transition directly, without a live stream or a system interruption.
