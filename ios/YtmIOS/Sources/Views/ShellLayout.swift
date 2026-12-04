@@ -32,8 +32,8 @@ enum ShellStyle: String, CaseIterable, Identifiable {
 
 /// The player in the tab bar's accessory: above the tabs (expanded), or beside the one
 /// button they shrink to (inline). Art, title over artist (on the radio, what's on over
-/// the station), and the buttons; the system sets the accessory's size, so the
-/// text stops growing where two lines would no longer fit it.
+/// the station), and the buttons. Text taller than two lines' worth stretches the
+/// accessory past the tab bar's 48 pt, so the text stops growing where two lines still fit.
 struct AccessoryMetrics {
     /// The title (semibold) and the line under it at the default text size, scaling as
     /// subheadline and footnote do. Measured against the design reference's minimized
@@ -55,8 +55,8 @@ struct AccessoryMetrics {
     /// Play/pause's width, and next's or "What's this song?"'s, a circle of its own size.
     static let playWidth: CGFloat = 30
     static let second: CGFloat = 28
-    /// The accessory's height as the system draws it, inline and expanded, at every text
-    /// size (measured on iOS 26.1).
+    /// The accessory's height as the system draws it, inline and expanded, while its
+    /// content fits (measured on iOS 26.1; ios/UITests checks it at the largest text).
     static let inlineHeight: CGFloat = 48
     static let expandedHeight: CGFloat = 48
     /// How much subheadline and footnote scale at the largest text the accessory follows

@@ -263,23 +263,12 @@ struct ProblemText: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
-            ProblemMark()
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
             Text(verbatim: text).foregroundStyle(.primary)
         }
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// The warning sign on a song or station that can't play; read out as `spoken` where the
-/// reason isn't shown beside it.
-struct ProblemMark: View {
-    var spoken: String?
-
-    var body: some View {
-        Image(systemName: "exclamationmark.triangle.fill")
-            .foregroundStyle(.orange)
-            .accessibilityLabel(Text(verbatim: spoken ?? ""))
-            .accessibilityHidden(spoken == nil)
     }
 }
 
