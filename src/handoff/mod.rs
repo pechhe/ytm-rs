@@ -19,7 +19,7 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use uuid::Uuid;
 use ytm_core::handoff::{
-    CODE_LIFETIME_MS, CodeHolder, Device, DeviceKind, Effect, Error, Event, FrameCodec, Message, Pairing, RelayConfig, SequenceCheckpoint, Session, State, Transport,
+    CODE_LIFETIME_MS, CodeHolder, Command, Device, DeviceKind, Effect, Error, Event, FrameCodec, Message, Pairing, RelayConfig, SequenceCheckpoint, Session, State, Transport,
 };
 
 use crate::backend::Backend;
@@ -31,6 +31,9 @@ pub struct Mac {
     pub local: Device,
     store: Worker,
     mark_forgotten: Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>,
+    /// Claims playback for a command or transfer from the paired device as it's opened
+    /// (`AudioHandle::claim_playback`), as the media keys do.
+    claim_playback: Arc<dyn Fn() + Send + Sync>,
     forget_ack: Option<sync::Receiver<bool>>,
     pending: Option<PendingWrite>,
     ready_inbound: Option<Box<Incoming>>,
@@ -137,7 +140,7 @@ impl Paired {
 }
 
 impl Mac {
-    pub fn new(backend: &Backend, ctx: &egui::Context) -> anyhow::Result<Self> {
+    pub fn new(backend: &Backend, ctx: &egui::Context, claim_playback: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Self> {
         let store = Store::open(backend.data_dir())?;
         let local = Device {
             id: store.device_id()?.to_string(),
@@ -165,6 +168,7 @@ impl Mac {
         let store = Worker::spawn(move |request| writer.write(request), ctx.clone())?;
         let mut mac = Self::with_store(local, store, move || disk.mark_forgotten(), ctx);
         mac.forgetting = forgetting;
+        mac.claim_playback = Arc::new(claim_playback);
         mac.configured_relay = configured_relay;
         mac.use_relay = use_relay;
         mac.pair_again = pair_again;
@@ -184,6 +188,7 @@ impl Mac {
             local,
             store,
             mark_forgotten: Arc::new(mark_forgotten),
+            claim_playback: Arc::new(|| {}),
             forget_ack: None,
             pending: None,
             ready_inbound: None,
@@ -607,6 +612,11 @@ impl Mac {
             return vec![];
         };
         if let Ok(message) = pair.codec.open(&bytes, now) {
+            // It moves playback from the moment it's opened, before the window's frame
+            // that applies it: a capture resume the window would retry first loses to it.
+            if moves_playback(&message) {
+                (self.claim_playback)();
+            }
             let request = pair.write_request(false);
             self.submit(request, Release::Inbound(Box::new(Incoming { transport, id, bytes, message, received: now })));
         } else if let Some((last, at)) = &self.latest_presence
@@ -717,6 +727,14 @@ impl Mac {
         }
         Some(self.apply(Event::Inbound { message, transport }))
     }
+}
+
+/// A command that plays, pauses, skips or seeks, or playback handed over to this Mac.
+fn moves_playback(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Command(Command::Pause | Command::Resume | Command::Next | Command::Prev | Command::SeekTo(_)) | Message::Handoff { .. }
+    )
 }
 
 fn path(transport: Transport) -> usize {

@@ -707,7 +707,7 @@ impl AudioHandle {
     }
 
     pub fn send(&self, cmd: AudioCmd) {
-        if matches!(cmd, AudioCmd::Resume | AudioCmd::Pause | AudioCmd::Stop | AudioCmd::Handoff | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. }) {
+        if matches!(cmd, AudioCmd::Resume | AudioCmd::Pause | AudioCmd::PauseFor(_) | AudioCmd::SetPlayingFor { .. } | AudioCmd::Stop | AudioCmd::Handoff | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. }) {
             self.claim_playback();
         }
         let _ = self.tx.send(cmd);

@@ -26,7 +26,11 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
     if !app.handoff_playback.initialized {
         app.handoff_playback.initialized = true;
         if cfg!(target_os = "macos") {
-            app.device_handoff = crate::handoff::Mac::new(&app.backend, ctx).ok();
+            let audio = app.audio.clone();
+            app.device_handoff = crate::handoff::Mac::new(&app.backend, ctx, move || {
+                audio.claim_playback();
+            })
+            .ok();
         }
     }
     if let Some(mac) = &mut app.device_handoff

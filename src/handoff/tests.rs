@@ -94,6 +94,42 @@ fn a_blocked_store_does_not_block_frames_or_release_uncommitted_output() {
     assert!(mac.pair_again);
 }
 
+/// As a media key does, a command from the paired device claims playback as it's opened,
+/// before its checkpoint commits and the window applies it; presence and replays don't.
+#[test]
+fn an_opened_command_or_transfer_claims_playback_on_arrival() {
+    let (device, pair, mut phone) = paired();
+    let ctx = egui::Context::default();
+    let store = Worker::spawn(|_| Ok(()), ctx.clone()).unwrap();
+    let mut mac = Mac::with_store(device, store, || Ok(()), &ctx);
+    let claims = Arc::new(AtomicU64::new(0));
+    let counted = claims.clone();
+    mac.claim_playback = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    mac.paired = Some(pair);
+    let mut open = |message: Message, claimed: u64| {
+        let frame: Frame = phone.seal(message.clone(), now_ms()).unwrap().into();
+        assert!(mac.receive(Transport::Lan, 1, frame.clone(), now_ms()).is_empty());
+        assert_eq!(claims.load(Ordering::SeqCst), claimed, "{message:?}");
+        assert!(mac.pending.is_some(), "claimed before the commit releases it");
+        acknowledge(&mut mac);
+        mac.ready_inbound = None;
+        // The same frame again (from the relay, say) is a replay.
+        assert!(mac.receive(Transport::Relay, 2, frame, now_ms()).is_empty());
+        assert_eq!(claims.load(Ordering::SeqCst), claimed);
+    };
+    open(Message::Hello(phone_device()), 0);
+    open(Message::Command(Command::Next), 1);
+    open(Message::Command(Command::SeekTo(5_000)), 2);
+    open(Message::PullRequest { transfer_id: "pull".into(), deadline_ms: now_ms() + 5_000 }, 2);
+    open(Message::Command(Command::Pause), 3);
+}
+
+fn phone_device() -> Device {
+    Device { id: "phone".into(), name: "Phone".into(), kind: DeviceKind::Iphone }
+}
+
 #[test]
 fn outbound_storage_failure_never_reaches_the_wire() {
     let (device, pair, _) = paired();
