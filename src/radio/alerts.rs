@@ -97,13 +97,46 @@ struct State {
     /// When to read the schedules ahead again, in ms since the epoch.
     due_ms: i64,
     failures: u32,
-    /// What was last handed to the OS: the alerts and whether with heads-ups.
-    applied: Option<(Vec<Alert>, bool)>,
+    /// Counts each change to what's planned from (follows, schedules read, the heads-up),
+    /// so a plan made before one is never taken as the OS's now.
+    generation: u64,
+    /// The generation whose plan the OS has, every change acknowledged.
+    applied: Option<u64>,
     applying: bool,
+    /// Plans the OS didn't take in a row, and when to try again.
+    apply_failures: u32,
+    apply_at_ms: i64,
     heads_up: bool,
 }
 
 impl State {
+    /// What's planned from has changed: the OS's notifications are made to match again.
+    fn changed(&mut self) {
+        self.generation += 1;
+        self.apply_at_ms = 0;
+    }
+
+    /// Whether a plan is to be handed to the OS at `now_ms`.
+    fn due_to_apply(&self, now_ms: i64) -> bool {
+        !self.applying && self.applied != Some(self.generation) && self.apply_at_ms <= now_ms
+    }
+
+    /// The OS answered the plan made at `generation`: `done` if it took every change. Only
+    /// the plan of what's planned from now counts as applied; one that failed is tried
+    /// again in a minute, then less often (not just at the next read).
+    fn answered(&mut self, generation: u64, done: bool, now_ms: i64) {
+        self.applying = false;
+        if !done {
+            self.apply_failures += 1;
+            self.apply_at_ms = now_ms + ytm_core::radio::shows::retry_in_ms(self.apply_failures);
+        } else {
+            self.apply_failures = 0;
+            if generation == self.generation {
+                self.applied = Some(generation);
+            }
+        }
+    }
+
     /// Each station read: (address, name, its shows ahead).
     fn stations(&self) -> Vec<(String, String, Arc<Schedule>)> {
         self.ahead.iter().map(|(u, s)| (u.clone(), self.names.get(u).cloned().unwrap_or_default(), s.clone())).collect()
@@ -165,7 +198,7 @@ impl Alerts {
         // Read what's newly followed's station's schedule now; the plan is made again
         // either way.
         st.due_ms = 0;
-        st.applied = None;
+        st.changed();
     }
 
     /// The follows as kept now, after a sync snapshot was merged in.
@@ -174,7 +207,7 @@ impl Alerts {
         let mut st = self.state.lock().unwrap();
         st.follows = follows;
         st.due_ms = 0;
-        st.applied = None;
+        st.changed();
     }
 
     /// Whether the schedules ahead are being read.
@@ -204,7 +237,7 @@ impl Alerts {
         }
         if st.heads_up != heads_up {
             st.heads_up = heads_up;
-            st.applied = None;
+            st.changed();
         }
         if !st.reading && st.due_ms <= now {
             st.reading = true;
@@ -244,15 +277,14 @@ impl Alerts {
             });
             return;
         }
-        let stale = st.applied.as_ref().is_none_or(|(_, h)| *h != st.heads_up);
         // With whatever has been read: a station not read (yet, or since its read failed)
         // keeps its notifications, but an unfollow takes its show's away all the same.
-        if st.applying || !stale {
+        if !st.due_to_apply(now) {
             return;
         }
         // Without notifications here, the schedules ahead still say when each is next on.
         if !available() {
-            st.applied = Some((Vec::new(), st.heads_up));
+            st.applied = Some(st.generation);
             return;
         }
         // The plan, handed to the OS off the UI thread (it answers through callbacks).
@@ -260,20 +292,16 @@ impl Alerts {
         let ahead: Vec<Ahead> = stations.iter().map(|(u, n, s)| Ahead { url: u, name: n, schedule: s }).collect();
         let plan = follow::plan(&st.follows, &ahead, now, st.heads_up, CAP);
         st.applying = true;
-        let heads_up = st.heads_up;
+        let generation = st.generation;
         drop(st);
         let this = self.clone();
-        let _ = std::thread::Builder::new().name("radio-alerts".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("radio-alerts".into()).spawn(move || {
             let done = apply(&plan);
-            let mut st = this.state.lock().unwrap();
-            st.applying = false;
-            if done {
-                st.applied = Some((plan.alerts, heads_up));
-            } else {
-                // Try again a little later rather than every frame.
-                st.due_ms = st.due_ms.min(now_ms() + 60_000);
-            }
+            this.state.lock().unwrap().answered(generation, done, now_ms());
         });
+        if spawned.is_err() {
+            self.state.lock().unwrap().answered(generation, false, now);
+        }
     }
 
     fn read(&self, read: HashMap<String, Schedule>, failed: bool) {
@@ -289,11 +317,12 @@ impl Alerts {
         }
         st.failures = if failed { st.failures + 1 } else { 0 };
         st.due_ms = now + if failed { ytm_core::radio::shows::retry_in_ms(st.failures) } else { REFRESH_MS };
-        st.applied = None;
+        st.changed();
     }
 }
 
-/// The OS's pending notifications made to match `plan`: true once done.
+/// The OS's pending notifications made to match `plan`: true once the OS has
+/// acknowledged every one added.
 fn apply(plan: &Plan) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -302,14 +331,15 @@ fn apply(plan: &Plan) -> bool {
         if !changes.remove.is_empty() {
             mac::remove(&changes.remove);
         }
-        for a in &changes.add {
+        let added: Vec<_> = changes.add.iter().map(|a| {
             let (title, body) = text(a);
-            mac::add(a, &title, &body);
-        }
+            mac::add(a, &title, &body)
+        }).collect();
+        let ok = mac::acknowledged(added);
         if !changes.remove.is_empty() || !changes.add.is_empty() {
-            log::info!("radio alerts: {} planned, {} added, {} removed", plan.alerts.len(), changes.add.len(), changes.remove.len());
+            log::info!("radio alerts: {} planned, {} added, {} removed{}", plan.alerts.len(), changes.add.len(), changes.remove.len(), if ok { "" } else { "; not all added" });
         }
-        true
+        ok
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -350,6 +380,35 @@ mod tests {
         assert!(alerts.followed(nts, &show).is_none());
         assert!(Alerts::new(db).follows().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plan_overtaken_or_failed_is_not_taken_as_applied() {
+        let mut st = State::default();
+        assert!(st.due_to_apply(0));
+        // A plan handed over; an unfollow comes before the OS answers.
+        st.applying = true;
+        let made = st.generation;
+        st.changed();
+        assert!(!st.due_to_apply(0));
+        st.answered(made, true, 0);
+        assert_eq!(st.applied, None);
+        // So it's planned again at once, and this one counts.
+        assert!(st.due_to_apply(0));
+        st.applying = true;
+        st.answered(st.generation, true, 0);
+        assert_eq!(st.applied, Some(st.generation));
+        assert!(!st.due_to_apply(0));
+        // Not all added: tried again in a minute, then less often; a change, at once.
+        st.changed();
+        st.applying = true;
+        st.answered(st.generation, false, 0);
+        assert!(!st.due_to_apply(59_999) && st.due_to_apply(60_000));
+        st.applying = true;
+        st.answered(st.generation, false, 60_000);
+        assert!(!st.due_to_apply(60_000 + 119_999) && st.due_to_apply(60_000 + 120_000));
+        st.changed();
+        assert!(st.due_to_apply(60_001));
     }
 
     #[test]

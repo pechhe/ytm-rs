@@ -178,8 +178,14 @@ pub fn remove(ids: &[String]) {
     center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(&ids));
 }
 
-pub fn add(alert: &Alert, title: &str, body: &str) {
-    let Some(center) = center() else { return };
+/// Asks the center to schedule `alert`: its answer comes on the receiver (see
+/// `acknowledged`), an error's description or none.
+pub fn add(alert: &Alert, title: &str, body: &str) -> mpsc::Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    let Some(center) = center() else {
+        let _ = tx.send(Some("no notification center".into()));
+        return rx;
+    };
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
@@ -195,9 +201,19 @@ pub fn add(alert: &Alert, title: &str, body: &str) {
     let id = alert.id.clone();
     let done = RcBlock::new(move |e: *mut NSError| {
         // SAFETY: null, or an error valid for the call.
-        if let Some(e) = unsafe { e.as_ref() } {
-            log::warn!("radio alerts: couldn't schedule {id}: {}", e.localizedDescription());
+        let why = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
+        if let Some(why) = &why {
+            log::warn!("radio alerts: couldn't schedule {id}: {why}");
         }
+        let _ = tx.send(why);
     });
     center.addNotificationRequest_withCompletionHandler(&request, Some(&done));
+    rx
+}
+
+/// Whether the center scheduled every one of `added` (`add`'s answers), waiting a while
+/// for them: one it didn't answer counts as not.
+pub fn acknowledged(added: Vec<mpsc::Receiver<Option<String>>>) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    added.into_iter().all(|rx| rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok_and(|why| why.is_none()))
 }
