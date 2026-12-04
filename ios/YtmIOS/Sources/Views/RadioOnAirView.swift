@@ -147,8 +147,8 @@ struct RadioTransport: View {
             Button { radio.goLive() } label: {
                 Label("Go live", systemImage: "forward.end.fill").font(.subheadline.weight(.semibold))
             }
-            .disabled(radio.isLive || radio.bufferRange == nil)
-            .opacity(radio.isLive ? 0.4 : 1)
+            .disabled(!radio.canGoLive)
+            .opacity(radio.canGoLive ? 1 : 0.4)
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 8)
@@ -267,9 +267,7 @@ struct RewindBar: View {
                         })
                 }
                 .frame(height: 44)
-                .accessibilityElement()
-                .accessibilityLabel("Rewind")
-                .accessibilityValue(Text(verbatim: RadioFormat.clock(position)))
+                .rewindAccessibility(radio, at: position)
                 HStack {
                     Text("Rewinds to \(RadioFormat.clock(oldest)) · \(RadioFormat.length(live - oldest)) held")
                         .lineLimit(1)

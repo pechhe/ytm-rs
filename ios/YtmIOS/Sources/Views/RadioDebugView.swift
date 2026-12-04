@@ -1,5 +1,6 @@
 #if DEBUG
 import AVFoundation
+import MediaPlayer
 import SwiftUI
 
 /// Debug builds only, via --radio-debug. This is a probe, not the Radio screen.
@@ -55,6 +56,12 @@ struct RadioDebugView: View {
                 if radio.failureProbe() { record("PASS: A failed station took the player and offered Retry only with nothing left to play.") }
                 else { record("FAIL: A failed station didn't take the player, or offered Retry with audio left to play.") }
             }
+            if args.contains("--radio-dedupe-check") {
+                if RadioModel.dedupeProbe() { record("PASS: A song asked about again after another was caught returned its first capture.") }
+                else { record("FAIL: A song asked about again after another was caught was saved twice, or matched the wrong capture.") }
+            }
+            // `--radio-denied-check <url>`: a stream that refuses before sending any audio.
+            if let i = args.firstIndex(of: "--radio-denied-check"), args.indices.contains(i + 1) { await deniedProbe(args[i + 1]) }
             if args.contains("--radio-live-check") { await liveProbe() }
         }
     }
@@ -152,8 +159,8 @@ struct RadioDebugView: View {
                 continue
             }
             radio.tune(station)
-            _ = await wait(30) { radio.isLive || failed }
-            guard let first = radio.position, radio.isLive, !failed else {
+            _ = await wait(30) { (radio.position != nil && radio.health == .ready) || failed }
+            guard let first = radio.position, radio.health == .ready, !failed else {
                 record("FAIL \(name): \(healthDescription)")
                 continue
             }
@@ -173,7 +180,8 @@ struct RadioDebugView: View {
             let rewound = await wait(5) { (radio.position ?? before) <= before - 27_000 }
             record("\(name): Rewound: \(result(rewound)); \(seconds(radio.behindLive)) s behind live")
             radio.goLive()
-            let live = await wait(10) { radio.isLive }
+            // Back to the live target: Live, or an HLS station's honest few seconds behind it.
+            let live = await wait(10) { radio.behindLive < 15 }
             record("\(name): Returned to live: \(result(live)); \(seconds(radio.behindLive)) s behind live")
             if radio.captures.isEmpty && name != "Rinse FM" {
                 radio.identify()
@@ -187,6 +195,18 @@ struct RadioDebugView: View {
             }
         }
         record("Live checks finished")
+    }
+
+    private func deniedProbe(_ url: String) async {
+        radio.tune(RadioStation(name: "Denied", url: url, about: "", added: true))
+        let retry = await wait(30) { radio.needsRetry }
+        let rate = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double
+        if retry, radio.bufferRange == nil, rate == 0 {
+            record("PASS: A stream refused before any audio offered Retry and showed playback stopped.")
+        } else {
+            record("FAIL: A stream refused before any audio left playback shown as playing, or offered no Retry.")
+        }
+        radio.stop()
     }
 
     private var failed: Bool {

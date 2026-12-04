@@ -25,6 +25,8 @@ struct RadioTapeView: View {
                             .padding(.top, 8)
                     } else if radio.bufferRange != nil {
                         TapeStrip().padding(.top, 18)
+                    } else if let problem = radio.streamProblem {
+                        ProblemText(text: problem).font(.subheadline).padding(.top, 8)
                     } else {
                         Text(verbatim: radio.onAirLine ?? String(localized: "Connecting…"))
                             .font(.subheadline).foregroundStyle(.secondary).padding(.top, 8)
@@ -71,7 +73,11 @@ struct RadioTapeView: View {
             StationTile(name: station.name, on: true, size: 48)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: station.name).font(.headline).lineLimit(1)
-                Text(verbatim: radio.onAirLine ?? station.about).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                if let problem = radio.streamProblem {
+                    ProblemText(text: problem).font(.subheadline).lineLimit(1)
+                } else {
+                    Text(verbatim: radio.onAirLine ?? station.about).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
             Spacer()
             if let range = radio.bufferRange {
@@ -95,8 +101,8 @@ struct RadioTapeView: View {
                     .disabled(radio.bufferRange == nil)
                 Button { radio.goLive() } label: { Image(systemName: "forward.end.fill").font(.title3) }
                     .accessibilityLabel("Go live")
-                    .disabled(radio.isLive || radio.bufferRange == nil)
-                    .opacity(radio.isLive ? 0.4 : 1)
+                    .disabled(!radio.canGoLive)
+                    .opacity(radio.canGoLive ? 1 : 0.4)
                 Spacer()
                 WhatsThisButton(compact: true)
             }
@@ -175,9 +181,7 @@ private struct TapeStrip: View {
                             radio.seek(to: at(value.location.y))
                             scrub = nil
                         })
-                    .accessibilityElement()
-                    .accessibilityLabel("Rewind")
-                    .accessibilityValue(Text(verbatim: RadioFormat.clock(position)))
+                    .rewindAccessibility(radio, at: position)
             }
             .frame(height: height, alignment: .topLeading)
             .frame(maxWidth: .infinity, alignment: .leading)

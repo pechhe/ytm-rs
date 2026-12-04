@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct YtmIOSApp: App {
-    @StateObject private var store = YtmCoreStore()
+    @StateObject private var store = YtmCoreStore(directory: Self.libraryDirectory)
     @StateObject private var client = YTMClient()
     @StateObject private var player = DjAudioEngine()
     @StateObject private var radio = RadioModel()
@@ -16,6 +16,7 @@ struct YtmIOSApp: App {
                 .environmentObject(radio)
                 .onAppear {
                     player.bind(store: store, client: client)
+                    if Self.libraryDirectory == nil { store.removeRadioFixtures() }
                     #if DEBUG
                     RadioSample.seed(store: store)
                     #endif
@@ -37,6 +38,16 @@ struct YtmIOSApp: App {
         }
     }
 
+    /// The app's own library, but a separate one for a Debug run with fixtures, so they never
+    /// reach the real library, nor a Release build installed over this one.
+    private static var libraryDirectory: URL? {
+        #if DEBUG
+        Fixtures.directory
+        #else
+        nil
+        #endif
+    }
+
     @ViewBuilder private var root: some View {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--radio-debug") {
@@ -51,8 +62,18 @@ struct YtmIOSApp: App {
 }
 
 #if DEBUG
-/// Screenshot runs, without signing in or playing audio: `-YtmDemo YES` fills the library
-/// with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
+/// Runs that seed fixtures (`-YtmDemo`, `-YtmRadioSample`) keep their library apart from the
+/// app's own: a launch without those flags, or any Release build, never sees what they saved.
+enum Fixtures {
+    static var directory: URL? {
+        guard Demo.isOn || RadioSample.isOn else { return nil }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ytm-rs-fixtures", isDirectory: true)
+    }
+}
+
+/// Screenshot runs, without signing in or playing audio: `-YtmDemo YES` fills the fixtures
+/// library with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
 /// `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue` what's open,
 /// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song.
 /// `-YtmDemoBroken YES` makes it fail for real: a song that won't load is played, or the

@@ -87,6 +87,8 @@
     "FAIL %@: %@": {},
     "FAIL %@: Apple did not select HE-AAC (format %u)": {},
     "FAIL: A failed station didn't take the player, or offered Retry with audio left to play.": {},
+    "FAIL: A song asked about again after another was caught was saved twice, or matched the wrong capture.": {},
+    "FAIL: A stream refused before any audio left playback shown as playing, or offered no Retry.": {},
     "FAIL: An interruption without resume did not preserve paused playback.": {},
     "FAIL: Station not found: %@": {},
     "Field": {},
@@ -146,6 +148,8 @@
       }
     },
     "Layout (preview)": {},
+    "PASS: A song asked about again after another was caught returned its first capture.": {},
+    "PASS: A stream refused before any audio offered Retry and showed playback stopped.": {},
     "https://…/stream": {},
     "Identifying the song…": {},
     "Import from Google Takeout": {},

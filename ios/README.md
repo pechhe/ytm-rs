@@ -22,7 +22,7 @@ The areas are Radio, Library, Smart and Search; Settings opens from the account 
 - **B**: the player is the whole bottom bar, and the areas are the title's menu (a button on Radio, whose title is its switch).
 - **C**: tabs along the bottom, with the player a card above them that shrinks to a pill as a list scrolls.
 
-In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station; `-YtmDemoBroken YES` makes the song (or, with the radio, the station's stream) fail, to show how a failure reads. The demo flags work in Debug builds only.
+In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station; `-YtmDemoBroken YES` makes the song (or, with the radio, the station's stream) fail, to show how a failure reads. The demo flags work in Debug builds only, and keep what they seed in a separate fixtures library.
 
 ## Radio engine
 
@@ -30,4 +30,4 @@ The Radio tab (`RadioView`) opens on On air, with Stations and Tape a switch awa
 
 URLSession handles streaming; the shared Rust ring holds compressed MP3 or ADTS AAC (including AAC in MPEG-TS HLS). Apple's decoders run off the audio render thread. Capture fingerprints only the selected buffered audio; the YouTube Music lookup is signed out and results are saved to the local library. Captures and custom stations travel in the existing manual JSON sync snapshot; there is no background sync. The ring is bounded by both three hours and 160 MiB. HLS live playback runs behind the newest segment to allow for playlist/segment arrival jitter.
 
-Launch a Debug simulator build with `--radio-debug` to open the radio probe, or with `-YtmRadioSample YES` to save sample songs heard to that install's local library (add `-YtmRadioSampleBroken YES` for one whose song won't load, to try retrying, and a Broken Station whose address isn't a stream). See [RadioFixtures](RadioFixtures/README.md) for the offline codec test and automated live check.
+Launch a Debug simulator build with `--radio-debug` to open the radio probe, or with `-YtmRadioSample YES` to save sample songs heard to a separate fixtures library that launches without the flag, and Release builds, never open (add `-YtmRadioSampleBroken YES` for one whose song won't load, to try retrying, and a Broken Station whose address isn't a stream). See [RadioFixtures](RadioFixtures/README.md) for the offline codec test and automated live check.

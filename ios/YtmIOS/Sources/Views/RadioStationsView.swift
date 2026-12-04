@@ -8,6 +8,8 @@ struct RadioStationsView: View {
     @State private var searching = false
     @State private var found: [RadioStation]?
     @State private var searchProblem: String?
+    /// The search under way: a later one, or clearing the field, supersedes it.
+    @State private var searchTask: Task<Void, Never>?
     @State private var addingStream = false
 
     var body: some View {
@@ -36,7 +38,13 @@ struct RadioStationsView: View {
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search 50,000 stations")
         .onSubmit(of: .search) { search() }
         .onChange(of: query) { _, q in
-            if q.isEmpty { found = nil; searchProblem = nil }
+            if q.isEmpty {
+                searchTask?.cancel()
+                searchTask = nil
+                searching = false
+                found = nil
+                searchProblem = nil
+            }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -49,19 +57,23 @@ struct RadioStationsView: View {
 
     private func search() {
         let q = query
+        searchTask?.cancel()
         searching = true
         searchProblem = nil
-        Task {
-            do {
-                let stations = try await radio.searchStations(q)
-                guard q == query else { return }
-                found = stations
-            } catch {
-                guard q == query else { return }
-                found = nil
-                searchProblem = String(localized: "Couldn't search for stations: \(error.localizedDescription)")
+        searchTask = Task {
+            let stations: [RadioStation]?
+            var problem: String?
+            do { stations = try await radio.searchStations(q) } catch {
+                stations = nil
+                problem = String(localized: "Couldn't search for stations: \(error.localizedDescription)")
             }
+            // Superseded: the newer search, or the cleared field, has the spinner now.
+            guard !Task.isCancelled else { return }
             searching = false
+            searchTask = nil
+            guard q == query else { return }
+            found = stations
+            searchProblem = problem
         }
     }
 

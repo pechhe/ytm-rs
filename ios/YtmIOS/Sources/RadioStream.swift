@@ -72,6 +72,15 @@ final class RadioRing: @unchecked Sendable {
         var tolerance: Int64 = 1_500
     }
     var liveEdge: LiveEdge { liveLock.withLock { live } }
+    /// The newest HLS segment: when it arrived and how long it is.
+    private var newestSegment: (arrival: Int64, ms: Int64)?
+
+    /// How far the station has got past the newest audio held: an HLS station is a segment
+    /// ahead of it by the time the next one arrives, so the newest held moment ages until
+    /// then. Nothing for a continuous stream.
+    func aheadOfHeld(now: Int64 = RadioRing.now) -> Int64 {
+        liveLock.withLock { newestSegment.map { min($0.ms, max(0, now - $0.arrival)) } ?? 0 }
+    }
 
     func hlsStarting() { liveLock.withLock { live.primed = false } }
     func hlsPrimed(longestSegment: Double) {
@@ -116,6 +125,7 @@ final class RadioRing: @unchecked Sendable {
         guard data.withUnsafeBytes({ ytm_radio_push(handle, $0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count, arrival, segment) }) else {
             throw RadioError.unsupported
         }
+        if segment > 0 { liveLock.withLock { newestSegment = (arrival, segment) } }
     }
 
     func span(at: Int64 = .max) -> YtmRadioSpan? {

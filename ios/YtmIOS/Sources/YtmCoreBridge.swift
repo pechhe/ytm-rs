@@ -199,6 +199,14 @@ public final class YtmCoreStore: ObservableObject {
         return id.withCString { ytm_core_radio_remove_capture(handle, $0) }
     }
 
+    /// Debug builds once seeded sample songs heard (ids `sample-…`) and a Broken Station
+    /// (`sample:`) into the app's own library; they keep a library of their own now. Clears
+    /// any left behind, so no build, Release over Debug included, shows them.
+    func removeRadioFixtures() {
+        for capture in radioCaptures() where capture.id.hasPrefix("sample-") { _ = removeRadioCapture(capture.id) }
+        for station in radioStations() where station.added && station.url.hasPrefix("sample:") { _ = removeRadioStation(station.url) }
+    }
+
     public func refresh() {
         tracks = fetchAllTracks()
         smartPlaylists = fetchSmartPlaylists()

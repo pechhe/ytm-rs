@@ -52,6 +52,15 @@ struct RadioView: View {
         .onChange(of: isActive) { _, active in
             if active { page = .onAir }
         }
+        #if DEBUG
+        .task {
+            guard ProcessInfo.processInfo.arguments.contains("--radio-adjustable-check") else { return }
+            for shown in [Page.onAir, .tape] {
+                page = shown
+                await RadioAdjustableProbe.run(radio, page: "\(shown)")
+            }
+        }
+        #endif
     }
 }
 
@@ -486,14 +495,81 @@ struct AddStreamAlert: ViewModifier {
 }
 
 extension View {
+    /// A rewind bar for VoiceOver: where playback is, swiped up or down 30 seconds at a time
+    /// within what's held.
+    func rewindAccessibility(_ radio: RadioModel, at position: Int64) -> some View {
+        accessibilityElement()
+            .accessibilityLabel("Rewind")
+            .accessibilityValue(Text(verbatim: RadioFormat.clock(position)))
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: radio.nudge(seconds: 30)
+                case .decrement: radio.nudge(seconds: -30)
+                @unknown default: break
+                }
+            }
+    }
+
     func addStreamAlert(_ isPresented: Binding<Bool>) -> some View {
         modifier(AddStreamAlert(isPresented: isPresented))
     }
 }
 
 #if DEBUG
+/// `--radio-adjustable-check`, with a station playing: the rewind bar on each page is an
+/// adjustable element whose VoiceOver swipes move playback 30 seconds, within what's held.
+@MainActor
+enum RadioAdjustableProbe {
+    static func run(_ radio: RadioModel, page: String) async {
+        func say(_ line: String) { FileHandle.standardOutput.write(Data("RADIO_PROBE \(line)\n".utf8)) }
+        func settle(_ seconds: Int = 10, _ ok: () -> Bool) async -> Bool {
+            for _ in 0..<seconds * 4 where !ok() { try? await Task.sleep(for: .milliseconds(250)) }
+            return ok()
+        }
+        // Long enough for a station to be picked and a minute and a half held.
+        guard await settle(180, { radio.position != nil && (radio.bufferRange.map { $0.upperBound - $0.lowerBound > 75_000 } ?? false) }),
+              let bar = await find() else { return say("FAIL \(page): no rewind bar with audio held") }
+        guard bar.accessibilityTraits.contains(.adjustable) else { return say("FAIL \(page): the rewind bar isn't adjustable") }
+        _ = await settle { radio.behindLive < 10 }
+        let start = radio.position ?? 0
+        bar.accessibilityDecrement()
+        // Each step waits for playback to report it, not just the bar.
+        try? await Task.sleep(for: .seconds(1))
+        let back = await settle { abs((radio.position ?? 0) - (start - 30_000)) < 3_000 && radio.behindLive > 25 }
+        let mid = radio.position ?? 0
+        bar.accessibilityIncrement()
+        try? await Task.sleep(for: .seconds(1))
+        let on = await settle { (radio.position ?? 0) - mid > 25_000 && radio.behindLive < 10 }
+        for _ in 0..<12 { bar.accessibilityDecrement() }
+        let floor = await settle { radio.position.map { $0 - (radio.bufferRange?.lowerBound ?? 0) < 3_000 } ?? false }
+        say("\(back && on && floor ? "PASS" : "FAIL") \(page): rewind bar is adjustable (value \(bar.accessibilityValue ?? "-")); "
+            + "down 30 s: \(back), up 30 s: \(on), held at the oldest audio: \(floor)")
+        radio.goLive()
+    }
+
+    private static func find() async -> NSObject? {
+        func search(_ node: NSObject, depth: Int) -> NSObject? {
+            if node.accessibilityLabel == "Rewind", node.isAccessibilityElement { return node }
+            guard depth < 60 else { return nil }
+            var children = (node.accessibilityElements as? [NSObject]) ?? []
+            if let view = node as? UIView { children += view.subviews }
+            if children.isEmpty, node.accessibilityElementCount() != NSNotFound {
+                children = (0..<max(0, node.accessibilityElementCount())).compactMap { node.accessibilityElement(at: $0) as? NSObject }
+            }
+            for child in children { if let hit = search(child, depth: depth + 1) { return hit } }
+            return nil
+        }
+        for _ in 0..<20 {
+            let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+            if let hit = windows.lazy.compactMap({ search($0, depth: 0) }).first { return hit }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        return nil
+    }
+}
+
 /// Screenshot and check runs: `-YtmRadioSample YES` saves songs heard (real songs and
-/// covers, one not on YouTube Music) to this install's local library; adding
+/// covers, one not on YouTube Music) to the fixtures library (`Fixtures`); adding
 /// `-YtmRadioSampleBroken YES` saves one more whose song won't load, to try retrying, and
 /// a station whose address isn't a stream, to try a station failing.
 enum RadioSample {
