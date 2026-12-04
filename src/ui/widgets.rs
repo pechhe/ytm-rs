@@ -1029,7 +1029,12 @@ pub(super) fn card_with(ui: &mut Ui, c: CardView<'_>, width: f32, liked: bool, p
         download_mark(ui, rect.left(), sub_y + 8.0, 1.0);
     }
     let secondary = theme::with_alpha(theme::text_dim(), cl.subtitle_alpha);
-    linked_text(ui, pos2(rect.left() + mark_w, sub_y), c.subtitle, c.links, theme::regular(13.0), secondary, width - 36.0 - mark_w, acts);
+    // A release's year before its artists, so a long name never hides it.
+    let subtitle = match c.target {
+        Some(Target::Album(_)) => std::borrow::Cow::Owned(crate::model::release_subtitle(c.subtitle, c.links, None, None)),
+        _ => std::borrow::Cow::Borrowed(c.subtitle),
+    };
+    linked_text(ui, pos2(rect.left() + mark_w, sub_y), &subtitle, c.links, theme::regular(13.0), secondary, width - 36.0 - mark_w, acts);
     if let Some(caption) = extras.caption {
         text_at(ui, pos2(rect.left(), sub_y + 18.0), caption, theme::regular(12.0), secondary, width);
     }

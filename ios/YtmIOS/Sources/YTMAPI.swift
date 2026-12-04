@@ -612,6 +612,15 @@ public struct YtmRelease: Hashable, Identifiable {
     /// The playlist its songs play from (`OLAK5uy_…`).
     public let playlistId: String?
     public let explicit: Bool
+    /// The shelf it's from names its kind alone ("Albums"), not two ("Singles & EPs").
+    public var kindSaid = false
+
+    /// Its line, the year before the artist so a cut-off end loses the artist: "Album ·
+    /// 2025 · Charli XCX". On its artist's page (no `artist`), without the kind where its
+    /// shelf says it alone: "2025" from Albums, "Single · 2025" from Singles & EPs.
+    public func line(artist: String? = nil) -> String {
+        [artist == nil && kindSaid ? nil : kind, year.map(String.init), artist].compactMap { $0 }.joined(separator: " · ")
+    }
 }
 
 /// An artist found by searching.
@@ -765,7 +774,8 @@ extension YTMAPI {
                         id: page.id, title: runsText(r["title"]), kind: kind, year: parts.last.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) },
                         artURL: thumbs(r["thumbnailRenderer"]).last?["url"] as? String,
                         playlistId: dig(r, ["thumbnailOverlay", "musicItemThumbnailOverlayRenderer", "content", "musicPlayButtonRenderer", "playNavigationEndpoint", "watchPlaylistEndpoint", "playlistId"]) as? String,
-                        explicit: explicit
+                        explicit: explicit,
+                        kindSaid: !title.contains(" ")
                     )
                 }
                 if title == "Albums" { albums = releases } else { singles = releases }

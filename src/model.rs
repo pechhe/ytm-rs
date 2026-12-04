@@ -140,6 +140,53 @@ fn square_crop(opts: &str) -> bool {
     parts.iter().any(|p| p.strip_prefix('s').is_some_and(|n| n.parse::<u32>().is_ok())) || matches!((num('w'), num('h')), (Some(w), Some(h)) if w == h)
 }
 
+/// A release card's subtitle in the order a cut-off end loses least: its kind, its year,
+/// then the rest, its artists ("Album • 2025 • Charli XCX", where YouTube Music writes
+/// "Album • Charli XCX • 2025" and a long name hid the year). On an artist's page `own`,
+/// their name, goes, and so does the kind when `heading`, the shelf's, is that kind's one
+/// word ("2025" under Albums; "Single • 2025" under Singles & EPs, which holds two kinds).
+/// The first part is the kind unless it's a year or an artist the card links.
+pub fn release_subtitle(subtitle: &str, links: &[Link], own: Option<&str>, heading: Option<&str>) -> String {
+    let fold = |s: &str| s.to_lowercase();
+    let is_own = |s: &str| own.is_some_and(|o| fold(o) == fold(s));
+    let year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = subtitle.split(" • ").map(str::trim).filter(|s| !s.is_empty()).collect();
+    let kind = parts.first().copied().filter(|&k| !year(k) && !is_own(k) && !links.iter().any(|l| l.name == k));
+    let said = |k: &str| heading.map(str::trim).is_some_and(|h| !h.contains(char::is_whitespace) && fold(h).starts_with(&fold(k)));
+    let rest = &parts[usize::from(kind.is_some())..];
+    let years = rest.iter().copied().filter(|&p| year(p));
+    let others = rest.iter().copied().filter(|&p| !year(p) && !is_own(p));
+    kind.filter(|&k| !said(k)).into_iter().chain(years).chain(others).collect::<Vec<_>>().join(" • ")
+}
+
+#[cfg(test)]
+mod release_subtitle_tests {
+    use super::{Link, release_subtitle};
+
+    #[test]
+    fn a_release_subtitle_keeps_its_year_and_drops_what_its_place_says() {
+        let charli = [Link { name: "Charli XCX".into(), id: Some("UCI4YNnmHjXFaaKvfdmpWvJQ".into()) }];
+        let sub = |s: &str, own: Option<&str>, heading: Option<&str>| release_subtitle(s, &charli, own, heading);
+        // Elsewhere: kind, year, then artists, so a cut-off end takes the artist.
+        assert_eq!(sub("Album • Charli XCX • 2025", None, None), "Album • 2025 • Charli XCX");
+        assert_eq!(sub("Album • Charli XCX & Troye Sivan • 2025", None, None), "Album • 2025 • Charli XCX & Troye Sivan");
+        assert_eq!(sub("Album • Charli XCX", None, None), "Album • Charli XCX");
+        assert_eq!(sub("Charli XCX • 2025", None, None), "2025 • Charli XCX");
+        assert_eq!(sub("Album • 2025 • Charli XCX", None, None), "Album • 2025 • Charli XCX", "as it is already");
+        // On their page: not their name, nor the kind its heading names alone.
+        assert_eq!(sub("Album • Charli XCX • 2025", Some("Charli XCX"), Some("Albums")), "2025");
+        assert_eq!(sub("Single • Charli xcx • 2026", Some("Charli XCX"), Some("Singles")), "2026");
+        assert_eq!(sub("Single • Charli XCX • 2026", Some("Charli XCX"), Some("Singles & EPs")), "Single • 2026");
+        assert_eq!(sub("EP • Charli XCX • 2023", Some("Charli XCX"), Some("Singles & EPs")), "EP • 2023");
+        assert_eq!(sub("Álbum • Charli XCX • 2025", Some("Charli XCX"), Some("Álbumes")), "2025", "in another language");
+        assert_eq!(sub("Album • Charli XCX & Troye Sivan • 2025", Some("Charli XCX"), Some("Albums")), "2025 • Charli XCX & Troye Sivan");
+        // Applied twice, the same.
+        let once = sub("Single • Charli XCX • 2026", Some("Charli XCX"), Some("Singles & EPs"));
+        assert_eq!(sub(&once, None, None), once);
+        assert_eq!(sub("2026", None, None), "2026");
+    }
+}
+
 #[cfg(test)]
 mod sized_tests {
     use super::{sized, ytimg_max};

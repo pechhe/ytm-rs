@@ -228,7 +228,7 @@ struct ArtistPage: View {
 
     private func featured(_ release: YtmRelease, single: Bool, artist: YtmArtist) -> some View {
         let route = SongListRoute(title: release.title, source: .release(release, artist: artist.name, artistId: artist.id), artURL: release.artURL,
-                                  subtitle: [artist.name, release.kind, release.year.map(String.init)].compactMap { $0 }.joined(separator: " · "))
+                                  subtitle: release.line(artist: artist.name))
         return NavigationLink(value: route) {
             HStack(spacing: 14) {
                 ArtworkView(url: release.artURL, placeholder: "square.stack", size: 64, corner: 8)
@@ -243,7 +243,7 @@ struct ArtistPage: View {
                                 .accessibilityLabel("Explicit")
                         }
                     }
-                    Text([release.kind, release.year.map(String.init)].compactMap { $0 }.joined(separator: " · "))
+                    Text(release.line())
                         .font(.subheadline)
                         .foregroundStyle(tint.secondary.color)
                 }

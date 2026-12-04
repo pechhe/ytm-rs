@@ -129,6 +129,12 @@ struct ArtistPageProbe {
         check(!travis.albums.isEmpty && travis.albums.allSatisfy { $0.id.hasPrefix("MPREb_") }, "artist page: albums by their pages")
         check(travis.albums.contains { $0.playlistId?.hasPrefix("OLAK5uy_") == true }, "artist page: albums' playlists")
         check(travis.featured?.single == false, "artist page: an album featured")
+        // A release's line: its year never last behind a long name, and on the artist's
+        // page without what the shelf says.
+        let album = travis.albums[0], single = travis.singles.first
+        check(album.kindSaid && album.line() == album.year.map(String.init), "release line: an album on its artist's page, its year alone (\(album.line()))")
+        check(album.line(artist: "Travis Scott") == "Album · \(album.year!) · Travis Scott", "release line elsewhere: kind, year, artist")
+        check(single.map { !$0.kindSaid && $0.line() == "\($0.kind) · \($0.year!)" } ?? true, "release line: from Singles & EPs, its kind and year (\(single?.line() ?? "none"))")
     }
 
     /// A song record kept before artists' ids were still reads; one with an id keeps it.

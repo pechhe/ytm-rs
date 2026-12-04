@@ -240,10 +240,12 @@ fn play_all(find: &ListFind, page: &Page, tracks: &[Track]) -> Action {
 }
 
 fn card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>) {
-    release_card_row(ui, id, title, cards, acts, false);
+    release_card_row(ui, id, title, cards, None, acts, false);
 }
 
-fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>, more: bool) -> bool {
+/// On `artist`'s page, a release's subtitle leaves out their name, and its kind when the
+/// row's title says it ([`crate::model::release_subtitle`]).
+fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], artist: Option<&str>, acts: &mut Vec<Action>, more: bool) -> bool {
     if cards.is_empty() {
         return false;
     }
@@ -253,7 +255,13 @@ fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &m
     h_scroll(ui, id, nudge, cards.len(), CARD, 18.0, |ui| {
         ui.spacing_mut().item_spacing.x = 18.0;
         for (i, c) in cards.iter().enumerate() {
-            arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, CARD, false, None, acts));
+            arrive::item(ui, g, 1 + i, 16.0, |ui| match artist {
+                Some(own) => {
+                    let subtitle = crate::model::release_subtitle(&c.subtitle, &c.links, Some(own), Some(title));
+                    widgets::card_with(ui, widgets::CardView { subtitle: &subtitle, ..c.into() }, CARD, false, None, acts, Default::default());
+                }
+                None => card(ui, c, CARD, false, None, acts),
+            });
         }
     }).1
 }
@@ -1555,10 +1563,10 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             ui.label(RichText::new(crate::tr!("status-subscribers", count = s, shown = crate::i18n::decimal(&compact(s)))).font(theme::regular(14.0)).color(tint.dim));
         }
     });
-    if let Some((card, single)) = featured_release(&a.releases) {
+    if let Some((card, single, shelf)) = featured_release(&a.releases) {
         ui.add_space(20.0);
         let run = app.download_runs.iter().find(|r| matches!(&card.target, Target::Album(id) if *id == r.key));
-        featured_card(ui, card, single, &a.name, &tint, run.map(|r| r.cancelled), acts);
+        featured_card(ui, card, single, (&a.name, shelf), &tint, run.map(|r| r.cancelled), acts);
     }
     if !top.is_empty() {
         ui.add_space(28.0);
@@ -1605,7 +1613,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         let row_id = format!("a-releases-{id}-{i}");
         let title = if shelf.title.is_empty() { crate::tr!("nav-albums-singles") } else { &shelf.title };
         let more = matches!(shelf.load, ArtistReleaseLoad::Ready(_));
-        let reached_end = release_card_row(ui, &row_id, title, &shelf.cards, acts, more);
+        let reached_end = release_card_row(ui, &row_id, title, &shelf.cards, Some(&a.name), acts, more);
         let clicked = ui.push_id(&row_id, |ui| match shelf.load {
             ArtistReleaseLoad::Ready(_) => pill(ui, crate::tr!("nav-more-releases"), None, false).clicked() || reached_end,
             ArtistReleaseLoad::Loading(_) => {
@@ -1743,20 +1751,20 @@ fn round_button(ui: &mut Ui, glyph: RoundGlyph, name: &str, tint: &crate::art::P
 
 /// The release to feature: the newest album, or the newest single without one. Newest by
 /// the year on its card; between releases of the same year, the first listed (YouTube Music
-/// lists the latest first). True for a single.
-fn featured_release(shelves: &[crate::backend::ArtistReleaseShelf]) -> Option<(&Card, bool)> {
+/// lists the latest first). True for a single; and the title of the shelf it's on.
+fn featured_release(shelves: &[crate::backend::ArtistReleaseShelf]) -> Option<(&Card, bool, &str)> {
     let year = |c: &Card| c.subtitle.rsplit(" • ").next().and_then(|y| y.trim().parse::<u16>().ok()).unwrap_or(0);
     let newest = |single: bool| {
-        shelves.iter().filter(|s| s.title.starts_with("Single") == single).flat_map(|s| &s.cards)
-            .filter(|c| matches!(c.target, Target::Album(_)))
-            .fold(None, |best: Option<&Card>, c| if best.is_none_or(|b| year(c) > year(b)) { Some(c) } else { best })
+        shelves.iter().filter(|s| s.title.starts_with("Single") == single).flat_map(|s| s.cards.iter().map(|c| (c, s.title.as_str())))
+            .filter(|(c, _)| matches!(c.target, Target::Album(_)))
+            .fold(None, |best: Option<(&Card, &str)>, (c, shelf)| if best.is_none_or(|(b, _)| year(c) > year(b)) { Some((c, shelf)) } else { best })
     };
-    newest(false).map(|c| (c, false)).or_else(|| newest(true).map(|c| (c, true)))
+    newest(false).map(|(c, s)| (c, false, s)).or_else(|| newest(true).map(|(c, s)| (c, true, s)))
 }
 
 /// The featured release as a card: its cover, what it is, its title, its kind and year, and
 /// a round button that downloads it (or, while it downloads, stops that). The card opens it.
-fn featured_card(ui: &mut Ui, card: &Card, single: bool, artist: &str, tint: &crate::art::PageTint, run: Option<bool>, acts: &mut Vec<Action>) {
+fn featured_card(ui: &mut Ui, card: &Card, single: bool, (artist, shelf): (&str, &str), tint: &crate::art::PageTint, run: Option<bool>, acts: &mut Vec<Action>) {
     let Target::Album(id) = &card.target else { return };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(460.0), 88.0), Sense::click());
     let dl = Rect::from_center_size(pos2(rect.right() - 34.0, rect.center().y), Vec2::splat(36.0));
@@ -1773,8 +1781,8 @@ fn featured_card(ui: &mut Ui, card: &Card, single: bool, artist: &str, tint: &cr
     let label = if single { crate::tr!("nav-featured-single") } else { crate::tr!("nav-featured-album") };
     widgets::text_at(ui, pos2(x, rect.top() + 17.0), &label.to_uppercase(), theme::semibold(11.0), tint.dim, w);
     widgets::text_at(ui, pos2(x, rect.top() + 33.0), &card.title, theme::semibold(16.0), theme::text(), w);
-    // "Album • 2025": the artist, whose page this is, left out.
-    let about = card.subtitle.split(" • ").filter(|s| *s != artist).collect::<Vec<_>>().join(" • ");
+    // As on its shelf: "2025" from Albums, "Single • 2025" from Singles & EPs.
+    let about = crate::model::release_subtitle(&card.subtitle, &card.links, Some(artist), Some(shelf));
     widgets::text_at(ui, pos2(x, rect.top() + 55.0), &about, theme::regular(13.0), tint.dim, w);
     let (glyph, name) = match run {
         Some(_) => (icon::X, crate::tr!("ui-cancel-download")),
@@ -5503,7 +5511,7 @@ mod featured_release_tests {
     }
 
     fn featured(shelves: &[ArtistReleaseShelf]) -> Option<(&str, bool)> {
-        featured_release(shelves).map(|(c, single)| (c.title.as_str(), single))
+        featured_release(shelves).map(|(c, single, _)| (c.title.as_str(), single))
     }
 
     /// The newest album, whatever its place on the shelf; the first listed of a year.
