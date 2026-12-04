@@ -8,7 +8,9 @@
 # - Bundled by bundle.sh and signed with a certificate, not ad hoc, so the app's identity
 #   stays the same from install to install and the Keychain's "Always Allow" sticks.
 # - Installed to /Applications/Peach Music.app, without quarantine. The new app is staged
-#   beside the old one and swapped in by rename; if that fails, the old app is put back.
+#   beside the old one and swapped in by rename, to that exact path only. The old app is
+#   deleted once the new one is confirmed in place; if that fails, the old app is put back,
+#   or, if its place is taken, kept and its path and the command to restore it printed.
 # Set YTM_CODESIGN_IDENTITY to sign with another identity (`-` for ad hoc), CARGO_TARGET_DIR
 # to build elsewhere, BWS_PROJECT_ID for another project, and YTM_INSTALL_DEST to install
 # somewhere other than /Applications (a scratch app path, for testing).
@@ -83,15 +85,49 @@ fi
 unset url token
 [ "$xtrace" = no ] || set -x
 
-# Cleanup on any exit: if the old app was moved aside and the new one isn't in its place,
-# the old one goes back before the stage is removed.
-out='' stage='' aside=''
-cleanup() {
-  if [ -n "$aside" ] && [ -d "$aside" ] && [ ! -e "$dest" ]; then
-    mv "$aside" "$dest" && echo "Put the old $dest back." >&2
+# The swap. The old app is moved aside into a fresh stage folder beside it, and the new one
+# renamed into its place. A rename keeps a bundle's device and inode, so after each move the
+# exact path is checked to hold the very bundle that was moved, not one nested in it. The
+# old app is deleted only once the new one is confirmed in place; if that never happens, it
+# goes back if its place is free, and otherwise stays in the stage, with how to restore it.
+out='' stage='' aside='' installed=no
+# Renames $1 to exactly $2, which must not exist: never over it, never into it. $3 is $1's
+# device:inode. BSD mv has no -T, and its -n still moves into an existing folder, so if
+# something took $2 in the meantime, $1 is taken back out of it.
+rename_exact() {
+  if [ -e "$2" ] || [ -L "$2" ]; then
+    echo "$2 is taken: something else put it there." >&2
+    return 1
   fi
-  [ -z "$stage" ] || rm -rf "$stage"
-  [ -z "$out" ] || rm -rf "$out"
+  mv -n "$1" "$2" || return 1
+  [ "$(stat -f %d:%i "$2" 2>/dev/null)" != "$3" ] || return 0
+  echo "$2 is taken: something else put it there." >&2
+  nested="$2/$(basename "$1")"
+  if [ "$(stat -f %d:%i "$nested" 2>/dev/null)" = "$3" ]; then
+    mv -n "$nested" "$1" || echo "Couldn't take $nested back out." >&2
+  fi
+  return 1
+}
+# Single-quoted for the shell, so a printed command can be pasted as it is.
+quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+cleanup() {
+  status=$?
+  [ -z "$out" ] || rm -rf "$out" || true
+  if [ "$installed" = no ] && [ -n "$aside" ] && { [ -e "$aside" ] || [ -L "$aside" ]; }; then
+    if rename_exact "$aside" "$dest" "$(stat -f %d:%i "$aside")"; then
+      echo "Put the old $dest back." >&2
+    else
+      rm -rf "$stage/new.app" 2>/dev/null || true
+      printf '\n\033[1;31m!!! The old app could not be put back. It is kept at:\n    %s\nTo put it back, first move away anything now at %s, then run:\n    mv %s %s\033[0m\n\n' \
+        "$aside" "$dest" "$(quote "$aside")" "$(quote "$dest")" >&2
+      [ "$status" -ne 0 ] || status=1
+      exit "$status"
+    fi
+  fi
+  [ -z "$stage" ] || rm -rf "$stage" || true
+  exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -104,19 +140,24 @@ codesign --verify --strict "$out/Peach Music.app"
 if pgrep -qf "^$dest/Contents/MacOS/ytm-rs\$"; then
   warn "Peach Music is running: the new build takes over when you quit and reopen it."
 fi
-# Staged in a fresh folder beside the old app (the same volume, so moves are renames): a
-# failed copy leaves the old app alone, and a failed swap puts it back.
+# Staged beside the old app (the same volume, so moves are renames): a failed copy leaves
+# the old app alone.
 stage=$(mktemp -d "$(dirname "$dest")/.Peach Music.install.XXXXXX")
 ditto "$out/Peach Music.app" "$stage/new.app"
 xattr -dr com.apple.quarantine "$stage/new.app" 2>/dev/null || true
-if [ -e "$dest" ]; then
+new_id=$(stat -f %d:%i "$stage/new.app")
+if [ -e "$dest" ] || [ -L "$dest" ]; then
   aside="$stage/old.app"
-  mv "$dest" "$aside"
+  rename_exact "$dest" "$aside" "$(stat -f %d:%i "$dest")"
 fi
-if ! mv "$stage/new.app" "$dest"; then
+if ! rename_exact "$stage/new.app" "$dest" "$new_id"; then
   echo "Couldn't move the new app into $dest." >&2
   exit 1
 fi
+installed=yes
+# Confirmed: now the old app can go.
+rm -rf "$stage" || warn "Couldn't remove $stage, which holds the old app."
+stage='' aside=''
 
 echo "Installed $dest ($version, relay: $relay)"
 codesign -dvv "$dest" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier)=' | head -3
