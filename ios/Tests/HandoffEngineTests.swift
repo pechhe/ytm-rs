@@ -32,6 +32,64 @@ final class HandoffEngineTests: XCTestCase {
         XCTAssertEqual(playback.started(generation), true, "Pausing after rendering must not regress to a pending start")
     }
 
+    /// A station that has no sound to give doesn't play as far as the paired Mac is told:
+    /// neither while it connects nor once it needs Retry, which it keeps offering here.
+    func testStationWithNothingToPlayIsNotPlaying() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let radio = RadioModel()
+        let playback = HandoffAppPlayback(player: DjAudioEngine(), radio: radio, store: YtmCoreStore(directory: dir))
+        defer { radio.stop() }
+        // Nothing listens on the discard port: it connects, and retries, with no audio.
+        radio.tune(RadioStation(name: "Refused", url: "http://127.0.0.1:9/stream.mp3", about: "", added: true))
+        let connecting = playback.current().state
+        XCTAssertFalse(connecting.idle)
+        XCTAssertNotNil(connecting.radio)
+        XCTAssertFalse(radio.isPaused)
+        XCTAssertFalse(connecting.playing, "A station with no audio yet must not report playing")
+
+        // An address that isn't a stream fails at once and needs Retry.
+        radio.tune(RadioStation(name: "Not a stream", url: "ftp://127.0.0.1/stream.mp3", about: "", added: true))
+        let failed = await waitUntil(.seconds(5)) { radio.needsRetry }
+        guard failed else { return XCTFail("The station that isn't a stream never needed Retry") }
+        XCTAssertFalse(radio.isPaused, "Not paused: only the missing audio says it isn't playing")
+        let state = playback.current().state
+        XCTAssertFalse(state.idle)
+        XCTAssertEqual(state.radio?.station_name, "Not a stream")
+        XCTAssertFalse(state.playing, "A station needing Retry must not report playing")
+        XCTAssertEqual(radio.playPauseIcon, "arrow.clockwise", "Retry stays on the station's controls")
+    }
+
+    /// A station plays while its sound comes out, and stops counting once what it held has
+    /// played out after the stream gave up. Needs a server whose stream sends a few seconds
+    /// of audio and then refuses to reconnect: `TEST_RUNNER_YTM_RADIO_DRAIN_URL`.
+    func testStationPlaysOnlyUntilItsHeldAudioRunsOut() async throws {
+        guard let url = ProcessInfo.processInfo.environment["YTM_RADIO_DRAIN_URL"] else {
+            throw XCTSkip("Set TEST_RUNNER_YTM_RADIO_DRAIN_URL to a draining stream")
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let radio = RadioModel()
+        let playback = HandoffAppPlayback(player: DjAudioEngine(), radio: radio, store: YtmCoreStore(directory: dir))
+        defer { radio.stop() }
+        radio.tune(RadioStation(name: "Drain", url: url, about: "", added: true))
+
+        let sounding = await waitUntil(.seconds(15)) { playback.current().state.playing }
+        XCTAssertTrue(sounding, "A station whose sound comes out reports playing")
+        XCTAssertTrue(radio.isRendering)
+        let gaveUp = await waitUntil(.seconds(30)) { radio.streamGaveUp }
+        XCTAssertTrue(gaveUp, "The stream never gave up")
+        if gaveUp, !radio.needsRetry {
+            XCTAssertTrue(playback.current().state.playing, "Held audio still playing after the stream gave up counts")
+        }
+        let playedOut = await waitUntil(.seconds(60)) { radio.needsRetry }
+        guard playedOut else { return XCTFail("The held audio never played out") }
+        XCTAssertFalse(radio.isPaused)
+        XCTAssertFalse(playback.current().state.playing, "A played-out station must not report playing")
+    }
+
     private func makeTone(at url: URL) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
         let file = try AVAudioFile(forWriting: url, settings: format.settings)

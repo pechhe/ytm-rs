@@ -161,9 +161,16 @@ private struct AccessoryTitles: View {
 
     var body: some View {
         if placement == .inline {
-            // Too narrow for the reason: its sign, which VoiceOver reads it as.
+            // Too narrow for the reason or the Mac's line: their signs, which VoiceOver
+            // reads them as.
             HStack(spacing: 4) {
                 if let problem = playing.problem { ProblemMark(spoken: problem) }
+                if case .remote = playing {
+                    Image(systemName: "laptopcomputer")
+                        .font(.caption)
+                        .foregroundStyle(.pink)
+                        .accessibilityLabel(Text(verbatim: playing.subtitle))
+                }
                 Text(playing.title)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
@@ -377,16 +384,7 @@ struct PlayerProgress: View {
     var body: some View {
         switch playing {
         case .song:
-            let duration = max(1, player.durationSecs)
-            let position = min(player.positionSecs, duration)
-            HStack(spacing: 10) {
-                Text(Self.time(position))
-                ProgressView(value: position, total: duration)
-                    .tint(.primary)
-                Text("−" + Self.time(duration - position))
-            }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
+            Self.line(position: player.positionSecs, duration: player.durationSecs)
         case .radio:
             let held = radio.bufferRange.map { Double($0.upperBound - $0.lowerBound) / 1000 } ?? 0
             HStack(spacing: 10) {
@@ -400,17 +398,9 @@ struct PlayerProgress: View {
         case let .remote(state):
             if state.track != nil {
                 TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                    let duration = max(1, Double(state.duration_ms) / 1_000)
-                    let position = min(Double(handoff.remotePosition(at: context.date)) / 1_000, duration)
-                    HStack(spacing: 10) {
-                        Text(Self.time(position))
-                        ProgressView(value: position, total: duration)
-                            .tint(.primary)
-                        Text("−" + Self.time(duration - position))
-                    }
+                    Self.line(position: Double(handoff.remotePosition(at: context.date)) / 1_000,
+                              duration: Double(state.duration_ms) / 1_000)
                 }
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
             } else {
                 Text(verbatim: state.subtitle)
                     .font(.caption2)
@@ -418,6 +408,24 @@ struct PlayerProgress: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    /// Elapsed, the bar and what's left; until the length is known, only the time elapsed.
+    private static func line(position: Double, duration: Double) -> some View {
+        HStack(spacing: 10) {
+            if duration > 0 {
+                let position = min(max(0, position), duration)
+                Text(time(position))
+                ProgressView(value: position, total: duration)
+                    .tint(.primary)
+                Text("−" + time(duration - position))
+            } else {
+                Text(time(position))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.secondary)
     }
 
     static func time(_ secs: Double) -> String {

@@ -48,7 +48,10 @@ final class HandoffAppPlayback: HandoffPlayback {
         if session.owner == .radio, let station = radio.currentStation {
             key = [1, tunes]
             state.idle = false
-            state.playing = !radio.isPaused
+            // Playing only while the station's sound comes out: not while it connects, nor once
+            // it has given up with nothing left to play (Retry), so a Mac that plays on keeps
+            // the controls.
+            state.playing = radio.isRendering && !radio.needsRetry
             state.radio = HandoffRadio(station_id: station.url, station_name: station.name, live: radio.isLive)
         } else if let index = player.currentIndex, let track = player.currentTrack {
             key = [2, player.playbackInstance]
