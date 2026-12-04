@@ -317,7 +317,7 @@ impl Loved {
     }
 
     pub fn love(&mut self, db: &LibraryDb, track: &Track) -> anyhow::Result<()> {
-        let input = crate::library_db::track_input(track, crate::ytm::uploaded(&track.id));
+        let input = crate::library_db::track_input(track);
         db.set_loved(&input, true)?;
         std::sync::Arc::make_mut(&mut self.0).insert(track.id.clone());
         Ok(())
@@ -774,6 +774,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Link;
+
+    #[test]
+    fn loving_a_song_with_a_private_artist_link_preserves_its_upload_source() {
+        let dir = std::env::temp_dir().join(format!("ytm-upload-rating-{}-scratch", uuid::Uuid::new_v4()));
+        let db = LibraryDb::open(&dir).unwrap();
+        let track = Track {
+            id: "testVideo01".into(),
+            title: "Private song".into(),
+            artists: vec![Link { name: "Private artist".into(), id: Some("FEmusic_library_privately_owned_artist_detailfixture".into()) }],
+            ..Default::default()
+        };
+
+        Loved::load(&db).love(&db, &track).unwrap();
+
+        let saved = db.all_tracks().unwrap().pop().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(saved.video_id, track.id);
+        assert_eq!(saved.source, "upload");
+        assert!(saved.is_upload);
+    }
 
     #[test]
     fn unlike_duration_defaults_to_600_ms_and_stays_in_range() {
