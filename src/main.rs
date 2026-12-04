@@ -386,6 +386,40 @@ fn hwnd(_: &eframe::CreationContext) -> Option<*mut std::ffi::c_void> {
     None
 }
 
+struct AppLogger(env_logger::Logger);
+
+impl log::Log for AppLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        // The WebSocket client can trace the serialized upgrade, bypassing the
+        // Authorization header's sensitive flag. Even module-specific RUST_LOG
+        // directives must not expose the relay bearer or room URL.
+        let websocket = matches!(metadata.target().split("::").next(), Some("tungstenite" | "tokio_tungstenite"));
+        (!websocket || metadata.level() <= log::Level::Warn) && self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+#[test]
+fn websocket_upgrade_logs_cannot_be_enabled_by_specific_trace_directives() {
+    let logger = AppLogger(env_logger::Builder::new()
+        .parse_filters("trace,tungstenite::handshake::client=trace,tokio_tungstenite::connect=trace")
+        .build());
+    for target in ["tungstenite::handshake::client", "tokio_tungstenite::connect"] {
+        assert!(!log::Log::enabled(&logger, &log::Metadata::builder().target(target).level(log::Level::Trace).build()));
+        assert!(log::Log::enabled(&logger, &log::Metadata::builder().target(target).level(log::Level::Warn).build()));
+    }
+    assert!(log::Log::enabled(&logger, &log::Metadata::builder().target("ytm_rs").level(log::Level::Trace).build()));
+}
+
 /// Log to stderr in debug builds; release builds have no console, so log to a file
 /// next to the settings (overwritten each launch).
 fn init_logging() {
@@ -407,7 +441,10 @@ fn init_logging() {
             builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
     }
-    builder.init();
+    let logger = builder.build();
+    let level = logger.filter();
+    log::set_boxed_logger(Box::new(AppLogger(logger))).expect("install app logger");
+    log::set_max_level(level);
     // Panics in the log too: the default hook only writes to stderr, which an app opened
     // from the menu doesn't have, and some panics end the app.
     let default = std::panic::take_hook();

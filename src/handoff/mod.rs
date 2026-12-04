@@ -6,6 +6,7 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -18,13 +19,18 @@ use ytm_core::handoff::{
 };
 
 use crate::backend::Backend;
-use store::Store;
+use store::{Store, Worker, WriteRequest};
 use transport::{Frame, Inbox, NetEvent};
 pub use wire::now_ms;
 
 pub struct Mac {
     pub local: Device,
-    store: Store,
+    store: Worker,
+    pending: Option<PendingWrite>,
+    ready_inbound: Option<Box<Incoming>>,
+    events: VecDeque<Event>,
+    relay_preference: Option<bool>,
+    forgetting: bool,
     configured_relay: Option<RelayConfig>,
     pub use_relay: bool,
     pub pair_again: bool,
@@ -35,6 +41,7 @@ pub struct Mac {
     pairing_epoch: Arc<AtomicU64>,
     last_epoch: u64,
     pair_until: u64,
+    pair_requested: bool,
     paired: Option<Paired>,
     inbox: Inbox,
     rx: mpsc::Receiver<NetEvent>,
@@ -52,7 +59,7 @@ pub struct Mac {
 
 struct Paired {
     credential: Uuid,
-    pairing: Pairing,
+    pairing: Arc<Pairing>,
     codec: FrameCodec,
     session: Session,
 }
@@ -63,23 +70,40 @@ impl Paired {
         let session = Session::new(local.clone(), &pairing)?;
         Ok(Self {
             credential,
-            pairing,
+            pairing: Arc::new(pairing),
             codec,
             session,
         })
     }
 }
 
-// Only a durable output can leave the codec owner. On storage failure the caller
-// stops the session rather than continuing with its in-memory counters.
-fn committed<T>(
-    codec: &mut FrameCodec,
-    operation: impl FnOnce(&mut FrameCodec) -> Result<T, Error>,
-    persist: impl FnOnce(SequenceCheckpoint) -> anyhow::Result<()>,
-) -> anyhow::Result<Option<T>> {
-    let Ok(value) = operation(codec) else { return Ok(None) };
-    persist(codec.checkpoint())?;
-    Ok(Some(value))
+struct PendingWrite {
+    ack: oneshot::Receiver<bool>,
+    release: Release,
+}
+
+struct Incoming {
+    transport: Transport,
+    id: u64,
+    bytes: Frame,
+    message: Message,
+    received: u64,
+}
+
+// Leave at most one checkpoint in flight. Neither the wire nor playback owner
+// sees its output until the worker acknowledges durability.
+enum Release {
+    Inbound(Box<Incoming>),
+    Outbound { frames: Vec<Frame>, effects: Vec<Effect>, bye: bool },
+    Pair(Box<Paired>, Option<ytm_core::handoff::PairingMessage>, oneshot::Sender<ytm_core::handoff::PairingMessage>),
+    Relay(bool),
+    Clear,
+}
+
+impl Paired {
+    fn write_request(&self, initial: bool) -> WriteRequest {
+        WriteRequest::Checkpoint { credential: self.credential, pairing: Arc::clone(&self.pairing), checkpoint: self.codec.checkpoint(), initial }
+    }
 }
 
 impl Mac {
@@ -97,8 +121,6 @@ impl Mac {
                 None
             }
         };
-        let (tx, rx) = mpsc::channel(96);
-        let (frames, _) = broadcast::channel(48);
         let pair = store.load().and_then(|value| {
             value
                 .map(|(id, pairing, checkpoint)| Paired::open(&local, id, pairing, checkpoint).map_err(|_| anyhow::anyhow!("invalid handoff pairing")))
@@ -107,18 +129,41 @@ impl Mac {
         let pair_again = pair.is_err();
         let fault = pair_again && store.clear().is_err();
         let use_relay = store.use_relay().unwrap_or(false);
-        let mut mac = Self {
+        let store = Worker::spawn(move |request| store.write(request), ctx.clone())?;
+        let mut mac = Self::with_store(local, store, ctx);
+        mac.configured_relay = configured_relay;
+        mac.use_relay = use_relay;
+        mac.pair_again = pair_again;
+        mac.fault = fault;
+        mac.paired = pair.ok().flatten();
+        if mac.paired.is_some() {
+            mac.start_lan(backend);
+            mac.start_relay(backend);
+        }
+        Ok(mac)
+    }
+
+    fn with_store(local: Device, store: Worker, ctx: &egui::Context) -> Self {
+        let (tx, rx) = mpsc::channel(96);
+        let (frames, _) = broadcast::channel(48);
+        Self {
             local,
             store,
-            configured_relay,
-            use_relay,
-            pair_again,
-            fault,
+            pending: None,
+            ready_inbound: None,
+            events: VecDeque::new(),
+            relay_preference: None,
+            forgetting: false,
+            configured_relay: None,
+            use_relay: false,
+            pair_again: false,
+            fault: false,
             holder: None,
             pair_until: 0,
+            pair_requested: false,
             pairing_epoch: Arc::new(AtomicU64::new(0)),
             last_epoch: 0,
-            paired: pair.ok().flatten(),
+            paired: None,
             inbox: Inbox { tx, wake: Some(ctx.clone()) },
             rx,
             frames,
@@ -131,15 +176,11 @@ impl Mac {
             force_state: false,
             latest_presence: None,
             presence: [None; 2],
-        };
-        if mac.paired.is_some() {
-            mac.start_lan(backend);
-            mac.start_relay(backend);
         }
-        Ok(mac)
     }
 
     pub fn peer(&self) -> Option<Device> {
+        if self.forgetting { return None; }
         Some(self.paired.as_ref()?.pairing.peer())
     }
 
@@ -149,7 +190,7 @@ impl Mac {
 
     pub fn peer_transport(&self) -> Option<Transport> {
         let paired = self.paired.as_ref()?;
-        if !paired.session.peer_present() {
+        if self.forgetting || !paired.session.peer_present() {
             return None;
         }
         let now = now_ms();
@@ -170,17 +211,8 @@ impl Mac {
         })
     }
 
-    pub fn set_relay(&mut self, backend: &Backend, on: bool) {
-        if self.store.set_use_relay(on).is_err() {
-            self.fault = true;
-            return;
-        }
-        self.use_relay = on;
-        self.relay = None;
-        self.presence[path(Transport::Relay)] = None;
-        if on {
-            self.start_relay(backend);
-        }
+    pub fn set_relay(&mut self, on: bool) {
+        self.relay_preference = Some(on);
     }
 
     fn start_lan(&mut self, backend: &Backend) {
@@ -205,17 +237,18 @@ impl Mac {
             && pair.pairing.relay.is_some()
         {
             let (tx, rx) = oneshot::channel();
-            backend.spawn(transport::relay(pair.pairing.clone(), self.inbox.clone(), self.frames.clone(), rx));
+            backend.spawn(transport::relay((*pair.pairing).clone(), self.inbox.clone(), self.frames.clone(), rx));
             self.relay = Some(tx);
         }
     }
 
     pub fn begin_pair(&mut self, backend: &Backend) {
-        if self.paired.is_some() || self.holder.is_some() {
+        if self.paired.is_some() || self.holder.is_some() || self.pending.is_some() || self.forgetting {
             return;
         }
-        if self.pair_again && self.store.clear().is_err() {
-            self.fault = true;
+        if self.pair_again && self.fault {
+            self.pair_requested = true;
+            self.submit(WriteRequest::Clear, Release::Clear);
             return;
         }
         // The toggle controls this Mac's connection, not the peer's credentials.
@@ -240,7 +273,7 @@ impl Mac {
     }
 
     pub fn pairing(&self) -> bool {
-        self.holder.is_some()
+        self.holder.is_some() || self.pair_requested
     }
 
     pub fn code(&self) -> Option<&str> {
@@ -251,6 +284,7 @@ impl Mac {
     pub fn cancel_pair(&mut self) {
         self.pairing_epoch.store(0, Ordering::Relaxed);
         self.holder = None;
+        self.pair_requested = false;
         if self.paired.is_none() {
             self.stop_lan();
         }
@@ -262,19 +296,23 @@ impl Mac {
     }
 
     pub fn forget(&mut self) {
-        self.event(Event::Bye);
-        self.reset();
-        if self.store.clear().is_err() {
-            self.fault = true;
-            self.pair_again = true;
-        } else {
-            self.fault = false;
-            self.pair_again = false;
-        }
+        self.forgetting = true;
+        self.events.clear();
+    }
+
+    fn clear_pairing(&mut self) {
+        self.submit(WriteRequest::Clear, Release::Clear);
+    }
+
+    fn submit(&mut self, request: WriteRequest, release: Release) {
+        debug_assert!(self.pending.is_none());
+        self.pending = Some(PendingWrite { ack: self.store.submit(request), release });
     }
 
     fn reset(&mut self) {
         self.paired = None;
+        self.ready_inbound = None;
+        self.events.clear();
         self.relay = None;
         self.stop_lan();
         self.last_state = None;
@@ -289,7 +327,7 @@ impl Mac {
     }
 
     pub fn publish(&mut self, mut state: State, generation: u64) -> Vec<Effect> {
-        if self.paired.is_none() {
+        if self.paired.is_none() || self.pending.is_some() || self.forgetting {
             return vec![];
         }
         let now = now_ms();
@@ -307,7 +345,7 @@ impl Mac {
         }
         state.sent_at_ms = now;
         self.last_state = Some((state.clone(), generation));
-        self.event(Event::LocalState {
+        self.apply(Event::LocalState {
             state,
             playback_generation: generation,
         })
@@ -317,30 +355,26 @@ impl Mac {
         self.force_state = true;
     }
 
-    pub fn event(&mut self, event: Event) -> Vec<Effect> {
+    pub fn event(&mut self, event: Event) {
+        if self.peer().is_some() && self.events.len() < 96 {
+            self.events.push_back(event);
+        }
+    }
+
+    fn apply(&mut self, event: Event) -> Vec<Effect> {
         let Some(pair) = &mut self.paired else {
             return vec![];
         };
+        let bye = matches!(event, Event::Bye);
         let Ok(update) = pair.session.apply(event, now_ms()) else {
             return vec![];
         };
-        for message in update.outbound {
-            if self.frames.receiver_count() == 0 {
-                continue;
-            }
-            match committed(
-                &mut pair.codec,
-                |codec| codec.seal(message, now_ms()),
-                |checkpoint| self.store.save(pair.credential, &pair.pairing, checkpoint),
-            ) {
-                Ok(Some(frame)) => {
-                    let _ = self.frames.send(frame.into());
-                }
-                Ok(None) => (),
-                Err(_) => {
-                    self.storage_failure();
-                    return vec![];
-                }
+        if self.frames.receiver_count() != 0 {
+            let frames: Vec<Frame> = update.outbound.into_iter().filter_map(|msg| pair.codec.seal(msg, now_ms()).ok().map(Into::into)).collect();
+            if !frames.is_empty() {
+                let request = pair.write_request(false);
+                self.submit(request, Release::Outbound { frames, effects: update.effects, bye });
+                return vec![];
             }
         }
         update.effects
@@ -351,16 +385,40 @@ impl Mac {
         if self.holder.is_some() && now >= self.pair_until {
             self.cancel_pair();
         }
-        self.event(Event::Tick)
+        if self.pending.is_none() && self.ready_inbound.is_none() && self.events.is_empty() && !self.forgetting {
+            self.apply(Event::Tick)
+        } else {
+            vec![]
+        }
     }
 
     pub fn active(&self) -> bool {
-        self.holder.is_some() || self.paired.is_some()
+        self.holder.is_some() || self.paired.is_some() || self.pending.is_some() || self.forgetting || self.relay_preference.is_some()
     }
 
     /// Process one item so the playback owner can apply effects and publish again
     /// before the next inbound message (especially an acknowledgment) is opened.
     pub fn poll(&mut self, backend: &Backend) -> Option<Vec<Effect>> {
+        if self.pending.is_some() {
+            return self.release_write(Some(backend));
+        }
+        if self.forgetting {
+            self.apply(Event::Bye);
+            if self.pending.is_none() {
+                self.clear_pairing();
+            }
+            return Some(vec![]);
+        }
+        if let Some(on) = self.relay_preference.take() {
+            self.submit(WriteRequest::Relay(on), Release::Relay(on));
+            return Some(vec![]);
+        }
+        if let Some(effects) = self.dispatch_inbound() {
+            return Some(effects);
+        }
+        if let Some(event) = self.events.pop_front() {
+            return Some(self.apply(event));
+        }
         let now = now_ms();
         let effects = match self.rx.try_recv().ok()? {
             NetEvent::LanReady if self.lan.is_some() => {
@@ -381,7 +439,7 @@ impl Mac {
                     return Some(vec![]);
                 }
                 self.last_announce = Some(now);
-                self.event(Event::Announce)
+                self.apply(Event::Announce)
             }
             NetEvent::Disconnected(transport, id) => {
                 let seen = &mut self.presence[path(transport)];
@@ -400,33 +458,17 @@ impl Mac {
                                 self.pairing_epoch.store(0, Ordering::Relaxed);
                                 self.pair_until = now;
                             }
-                            let mut send = true;
                             if let Some(pairing) = update.pairing {
-                                self.holder = None;
                                 self.pairing_epoch.store(0, Ordering::Relaxed);
-                                let id = Uuid::new_v4();
-                                let Some(checkpoint) = update.initial_checkpoint else {
-                                    self.storage_failure();
-                                    return Some(vec![]);
-                                };
-                                if let Ok(pair) = Paired::open(&self.local, id, pairing, checkpoint)
-                                    && self.store.save(id, &pair.pairing, checkpoint).is_ok()
+                                if let Some(checkpoint) = update.initial_checkpoint
+                                    && let Ok(pair) = Paired::open(&self.local, Uuid::new_v4(), pairing, checkpoint)
                                 {
-                                    self.paired = Some(pair);
-                                    self.pair_again = false;
-                                    self.start_relay(backend);
+                                    self.submit(pair.write_request(true), Release::Pair(Box::new(pair), update.outbound, reply));
                                 } else {
-                                    let _ = store::remove_credential(id);
                                     self.storage_failure();
-                                    send = false;
                                 }
-                            }
-                            if send
-                                && let Some(message) = update.outbound
-                                && reply.send(message).is_err()
-                                && self.paired.is_some()
-                            {
-                                self.forget();
+                            } else if let Some(message) = update.outbound {
+                                let _ = reply.send(message);
                             }
                         }
                         Err(Error::PairingExpired | Error::PairingLocked) => self.cancel_pair(),
@@ -444,38 +486,101 @@ impl Mac {
         let Some(pair) = &mut self.paired else {
             return vec![];
         };
-        let message = committed(
-            &mut pair.codec,
-            |codec| codec.open(&bytes, now),
-            |checkpoint| self.store.save(pair.credential, &pair.pairing, checkpoint),
-        );
-        match message {
-            Ok(Some(message)) => {
-                if matches!(message, Message::State(_) | Message::Hello(_)) {
-                    self.latest_presence = Some((bytes, now));
-                }
-                if message == Message::Bye {
-                    self.latest_presence = None;
-                    self.presence = [None; 2];
-                } else {
-                    self.presence[path(transport)] = Some((id, now));
-                }
-                self.event(Event::Inbound { message, transport })
-            }
-            Ok(None) => {
-                if let Some((last, at)) = &self.latest_presence
-                    && **last == *bytes
-                    && now.saturating_sub(*at) < 1_000
-                {
-                    self.presence[path(transport)] = Some((id, *at));
+        if let Ok(message) = pair.codec.open(&bytes, now) {
+            let request = pair.write_request(false);
+            self.submit(request, Release::Inbound(Box::new(Incoming { transport, id, bytes, message, received: now })));
+        } else if let Some((last, at)) = &self.latest_presence
+            && **last == *bytes
+            && now.saturating_sub(*at) < 1_000
+        {
+            self.presence[path(transport)] = Some((id, *at));
+        }
+        vec![]
+    }
+
+    fn release_write(&mut self, backend: Option<&Backend>) -> Option<Vec<Effect>> {
+        let ok = match self.pending.as_mut()?.ack.try_recv() {
+            Ok(ok) => ok,
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Closed) => false,
+        };
+        let release = self.pending.take().expect("write acknowledged").release;
+        let effects = match release {
+            Release::Clear => {
+                self.reset();
+                self.forgetting = false;
+                self.fault = !ok;
+                self.pair_again = !ok;
+                if std::mem::take(&mut self.pair_requested) && ok && let Some(backend) = backend {
+                    self.begin_pair(backend);
                 }
                 vec![]
             }
-            Err(_) => {
+            Release::Relay(on) => {
+                if ok {
+                    self.use_relay = on;
+                    self.relay = None;
+                    self.presence[path(Transport::Relay)] = None;
+                    if let Some(backend) = backend {
+                        self.start_relay(backend);
+                    }
+                } else {
+                    self.fault = true;
+                }
+                vec![]
+            }
+            _ if !ok => {
+                self.cancel_pair();
                 self.storage_failure();
                 vec![]
             }
+            Release::Pair(pair, message, reply) => {
+                if self.holder.take().is_some() && message.is_some_and(|message| reply.send(message).is_ok()) {
+                    self.paired = Some(*pair);
+                    self.pair_again = false;
+                    if let Some(backend) = backend {
+                        self.start_relay(backend);
+                    }
+                } else {
+                    self.clear_pairing();
+                }
+                vec![]
+            }
+            Release::Outbound { frames, effects, bye } if !self.forgetting || bye => {
+                for frame in frames {
+                    let _ = self.frames.send(frame);
+                }
+                if bye {
+                    self.clear_pairing();
+                }
+                effects
+            }
+            Release::Inbound(inbound) if !self.forgetting => {
+                // Give the UI a chance to republish the actual local snapshot if it
+                // changed while the commit was in flight (e.g. before a pull request).
+                self.ready_inbound = Some(inbound);
+                vec![]
+            }
+            _ => vec![],
+        };
+        Some(effects)
+    }
+
+    fn dispatch_inbound(&mut self) -> Option<Vec<Effect>> {
+        let Incoming { transport, id, bytes, message, received } = *self.ready_inbound.take()?;
+        if transport == Transport::Relay && !self.use_relay {
+            return Some(vec![]);
         }
+        if matches!(message, Message::State(_) | Message::Hello(_)) {
+            self.latest_presence = Some((bytes, received));
+        }
+        if message == Message::Bye {
+            self.latest_presence = None;
+            self.presence = [None; 2];
+        } else {
+            self.presence[path(transport)] = Some((id, received));
+        }
+        Some(self.apply(Event::Inbound { message, transport }))
     }
 }
 

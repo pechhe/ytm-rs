@@ -495,18 +495,25 @@ fn go_live(app: &mut App) {
 }
 
 fn toggle_pause(app: &mut App, snap: &Snapshot) {
+    set_paused(app, !snap.paused);
+}
+
+fn set_paused(app: &mut App, paused: bool) {
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
-        match s.paused_at.take() {
-            Some(p) => s.behind_ms = now - p,
-            None => s.paused_at = Some(s.position(now)),
+        if paused {
+            if s.paused_at.is_none() {
+                s.paused_at = Some(s.position(now));
+            }
+        } else if let Some(p) = s.paused_at.take() {
+            s.behind_ms = now - p;
         }
         return;
     }
-    if snap.paused {
+    if !paused {
         hush_songs(app);
     }
-    app.radio.set_paused(!snap.paused);
+    app.radio.set_paused(paused);
 }
 
 fn capture_toggle(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
@@ -571,8 +578,7 @@ pub(super) fn handoff_command(app: &mut App, command: &ytm_core::handoff::Comman
     use ytm_core::handoff::Command;
     let Some(snap) = on_bar(app) else { return false };
     match command {
-        Command::Pause if !snap.paused => toggle_pause(app, &snap),
-        Command::Resume if snap.paused => toggle_pause(app, &snap),
+        Command::Pause | Command::Resume => set_paused(app, *command == Command::Pause),
         Command::Next => go_live(app),
         Command::Prev => rewind_30(app, &snap),
         _ => (),

@@ -31,7 +31,7 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
     }
     if let Some(mac) = &mut app.device_handoff
         && mac.pairing()
-        && (!app.settings_open || app.settings_tab != super::pages::SettingsTab::Devices || !app.settings_query.is_empty())
+        && !app.settings_open
     {
         mac.cancel_pair();
     }
@@ -168,8 +168,9 @@ fn local_generation(app: &mut App) -> u64 {
 
 pub(super) fn send(app: &mut App, event: Event) {
     publish(app);
-    let effects = app.device_handoff.as_mut().map(|mac| mac.event(event)).unwrap_or_default();
-    apply(app, effects);
+    if let Some(mac) = &mut app.device_handoff {
+        mac.event(event);
+    }
 }
 
 fn apply(app: &mut App, effects: Vec<Effect>) {
@@ -178,8 +179,7 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
             Effect::ApplyCommand(command) => {
                 if !app.jam.guest() && !radio::handoff_command(app, &command) {
                     match command {
-                        Command::Pause if app.playing() => app.audio.send(AudioCmd::PauseFor(app.generation)),
-                        Command::Resume if !app.playing() && !app.buffering => app.toggle(),
+                        Command::Pause | Command::Resume => app.handoff_set_playing(command == Command::Resume),
                         Command::Next => app.next(),
                         Command::Prev => app.prev(),
                         Command::SeekTo(ms) => {
@@ -358,12 +358,50 @@ fn cancel_start(app: &mut App, pending: &PendingStart) {
 
 fn update_front(app: &mut App) {
     let previous = app.handoff_playback.remote_front;
-    let active_local = app.playing() || app.buffering || radio::on_bar(app).is_some_and(|snap| !snap.paused);
+    let local_radio = radio::on_bar(app);
+    let active_local = app.playing() || app.buffering || local_radio.as_ref().is_some_and(|snap| !snap.paused);
+    let idle_local = local_radio.is_none() && app.playing_track().or(app.current()).is_none();
     let remote = app.device_handoff.as_ref().filter(|mac| mac.peer_transport().is_some()).and_then(|mac| mac.peer_state());
-    app.handoff_playback.remote_front = !active_local && remote.is_some_and(|s| !s.idle && (s.playing || previous));
+    app.handoff_playback.remote_front = !active_local && remote.is_some_and(|s| show_remote(s, previous, idle_local));
     if previous != app.handoff_playback.remote_front {
         app.seek_drag = None;
     }
+}
+
+fn show_remote(state: &State, previous: bool, idle_local: bool) -> bool {
+    remote_media(state) && (state.playing || previous || idle_local)
+}
+
+fn remote_media(state: &State) -> bool {
+    !state.idle && (state.track.is_some() || state.radio.is_some())
+}
+
+#[test]
+fn paused_remote_track_is_eligible_with_play_available() {
+    let mut state = State {
+        device: ytm_core::handoff::Device { id: "iphone".into(), name: "iPhone".into(), kind: ytm_core::handoff::DeviceKind::Iphone },
+        playing: false,
+        position_ms: 0,
+        sent_at_ms: 0,
+        duration_ms: 0,
+        track: None,
+        upcoming: Vec::new(),
+        current_index: None,
+        context_name: None,
+        repeat: Default::default(),
+        shuffle: false,
+        dj_mode: false,
+        radio: None,
+        idle: true,
+    };
+    assert!(!remote_media(&state));
+    state.track = Some(Track {
+        video_id: "dQw4w9WgXcQ".into(), title: "Paused fixture".into(), artists: Vec::new(), album: None, artwork_url: None, duration_ms: 0,
+    });
+    state.idle = false;
+    assert!(show_remote(&state, false, true));
+    assert!(!show_remote(&state, false, false));
+    assert_eq!(play_command(state.playing), Command::Resume);
 }
 
 pub(super) fn remote_on_bar(app: &App) -> Option<&State> {
@@ -372,7 +410,7 @@ pub(super) fn remote_on_bar(app: &App) -> Option<&State> {
     }
     let mac = app.device_handoff.as_ref()?;
     mac.peer_transport()?;
-    mac.peer_state().filter(|s| !s.idle)
+    mac.peer_state().filter(|s| remote_media(s))
 }
 
 pub(super) fn remote_toggle(app: &mut App) -> bool {
@@ -402,6 +440,32 @@ fn status(transport: Option<ytm_core::handoff::Transport>) -> &'static str {
     }
 }
 
+fn pairing_controls(mac: &mut crate::handoff::Mac, ui: &mut Ui) {
+    if let Some(code) = mac.code() {
+        ui.label(RichText::new(tr!("handoff-pair-instructions")).color(theme::text_dim()));
+        ui.add_space(8.0);
+        ui.label(RichText::new(code).monospace().size(30.0).color(theme::text()));
+    } else if !mac.lan_failed {
+        ui.label(tr!("handoff-pair-starting"));
+    }
+    if widgets::pill(ui, tr!("handoff-pair-cancel"), None, false).clicked() {
+        mac.cancel_pair();
+    }
+}
+
+pub(super) fn pairing_above_settings(app: &mut App, ui: &mut Ui) -> bool {
+    if let Some(mac) = &mut app.device_handoff
+        && mac.pairing()
+        && (pages::filtering() || app.settings_tab != pages::SettingsTab::Devices)
+    {
+        ui.add_space(24.0);
+        pages::settings_card(ui, |ui| pairing_controls(mac, ui));
+        ui.add_space(12.0);
+        return true;
+    }
+    false
+}
+
 pub(super) fn settings(app: &mut App, ui: &mut Ui) {
     let radio = radio::on_bar(app).is_some();
     let mut push = false;
@@ -421,15 +485,8 @@ pub(super) fn settings(app: &mut App, ui: &mut Ui) {
                 }
             });
         } else if mac.pairing() {
-            if let Some(code) = mac.code() {
-                ui.label(RichText::new(tr!("handoff-pair-instructions")).color(theme::text_dim()));
-                ui.add_space(8.0);
-                ui.label(RichText::new(code).monospace().size(30.0).color(theme::text()));
-            } else if !mac.lan_failed {
-                ui.label(tr!("handoff-pair-starting"));
-            }
-            if widgets::pill(ui, tr!("handoff-pair-cancel"), None, false).clicked() {
-                mac.cancel_pair();
+            if !pages::filtering() {
+                pairing_controls(mac, ui);
             }
         } else {
             let label = if mac.pair_again { tr!("handoff-pair-again") } else { tr!("handoff-pair") };
@@ -457,7 +514,7 @@ pub(super) fn settings(app: &mut App, ui: &mut Ui) {
         };
         pages::setting_row_wide(ui, tr!("handoff-internet"), note, 40.0, |ui| {
             if ui.add_enabled_ui(configured, |ui| pages::toggle(ui, &mut on, tr!("handoff-internet"))).inner.changed() {
-                mac.set_relay(&app.backend, on);
+                mac.set_relay(on);
             }
         });
     });

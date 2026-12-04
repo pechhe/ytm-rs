@@ -1,7 +1,8 @@
 use super::*;
+use std::{sync::mpsc as sync, time::Duration};
 use ytm_core::handoff::{CodeJoiner, Command};
 
-fn paired() -> (FrameCodec, FrameCodec) {
+fn paired() -> (Device, Paired, FrameCodec) {
     let mac = Device {
         id: "mac".into(),
         name: "Mac".into(),
@@ -18,50 +19,71 @@ fn paired() -> (FrameCodec, FrameCodec) {
     let proof = joiner.receive(offer, 100).unwrap().outbound.unwrap();
     let pair_mac = holder.receive(proof, 100).unwrap();
     let pair_phone = joiner.receive(pair_mac.outbound.unwrap(), 100).unwrap();
-    (
-        FrameCodec::new(&mac, &pair_mac.pairing.unwrap(), pair_mac.initial_checkpoint.unwrap()).unwrap(),
-        FrameCodec::new(&phone, &pair_phone.pairing.unwrap(), pair_phone.initial_checkpoint.unwrap()).unwrap(),
-    )
+    let pair = Paired::open(&mac, Uuid::new_v4(), pair_mac.pairing.unwrap(), pair_mac.initial_checkpoint.unwrap()).unwrap();
+    (mac, pair, FrameCodec::new(&phone, &pair_phone.pairing.unwrap(), pair_phone.initial_checkpoint.unwrap()).unwrap())
+}
+
+fn acknowledge(mac: &mut Mac) -> Vec<Effect> {
+    let limit = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(effects) = mac.release_write(None) {
+            return effects;
+        }
+        assert!(std::time::Instant::now() < limit, "store acknowledgement timed out");
+        std::thread::yield_now();
+    }
 }
 
 #[test]
-fn checkpoint_commit_precedes_wire_and_dispatch() {
-    let (mut mac, mut phone) = paired();
-    let original = mac.checkpoint();
-    let mut persisted = None;
-    let msg = Message::Command(Command::Pause);
-    let outbound = committed(
-        &mut mac,
-        |codec| codec.seal(msg.clone(), 100),
-        |checkpoint| {
-            persisted = Some(checkpoint);
-            Ok(())
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(persisted, Some(mac.checkpoint()));
-    assert_ne!(persisted, Some(original));
-    let fail = |_| anyhow::bail!("fixture storage failure");
-    assert!(committed(&mut mac, |codec| codec.seal(msg.clone(), 100), fail).is_err());
-    assert!(committed(&mut phone, |codec| codec.open(&outbound, 100), fail).is_err());
-    let duplicate = committed(&mut phone, |codec| codec.open(&outbound, 100), |_| panic!("replay must not write")).unwrap();
-    assert!(duplicate.is_none());
-}
+fn a_blocked_store_does_not_block_frames_or_release_uncommitted_output() {
+    let (device, pair, mut phone) = paired();
+    let ctx = egui::Context::default();
+    let (entered, writes) = sync::channel();
+    let (unblock, blocked) = sync::channel();
+    let store = Worker::spawn(move |request| {
+        let WriteRequest::Checkpoint { checkpoint, .. } = request else { panic!("expected checkpoint") };
+        entered.send(checkpoint).unwrap();
+        if blocked.recv_timeout(Duration::from_secs(3))? { Ok(()) } else { anyhow::bail!("test store failure") }
+    }, ctx.clone()).unwrap();
+    let mut mac = Mac::with_store(device, store, &ctx);
+    let original = pair.codec.checkpoint();
+    mac.paired = Some(pair);
+    let mut wire = mac.frames.subscribe();
 
-#[test]
-fn authenticated_frame_over_two_links_commits_only_once() {
-    let (mut mac, mut phone) = paired();
-    let message = Message::Command(Command::SeekTo(5_000));
-    let bytes = phone.seal(message.clone(), 500).unwrap();
-    let mut writes = 0;
-    let mut write = |_| {
-        writes += 1;
-        Ok(())
-    };
-    let accepted = committed(&mut mac, |codec| codec.open(&bytes, 500), &mut write).unwrap();
-    let duplicate = committed(&mut mac, |codec| codec.open(&bytes, 501), &mut write).unwrap();
-    assert_eq!(accepted, Some(message));
-    assert_eq!(duplicate, None);
-    assert_eq!(writes, 1);
+    assert!(mac.apply(Event::SendCommand(Command::Pause)).is_empty());
+    let outgoing = writes.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_ne!(outgoing, original);
+    assert!(mac.release_write(None).is_none());
+    assert!(matches!(wire.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    unblock.send(true).unwrap();
+    assert!(acknowledge(&mut mac).is_empty());
+    assert_eq!(phone.open(&wire.try_recv().unwrap(), now_ms()).unwrap(), Message::Command(Command::Pause));
+
+    let inbound: Frame = phone.seal(Message::Command(Command::Resume), now_ms()).unwrap().into();
+    assert!(mac.receive(Transport::Lan, 1, inbound.clone(), now_ms()).is_empty());
+    assert_ne!(writes.recv_timeout(Duration::from_secs(3)).unwrap(), outgoing);
+    let mut ui_frames = 0;
+    for _ in 0..3 {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(mac.tick().is_empty());
+            assert!(mac.release_write(None).is_none());
+            assert!(mac.dispatch_inbound().is_none());
+            ui_frames += 1;
+        });
+        frame.textures_delta.clear();
+    }
+    assert_eq!(ui_frames, 3);
+    unblock.send(true).unwrap();
+    assert!(acknowledge(&mut mac).is_empty());
+    assert!(matches!(mac.dispatch_inbound().unwrap().as_slice(), [Effect::ApplyCommand(Command::Resume)]));
+    assert!(mac.receive(Transport::Relay, 2, inbound, now_ms()).is_empty());
+    assert!(mac.pending.is_none(), "authenticated duplicate must not write");
+
+    let inbound: Frame = phone.seal(Message::Command(Command::Pause), now_ms()).unwrap().into();
+    assert!(mac.receive(Transport::Lan, 1, inbound, now_ms()).is_empty());
+    writes.recv_timeout(Duration::from_secs(3)).unwrap();
+    unblock.send(false).unwrap();
+    assert!(acknowledge(&mut mac).is_empty());
+    assert!(mac.peer().is_none());
+    assert!(mac.pair_again);
 }

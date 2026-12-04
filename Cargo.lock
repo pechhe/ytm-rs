@@ -8317,6 +8317,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2",
  "skrifa",
+ "socket2",
  "souvlaki",
  "symphonia",
  "sys-locale",

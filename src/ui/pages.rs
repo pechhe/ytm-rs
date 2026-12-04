@@ -2357,12 +2357,13 @@ fn settings_body(app: &mut App, ui: &mut Ui, rect: Rect) {
         let side = ((w - col) / 2.0).min(127.0) as i8;
         egui::Frame::new().inner_margin(egui::Margin { left: side, right: side, top: 0, bottom: 0 }).show(ui, |ui| {
             ui.set_width(col);
+            let pairing = super::handoff::pairing_above_settings(app, ui);
             if filtering() {
                 for tab in SettingsTab::ALL {
                     FILTER.with_borrow_mut(|f| f.tab = tab.label());
                     settings_tab(app, ui, tab);
                 }
-                if FILTER.with_borrow(|f| f.total == 0) {
+                if !pairing && FILTER.with_borrow(|f| f.total == 0) {
                     ui.add_space(40.0);
                     ui.label(RichText::new(tr!("settings-no-match", query = app.settings_query.trim())).font(theme::regular(14.0)).color(theme::text_dim()));
                 }

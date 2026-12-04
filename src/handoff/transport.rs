@@ -63,16 +63,23 @@ fn advertise(local: &Device, port: u16) -> Option<mdns_sd::ServiceDaemon> {
     let daemon = mdns_sd::ServiceDaemon::new().ok()?;
     let hostname = format!("peach-{}.local.", local.id);
     let txt = [("v", "1"), ("id", local.id.as_str())];
-    let mut info = mdns_sd::ServiceInfo::new(SERVICE, &local.name, &hostname, "", port, &txt[..]).ok()?.enable_addr_auto();
-    info.set_interfaces(vec![mdns_sd::IfKind::IPv4]);
+    let info = mdns_sd::ServiceInfo::new(SERVICE, &local.name, &hostname, "", port, &txt[..]).ok()?.enable_addr_auto();
     daemon.register(info).ok()?;
     Some(daemon)
 }
 
+fn dual_stack_listener() -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)).into())?;
+    socket.listen(128)?;
+    TcpListener::from_std(socket.into())
+}
+
 pub async fn lan(local: Device, pairing_epoch: Arc<AtomicU64>, inbox: Inbox, frames: broadcast::Sender<Frame>, mut stop: oneshot::Receiver<()>) {
-    // A dual-stack IPv6 wildcard is not portable (IPV6_V6ONLY varies by OS).
-    // Advertise only the IPv4 interfaces served by this listener.
-    let Ok(listener) = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await else {
+    let Ok(listener) = dual_stack_listener() else {
         inbox.send(NetEvent::LanUnavailable);
         return;
     };
@@ -235,8 +242,8 @@ mod tests {
     #[tokio::test]
     async fn closed_pair_path_refuses_upgrade_and_link_exchanges_binary_and_pong() {
         timeout(IO_TIMEOUT, async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
+            let listener = dual_stack_listener().unwrap();
+            let port = listener.local_addr().unwrap().port();
             let (tx, mut rx) = mpsc::channel(8);
             let inbox = Inbox { tx, wake: None };
             let epoch = Arc::new(AtomicU64::new(0));
@@ -249,9 +256,9 @@ mod tests {
                 }
             });
             assert!(
-                matches!(connect_async(format!("ws://{addr}/pair")).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == StatusCode::NOT_FOUND)
+                matches!(connect_async(format!("ws://127.0.0.1:{port}/pair")).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == StatusCode::NOT_FOUND)
             );
-            let (mut link, _) = connect_async(format!("ws://{addr}/link")).await.unwrap();
+            let (mut link, _) = connect_async(format!("ws://[::1]:{port}/link")).await.unwrap();
             assert!(matches!(rx.recv().await, Some(NetEvent::Connected(Transport::Lan))));
             link.send(Message::Text("ping".into())).await.unwrap();
             assert_eq!(link.next().await.unwrap().unwrap(), Message::Text("pong".into()));

@@ -1132,16 +1132,35 @@ impl App {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Toggle);
         }
-        if let Some(at) = self.resume_at {
-            // Last session's song, already counted when it started then (unless it was
-            // another device's).
-            let report = std::mem::take(&mut self.resume_counts);
-            self.play_current_at(at, report);
+        if self.resume_restored() {
             return;
         }
         let playing = self.playing();
         // The media controls catch up in `logic` once the player has switched.
         self.audio.send(if playing { AudioCmd::Pause } else { AudioCmd::Resume });
+    }
+
+    fn resume_restored(&mut self) -> bool {
+        let Some(at) = self.resume_at else { return false };
+        // Last session's song, already counted when it started then (unless it was
+        // another device's).
+        let report = std::mem::take(&mut self.resume_counts);
+        self.play_current_at(at, report);
+        true
+    }
+
+    pub(super) fn handoff_set_playing(&mut self, playing: bool) {
+        if self.queue.index.is_none() {
+            return;
+        }
+        if self.resume_at.is_some() {
+            if playing {
+                self.offline_play_pending = None;
+                self.resume_restored();
+            }
+            return;
+        }
+        self.audio.send(AudioCmd::SetPlayingFor { generation: self.generation, playing });
     }
 
     /// The Shuffle button: on, or off putting the queue back in order (see `Queue::toggle_shuffle`).

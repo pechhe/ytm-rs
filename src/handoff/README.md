@@ -1,7 +1,8 @@
 # Mac playback handoff
 
 **Settings → Devices → Pair iPhone** opens a five-minute pairing window. The
-Mac advertises `_peach-handoff._tcp` over Bonjour (`v=1`, stable device `id`).
+same action is available in Settings search. The Mac advertises
+`_peach-handoff._tcp` over Bonjour (`v=1`, stable device `id`) on IPv4 and IPv6.
 The WebSocket has `/pair` for text PAKE messages (4 KiB cap) and `/link` for
 sealed binary frames (64 KiB cap). The paired iPhone connects to the Mac; the
 Mac does not initiate a LAN connection to the iPhone. See the [protocol
@@ -22,8 +23,9 @@ its own transport preference.
 The profile's `handoff/pair.json` contains the peer metadata and the complete
 codec checkpoint, never the key or relay credentials. It is replaced atomically
 by the single profile owner. A per-pair Keychain item contains the key, relay
-configuration and a checkpoint witness. Keychain is committed first, then the
-profile record, then the corresponding frame may be sent or acted on. A crash
+configuration and a checkpoint witness. A dedicated worker commits Keychain
+first, then the profile record. The UI continues running but holds the
+corresponding frame or playback effect until the worker acknowledges success. A crash
 between the two durable writes or a profile-only restore requires pairing again;
 neither can roll back accepted counters. “Forget” removes both records.
 

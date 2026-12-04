@@ -13,6 +13,34 @@ use ytm_core::handoff::{DeviceKind, Pairing, RelayConfig, SequenceCheckpoint};
 const SERVICE: &str = "Peach Music Handoff";
 const RELAY_OVERRIDE: &str = "relay-override";
 
+pub(super) enum WriteRequest {
+    Checkpoint { credential: Uuid, pairing: std::sync::Arc<Pairing>, checkpoint: SequenceCheckpoint, initial: bool },
+    Relay(bool),
+    Clear,
+}
+
+pub(super) struct Worker(std::sync::mpsc::Sender<(WriteRequest, tokio::sync::oneshot::Sender<bool>)>);
+
+impl Worker {
+    pub fn spawn(mut write: impl FnMut(WriteRequest) -> Result<()> + Send + 'static, wake: egui::Context) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<(WriteRequest, tokio::sync::oneshot::Sender<bool>)>();
+        std::thread::Builder::new().name("handoff-store".into()).spawn(move || {
+            while let Ok((request, ack)) = rx.recv() {
+                let _ = ack.send(write(request).is_ok());
+                wake.request_repaint();
+            }
+        })?;
+        Ok(Self(tx))
+    }
+
+    pub fn submit(&self, request: WriteRequest) -> tokio::sync::oneshot::Receiver<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = self.0.send((request, tx));
+        rx
+    }
+}
+
+
 #[derive(Deserialize, Serialize)]
 struct Record {
     credential: Uuid,
@@ -100,6 +128,20 @@ impl Store {
         bytes.fill(0);
         stored?;
         replace(&self.dir.join("pair.json"), &record)
+    }
+
+    pub(super) fn write(&self, request: WriteRequest) -> Result<()> {
+        match request {
+            WriteRequest::Checkpoint { credential, pairing, checkpoint, initial } => {
+                let result = self.save(credential, &pairing, checkpoint);
+                if initial && result.is_err() {
+                    let _ = remove_credential(credential);
+                }
+                result
+            }
+            WriteRequest::Relay(on) => self.set_use_relay(on),
+            WriteRequest::Clear => self.clear(),
+        }
     }
 
     pub fn clear(&self) -> Result<()> {

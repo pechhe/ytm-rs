@@ -40,6 +40,8 @@ pub enum AudioCmd {
     Pause,
     /// Acknowledged handoff can pause only the playback instance that was transferred.
     PauseFor(u64),
+    /// Remote absolute play intent, including for a decoder that is still loading.
+    SetPlayingFor { generation: u64, playing: bool },
     Resume,
     Stop,
     /// Another song is on its way: with crossfade on, fade this one out instead of
@@ -986,24 +988,34 @@ const PAUSE_AFTER: Duration = Duration::from_millis(PAUSE_FADE_MS as u64 + 60);
 /// The same with the fade off.
 const INSTANT_PAUSE_AFTER: Duration = Duration::from_millis(INSTANT_FADE_MS as u64 + 60);
 
+#[derive(Default)]
+struct PlayIntent(Option<(u64, bool)>);
+
+impl PlayIntent {
+    // Resolve on dequeue: the playback generation can change after the UI queues a command.
+    fn dispatch(&mut self, command: AudioCmd, loaded: u64, wanted: u64) -> Option<AudioCmd> {
+        match command {
+            AudioCmd::PauseFor(generation) => (generation != 0 && generation == loaded && generation == wanted).then_some(AudioCmd::Pause),
+            AudioCmd::SetPlayingFor { generation, playing } if generation != 0 && generation == wanted => {
+                if generation == loaded {
+                    Some(if playing { AudioCmd::Resume } else { AudioCmd::Pause })
+                } else {
+                    self.0 = Some((generation, playing));
+                    None
+                }
+            }
+            AudioCmd::SetPlayingFor { .. } => None,
+            command => Some(command),
+        }
+    }
+
+    fn start_paused(&mut self, generation: u64, fallback: bool) -> bool {
+        self.0.take().filter(|&(target, _)| target == generation).map_or(fallback, |(_, playing)| !playing)
+    }
+}
+
 /// When a pause due at `pause_at` really pauses the players: with the fade turned off
 /// on the way (`instant`), once the rest of it has gone the quick way.
-fn pause_for(expected: u64, loaded: u64, wanted: u64) -> Option<AudioCmd> {
-    (expected != 0 && expected == loaded && expected == wanted).then_some(AudioCmd::Pause)
-}
-
-#[cfg(test)]
-#[test]
-fn a_handoff_pause_cannot_pause_the_next_playback_instance() {
-    // The acknowledgment was valid when the UI queued the effect. The audio owner may
-    // see a new request or a new decoder before it processes the queued pause.
-    let effect = ytm_core::handoff::Effect::PauseLocal { playback_generation: 12 };
-    let ytm_core::handoff::Effect::PauseLocal { playback_generation } = effect else { unreachable!() };
-    assert!(matches!(pause_for(playback_generation, 12, 12), Some(AudioCmd::Pause)));
-    assert!(pause_for(playback_generation, 12, 13).is_none());
-    assert!(pause_for(playback_generation, 13, 13).is_none());
-}
-
 fn pause_due(pause_at: Option<Instant>, instant: bool, now: Instant) -> Option<Instant> {
     match instant {
         true => pause_at.map(|at| at.min(now + INSTANT_PAUSE_AFTER)),
@@ -1897,6 +1909,7 @@ fn run(
 
     // Generation of the source currently in the player (0 = nothing loaded).
     let mut current: u64 = 0;
+    let mut play_intent = PlayIntent::default();
     // Generation most recently queued for local DJ BPM/key analysis.
     let mut dj_analyzed_gen: u64 = 0;
     let mut shared: Option<Arc<Shared>> = None;
@@ -1976,19 +1989,20 @@ fn run(
         };
         let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
         let command = match rx.recv_timeout(timeout) {
-            Ok(AudioCmd::PauseFor(generation)) => match pause_for(generation, current, status.wanted_gen.load(Ordering::Acquire)) {
+            Ok(command) => match play_intent.dispatch(command, current, status.wanted_gen.load(Ordering::Acquire)) {
                 Some(command) => Ok(command),
                 None => continue,
             },
             other => other,
         };
         match command {
-            Ok(AudioCmd::PauseFor(_)) => unreachable!("generation-gated pause was resolved"),
+            Ok(AudioCmd::PauseFor(_) | AudioCmd::SetPlayingFor { .. }) => unreachable!("generation-gated play intent was resolved"),
             Ok(AudioCmd::Start { generation, mut decoder, shared: s, at, paused }) => {
                 if generation != status.wanted_gen.load(Ordering::Relaxed) {
                     log::debug!("audio: dropping stale generation {generation}");
                     continue;
                 }
+                let paused = play_intent.start_paused(generation, paused);
                 log::debug!("audio: start generation {generation}");
                 // Starting up again after being let go is the listener's doing, not the next
                 // song coming along: a speaker that failed gets another go.
@@ -2750,6 +2764,36 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_handoff_pause_is_fenced_at_owner_dispatch() {
+        let (tx, rx) = unbounded();
+        let mut owner = PlayIntent::default();
+        let generation = AtomicU64::new(12);
+        tx.send(AudioCmd::PauseFor(generation.load(Ordering::Relaxed))).unwrap();
+        tx.send(AudioCmd::PauseFor(13)).unwrap();
+        generation.store(13, Ordering::Release);
+        assert!(owner.dispatch(rx.try_recv().unwrap(), 12, generation.load(Ordering::Acquire)).is_none());
+        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), 13, generation.load(Ordering::Acquire)), Some(AudioCmd::Pause)));
+    }
+
+    #[test]
+    fn queued_absolute_play_intents_keep_the_latest_without_waiting_for_status() {
+        let (tx, rx) = unbounded();
+        let mut owner = PlayIntent::default();
+        for playing in [false, true] {
+            tx.send(AudioCmd::SetPlayingFor { generation: 12, playing }).unwrap();
+        }
+        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), 12, 12), Some(AudioCmd::Pause)));
+        assert!(matches!(owner.dispatch(rx.try_recv().unwrap(), 12, 12), Some(AudioCmd::Resume)));
+        for playing in [true, false] {
+            tx.send(AudioCmd::SetPlayingFor { generation: 13, playing }).unwrap();
+        }
+        for cmd in rx.try_iter() {
+            assert!(owner.dispatch(cmd, 12, 13).is_none());
+        }
+        assert!(owner.start_paused(13, false));
+    }
 
     #[test]
     fn cast_position_accounts_for_the_burst_and_stays_at_the_seek_target_until_playback() {
