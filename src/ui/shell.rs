@@ -1875,15 +1875,116 @@ fn tempo_slider(ui: &mut Ui, name: &str, value: &str, v: &mut f32, range: (f32, 
 /// How far above the player bar's progress line, along its top edge, a press still grabs it.
 const SEEK_LIP: f32 = 6.0;
 
+/// The player bar's grid, the same whether a song or a station is on it.
+pub(super) struct BarGrid {
+    /// Inside the bar's padding.
+    pub row: Rect,
+    pub cy: f32,
+    /// The cover's side.
+    pub art_side: f32,
+    /// Stock YouTube Music's order: the transport on the left, the song in the middle.
+    pub song_middle: bool,
+    /// The transport's middle, before the time moves it up or down.
+    pub transport: Pos2,
+}
+
+pub(super) fn bar_grid(chrome: &crate::preset::Chrome, full: Rect) -> BarGrid {
+    let [pad_x, pad_top] = chrome.bar_pad.unwrap_or([16.0, 6.0]);
+    let row = Rect::from_min_max(pos2(full.left() + pad_x, full.top() + pad_top), pos2(full.right() - pad_x, full.bottom()));
+    let cy = row.center().y;
+    let song_middle = chrome.bar_layout == crate::preset::BarLayout::SongMiddle;
+    let x = if song_middle { row.left() + 130.0 } else { row.center().x };
+    BarGrid {
+        row,
+        cy,
+        art_side: chrome.thumb_px.unwrap_or(full.height() - 26.0).clamp(28.0, 64.0),
+        song_middle,
+        transport: pos2(x + chrome.transport_shift + chrome.transport_shift_frac * full.width(), cy),
+    }
+}
+
+/// One of the transport's buttons, round `at`; lit (with a dot under it) when `active`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transport_button(ui: &mut Ui, chrome: &crate::preset::Chrome, at: Pos2, glyph: char, name: &str, active: bool, size: f32, accent: Color32, dot_floor: f32) -> bool {
+    let size = size * chrome.icon_scale.clamp(0.75, 1.5) * chrome.transport_scale.clamp(0.75, 1.5);
+    let r = Rect::from_center_size(at, Vec2::splat(size + 16.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+    if matches!(glyph, icon::SKIP_BACK | icon::SKIP_FORWARD) {
+        child.multiply_opacity(chrome.side_alpha.clamp(0.5, 1.0));
+    }
+    let resp = icon_button(&mut child, glyph, size, name, active);
+    if active {
+        ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 2.0).min(dot_floor)), 2.0, accent);
+    }
+    resp.clicked()
+}
+
+/// The bar's Play button, as the theme draws it: a pause while `playing`, a spinner while
+/// `buffering`. No wider than `fit`.
+pub(super) fn play_button(app: &App, ui: &mut Ui, center: Pos2, playing: bool, buffering: bool, now: f64, fit: f32) -> egui::Response {
+    let play_size = app.look().chrome.play_scale.clamp(0.8, 1.5).min(fit / 46.0);
+    let pr = Rect::from_center_size(center, Vec2::splat(46.0 * play_size));
+    let presp = ui.interact(pr, ui.scope_id().with("play"), Sense::click());
+    let presp = named(presp, if playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let ph = theme::anim_bool(ui.ctx(), presp.id.with("h"), presp.hovered(), 0.15);
+    let controls = &app.look().app.controls;
+    let scale = play_size * if presp.is_pointer_button_down_on() { 0.92 } else { 1.0 + (controls.play_hover_scale - 1.0) * ph };
+    use crate::preset::PlayButton;
+    let kind = if app.look().app.accent_controls || app.accent_controls { PlayButton::Accent } else { app.look().chrome.play_button };
+    let glyph = match kind {
+        PlayButton::Disc => {
+            let rest = if theme::light() { theme::text() } else { Color32::WHITE };
+            ui.painter().circle_filled(center, 23.0 * scale, rest);
+            theme::on_text()
+        }
+        PlayButton::Bare => {
+            ui.painter().circle_filled(center, 23.0 * scale, theme::glass(0.1 * ph));
+            theme::text()
+        }
+        PlayButton::Ghost => {
+            ui.painter().circle_filled(center, 23.0 * scale, theme::glass(0.1 + 0.05 * ph));
+            ui.painter().circle_stroke(center, 23.0 * scale, egui::Stroke::new(1.0, theme::glass(0.2)));
+            theme::text()
+        }
+        PlayButton::Accent => {
+            let a = app.accent_color();
+            ui.painter().circle_filled(center, 23.0 * scale, a);
+            theme::on_fill(a)
+        }
+    };
+    let morph = theme::anim_bool(ui.ctx(), "play-morph", playing || buffering, 0.18);
+    if buffering {
+        let a = now as f32 * 6.0;
+        ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(
+            (0..20).map(|i| {
+                let t = a + i as f32 * 0.22;
+                center + vec2(t.cos(), t.sin()) * 9.0
+            })
+            .collect(),
+            egui::epaint::PathStroke::new(2.5, glyph),
+        )));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    } else if morph > 0.5 {
+        widgets::pause_bars(ui, center, 8.0 * (2.0 * morph - 1.0).max(0.4), glyph);
+    } else {
+        widgets::play_triangle(ui, center, 8.5 * (1.0 - 2.0 * morph).max(0.4), glyph);
+    }
+    presp
+}
+
 pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let full = ui.max_rect();
-    // A click on the bar's empty space opens Now playing, or closes it, as on the website.
-    // Registered first, so everything on the bar keeps its own clicks.
-    if ui.interact(full, ui.scope_id().with("bar-np"), Sense::click()).clicked() {
-        app.actions.push(Action::OpenNowPlaying(!app.np_open));
+    // A station on: the bar is the radio's (see `radio::bar`).
+    let radio = super::radio::on_bar(app);
+    if radio.is_none() {
+        // A click on the bar's empty space opens Now playing, or closes it, as on the website.
+        // Registered first, so everything on the bar keeps its own clicks.
+        if ui.interact(full, ui.scope_id().with("bar-np"), Sense::click()).clicked() {
+            app.actions.push(Action::OpenNowPlaying(!app.np_open));
+        }
+        // A finger swiping up the bar opens it too, and down closes it.
+        super::bar_swipe::swipe(app, ui.ctx(), full, "bar", None);
     }
-    // A finger swiping up the bar opens it too, and down closes it.
-    super::bar_swipe::swipe(app, ui.ctx(), full, "bar", None);
     // A floating bar is rounded: keep the progress line clear of its corners.
     let look = app.look();
     let inset = if look.chrome.player_bar == crate::preset::PlayerBar::Floating { look.chrome.bar_radius.min(full.height() / 2.0) } else { 0.0 };
@@ -1916,6 +2017,9 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("bar-shadow")));
             vgradient(&p, Rect::from_min_max(pos2(full.left(), full.top() - px), pos2(full.right(), full.top())), Color32::TRANSPARENT, theme::shade(a));
         }
+    }
+    if let Some(snap) = radio {
+        return super::radio::bar(app, ui, &snap, now);
     }
     let status = app.audio.status.clone();
     let track = app.current().cloned();
@@ -2098,12 +2202,9 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         app.actions.push(Action::Seek(t));
     }
 
-    let [pad_x, pad_top] = chrome.bar_pad.unwrap_or([16.0, 6.0]);
-    let row = Rect::from_min_max(pos2(full.left() + pad_x, full.top() + pad_top), pos2(full.right() - pad_x, full.bottom()));
-    let cy = row.center().y;
+    let grid = bar_grid(chrome, full);
+    let (row, cy, song_middle) = (grid.row, grid.cy, grid.song_middle);
     let time_under = chrome.time_at == crate::preset::TimeAt::UnderTransport;
-    // Stock YouTube Music's order: the transport on the left, the song in the middle.
-    let song_middle = chrome.bar_layout == crate::preset::BarLayout::SongMiddle;
     let bar_scale = chrome.icon_scale.clamp(0.75, 1.5);
     let bar_rest = chrome.icon_alpha.clamp(0.5, 1.0);
 
@@ -2118,7 +2219,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let time_w = time_g.as_ref().map_or(0.0, |_| time_galley(0.0, true).size().x);
     // Where the song starts: at the left, or just right of the left-hand transport, the
     // middle of what's left then being about the bar's.
-    let art_side = chrome.thumb_px.unwrap_or(full.height() - 26.0).clamp(28.0, 64.0);
+    let art_side = grid.art_side;
     let show_dislike = app.rating_settings.player_button;
     let song_tail = if show_dislike { 116.0 } else { 80.0 };
     let title_w = |room: f32| (row.width() * 0.3 - 110.0).max(80.0).min(room).max(10.0);
@@ -2394,20 +2495,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let accent = app.accent_color();
     // Active dots stay inside a short bar, clear of a progress line along its bottom.
     let dot_floor = full.bottom() - 5.0 - if at_bottom { progress_px } else { 0.0 };
-    let center = if song_middle { pos2(row.left() + 130.0, cy) } else { pos2(row.center().x, cy) } + vec2(chrome.transport_shift + chrome.transport_shift_frac * full.width(), if time_under { -9.0 } else if time_over { 12.0 } else { 0.0 });
+    let center = grid.transport + vec2(0.0, if time_under { -9.0 } else if time_over { 12.0 } else { 0.0 });
     let ctl = |ui: &mut Ui, dx: f32, glyph: char, name: &str, active: bool, size: f32| -> bool {
-        let size = size * bar_scale * chrome.transport_scale.clamp(0.75, 1.5);
-        let dx = dx * chrome.transport_gap.clamp(0.7, 1.5);
-        let r = Rect::from_center_size(center + vec2(dx, 0.0), Vec2::splat(size + 16.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-        if matches!(glyph, icon::SKIP_BACK | icon::SKIP_FORWARD) {
-            child.multiply_opacity(chrome.side_alpha.clamp(0.5, 1.0));
-        }
-        let resp = icon_button(&mut child, glyph, size, name, active);
-        if active {
-            ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 2.0).min(dot_floor)), 2.0, accent);
-        }
-        resp.clicked()
+        let at = center + vec2(dx * chrome.transport_gap.clamp(0.7, 1.5), 0.0);
+        transport_button(ui, chrome, at, glyph, name, active, size, accent, dot_floor)
     };
     let (outer, inner) = if tight { (108.0, 56.0) } else { (124.0, 64.0) };
     if ctl(ui, -outer, icon::SHUFFLE, crate::tr!("ui-shuffle"), app.queue.shuffled(), 18.0) {
@@ -2427,53 +2518,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if ctl(ui, outer, rep_icon, crate::tr!("ui-repeat"), rep_on, 18.0) {
         app.queue.repeat = app.queue.repeat.next();
     }
-    let play_size = chrome.play_scale.clamp(0.8, 1.5);
-    let pr = Rect::from_center_size(center, Vec2::splat(46.0 * play_size));
-    let presp = ui.interact(pr, ui.scope_id().with("play"), Sense::click());
-    let presp = named(presp, if playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let ph = theme::anim_bool(ui.ctx(), presp.id.with("h"), presp.hovered(), 0.15);
-    let controls = &app.look().app.controls;
-    let scale = play_size * if presp.is_pointer_button_down_on() { 0.92 } else { 1.0 + (controls.play_hover_scale - 1.0) * ph };
-    use crate::preset::PlayButton;
-    let kind = if app.look().app.accent_controls || app.accent_controls { PlayButton::Accent } else { app.look().chrome.play_button };
-    let glyph = match kind {
-        PlayButton::Disc => {
-            let rest = if theme::light() { theme::text() } else { Color32::WHITE };
-            ui.painter().circle_filled(center, 23.0 * scale, rest);
-            theme::on_text()
-        }
-        PlayButton::Bare => {
-            ui.painter().circle_filled(center, 23.0 * scale, theme::glass(0.1 * ph));
-            theme::text()
-        }
-        PlayButton::Ghost => {
-            ui.painter().circle_filled(center, 23.0 * scale, theme::glass(0.1 + 0.05 * ph));
-            ui.painter().circle_stroke(center, 23.0 * scale, egui::Stroke::new(1.0, theme::glass(0.2)));
-            theme::text()
-        }
-        PlayButton::Accent => {
-            let a = app.accent_color();
-            ui.painter().circle_filled(center, 23.0 * scale, a);
-            theme::on_fill(a)
-        }
-    };
-    let morph = theme::anim_bool(ui.ctx(), "play-morph", playing || app.buffering, 0.18);
-    if app.buffering {
-        let a = now as f32 * 6.0;
-        ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(
-            (0..20).map(|i| {
-                let t = a + i as f32 * 0.22;
-                center + vec2(t.cos(), t.sin()) * 9.0
-            })
-            .collect(),
-            egui::epaint::PathStroke::new(2.5, glyph),
-        )));
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-    } else if morph > 0.5 {
-        widgets::pause_bars(ui, center, 8.0 * (2.0 * morph - 1.0).max(0.4), glyph);
-    } else {
-        widgets::play_triangle(ui, center, 8.5 * (1.0 - 2.0 * morph).max(0.4), glyph);
-    }
+    let presp = play_button(app, ui, center, playing, app.buffering, now, f32::INFINITY);
+    let pr = presp.rect;
     if presp.clicked() {
         app.toggle();
     }
@@ -2599,6 +2645,20 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     // Volume: a slider beside its icon, or in a narrow window the icon alone with the
     // slider in a small popup above it while the pointer is over either. A theme that
     // hides the volume hides only the slider in the bar: the icon and its popup stay.
+    let vi = volume_control(app, ui, full, rx, cy, compact_vol);
+    if let Some(g) = time_g.filter(|_| show_time) {
+        let gap = if compact_vol { 4.0 } else { 10.0 };
+        let right = vi.left() - gap;
+        let at = pos2(right - g.size().x, cy - g.size().y / 2.0);
+        let hit = Rect::from_x_y_ranges(right - time_w..=right, at.y..=at.y + g.size().y);
+        widgets::time_toggle(ui, hit, at, g, time_c, &mut app.time_left);
+    }
+}
+
+/// The bar's volume, its right edge at `rx`: a slider beside its icon, or `compact`, the
+/// icon alone with the slider in a small popup above it while the pointer is over either.
+/// Gives the icon's rect.
+pub(super) fn volume_control(app: &mut App, ui: &mut Ui, full: Rect, rx: f32, cy: f32, compact_vol: bool) -> Rect {
     let vol = app.audio.volume();
     let vi = if compact_vol {
         Rect::from_center_size(pos2(rx - 16.0, cy), Vec2::splat(32.0))
@@ -2637,13 +2697,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if mresp.clicked() {
         super::mini::toggle_mute(app, ui);
     }
-    if let Some(g) = time_g.filter(|_| show_time) {
-        let gap = if compact_vol { 4.0 } else { 10.0 };
-        let right = vi.left() - gap;
-        let at = pos2(right - g.size().x, cy - g.size().y / 2.0);
-        let hit = Rect::from_x_y_ranges(right - time_w..=right, at.y..=at.y + g.size().y);
-        widgets::time_toggle(ui, hit, at, g, time_c, &mut app.time_left);
-    }
+    vi
 }
 
 /// Where Mute keeps the volume to go back to (the player bar's and the mini player's).

@@ -153,10 +153,6 @@ impl Radio {
         self.output.stop();
     }
 
-    pub fn playing(&self) -> bool {
-        self.session.lock().unwrap().is_some() && !self.output.paused.load(Ordering::Relaxed)
-    }
-
     pub fn set_paused(&self, paused: bool) {
         if self.session.lock().unwrap().is_some() {
             self.output.set_paused(paused);

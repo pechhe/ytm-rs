@@ -708,7 +708,7 @@ impl App {
             self.refresh();
         }
         if space {
-            self.toggle();
+            super::radio::toggle_front(self);
         }
         if back {
             self.nav_back(ctx);

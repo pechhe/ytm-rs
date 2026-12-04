@@ -3,9 +3,12 @@
 
 use std::sync::{Arc, Mutex};
 
+mod bar;
 mod on_air;
 mod stations;
 mod tape;
+
+pub(super) use bar::bar;
 
 use std::time::Duration;
 
@@ -43,6 +46,11 @@ pub struct RadioUi {
     gain: Option<f32>,
     /// The song player was playing last frame.
     song_playing: bool,
+    /// The station is what's in front: it was played after the last song started, so the
+    /// player bar is the radio's while it's on (see `on_bar`).
+    front: bool,
+    /// What the OS's media controls were last told about the station: title and artist.
+    media_shown: Option<(String, String)>,
     view: View,
     /// The search / add-stream panel is open.
     finding: bool,
@@ -55,14 +63,35 @@ pub(super) fn logic(app: &mut App) {
     let song = app.playing();
     let started = song && !app.radio_ui.song_playing;
     app.radio_ui.song_playing = song;
-    if started && app.radio.playing() {
-        // A song was started: the radio pauses, keeping its place.
-        app.radio.set_paused(true);
+    let snap = snapshot(app);
+    let station_playing = snap.station.is_some() && !snap.paused;
+    if started && station_playing {
+        // A song was started: the radio pauses, keeping its place (and its recording).
+        pause_station(app);
+    }
+    let was = app.radio_ui.front;
+    app.radio_ui.front = in_front(was, started, song, station_playing);
+    // Now playing is the song's, with no way back to it from the radio's bar.
+    if app.radio_ui.front && !was && app.np_open {
+        app.actions.push(Action::OpenNowPlaying(false));
     }
     let gain = app.audio.slider_gain();
     if app.radio_ui.gain != Some(gain) {
         app.radio_ui.gain = Some(gain);
         app.radio.set_volume(gain);
+    }
+}
+
+/// Whether the station is in front of the songs, from whether it was: a song starting puts
+/// the songs in front, and the station playing with no song playing puts it back. Either
+/// paused, the one last in front stays there.
+fn in_front(was: bool, song_started: bool, song_playing: bool, station_playing: bool) -> bool {
+    if song_started {
+        false
+    } else if station_playing && !song_playing {
+        true
+    } else {
+        was
     }
 }
 
@@ -134,11 +163,110 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     });
 }
 
-pub(super) fn stations_bar_top(app: &mut App, ui: &Ui, snap: &Snapshot) -> Option<f32> {
-    (app.radio_ui.view == View::Stations && snap.station.is_some()).then(|| {
-        stations::live_bar(app, ui.ctx(), ui.available_rect_before_wrap(), snap).top()
-    })
+/// The station, while the player bar is the radio's: it's on, and in front of the songs.
+pub(super) fn on_bar(app: &mut App) -> Option<Snapshot> {
+    if !app.radio_ui.front || app.playing() {
+        return None;
+    }
+    let snap = snapshot(app);
+    snap.station.is_some().then_some(snap)
 }
+
+/// Play or pause, from the keyboard, the tray or the OS: whichever the player bar shows.
+pub(super) fn toggle_front(app: &mut App) {
+    match on_bar(app) {
+        Some(snap) => toggle_pause(app, &snap),
+        None => app.toggle(),
+    }
+}
+
+/// The OS's media keys while the bar is the radio's: play and pause the station, Next goes
+/// live and Previous back 30 seconds, as the bar's own buttons. Whether it was the radio's.
+pub(super) fn media_key(app: &mut App, ev: &souvlaki::MediaControlEvent) -> bool {
+    let Some(snap) = on_bar(app) else { return false };
+    let Some(key) = RadioKey::of(ev, snap.paused) else { return false };
+    match key {
+        RadioKey::Toggle => toggle_pause(app, &snap),
+        RadioKey::Live => go_live(app),
+        RadioKey::Back => rewind_30(app, &snap),
+        RadioKey::Nothing => {}
+    }
+    true
+}
+
+/// What one of the OS's media keys does to the station.
+#[derive(Debug, PartialEq)]
+enum RadioKey {
+    /// Play or pause, as the bar's middle button.
+    Toggle,
+    Live,
+    /// Back 30 seconds.
+    Back,
+    /// Already as asked (play while playing): the station's still, but the songs keep out.
+    Nothing,
+}
+
+impl RadioKey {
+    /// None: not the station's (a seek, the volume), for the song player as before.
+    fn of(ev: &souvlaki::MediaControlEvent, paused: bool) -> Option<Self> {
+        use souvlaki::MediaControlEvent as E;
+        Some(match ev {
+            E::Toggle => Self::Toggle,
+            E::Play if paused => Self::Toggle,
+            E::Pause | E::Stop if !paused => Self::Toggle,
+            E::Play | E::Pause | E::Stop => Self::Nothing,
+            E::Next => Self::Live,
+            E::Previous => Self::Back,
+            _ => return None,
+        })
+    }
+}
+
+/// The OS's media controls follow the bar: the station while it's the radio's, and back to
+/// the song after. Whether they show the station.
+pub(super) fn sync_media(app: &mut App) -> bool {
+    let Some(snap) = on_bar(app) else {
+        if app.radio_ui.media_shown.take().is_some()
+            && let Some(t) = app.playing_track().or(app.current()).cloned()
+        {
+            app.show_in_media(&t);
+        }
+        return false;
+    };
+    let shown = (station_name(&snap), media_line(app, &snap));
+    let Some(m) = &mut app.media else { return true };
+    if app.radio_ui.media_shown.as_ref() != Some(&shown) {
+        m.set_track(&shown.0, &shown.1, None, None, None);
+        app.radio_ui.media_shown = Some(shown);
+    }
+    // Play and pause come here, for the station, rather than straight to the song player.
+    m.set_direct(false);
+    let into = snap.position_ms.zip(snap.span).map_or(0, |(p, (from, _))| (p - from).max(0));
+    m.sync(!snap.paused, false, Duration::from_millis(into as u64));
+    true
+}
+
+/// The OS's line under the station's name: the song captured at what's being heard, or
+/// live, or what's on.
+fn media_line(app: &App, snap: &Snapshot) -> String {
+    match (heard_now(app, snap), snap.position_ms) {
+        (Some(song), _) => song,
+        (None, Some(pos)) if behind_ms(snap, pos) < LIVE_MS => crate::tr!("radio-live").to_owned(),
+        _ => on_air(snap),
+    }
+}
+
+/// The song captured at what's being heard, as "Title · Artist": one heard on this station
+/// in the few minutes before it.
+fn heard_now(app: &App, snap: &Snapshot) -> Option<String> {
+    let pos = snap.position_ms?;
+    let station = &snap.station.as_ref()?.name;
+    let c = app.radio_ui.history.rows.iter().find(|c| c.raw.station == *station && (pos - HEARD_FOR_MS..=pos).contains(&c.raw.heard_at_ms))?;
+    Some(format!("{} · {}", c.raw.title, c.raw.artist))
+}
+
+/// How long a captured song is taken to go on for, a song's usual length.
+const HEARD_FOR_MS: i64 = 4 * 60_000;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -379,11 +507,15 @@ fn toggle_pause(app: &mut App, snap: &Snapshot) {
 
 fn capture_toggle(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     if widgets::chip(ui, crate::tr!("radio-capture"), snap.capturing).clicked() {
-        if let Some(sample) = &mut app.radio_ui.sample {
-            sample.capturing = !snap.capturing;
-        } else {
-            app.radio.set_capture(!snap.capturing);
-        }
+        set_capture(app, !snap.capturing);
+    }
+}
+
+fn set_capture(app: &mut App, on: bool) {
+    if let Some(sample) = &mut app.radio_ui.sample {
+        sample.capturing = on;
+    } else {
+        app.radio.set_capture(on);
     }
 }
 
@@ -395,11 +527,16 @@ fn rewind_30(app: &mut App, snap: &Snapshot) {
 
 fn ask(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     if ui.add_enabled_ui(!snap.asking && snap.span.is_some(), |ui| pill(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL), true)).inner.clicked() {
-        if let Some(s) = &mut app.radio_ui.sample {
-            s.asking_since = Some(now_ms());
-        } else {
-            app.radio.identify_now();
-        }
+        identify(app);
+    }
+}
+
+/// "What's this song?": what's on at the moment being heard.
+fn identify(app: &mut App) {
+    if let Some(s) = &mut app.radio_ui.sample {
+        s.asking_since = Some(now_ms());
+    } else {
+        app.radio.identify_now();
     }
 }
 
@@ -463,7 +600,10 @@ enum Act {
     Remove(String),
 }
 
-fn pause_station_for_capture(app: &mut App) {
+/// A song takes over: the station pauses where it is, still recording, and the bar is the
+/// song's.
+fn pause_station(app: &mut App) {
+    app.radio_ui.front = false;
     if let Some(s) = &mut app.radio_ui.sample {
         s.paused_at.get_or_insert(now_ms() - s.behind_ms);
     } else {
@@ -472,7 +612,7 @@ fn pause_station_for_capture(app: &mut App) {
 }
 
 pub(super) fn open_capture(app: &mut App, track: Track) {
-    pause_station_for_capture(app);
+    pause_station(app);
     // A failed load leaves its song in the queue but nothing in the player to resume.
     if app.audio.status.paused(app.generation) && app.playing_song().is(&track.id) {
         app.toggle();
@@ -484,7 +624,7 @@ pub(super) fn open_capture(app: &mut App, track: Track) {
 fn apply(app: &mut App, act: Act) {
     match act {
         Act::Play(t) => {
-            pause_station_for_capture(app);
+            pause_station(app);
             app.play_list(vec![t], 0);
         }
         Act::Like(t, epoch) => {
@@ -853,14 +993,47 @@ fn length(ms: i64) -> String {
     if m >= 60 { crate::tr!("radio-hours", h = m / 60, m = m % 60) } else { crate::tr!("radio-minutes", m = m) }
 }
 
-/// Behind live, as "14:05 behind live", or that it's live.
-fn behind_label(ms: i64) -> String {
-    if ms < LIVE_MS { crate::tr!("radio-live").to_owned() } else { crate::tr!("radio-behind", time = mmss(ms)) }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_keys_play_the_station_go_live_and_go_back() {
+        use souvlaki::MediaControlEvent as E;
+        for paused in [false, true] {
+            assert_eq!(RadioKey::of(&E::Toggle, paused), Some(RadioKey::Toggle));
+            assert_eq!(RadioKey::of(&E::Next, paused), Some(RadioKey::Live));
+            assert_eq!(RadioKey::of(&E::Previous, paused), Some(RadioKey::Back));
+            assert_eq!(RadioKey::of(&E::SetVolume(0.5), paused), None);
+        }
+        assert_eq!(RadioKey::of(&E::Play, true), Some(RadioKey::Toggle));
+        assert_eq!(RadioKey::of(&E::Play, false), Some(RadioKey::Nothing));
+        for stop in [E::Pause, E::Stop] {
+            assert_eq!(RadioKey::of(&stop, false), Some(RadioKey::Toggle));
+            assert_eq!(RadioKey::of(&stop, true), Some(RadioKey::Nothing));
+        }
+    }
+
+    #[test]
+    fn the_bar_follows_whichever_was_played_last() {
+        // (song started, song playing, station playing) each frame, and the bar's owner after.
+        let frames = [
+            ((false, false, true), true),  // a station is tuned in
+            ((false, false, false), true), // and paused from the bar: still the radio's
+            ((false, false, true), true),  // and resumed
+            ((true, true, true), false),   // a capture card starts a song (the station pauses)
+            ((false, true, false), false),
+            ((false, false, false), false), // the song paused: still the song's
+            ((false, false, true), true),  // the station resumed
+            ((false, true, true), true),   // the song player still stopping
+        ];
+        let mut front = false;
+        for (i, ((started, song, station), want)) in frames.into_iter().enumerate() {
+            front = in_front(front, started, song, station);
+            assert_eq!(front, want, "frame {i}");
+        }
+    }
 
     #[test]
     fn capture_history_keeps_rows_and_orders_only_pins_in_the_active_buffer() {
