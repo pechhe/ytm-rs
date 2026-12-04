@@ -317,6 +317,38 @@ struct RadioAlertPlanProbe {
         sync(mac, into: phone)
         check(queued.count == 2 && [mac, phone].allSatisfy { follows($0).filter(\.following).isEmpty && Set(plan($0, queued)?.remove ?? []) == Set(queued) },
               "that one row unfollowed: every Rhythm Section request cancelled on both")
+
+        // 21. BBC 6 Music's 4 December read again, answered in full with no programmes:
+        // nothing's on that day, so Craig Charles's request goes. Failed, it stays.
+        let dec4 = "https://rms.api.bbc.co.uk/v2/experience/inline/schedules/bbc_6music/2026-12-04"
+        let bbcDay = try String(contentsOf: repo.appendingPathComponent("crates/ytm-core/src/radio/testdata/shows-bbc-6music-2026-12-04.json"), encoding: .utf8)
+        let readAt: Int64 = 1_796_381_100_000 // 4 December 2026, 10:45 UTC
+        let empty = #"{"data":[{"id":"schedule_items","data":[]}]}"#
+        let full = RadioSchedule.read(url: bbc, requests: [dec4], responses: [(dec4, bbcDay)], now_ms: readAt)
+        let craig = full?.shows.first { $0.title == "Craig Charles" }
+        let craigFollow = craig.flatMap { follow(mac, $0, bbc, "BBC 6 Music") }.map { [$0] } ?? []
+        func bbcPlan(_ s: RadioSchedule?, _ pending: [String] = []) -> RadioAlertPlan? {
+            s.flatMap { RadioAlertPlan.make(follows: craigFollow, stations: [(bbc, "BBC 6 Music", $0)], now_ms: readAt, headsUp: false, cap: 64, pending: pending) }
+        }
+        let craigQueued = bbcPlan(full)?.add.map(\.id) ?? []
+        let cleared = RadioSchedule.read(url: bbc, requests: [dec4], responses: [(dec4, empty)], now_ms: readAt + hour)
+        let gone = bbcPlan(cleared.flatMap { c in full.map { $0.overlaid(with: c) } }, craigQueued)
+        check(craigQueued.count == 1 && cleared?.complete == true && gone?.remove == craigQueued && gone?.add.isEmpty == true,
+              "an empty 4 December read cancels Craig Charles")
+        let error = #"{"errors":[{"status":500,"message":"Internal Server Error"}]}"#
+        let failed = RadioSchedule.read(url: bbc, requests: [dec4], responses: [(dec4, error)], now_ms: readAt + hour)
+        let kept = bbcPlan(full.map { f in failed.map { f.overlaid(with: $0) } ?? f }, craigQueued)
+        check(failed?.complete != true && kept?.remove.isEmpty == true && kept?.add.isEmpty == true, "a failed 4 December read keeps Craig Charles")
+
+        // 22. A BBC day is London's, midnight to midnight: an empty one read on the day the
+        // clocks go forward says so for 23 hours, the day they go back for 25.
+        for (date, from, hours) in [("2027-03-28", Int64(1_806_192_000_000), Int64(23)), ("2027-10-31", Int64(1_824_937_200_000), Int64(25))] {
+            let url = "https://rms.api.bbc.co.uk/v2/experience/inline/schedules/bbc_6music/\(date)"
+            let read = RadioSchedule.read(url: bbc, requests: [url], responses: [(url, empty)], now_ms: from - 7 * day)
+            let span = read?.known?.first
+            check(read?.complete == true && read?.known?.count == 1 && span?.first == from && span.map { $0[1] - $0[0] } == hours * hour,
+                  "an empty BBC read of \(date) covers its \(hours) hours from London's midnight")
+        }
     }
 
     static func main() throws {

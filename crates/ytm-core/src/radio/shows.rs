@@ -152,13 +152,24 @@ impl Source {
         }
     }
 
-    /// The time `request` asks for the shows of, where it names one (a Radiocult station's
-    /// dates, from and to): its answer, read, says what's on throughout, shows or none.
+    /// The time `request` asks for the shows of, where it names one: a Radiocult station's
+    /// dates, from and to; a BBC day, from its midnight in London to the next (23 or 25
+    /// hours when the clocks change). Its answer, read, says what's on throughout, shows or
+    /// none.
     pub fn window(&self, request: &str) -> Option<(i64, i64)> {
-        let Source::Radiocult { .. } = self else { return None };
-        let u = url::Url::parse(request).ok()?;
-        let at = |name: &str| u.query_pairs().find(|(n, _)| n == name).and_then(|(_, v)| DateTime::parse_from_rfc3339(&v).ok()).map(|t| t.timestamp_millis());
-        let (from, to) = (at("startDate")?, at("endDate")?);
+        let (from, to) = match self {
+            Source::Radiocult { .. } => {
+                let u = url::Url::parse(request).ok()?;
+                let at = |name: &str| u.query_pairs().find(|(n, _)| n == name).and_then(|(_, v)| DateTime::parse_from_rfc3339(&v).ok()).map(|t| t.timestamp_millis());
+                (at("startDate")?, at("endDate")?)
+            }
+            Source::Bbc { service } => {
+                let day = request.strip_prefix("https://rms.api.bbc.co.uk/v2/experience/inline/schedules/")?.strip_prefix(service.as_str())?.strip_prefix('/')?;
+                let day = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+                (london_to_utc(day.and_time(NaiveTime::MIN))?, london_to_utc(day.succ_opt()?.and_time(NaiveTime::MIN))?)
+            }
+            _ => return None,
+        };
         (from < to).then_some((from, to))
     }
 

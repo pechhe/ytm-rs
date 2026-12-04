@@ -1165,6 +1165,76 @@ mod tests {
         assert!(at_now(&full).reconcile(&pending) == Changes::default());
     }
 
+    /// The review's case: BBC 6 Music's day read again, answered in full with no
+    /// programmes, says nothing's on that day, so Craig Charles's alert goes; unanswered or
+    /// answered with an error, it says nothing, and the alert stays.
+    #[test]
+    fn a_bbc_day_read_empty_says_nothing_is_on() {
+        let src = source_of(SIX).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T10:45:00Z").unwrap().timestamp_millis();
+        let asked = src.requests(now);
+        let [d4, _] = bbc_days();
+        assert_eq!(asked, [d4.0.clone()]);
+        let full = Schedule::read(&src, &asked, [(d4.0.as_str(), d4.1.as_str())], now).unwrap();
+        let craig = full.lineup.shows.iter().find(|s| s.title == "Craig Charles").unwrap().clone();
+        let f = [Follow::new(SIX, "BBC 6 Music", &craig, 1).unwrap()];
+        let at = |s: &Schedule| plan(&f, &[Ahead { url: SIX, name: "6 Music", schedule: s }], now, false, 64);
+        let pending: Vec<String> = at(&full).alerts.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].contains(&format!(":{}:", craig.start_ms)));
+
+        let later = now + H;
+        let empty = r#"{"data":[{"id":"schedule_items","data":[]}]}"#;
+        let cleared = Schedule::read(&src, &asked, [(d4.0.as_str(), empty)], later).unwrap();
+        assert!(cleared.complete && cleared.lineup.shows.is_empty());
+        let midnight = |d: &str| chrono::DateTime::parse_from_rfc3339(d).unwrap().timestamp_millis();
+        assert_eq!(cleared.spans(), [(midnight("2026-12-04T00:00:00Z"), midnight("2026-12-05T00:00:00Z"))]);
+        let mut after = full.clone();
+        after.overlay(cleared);
+        let c = at(&after).reconcile(&pending);
+        assert_eq!((c.remove, c.add.len()), (pending.clone(), 0));
+
+        // Failed: unanswered, or answered with the API's error. Nothing's read, and the
+        // alert stays.
+        assert!(Schedule::read(&src, &asked, [], later).is_err());
+        let error = r#"{"errors":[{"status":500,"message":"Internal Server Error"}]}"#;
+        assert!(Schedule::read(&src, &asked, [(d4.0.as_str(), error)], later).is_err());
+        assert_eq!(at(&full).reconcile(&pending), Changes::default());
+        // One of two days failing: the other's empty day says nothing about the first's.
+        let [_, d5] = bbc_days();
+        let two = [d4.0.clone(), d5.0.clone()];
+        let part = Schedule::read(&src, &two, [(d4.0.as_str(), error), (d5.0.as_str(), empty)], later).unwrap();
+        assert!(!part.complete && !part.covers(craig.start_ms));
+        let mut after = full.clone();
+        after.overlay(part);
+        assert_eq!(at(&after).reconcile(&pending), Changes::default());
+    }
+
+    /// A BBC day is London's, from midnight to midnight: 23 hours the day the clocks go
+    /// forward, 25 the day they go back, and an empty one read says so throughout.
+    #[test]
+    fn a_bbc_day_is_londons_whatever_the_clocks_do() {
+        let src = source_of(SIX).unwrap();
+        let utc = |d: &str| chrono::DateTime::parse_from_rfc3339(d).unwrap().timestamp_millis();
+        let day = |d: &str| format!("https://rms.api.bbc.co.uk/v2/experience/inline/schedules/bbc_6music/{d}");
+        for (date, from, to, hours) in [
+            ("2027-03-28", "2027-03-28T00:00:00Z", "2027-03-28T23:00:00Z", 23),
+            ("2027-10-31", "2027-10-30T23:00:00Z", "2027-11-01T00:00:00Z", 25),
+            ("2027-07-01", "2027-06-30T23:00:00Z", "2027-07-01T23:00:00Z", 24),
+            ("2026-12-04", "2026-12-04T00:00:00Z", "2026-12-05T00:00:00Z", 24),
+        ] {
+            let window = src.window(&day(date)).unwrap();
+            assert_eq!(window, (utc(from), utc(to)), "{date}");
+            assert_eq!(window.1 - window.0, hours * H, "{date}");
+            let asked = [day(date)];
+            let empty = Schedule::read(&src, &asked, [(asked[0].as_str(), r#"{"data":[{"id":"schedule_items","data":[]}]}"#)], utc(from) - 7 * 24 * H).unwrap();
+            assert_eq!(empty.spans(), [window], "{date}");
+        }
+        // Another station's day, or no day, isn't one.
+        assert_eq!(src.window("https://rms.api.bbc.co.uk/v2/experience/inline/schedules/bbc_radio_one/2027-03-28"), None);
+        assert_eq!(src.window(&day("soon")), None);
+    }
+
     /// The review's case: a read that ends after a later one began and ended (a slow
     /// schedule ahead, say, and the line-up read meanwhile) never undoes what the later one
     /// said, whichever order they're taken in.
