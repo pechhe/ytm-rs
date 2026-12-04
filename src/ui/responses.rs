@@ -205,6 +205,9 @@ impl App {
     }
 
     fn on_remote(&mut self, cmd: Cmd) {
+        if super::radio::websocket_skip(self, &cmd) {
+            return;
+        }
         match cmd {
             Cmd::Toggle => self.toggle(),
             Cmd::Next => self.next(),

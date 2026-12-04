@@ -257,6 +257,20 @@ pub(super) fn media_key(app: &mut App, ev: &souvlaki::MediaControlEvent) -> bool
     Transport::of_media(ev).is_some_and(|cmd| to_station(app, cmd))
 }
 
+fn websocket_skip_command(cmd: &crate::remote::Cmd) -> Option<Transport> {
+    match cmd {
+        crate::remote::Cmd::Next => Some(Transport::Next),
+        crate::remote::Cmd::Prev => Some(Transport::Prev),
+        _ => None,
+    }
+}
+
+/// The WebSocket has already claimed playback on arrival. Its skips go to the bar owner,
+/// like the media keys, but the other WebSocket commands keep their existing behavior.
+pub(super) fn websocket_skip(app: &mut App, cmd: &crate::remote::Cmd) -> bool {
+    websocket_skip_command(cmd).is_some_and(|cmd| to_station(app, cmd))
+}
+
 /// `cmd` while the bar is the radio's, as the bar's own buttons: play or pause (or try
 /// again, once the stream has failed), Next goes live and Previous back 30 seconds.
 /// Whether it was the radio's.
@@ -1240,6 +1254,18 @@ mod tests {
         use souvlaki::MediaControlEvent as E;
         assert_eq!(Transport::of_media(&E::Next), Some(Transport::Next));
         assert_eq!(Transport::of_media(&E::Previous), Some(Transport::Prev));
+    }
+
+    #[test]
+    fn websocket_skips_go_live_and_back_when_the_station_owns_the_bar() {
+        use crate::remote::Cmd;
+        let action = |cmd, playing| websocket_skip_command(cmd).map(|cmd| RadioKey::of(cmd, playing));
+        for playing in [false, true] {
+            assert_eq!(action(&Cmd::Next, playing), Some(RadioKey::Live));
+            assert_eq!(action(&Cmd::Prev, playing), Some(RadioKey::Back));
+            assert_eq!(action(&Cmd::Toggle, playing), None);
+            assert_eq!(action(&Cmd::VolumeUp, playing), None);
+        }
     }
 
     #[test]
