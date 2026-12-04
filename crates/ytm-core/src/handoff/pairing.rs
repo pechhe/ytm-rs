@@ -13,7 +13,7 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Device, DeviceKind, Error, VERSION};
+use super::{Device, DeviceKind, Error, SequenceCheckpoint, VERSION};
 
 pub const CODE_LIFETIME_MS: u64 = 5 * 60 * 1000;
 const ATTEMPT_LIFETIME_MS: u64 = 30_000;
@@ -173,6 +173,8 @@ impl PairingMessage {
 pub struct PairingUpdate {
     pub outbound: Option<PairingMessage>,
     pub pairing: Option<Pairing>,
+    /// Present only on success; persist atomically with the new pairing.
+    pub initial_checkpoint: Option<SequenceCheckpoint>,
     pub error: Option<Error>,
 }
 
@@ -426,7 +428,7 @@ impl CodeHolder {
                         } else {
                             Error::WrongCode
                         }),
-                        pairing: None,
+                        ..Default::default()
                     });
                 }
                 let mut nonce = [0; 12];
@@ -447,6 +449,7 @@ impl CodeHolder {
                         pending.peer,
                         self.relay.take(),
                     )),
+                    initial_checkpoint: Some(SequenceCheckpoint::default()),
                     error: None,
                 })
             }
@@ -573,6 +576,7 @@ impl CodeJoiner {
                         peer,
                         derived.open_config(&sealed_config, &attempt, &nonce)?,
                     )),
+                    initial_checkpoint: Some(SequenceCheckpoint::default()),
                     ..Default::default()
                 })
             }
@@ -594,7 +598,10 @@ impl CodeJoiner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handoff::tests::{mac, phone};
+    use crate::handoff::{
+        FrameCodec, Message,
+        tests::{mac, phone},
+    };
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
@@ -663,7 +670,16 @@ mod tests {
         let code = holder.code().to_owned();
         assert_eq!(code.len(), 6);
         let (a, b) = attempt(&mut holder, &code, &mut rng);
+        let (mac_checkpoint, phone_checkpoint) =
+            (a.initial_checkpoint.unwrap(), b.initial_checkpoint.unwrap());
+        assert_eq!(mac_checkpoint, SequenceCheckpoint::default());
+        assert_eq!(phone_checkpoint, SequenceCheckpoint::default());
         let (a, b) = (a.pairing.unwrap(), b.pairing.unwrap());
+        let mut mac_codec = FrameCodec::new(&mac(), &a, mac_checkpoint).unwrap();
+        let mut phone_codec = FrameCodec::new(&phone(), &b, phone_checkpoint).unwrap();
+        let hello = Message::Hello(mac());
+        let sealed = mac_codec.seal(hello.clone(), 6).unwrap();
+        assert_eq!(phone_codec.open(&sealed, 6), Ok(hello));
         assert_eq!(a.key, b.key);
         assert_eq!(a.peer(), phone());
         assert_eq!(b.peer(), mac());
@@ -684,6 +700,7 @@ mod tests {
         for n in 1..=MAX_ATTEMPTS {
             let (a, b) = attempt(&mut holder, wrong, &mut rng);
             assert!(a.pairing.is_none() && b.pairing.is_none());
+            assert!(a.initial_checkpoint.is_none() && b.initial_checkpoint.is_none());
             assert_eq!(
                 a.error,
                 Some(if n == MAX_ATTEMPTS {

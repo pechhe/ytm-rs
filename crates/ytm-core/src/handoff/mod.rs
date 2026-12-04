@@ -151,7 +151,6 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Command {
-    TogglePlay,
     Pause,
     Resume,
     Next,
