@@ -451,9 +451,11 @@ impl App {
         self.tray_failed &= self.close_to_tray;
         let want = self.close_to_tray && !self.exiting && !self.tray_failed;
         if want && self.tray.is_none() {
-            let c = ctx.clone();
+            let (c, audio) = (ctx.clone(), self.audio.clone());
             self.tray_error = None;
-            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), move || c.request_repaint()) {
+            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), move || c.request_repaint(), move || {
+                audio.claim_playback();
+            }) {
                 Ok(t) => self.tray = Some(t),
                 // Without an icon there'd be no way back: × just closes.
                 Err(e) => {

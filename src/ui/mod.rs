@@ -2097,8 +2097,6 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);
         }
-        // New playback actions take precedence over a capture retry from the audio thread.
-        radio::finish_capture_resume(self);
         self.sync_dj_preroll();
         jam::tick(self);
         self.poll_offline_play();
@@ -2147,6 +2145,12 @@ impl eframe::App for App {
         }
         self.mini.tick(ctx, now);
         self.tray_window(ctx, frame);
+        // Only once this frame's media keys (`pump`), shortcuts, actions and tray
+        // clicks are applied: any of them is newer than a capture retry from the audio
+        // thread, and claimed playback as it came in, so the retry gives way.
+        if radio::finish_capture_resume(self) {
+            self.sync_dj_preroll();
+        }
         self.sync_title(ctx);
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.

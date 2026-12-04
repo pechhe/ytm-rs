@@ -141,7 +141,7 @@ pub struct AudioStatus {
     resumable_gen: AtomicU64,
     /// Serialize ownership changes with the capture resume's final commit, not device setup.
     ownership: Mutex<u64>,
-    render: Arc<Mutex<()>>,
+    render: Arc<RenderGuard>,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
     stream_ms: AtomicU64,
     /// f32 bits
@@ -321,7 +321,7 @@ impl AudioStatus {
             && Self::resumable_generation(current, player, preroll, fading, rewind) == generation
     }
 
-    fn capture_commit(&self, epoch: u64, prepare_output: impl FnOnce(), validate: impl FnOnce() -> bool) -> Option<(MutexGuard<'_, ()>, MutexGuard<'_, u64>)> {
+    fn capture_commit(&self, epoch: u64, prepare_output: impl FnOnce(), validate: impl FnOnce() -> bool) -> Option<(RenderHold<'_>, MutexGuard<'_, u64>)> {
         if *self.ownership.lock().unwrap() != epoch {
             return None;
         }
@@ -332,7 +332,7 @@ impl AudioStatus {
         // then fall back to reloading if playback can't be safely resumed in place.
         let until = Instant::now() + Duration::from_millis(2);
         let render = loop {
-            if let Ok(render) = self.render.try_lock() {
+            if let Some(render) = self.render.freeze() {
                 break render;
             }
             if Instant::now() >= until {
@@ -2018,11 +2018,47 @@ fn alsa_rank(id: &str) -> Option<u8> {
     }
 }
 
+/// Who may move the decks: the audio callback pulling a frame, or the engine holding
+/// them still while a capture resume checks them and lifts their pause as one step.
+/// Both only try, so the callback never waits. It's one atomic rather than a mutex
+/// because the callback must not allocate either, and a mutex can on first use.
+#[derive(Default)]
+struct RenderGuard(AtomicU8);
+
+impl RenderGuard {
+    const FREE: u8 = 0;
+    const RENDERING: u8 = 1;
+    const FROZEN: u8 = 2;
+
+    /// The callback's turn for one frame, unless the engine holds the decks.
+    fn render(&self) -> Option<RenderHold<'_>> {
+        self.take(Self::RENDERING)
+    }
+
+    /// The engine's hold, unless a frame is being pulled now.
+    fn freeze(&self) -> Option<RenderHold<'_>> {
+        self.take(Self::FROZEN)
+    }
+
+    fn take(&self, holder: u8) -> Option<RenderHold<'_>> {
+        // Acquire/Release order the deck changes made under one hold before the next.
+        self.0.compare_exchange(Self::FREE, holder, Ordering::Acquire, Ordering::Relaxed).ok().map(|_| RenderHold(&self.0))
+    }
+}
+
+struct RenderHold<'a>(&'a AtomicU8);
+
+impl Drop for RenderHold<'_> {
+    fn drop(&mut self) {
+        self.0.store(RenderGuard::FREE, Ordering::Release);
+    }
+}
+
 /// Our mixer's output, as a source in the device's mixer. Never ends, so the device
 /// keeps it; gives the mixer back when the device's stream drops it.
 struct Bridge {
     inner: Option<MixerSource>,
-    render: Arc<Mutex<()>>,
+    render: Arc<RenderGuard>,
     slot: Arc<std::sync::Mutex<Option<MixerSource>>>,
     /// A frame is taken from the mixer whole, so crossfeed, mono and balance can mix its
     /// sides, and the mixer's always given back on a frame boundary (else the next device
@@ -2062,7 +2098,7 @@ impl Iterator for Bridge {
         if channel == 0 {
             // A capture resume checks the decks and lifts their pause as one step.
             // The audio callback must never wait for that step or pull half a frame.
-            if let Ok(_render) = self.render.try_lock() {
+            if let Some(_render) = self.render.render() {
                 for s in &mut self.frame {
                     *s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
                 }
@@ -3240,6 +3276,61 @@ fn run(
     }
 }
 
+/// Counts the allocations (and frees) made on a thread while it's counting.
+#[cfg(test)]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    pub struct Counting;
+
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note() {
+        let _ = ON.try_with(|on| {
+            if on.get() {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+            }
+        });
+    }
+
+    // SAFETY: passes everything straight on to the system's allocator.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            note();
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            note();
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+            note();
+            unsafe { System.realloc(p, l, size) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            note();
+            unsafe { System.dealloc(p, l) }
+        }
+    }
+
+    /// Runs `f`: what it returns, and how many times it allocated or freed on this thread.
+    pub fn count<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        COUNT.with(|c| c.set(0));
+        ON.with(|on| on.set(true));
+        let r = f();
+        ON.with(|on| on.set(false));
+        (r, COUNT.with(Cell::get))
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: counting::Counting = counting::Counting;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4362,6 +4453,38 @@ mod tests {
         assert!(bridge.take(samples.len()).map(f32::to_bits).eq(want.map(f32::to_bits)));
         // Given back once dropped.
         assert!(slot.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn the_audio_callback_never_allocates_or_waits_on_a_capture_resume() {
+        let status = AudioStatus::default();
+        let (mixer, mut source) = rodio::mixer::mixer(rodio::nz!(2), rodio::nz!(48_000));
+        let player = Player::connect_new(&mixer);
+        player.append(rodio::buffer::SamplesBuffer::new(rodio::nz!(2), rodio::nz!(48_000), vec![0.25; 192_000]));
+        // The engine sets the deck up, not the callback.
+        for _ in 0..4_800 {
+            source.next();
+        }
+        let mut samples = Bridge::new(source, Default::default(), &status, true);
+        let (still, allocations_or_frees) = counting::count(|| {
+            // The first frame takes the render guard for the first time.
+            for dj in [0, 1] {
+                status.dj_live.store(dj, Ordering::Relaxed);
+                for _ in 0..9_600 {
+                    samples.next();
+                }
+            }
+            // A capture resume holds the decks: the callback goes on without them.
+            let hold = status.render.freeze().unwrap();
+            let at = player.get_pos();
+            assert!((0..9_600).all(|_| samples.next().is_some()));
+            let still = player.get_pos() == at;
+            drop(hold);
+            still
+        });
+        assert!(still, "the deck moved while held");
+        assert_eq!(allocations_or_frees, 0);
+        assert!(status.render.freeze().is_some(), "the callback let go of the guard");
     }
 
     #[test]

@@ -524,10 +524,11 @@ pub(super) fn open_capture(app: &mut App, track: Track) {
     }
 }
 
-pub(super) fn finish_capture_resume(app: &mut App) {
-    if let Some(track) = PendingCapture::take_retry(&mut app.radio_ui.pending_capture, &app.audio) {
-        app.play_list(vec![track], 0);
-    }
+/// Whether it loaded the capture again, the engine having refused to resume it.
+pub(super) fn finish_capture_resume(app: &mut App) -> bool {
+    let Some(track) = PendingCapture::take_retry(&mut app.radio_ui.pending_capture, &app.audio) else { return false };
+    app.play_list(vec![track], 0);
+    true
 }
 
 fn apply(app: &mut App, act: Act) {
@@ -941,6 +942,46 @@ mod tests {
         audio.claim_playback(); // An action routed straight to the audio handle.
         superseded.resumed.set(false).unwrap();
         ui.pending_capture = Some(superseded);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        assert!(!ui.capture_resume_pending());
+    }
+
+    /// A capture whose resume the engine refused (A drained while the output reopened),
+    /// so the window would load it again.
+    fn refused_capture(ui: &mut RadioUi, audio: &crate::audio::AudioHandle) {
+        let resumed = Arc::new(OnceLock::new());
+        resumed.set(false).unwrap();
+        ui.pending_capture = Some(PendingCapture { track: Track { id: "a".into(), ..Default::default() }, epoch: audio.claim_playback(), resumed });
+    }
+
+    #[test]
+    fn a_tray_skip_picked_before_the_capture_retry_keeps_its_queue() {
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        refused_capture(&mut ui, &audio);
+        // Picked on the tray's thread, applied later in the frame than the retry runs.
+        let claim = || {
+            audio.claim_playback();
+        };
+        crate::tray::push(crate::tray::Cmd::Next, &|| {}, &claim);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none(), "the retry would replace the queue Next skips in");
+        assert!(!ui.capture_resume_pending());
+        assert!(crate::tray::take().contains(&crate::tray::Cmd::Next));
+    }
+
+    #[test]
+    fn a_media_stop_after_the_event_drain_cancels_the_capture_retry() {
+        use souvlaki::MediaControlEvent;
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        // While a capture is pending, the window takes the media keys (not the player).
+        let direct = crate::media::Direct::new(audio.clone());
+        refused_capture(&mut ui, &audio);
+        assert!(!direct.handle(&MediaControlEvent::SetVolume(0.5)));
+        assert!(audio.owns_playback(ui.pending_capture.as_ref().unwrap().epoch), "the volume isn't playback");
+        // Comes in on the OS's thread after this frame's `pump`: loading A again would
+        // start it after the newer Stop.
+        assert!(!direct.handle(&MediaControlEvent::Stop));
         assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
         assert!(!ui.capture_resume_pending());
     }

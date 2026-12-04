@@ -846,6 +846,7 @@ pub fn write_wav(path: &std::path::Path, samples: &[f32], channels: u16, rate: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::counting;
     use std::f32::consts::PI;
 
     /// A synthetic dance track, stereo: kick on the beat, a bass note on the off-beat, hats;
@@ -979,59 +980,6 @@ mod tests {
             }
         }
     }
-
-    /// Counts the allocations (and frees) made on a thread while it's counting.
-    mod counting {
-        use std::alloc::{GlobalAlloc, Layout, System};
-        use std::cell::Cell;
-
-        pub struct Counting;
-
-        thread_local! {
-            static ON: Cell<bool> = const { Cell::new(false) };
-            static COUNT: Cell<usize> = const { Cell::new(0) };
-        }
-
-        fn note() {
-            let _ = ON.try_with(|on| {
-                if on.get() {
-                    let _ = COUNT.try_with(|c| c.set(c.get() + 1));
-                }
-            });
-        }
-
-        // SAFETY: passes everything straight on to the system's allocator.
-        unsafe impl GlobalAlloc for Counting {
-            unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-                note();
-                unsafe { System.alloc(l) }
-            }
-            unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-                note();
-                unsafe { System.alloc_zeroed(l) }
-            }
-            unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
-                note();
-                unsafe { System.realloc(p, l, size) }
-            }
-            unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-                note();
-                unsafe { System.dealloc(p, l) }
-            }
-        }
-
-        /// Runs `f`: what it returns, and how many times it allocated or freed on this thread.
-        pub fn count<R>(f: impl FnOnce() -> R) -> (R, usize) {
-            COUNT.with(|c| c.set(0));
-            ON.with(|on| on.set(true));
-            let r = f();
-            ON.with(|on| on.set(false));
-            (r, COUNT.with(Cell::get))
-        }
-    }
-
-    #[global_allocator]
-    static COUNTING: counting::Counting = counting::Counting;
 
     #[test]
     fn nothing_allocates_while_a_stretched_transition_plays() {
