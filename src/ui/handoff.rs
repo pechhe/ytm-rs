@@ -132,11 +132,15 @@ fn local_state(app: &mut App, device: ytm_core::handoff::Device) -> (State, u64)
     {
         state.idle = false;
         state.playing = !snap.paused && snap.position_ms.is_some();
-        state.radio = Some(Radio {
+        let mut radio = Radio {
             station_id: station.url.clone(),
             station_name: bounded(&station.name, 256),
             live: true,
-        });
+            logo: station.logo.clone(),
+        };
+        // Its logo, for the other device to draw: one it can fetch, or none.
+        radio.logo = radio.logo_url().map(str::to_owned);
+        state.radio = Some(radio);
         return (state, radio::generation(app));
     }
     if let Some(track) = app.playing_track().or(app.current()) {

@@ -106,7 +106,8 @@ struct RemoteNowPlaying: View {
     }
 }
 
-/// The Mac's cover, or its station's art: its logo, if it's one of the stations here.
+/// The Mac's cover, or its station's art: its logo, the one here for the station or else
+/// the one the Mac sent.
 struct RemoteArtwork: View {
     @EnvironmentObject private var radio: RadioModel
     let state: HandoffState
@@ -116,7 +117,8 @@ struct RemoteArtwork: View {
 
     var body: some View {
         if let remote = state.radio, state.track == nil {
-            let logo = radio.stations.first { $0.url == remote.station_id }?.logo
+            // The one here for the station, else the one the Mac sent.
+            let logo = radio.stations.first { $0.url == remote.station_id }?.logo ?? remote.logoURL
             if let size {
                 StationTile(name: remote.station_name, logo: logo, on: true, size: size)
             } else {

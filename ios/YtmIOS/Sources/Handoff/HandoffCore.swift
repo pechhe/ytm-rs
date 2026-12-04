@@ -25,6 +25,14 @@ struct HandoffRadio: Codable, Equatable {
     let station_id: String
     let station_name: String
     let live: Bool
+    /// The station's logo's address, if the sender has one. Optional on the wire: an older
+    /// peer neither sends nor reads it.
+    var logo: String? = nil
+
+    /// `logo`, if it's one to fetch: a web address of a sane length.
+    var logoURL: String? {
+        logo.flatMap { l in l.count <= 2048 && (l.hasPrefix("https://") || l.hasPrefix("http://")) ? l : nil }
+    }
 }
 
 struct HandoffState: Codable, Equatable {

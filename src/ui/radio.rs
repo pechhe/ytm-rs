@@ -788,7 +788,7 @@ pub(super) fn start_handoff(app: &mut App, radio: &ytm_core::handoff::Radio, pla
     }
     refresh(app);
     let station = all_stations(app).into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
-        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false, logo: None,
+        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false, logo: radio.logo_url().map(str::to_owned),
     });
     tune_mode(app, station, !playing);
     Some(generation(app))

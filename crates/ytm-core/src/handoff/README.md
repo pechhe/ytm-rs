@@ -137,8 +137,11 @@ elsewhere.
     that doesn't open (including one for another room) is dropped; the socket
     stays open.
 - **Radio.** `station_id` is the station's stream URL and `station_name` its
-  name. The target tunes its own station with that URL, or an ad-hoc one built
-  from the URL and name.
+  name; `logo`, when the sender has one, is the address of the station's logo (an
+  optional field: a peer that doesn't know it ignores it, and one sent without it
+  reads as none). The target tunes its own station with that URL, or an ad-hoc one
+  built from the URL, name and logo, and draws the logo it has for the station, else
+  the one sent.
 - **Device IDs** are random UUID strings, created once and kept per install.
 
 ## Session and playback
@@ -154,7 +157,7 @@ schema. `Device.kind` is `mac` or `iphone`.
 - `State`: device, playing/idle, position/duration/sender time, track (video ID,
   title, artists, album, artwork URL, duration), upcoming tracks, source queue
   index, context name, repeat (`off`, `one`, `all`), shuffle, DJ flag, optional
-  radio station (`station_id`, `station_name`, `live`). `upcoming` excludes the
+  radio station (`station_id`, `station_name`, `live`, optional `logo`). `upcoming` excludes the
   current track and is in effective play order; `current_index` is the current
   track's index in the source's queue, not an offset into `upcoming`. For idle, `track` and
   `radio` are absent and `playing` is false. Provide `LocalState { state,

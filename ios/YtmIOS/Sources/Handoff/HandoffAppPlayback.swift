@@ -52,7 +52,7 @@ final class HandoffAppPlayback: HandoffPlayback {
             // it has given up with nothing left to play (Retry), so a Mac that plays on keeps
             // the controls.
             state.playing = radio.isRendering && !radio.needsRetry
-            state.radio = HandoffRadio(station_id: station.url, station_name: station.name, live: radio.isLive)
+            state.radio = HandoffRadio(station_id: station.url, station_name: station.name, live: radio.isLive, logo: station.logo)
         } else if let index = player.currentIndex, let track = player.currentTrack {
             key = [2, player.playbackInstance]
             state.idle = false
@@ -110,7 +110,7 @@ final class HandoffAppPlayback: HandoffPlayback {
         let from = Double(positionMs) / 1_000
         if let radio = snapshot.radio {
             let station = self.radio.stations.first { $0.url == radio.station_id }
-                ?? RadioStation(name: radio.station_name, url: radio.station_id, about: "", added: false)
+                ?? RadioStation(name: radio.station_name, url: radio.station_id, about: "", added: false, logo: radio.logoURL)
             // A station moves at Live: what was held behind it on the other device isn't here.
             self.radio.tune(station)
             if !snapshot.playing { self.radio.pause() }
