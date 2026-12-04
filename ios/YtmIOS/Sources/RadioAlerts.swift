@@ -232,7 +232,10 @@ final class RadioAlerts: ObservableObject {
             pendingOpen = (url, name)
             return
         }
-        if radio.currentStation?.url == url {
+        // Live on the station only if it's on and its stream is coming in; otherwise (another
+        // station, or this one connecting, reconnecting, failed or ended) tuned in afresh, not
+        // left on what's held of a dead stream.
+        if radio.currentStation?.url == url, radio.health == .ready {
             radio.goLive()
         } else {
             radio.tune(radio.stations.first { $0.url == url } ?? RadioStation(name: name, url: url, about: "", added: false))

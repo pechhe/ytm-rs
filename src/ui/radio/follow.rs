@@ -16,14 +16,21 @@ pub(super) fn logic(app: &mut App) {
 pub(super) fn opened(app: &mut App) -> bool {
     let Some((url, name)) = crate::radio::alerts::take_opened().pop() else { return false };
     let station = all_stations(app).into_iter().find(|s| s.url == url).unwrap_or_else(|| Station { about: host_of(&url), name, url, added: true });
-    let on = snapshot(app).station.is_some_and(|s| s.url == station.url);
-    if on {
+    if playing_healthily(&snapshot(app), &station.url) {
         go_live(app);
     } else {
         tune(app, station);
     }
     app.radio_ui.view = View::OnAir;
     true
+}
+
+/// Whether the station streaming from `url` is the one on, and its stream is coming in:
+/// then a notification's press goes live on it. Otherwise (another station, or this one
+/// connecting, reconnecting or given up) it's tuned in afresh, not played from what's
+/// held of a dead stream.
+fn playing_healthily(snap: &Snapshot, url: &str) -> bool {
+    snap.station.as_ref().is_some_and(|s| s.url == url) && snap.live.health == crate::radio::Health::Live
 }
 
 /// Who `show` on the station on is, for following: (address, name).
@@ -125,4 +132,29 @@ pub(super) fn list(app: &mut App, ui: &mut Ui) {
         super::super::pages::toggle(ui, &mut app.radio_ui.heads_up, label);
         ui.label(egui::RichText::new(label).font(theme::regular(13.5)).color(theme::text()));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::radio::Health;
+
+    #[test]
+    fn a_notification_goes_live_only_on_a_healthy_stream() {
+        let url = "https://stream-relay-geo.ntslive.net/stream";
+        let on = |health: Health| Snapshot {
+            station: Some(Station { name: "NTS 1".into(), url: url.into(), about: String::new(), added: false }),
+            live: crate::radio::Live { health, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(playing_healthily(&on(Health::Live), url));
+        // Given up, with what it held still there: tuned in again, not played from that.
+        let failed = Snapshot { span: Some((0, 60_000)), ..on(Health::Failed("gone".into())) };
+        assert!(!playing_healthily(&failed, url));
+        assert!(!playing_healthily(&on(Health::Reconnecting), url));
+        assert!(!playing_healthily(&on(Health::Connecting), url));
+        // Another station on, or none.
+        assert!(!playing_healthily(&on(Health::Live), "https://stream-relay-geo.ntslive.net/stream2"));
+        assert!(!playing_healthily(&Snapshot::default(), url));
+    }
 }
