@@ -7,6 +7,11 @@
   "durable_objects": {
     "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
   },
+  "ratelimits": [{
+    "name": "CONNECT_LIMIT",
+    "namespace_id": "1",
+    "simple": { "limit": 30, "period": 60 }
+  }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
   "observability": { "enabled": false }
 }

@@ -5,6 +5,9 @@ import { request } from "node:http";
 
 const origin = new URL(process.env.HANDOFF_URL ?? "ws://127.0.0.1:8787");
 const room = () => `/r/${randomBytes(32).toString("hex")}`;
+const token = process.env.RELAY_ACCESS_TOKEN;
+assert.ok(/^[0-9a-fA-F]{64}$/.test(token ?? ""), "set the local relay fixture token");
+const auth = { Authorization: `Bearer ${token}` };
 const sockets = [];
 
 function deadline(promise) {
@@ -18,7 +21,7 @@ function deadline(promise) {
 }
 
 async function connect(path) {
-  const ws = new WebSocket(new URL(path, origin));
+  const ws = new WebSocket(new URL(path, origin), { headers: auth });
   ws.binaryType = "arraybuffer";
   sockets.push(ws);
   const pending = [];
@@ -41,10 +44,10 @@ async function connect(path) {
   };
 }
 
-function upgradeStatus(path) {
+function upgradeStatus(path, headers = auth) {
   return deadline(new Promise((resolve, reject) => {
-    const req = request(new URL(path, origin.href.replace(/^ws:/, "http:")), {
-      headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Key": randomBytes(16).toString("base64"), "Sec-WebSocket-Version": "13" },
+    const req = request(new URL(path, origin.href.replace(/^ws(s?):/, "http$1:")), {
+      headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Key": randomBytes(16).toString("base64"), "Sec-WebSocket-Version": "13", ...headers },
     }, (res) => { res.resume(); resolve(res.statusCode); });
     req.on("upgrade", (res, socket) => { socket.destroy(); resolve(res.statusCode); }).on("error", reject).end();
   }));
@@ -65,6 +68,10 @@ try {
   const httpOrigin = origin.href.replace(/^ws(s?):/, "http$1:");
   assert.equal((await fetch(new URL(path, httpOrigin))).status, 426);
   assert.equal((await fetch(new URL("/stats", httpOrigin))).status, 404);
+
+  assert.equal(await upgradeStatus(path, {}), 401);
+  const wrong = token.replace(/^./, token[0] === "0" ? "1" : "0");
+  assert.equal(await upgradeStatus(path, { Authorization: `Bearer ${wrong}` }), 401);
 
   const sender = await connect(path);
   const receiver = await connect(path.toUpperCase().replace("/R/", "/r/"));
@@ -105,7 +112,19 @@ try {
   for (let i = 1; i < 9; i++) assert.deepEqual(await reader.receive(), frame(`sender${i}`, 1, true));
   writer.send(command);
   assert.deepEqual(await reader.receive(), command);
-  console.log("Peach handoff relay smoke passed: routes, binary fan-out, State replay, cache/socket/size limits, room isolation.");
+  let throttled = false;
+  for (let i = 0; i < 31; i++) {
+    // A fresh room can never report "room is full".
+    const status = await upgradeStatus(room());
+    if (status === 429) {
+      throttled = true;
+      break;
+    }
+    assert.equal(status, 101);
+  }
+  assert.ok(throttled, "authorized upgrade burst should be throttled");
+  console.log("Peach handoff relay smoke passed: routes, authorization, connect throttle, binary fan-out, State replay, cache/socket/size limits.");
+
 } finally {
   for (const socket of sockets) if (socket.readyState === WebSocket.OPEN) socket.close();
 }

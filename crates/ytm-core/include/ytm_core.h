@@ -72,6 +72,11 @@ int64_t ytm_core_merge_sync_json(const YtmCoreHandle *handle, const char *snapsh
 // Playback handoff. Serialize calls to each handle. All returned strings
 // (including *out_json) are UTF-8 JSON, freed with ytm_core_free_string.
 // NULL indicates invalid input/error. now_ms is Unix wall time in milliseconds.
+// Pairing JSON includes a key and optional relay {url, access_token}; keep it secret.
+// Persist all checkpoint fields atomically: sent, received_state, received_transient,
+// received_window (16 bytes). open_json accepts escaped JSON base64 strings.
+// local_state events carry {state, playback_generation}; apply pause_local only
+// if its playback_generation is still current. The session correlates pull replies.
 // See crates/ytm-core/src/handoff/README.md for the JSON schemas and lifecycle.
 typedef struct YtmHandoffJoiner YtmHandoffJoiner;
 typedef struct YtmHandoffCodec YtmHandoffCodec;

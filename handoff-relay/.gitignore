@@ -1,2 +1,4 @@
 /build/
 /.wrangler/
+/.dev.vars
+/.dev.vars.*

@@ -29,7 +29,10 @@ pub enum TransferFailure {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
-    LocalState(State),
+    LocalState {
+        state: State,
+        playback_generation: u64,
+    },
     Inbound {
         message: Message,
         transport: Transport,
@@ -60,7 +63,9 @@ pub enum Effect {
         transfer_id: String,
         deadline_ms: u64,
     },
-    PauseLocal,
+    PauseLocal {
+        playback_generation: u64,
+    },
     PeerStateChanged(State),
     PeerGone,
     TransferFailed {
@@ -80,18 +85,36 @@ struct Transfer {
     deadline_ms: u64,
 }
 
+fn new_transfer(now_ms: u64, rng: &mut impl RngCore) -> Transfer {
+    let mut id = [0; 16];
+    rng.fill_bytes(&mut id);
+    Transfer {
+        id: hex(&id),
+        deadline_ms: now_ms.saturating_add(TRANSFER_MS),
+    }
+}
+
+fn media_identity(state: &State) -> (Option<&str>, Option<&str>) {
+    (
+        state.track.as_ref().map(|track| track.video_id.as_str()),
+        state.radio.as_ref().map(|radio| radio.station_id.as_str()),
+    )
+}
+
 /// Playback rules for one paired peer. Only pass inbound messages accepted
 /// by the same FrameCodec on both transports. The app owns playback and I/O.
 pub struct Session {
     local: Device,
     peer: Device,
     local_state: Option<State>,
+    playback_generation: u64,
     peer_state: Option<State>,
     last_seen_ms: Option<u64>,
     last_transport: Option<Transport>,
     last_announce_ms: Option<u64>,
     outgoing: Option<Transfer>,
     incoming: Option<Transfer>,
+    pull: Option<Transfer>,
 }
 
 impl Session {
@@ -106,12 +129,14 @@ impl Session {
             local,
             peer,
             local_state: None,
+            playback_generation: 0,
             peer_state: None,
             last_seen_ms: None,
             last_transport: None,
             last_announce_ms: None,
             outgoing: None,
             incoming: None,
+            pull: None,
         })
     }
 
@@ -142,7 +167,7 @@ impl Session {
         rng: &mut impl RngCore,
     ) -> Result<Update, Error> {
         match &event {
-            Event::LocalState(s) => Self::validate_state(s, &self.local)?,
+            Event::LocalState { state, .. } => Self::validate_state(state, &self.local)?,
             Event::Inbound {
                 message:
                     Message::Handoff {
@@ -171,12 +196,14 @@ impl Session {
                 return Err(Error::InvalidCommand);
             }
             Event::Inbound {
-                message: Message::Command(Command::TransferTo { target_device_id }),
+                message: Message::Command(Command::PullRequest | Command::TransferTo { .. }),
                 ..
-            } if *target_device_id != self.peer.id => return Err(Error::InvalidCommand),
+            } => return Err(Error::InvalidCommand),
             Event::Inbound {
                 message:
-                    Message::HandoffStarted { transfer_id } | Message::HandoffFailed { transfer_id, .. },
+                    Message::HandoffStarted { transfer_id }
+                    | Message::HandoffFailed { transfer_id, .. }
+                    | Message::PullRequest { transfer_id, .. },
                 ..
             } if !valid_id(transfer_id) => return Err(Error::InvalidCommand),
             _ => {}
@@ -184,7 +211,21 @@ impl Session {
         let mut update = Update::default();
         self.expire(now_ms, &mut update);
         match event {
-            Event::LocalState(mut state) => {
+            Event::LocalState {
+                mut state,
+                playback_generation,
+            } => {
+                if (playback_generation != self.playback_generation
+                    || self.local_state.as_ref().map(media_identity)
+                        != Some(media_identity(&state)))
+                    && let Some(transfer) = self.outgoing.take()
+                {
+                    update.effects.push(Effect::TransferFailed {
+                        transfer_id: transfer.id,
+                        reason: TransferFailure::Canceled,
+                    });
+                }
+                self.playback_generation = playback_generation;
                 state.sent_at_ms = now_ms;
                 self.local_state = Some(state);
                 self.announce(now_ms, &mut update);
@@ -204,10 +245,25 @@ impl Session {
                 }
             }
             Event::Bye => update.outbound.push(Message::Bye),
+            Event::SendCommand(Command::PullRequest | Command::TransferTo { .. }) => {
+                let transfer = new_transfer(now_ms, rng);
+                if self.busy() {
+                    update.effects.push(Effect::TransferFailed {
+                        transfer_id: transfer.id,
+                        reason: TransferFailure::Busy,
+                    });
+                } else {
+                    update.outbound.push(Message::PullRequest {
+                        transfer_id: transfer.id.clone(),
+                        deadline_ms: transfer.deadline_ms,
+                    });
+                    self.pull = Some(transfer);
+                }
+            }
             Event::SendCommand(cmd) => update.outbound.push(Message::Command(cmd)),
-            Event::Push => self.push(now_ms, rng, &mut update),
+            Event::Push => self.push(new_transfer(now_ms, rng), false, now_ms, &mut update),
             Event::Inbound { message, transport } => {
-                self.inbound(message, transport, now_ms, rng, &mut update)
+                self.inbound(message, transport, now_ms, &mut update)
             }
             Event::Started { transfer_id } => {
                 if self.incoming.as_ref().is_some_and(|t| t.id == transfer_id) {
@@ -248,7 +304,7 @@ impl Session {
     }
 
     fn expire(&mut self, now_ms: u64, update: &mut Update) {
-        for transfer in [&mut self.outgoing, &mut self.incoming] {
+        for transfer in [&mut self.outgoing, &mut self.incoming, &mut self.pull] {
             if transfer.as_ref().is_some_and(|t| now_ms >= t.deadline_ms) {
                 let transfer_id = transfer.take().expect("expired transfer").id;
                 update.effects.push(Effect::TransferFailed {
@@ -288,34 +344,39 @@ impl Session {
         });
     }
 
-    fn push(&mut self, now_ms: u64, rng: &mut impl RngCore, update: &mut Update) {
-        let mut id = [0; 16];
-        rng.fill_bytes(&mut id);
-        let transfer_id = hex(&id);
-        if self.outgoing.is_some() || self.incoming.is_some() {
-            update.effects.push(Effect::TransferFailed {
-                transfer_id,
-                reason: TransferFailure::Busy,
-            });
-            return;
-        }
-        let Some(snapshot) = self.current_snapshot(now_ms).filter(|s| !s.idle) else {
-            update.effects.push(Effect::TransferFailed {
-                transfer_id,
-                reason: TransferFailure::NoMedia,
-            });
-            return;
+    fn busy(&self) -> bool {
+        self.outgoing.is_some() || self.incoming.is_some() || self.pull.is_some()
+    }
+
+    fn push(&mut self, transfer: Transfer, requested: bool, now_ms: u64, update: &mut Update) {
+        let result = if now_ms >= transfer.deadline_ms {
+            Err(TransferFailure::Timeout)
+        } else if self.busy() {
+            Err(TransferFailure::Busy)
+        } else {
+            self.current_snapshot(now_ms)
+                .filter(|s| !s.idle)
+                .ok_or(TransferFailure::NoMedia)
         };
-        let deadline_ms = now_ms.saturating_add(TRANSFER_MS);
-        self.outgoing = Some(Transfer {
-            id: transfer_id.clone(),
-            deadline_ms,
-        });
-        update.outbound.push(Message::Handoff {
-            snapshot,
-            transfer_id,
-            deadline_ms,
-        });
+        match result {
+            Ok(snapshot) => {
+                update.outbound.push(Message::Handoff {
+                    snapshot,
+                    transfer_id: transfer.id.clone(),
+                    deadline_ms: transfer.deadline_ms,
+                    requested,
+                });
+                self.outgoing = Some(transfer);
+            }
+            Err(reason) if requested => update.outbound.push(Message::HandoffFailed {
+                transfer_id: transfer.id,
+                reason,
+            }),
+            Err(reason) => update.effects.push(Effect::TransferFailed {
+                transfer_id: transfer.id,
+                reason,
+            }),
+        }
     }
 
     fn inbound(
@@ -323,7 +384,6 @@ impl Session {
         message: Message,
         transport: Transport,
         now_ms: u64,
-        rng: &mut impl RngCore,
         update: &mut Update,
     ) {
         if message == Message::Bye {
@@ -338,18 +398,34 @@ impl Session {
                 self.peer_state = Some(state.clone());
                 update.effects.push(Effect::PeerStateChanged(state));
             }
-            Message::Command(Command::PullRequest | Command::TransferTo { .. }) => {
-                self.push(now_ms, rng, update)
-            }
+            Message::PullRequest {
+                transfer_id,
+                deadline_ms,
+            } => self.push(
+                Transfer {
+                    id: transfer_id,
+                    deadline_ms: deadline_ms.min(now_ms.saturating_add(TRANSFER_MS)),
+                },
+                true,
+                now_ms,
+                update,
+            ),
             Message::Command(cmd) => update.effects.push(Effect::ApplyCommand(cmd)),
             Message::Handoff {
                 snapshot,
                 transfer_id,
-                deadline_ms,
+                mut deadline_ms,
+                requested,
             } => {
+                if requested {
+                    let Some(pull) = self.pull.take_if(|pull| pull.id == transfer_id) else {
+                        return;
+                    };
+                    deadline_ms = deadline_ms.min(pull.deadline_ms);
+                }
                 let reason = if now_ms >= deadline_ms {
                     Some(TransferFailure::Timeout)
-                } else if self.incoming.is_some() || self.outgoing.is_some() {
+                } else if self.busy() {
                     Some(TransferFailure::Busy)
                 } else if snapshot.idle {
                     Some(TransferFailure::NoMedia)
@@ -377,15 +453,18 @@ impl Session {
             Message::HandoffStarted { transfer_id } => {
                 if self.outgoing.as_ref().is_some_and(|t| t.id == transfer_id) {
                     self.outgoing = None;
-                    update.effects.push(Effect::PauseLocal);
+                    update.effects.push(Effect::PauseLocal {
+                        playback_generation: self.playback_generation,
+                    });
                 }
             }
             Message::HandoffFailed {
                 transfer_id,
                 reason,
             } => {
-                if self.outgoing.as_ref().is_some_and(|t| t.id == transfer_id) {
-                    self.outgoing = None;
+                if self.outgoing.take_if(|t| t.id == transfer_id).is_some()
+                    || self.pull.take_if(|t| t.id == transfer_id).is_some()
+                {
                     update.effects.push(Effect::TransferFailed {
                         transfer_id,
                         reason,
@@ -409,7 +488,7 @@ mod tests {
         let mut source = Session::new(mac(), &a).unwrap();
         let mut target = Session::new(phone(), &b).unwrap();
         let mut rng = ChaCha20Rng::seed_from_u64(15);
-        source.apply(Event::LocalState(state()), 100).unwrap();
+        source.apply(local_state(state(), 1), 100).unwrap();
         let request = target
             .apply(Event::SendCommand(Command::PullRequest), 101)
             .unwrap()
@@ -480,7 +559,9 @@ mod tests {
                 )
                 .unwrap()
                 .effects,
-            [Effect::PauseLocal]
+            [Effect::PauseLocal {
+                playback_generation: 1
+            }]
         );
         assert!(
             source
@@ -497,12 +578,126 @@ mod tests {
         );
     }
 
+    fn local_state(state: State, playback_generation: u64) -> Event {
+        Event::LocalState {
+            state,
+            playback_generation,
+        }
+    }
+
+    fn inbound(message: Message) -> Event {
+        Event::Inbound {
+            message,
+            transport: Transport::Lan,
+        }
+    }
+
+    #[test]
+    fn ack_cannot_pause_a_different_track_or_a_restart_of_the_same_track() {
+        for (change_id, generation) in [(true, 1), (false, 2)] {
+            let (a, _) = paired();
+            let mut source = Session::new(mac(), &a).unwrap();
+            source.apply(local_state(state(), 1), 100).unwrap();
+            let offer = source.apply(Event::Push, 101).unwrap().outbound.remove(0);
+            let Message::Handoff { transfer_id, .. } = offer else {
+                panic!("expected handoff");
+            };
+            let mut current = state();
+            if change_id {
+                current.track.as_mut().unwrap().video_id = "another-track".into();
+            }
+            assert_eq!(
+                source
+                    .apply(local_state(current, generation), 102)
+                    .unwrap()
+                    .effects,
+                [Effect::TransferFailed {
+                    transfer_id: transfer_id.clone(),
+                    reason: TransferFailure::Canceled,
+                }]
+            );
+            assert!(
+                source
+                    .apply(inbound(Message::HandoffStarted { transfer_id }), 103)
+                    .unwrap()
+                    .effects
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn pull_reports_matching_no_media_or_busy_rejection() {
+        for reason in [TransferFailure::NoMedia, TransferFailure::Busy] {
+            let (a, b) = paired();
+            let mut source = Session::new(mac(), &a).unwrap();
+            let mut target = Session::new(phone(), &b).unwrap();
+            if reason == TransferFailure::Busy {
+                source.apply(local_state(state(), 1), 100).unwrap();
+                source.apply(Event::Push, 100).unwrap();
+            }
+            let request = target
+                .apply(Event::SendCommand(Command::PullRequest), 101)
+                .unwrap()
+                .outbound
+                .remove(0);
+            let Message::PullRequest { transfer_id, .. } = &request else {
+                panic!("expected correlated request");
+            };
+            let transfer_id = transfer_id.clone();
+            let unrelated = Message::HandoffFailed {
+                transfer_id: "other".into(),
+                reason,
+            };
+            assert!(
+                target
+                    .apply(inbound(unrelated), 102)
+                    .unwrap()
+                    .effects
+                    .is_empty()
+            );
+            let rejected = source.apply(inbound(request), 103).unwrap();
+            assert_eq!(
+                rejected.outbound,
+                [Message::HandoffFailed {
+                    transfer_id: transfer_id.clone(),
+                    reason
+                }]
+            );
+            assert!(rejected.effects.is_empty());
+            assert_eq!(
+                target
+                    .apply(inbound(rejected.outbound[0].clone()), 104)
+                    .unwrap()
+                    .effects,
+                [Effect::TransferFailed {
+                    transfer_id,
+                    reason
+                }]
+            );
+            assert!(
+                target
+                    .apply(inbound(rejected.outbound[0].clone()), 105)
+                    .unwrap()
+                    .effects
+                    .is_empty()
+            );
+            assert!(
+                target
+                    .apply(Event::Tick, 10_101)
+                    .unwrap()
+                    .effects
+                    .is_empty()
+            );
+        }
+    }
+
     #[test]
     fn timeout_and_late_ack_never_pause_source() {
         let (a, _) = paired();
         let mut source = Session::new(mac(), &a).unwrap();
         let mut rng = ChaCha20Rng::seed_from_u64(82);
-        source.apply(Event::LocalState(state()), 100).unwrap();
+        source.apply(local_state(state(), 1), 100).unwrap();
         let offer = source.apply_with_rng(Event::Push, 100, &mut rng).unwrap();
         let Message::Handoff {
             transfer_id,
@@ -545,7 +740,7 @@ mod tests {
         let mut source = Session::new(mac(), &a).unwrap();
         let mut target = Session::new(phone(), &b).unwrap();
         let mut rng = ChaCha20Rng::seed_from_u64(23);
-        source.apply(Event::LocalState(state()), 100).unwrap();
+        source.apply(local_state(state(), 1), 100).unwrap();
         let message = source
             .apply_with_rng(Event::Push, 100, &mut rng)
             .unwrap()
@@ -654,7 +849,7 @@ mod tests {
             source.apply(Event::Tick, 10_000).unwrap().outbound,
             [Message::Hello(mac())]
         );
-        source.apply(Event::LocalState(state()), 10_001).unwrap();
+        source.apply(local_state(state(), 1), 10_001).unwrap();
         assert!(
             source
                 .apply(Event::Tick, 15_000)

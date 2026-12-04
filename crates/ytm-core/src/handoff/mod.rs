@@ -7,6 +7,7 @@ mod session;
 pub use frame::{FrameCodec, MAX_FRAME_BYTES, SequenceCheckpoint};
 pub use pairing::{
     CODE_LIFETIME_MS, CodeHolder, CodeJoiner, Pairing, PairingMessage, PairingStep, PairingUpdate,
+    RelayConfig,
 };
 pub use session::{Effect, Event, Session, TransferFailure, Transport, Update};
 
@@ -26,6 +27,7 @@ pub enum Error {
     PairingExpired,
     PairingLocked,
     InvalidPairingMessage,
+    InvalidRelayConfig,
     WrongCode,
     UnsupportedVersion,
     InvalidFrame,
@@ -165,10 +167,15 @@ pub enum Message {
     Bye,
     State(State),
     Command(Command),
+    PullRequest {
+        transfer_id: String,
+        deadline_ms: u64,
+    },
     Handoff {
         snapshot: State,
         transfer_id: String,
         deadline_ms: u64,
+        requested: bool,
     },
     HandoffStarted {
         transfer_id: String,

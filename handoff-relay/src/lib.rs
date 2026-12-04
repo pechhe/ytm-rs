@@ -1,6 +1,7 @@
 //! Opaque playback handoff relay; see README.md.
 
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use worker::*;
 
 const MAX_SOCKETS: usize = 4;
@@ -27,11 +28,40 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     {
         return Response::error("expected a websocket upgrade", 426);
     }
+    let Ok(secret) = env.secret("RELAY_ACCESS_TOKEN") else {
+        return Response::error("relay unavailable", 503);
+    };
+    let expected = secret.to_string();
+    if !valid_token(&expected) {
+        return Response::error("relay unavailable", 503);
+    }
+    let auth = req.headers().get("Authorization")?;
+    if !authorized(&expected, auth.as_deref()) {
+        return Response::error("unauthorized", 401);
+    }
+    let ip = req
+        .headers()
+        .get("CF-Connecting-IP")?
+        .unwrap_or_else(|| "unknown".into());
+    if !env.rate_limiter("CONNECT_LIMIT")?.limit(ip).await?.success {
+        return Response::error("too many connections", 429);
+    }
     env.durable_object("ROOMS")?
         .id_from_name(&raw.to_ascii_lowercase())?
         .get_stub()?
         .fetch_with_request(req)
         .await
+}
+
+fn valid_token(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn authorized(expected: &str, header: Option<&str>) -> bool {
+    let Some(token) = header.and_then(|v| v.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    token.len() == 64 && bool::from(expected.as_bytes().ct_eq(token.as_bytes()))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -236,6 +266,24 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_requires_exact_bearer_token() {
+        let token = "ab".repeat(32);
+        assert!(valid_token(&token));
+        assert!(!valid_token("short"));
+        assert!(!authorized(&token, None));
+        assert!(!authorized(&token, Some(&token)));
+        assert!(!authorized(
+            &token,
+            Some(&format!("Bearer {}", "ab".repeat(31)))
+        ));
+        assert!(!authorized(
+            &token,
+            Some(&format!("Bearer {}", "ac".repeat(32)))
+        ));
+        assert!(authorized(&token, Some(&format!("Bearer {token}"))));
+    }
 
     #[test]
     fn limits_and_refills_per_socket() {

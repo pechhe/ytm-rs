@@ -122,12 +122,17 @@ pub unsafe extern "C" fn ytm_core_handoff_open_json(
     let (Some(h), Some(json)) = (unsafe { handle.as_mut() }, cstr_to_str(input)) else {
         return ptr::null_mut();
     };
-    if json.len() > MAX_FRAME_BYTES.div_ceil(3) * 4 + 2 {
+    let max_base64 = MAX_FRAME_BYTES.div_ceil(3) * 4;
+    // JSON may escape any base64 character as six bytes (\uXXXX).
+    if json.len() > max_base64 * 6 + 2 {
         return ptr::null_mut();
     }
-    let Ok(base64) = serde_json::from_str::<&str>(json) else {
+    let Ok(base64) = serde_json::from_str::<String>(json) else {
         return ptr::null_mut();
     };
+    if base64.len() > max_base64 {
+        return ptr::null_mut();
+    }
     let Ok(frame) = STANDARD.decode(base64) else {
         return ptr::null_mut();
     };
@@ -236,9 +241,15 @@ mod tests {
     }
 
     #[test]
-    fn ffi_pairs_and_applies_an_authenticated_command_once() {
-        let mut holder = CodeHolder::new(mac(), 0).unwrap();
-        let input = json(serde_json::json!({"local": phone(), "code": holder.code()}));
+    fn ffi_pairs_and_applies_an_authenticated_command_once_with_swift_json() {
+        let mut holder = CodeHolder::new(mac(), None, 0).unwrap();
+        let mut device = phone();
+        device.name = "iPhone / \"Café\"".into();
+        let input = CString::new(format!(
+            r#"{{"local":{{"id":"{}","name":"iPhone \/ \"Caf\u00e9\"","kind":"iphone"}},"code":"{}"}}"#,
+            device.id,
+            holder.code(),
+        )).unwrap();
         unsafe {
             let mut first = ptr::null_mut();
             let joiner = ytm_core_handoff_join_json(input.as_ptr(), 1, &mut first);
@@ -257,6 +268,7 @@ mod tests {
                 1,
             ));
             let (mac_pairing, phone_pairing) = (reply.pairing.unwrap(), accepted.pairing.unwrap());
+            assert_eq!(mac_pairing.peer(), device);
             ytm_core_handoff_joiner_free(joiner);
             let room: String = read(ytm_core_handoff_room_id_json(json(&phone_pairing).as_ptr()));
             assert_eq!(room, mac_pairing.room_id());
@@ -265,10 +277,21 @@ mod tests {
             );
             let codec = ytm_core_handoff_codec_new_json(input.as_ptr());
             let session = ytm_core_handoff_session_new_json(input.as_ptr());
-            let mut mac_codec =
-                FrameCodec::new(&mac(), &mac_pairing, SequenceCheckpoint::default()).unwrap();
+            // Make the sequence header contain consecutive 0xff bytes so base64 has '/'.
+            let sent = 0x00ff_ffff_0000_0000;
+            let mut mac_codec = FrameCodec::new(
+                &mac(),
+                &mac_pairing,
+                SequenceCheckpoint {
+                    sent,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let encrypted = mac_codec.seal(Message::Command(Command::Pause), 2).unwrap();
-            let encrypted = json(STANDARD.encode(encrypted));
+            let base64 = STANDARD.encode(encrypted);
+            assert!(base64.contains('/'));
+            let encrypted = CString::new(format!(r#""{}""#, base64.replace('/', r#"\/"#))).unwrap();
             let message: Message = read(ytm_core_handoff_open_json(codec, encrypted.as_ptr(), 2));
             let event = json(Event::Inbound {
                 message,
@@ -297,7 +320,9 @@ mod tests {
                 checkpoint,
                 SequenceCheckpoint {
                     sent: 1,
-                    received: 1
+                    received_transient: sent + 1,
+                    received_window: 1_u128.to_le_bytes(),
+                    ..Default::default()
                 }
             );
             ytm_core_handoff_codec_free(codec);

@@ -20,7 +20,37 @@ const MAX_FUTURE_MS: u64 = 5_000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequenceCheckpoint {
     pub sent: u64,
-    pub received: u64,
+    pub received_state: u64,
+    pub received_transient: u64,
+    /// Little-endian bitmap; bit N records `received_transient - N`.
+    pub received_window: [u8; 16],
+}
+
+impl SequenceCheckpoint {
+    fn record(&mut self, seq: u64, is_state: bool) -> Result<(), Error> {
+        if seq == 0 {
+            return Err(Error::Replay);
+        }
+        if is_state {
+            if seq <= self.received_state {
+                return Err(Error::Replay);
+            }
+            self.received_state = seq;
+        } else {
+            let mut seen = u128::from_le_bytes(self.received_window);
+            if seq > self.received_transient {
+                let shift = seq - self.received_transient;
+                seen = if shift < 128 { seen << shift } else { 0 };
+                self.received_transient = seq;
+            }
+            let offset = self.received_transient - seq;
+            if offset >= 128 || seen & (1 << offset) != 0 {
+                return Err(Error::Replay);
+            }
+            self.received_window = (seen | (1 << offset)).to_le_bytes();
+        }
+        Ok(())
+    }
 }
 
 /// One codec for both transports. Supply sender/receiver wall time in Unix milliseconds.
@@ -118,8 +148,7 @@ impl FrameCodec {
         Ok(frame)
     }
 
-    /// Authenticate before moving the high-water mark. A late or repeated
-    /// frame from either transport cannot trigger an effect.
+    /// Authenticate before updating State freshness or transient replay tracking.
     pub fn open(&mut self, frame: &[u8], now_ms: u64) -> Result<Message, Error> {
         if frame.len() > MAX_FRAME_BYTES {
             return Err(Error::FrameTooLarge);
@@ -140,9 +169,6 @@ impl FrameCodec {
             return Err(Error::InvalidFrame);
         }
         let seq = u64::from_be_bytes(frame[id_end..seq_end].try_into().expect("eight bytes"));
-        if seq <= self.checkpoint.received {
-            return Err(Error::Replay);
-        }
         let plaintext = self
             .cipher
             .decrypt(
@@ -164,7 +190,7 @@ impl FrameCodec {
             return Err(Error::StaleFrame);
         }
         validate(&body.message, &self.peer_id)?;
-        self.checkpoint.received = seq;
+        self.checkpoint.record(seq, frame[3] == STATE_FLAG)?;
         Ok(body.message)
     }
 }
@@ -194,10 +220,43 @@ mod tests {
     use super::*;
     use crate::handoff::{
         Command,
-        tests::{mac, paired, phone},
+        tests::{mac, paired, phone, state},
     };
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
+
+    #[test]
+    fn late_transients_survive_heartbeats_and_dedup_across_restart() {
+        let (a, b) = paired();
+        let mut sender = FrameCodec::new(&mac(), &a, SequenceCheckpoint::default()).unwrap();
+        let mut receiver = FrameCodec::new(&phone(), &b, SequenceCheckpoint::default()).unwrap();
+        let old_state = sender.seal(Message::State(state()), 100).unwrap();
+        let seek = Message::Command(Command::SeekTo(200));
+        let seek_frame = sender.seal(seek.clone(), 100).unwrap();
+        let ack = Message::HandoffStarted {
+            transfer_id: "id".into(),
+        };
+        let ack_frame = sender.seal(ack.clone(), 100).unwrap();
+        // A stream of State frames cannot advance the transient replay window.
+        for _ in 0..130 {
+            let heartbeat = sender.seal(Message::State(state()), 101).unwrap();
+            assert_eq!(receiver.open(&heartbeat, 101), Ok(Message::State(state())));
+        }
+        assert_eq!(receiver.open(&old_state, 101), Err(Error::Replay));
+        assert_eq!(receiver.open(&ack_frame, 101), Ok(ack));
+        let persisted = serde_json::to_vec(&receiver.checkpoint()).unwrap();
+        let mut receiver =
+            FrameCodec::new(&phone(), &b, serde_json::from_slice(&persisted).unwrap()).unwrap();
+        assert_eq!(receiver.open(&ack_frame, 102), Err(Error::Replay));
+        assert_eq!(receiver.open(&seek_frame, 102), Ok(seek));
+        assert_eq!(receiver.open(&seek_frame, 102), Err(Error::Replay));
+        let newer_command = sender.seal(Message::Command(Command::Next), 103).unwrap();
+        assert_eq!(
+            receiver.open(&newer_command, 103),
+            Ok(Message::Command(Command::Next))
+        );
+        assert_eq!(receiver.open(&seek_frame, 103), Err(Error::Replay));
+    }
 
     #[test]
     fn authenticates_before_recording_sequence_and_dedupes_across_paths_and_restart() {

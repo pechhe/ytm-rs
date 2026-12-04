@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 worker = "0.8.7"
+subtle = "2.6"
 serde = { version = "1", features = ["derive"] }
 
 [profile.release]

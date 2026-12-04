@@ -1,11 +1,16 @@
 use std::collections::HashMap;
 
+use chacha20poly1305::{
+    ChaCha20Poly1305, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand_core::{CryptoRng, OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
+use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{Device, DeviceKind, Error, VERSION};
@@ -14,22 +19,60 @@ pub const CODE_LIFETIME_MS: u64 = 5 * 60 * 1000;
 const ATTEMPT_LIFETIME_MS: u64 = 30_000;
 const MAX_ATTEMPTS: u8 = 5;
 
-/// Persist in secure storage. JSON includes the secret key: never log it.
+/// Worker origin and its access token. Persist and handle these as secrets.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RelayConfig {
+    pub url: String,
+    pub access_token: String,
+}
+
+impl RelayConfig {
+    fn validate(&self) -> Result<(), Error> {
+        if self.url.len() > 512
+            || self.access_token.len() != 64
+            || !self.access_token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::InvalidRelayConfig);
+        }
+        let url = Url::parse(&self.url).map_err(|_| Error::InvalidRelayConfig)?;
+        if url.scheme() != "wss"
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(Error::InvalidRelayConfig);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RelayConfig {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+    }
+}
+
+/// Persist in secure storage. JSON includes secrets: never log it.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pairing {
     pub key: [u8; 32],
     pub peer_device_id: String,
     pub peer_name: String,
     pub peer_kind: DeviceKind,
+    pub relay: Option<RelayConfig>,
 }
 
 impl Pairing {
-    fn new(key: &[u8; 32], peer: Device) -> Self {
+    fn new(key: &[u8; 32], peer: Device, relay: Option<RelayConfig>) -> Self {
         Self {
             key: *key,
             peer_device_id: peer.id,
             peer_name: peer.name,
             peer_kind: peer.kind,
+            relay,
         }
     }
 
@@ -101,6 +144,8 @@ pub enum PairingStep {
     Accepted {
         attempt: [u8; 16],
         mac: [u8; 32],
+        nonce: [u8; 12],
+        sealed_config: Vec<u8>,
     },
     Rejected {
         attempt: [u8; 16],
@@ -159,9 +204,62 @@ impl Derived {
     }
 
     fn confirmation(&self, role: &[u8]) -> Hmac<Sha256> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&*self.proof).expect("HMAC key");
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*self.proof).expect("HMAC key");
         mac.update(role);
         mac
+    }
+
+    fn config_cipher(&self) -> ChaCha20Poly1305 {
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::from_prk(&*self.key)
+            .expect("32-byte PRK")
+            .expand(b"peach-handoff pairing config v1", &mut *key)
+            .expect("32-byte output");
+        ChaCha20Poly1305::new((&*key).into())
+    }
+
+    fn seal_config(
+        &self,
+        relay: &Option<RelayConfig>,
+        attempt: &[u8; 16],
+        nonce: &[u8; 12],
+    ) -> Result<Vec<u8>, Error> {
+        let json =
+            Zeroizing::new(serde_json::to_vec(relay).map_err(|_| Error::InvalidRelayConfig)?);
+        self.config_cipher()
+            .encrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: &json,
+                    aad: attempt,
+                },
+            )
+            .map_err(|_| Error::InvalidPairingMessage)
+    }
+
+    fn open_config(
+        &self,
+        sealed: &[u8],
+        attempt: &[u8; 16],
+        nonce: &[u8; 12],
+    ) -> Result<Option<RelayConfig>, Error> {
+        let json = Zeroizing::new(
+            self.config_cipher()
+                .decrypt(
+                    Nonce::from_slice(nonce),
+                    Payload {
+                        msg: sealed,
+                        aad: attempt,
+                    },
+                )
+                .map_err(|_| Error::AuthenticationFailed)?,
+        );
+        let config: Option<RelayConfig> =
+            serde_json::from_slice(&json).map_err(|_| Error::InvalidRelayConfig)?;
+        if let Some(relay) = &config {
+            relay.validate()?;
+        }
+        Ok(config)
     }
 
     fn sign(&self, role: &[u8]) -> [u8; 32] {
@@ -193,6 +291,7 @@ struct Pending {
 /// failure count is shared. Discard it after success, expiration, or lockout.
 pub struct CodeHolder {
     local: Device,
+    relay: Option<RelayConfig>,
     code: Zeroizing<String>,
     deadline_ms: u64,
     failures: u8,
@@ -201,18 +300,22 @@ pub struct CodeHolder {
 }
 
 impl CodeHolder {
-    pub fn new(local: Device, now_ms: u64) -> Result<Self, Error> {
-        Self::with_rng(local, now_ms, &mut OsRng)
+    pub fn new(local: Device, relay: Option<RelayConfig>, now_ms: u64) -> Result<Self, Error> {
+        Self::with_rng(local, relay, now_ms, &mut OsRng)
     }
 
     fn with_rng(
         local: Device,
+        relay: Option<RelayConfig>,
         now_ms: u64,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Self, Error> {
         local.validate()?;
         if local.kind != DeviceKind::Mac {
             return Err(Error::InvalidDevice);
+        }
+        if let Some(config) = &relay {
+            config.validate()?;
         }
         // Rejection sampling avoids modulo bias, including for codes with leading zeros.
         let n = loop {
@@ -223,6 +326,7 @@ impl CodeHolder {
         };
         Ok(Self {
             local,
+            relay,
             code: Zeroizing::new(format!("{n:06}")),
             deadline_ms: now_ms.saturating_add(CODE_LIFETIME_MS),
             failures: 0,
@@ -325,6 +429,9 @@ impl CodeHolder {
                         pairing: None,
                     });
                 }
+                let mut nonce = [0; 12];
+                rng.fill_bytes(&mut nonce);
+                let sealed_config = pending.derived.seal_config(&self.relay, &attempt, &nonce)?;
                 self.complete = true;
                 self.pending.clear();
                 self.code.zeroize();
@@ -332,8 +439,14 @@ impl CodeHolder {
                     outbound: Some(PairingMessage::new(PairingStep::Accepted {
                         attempt,
                         mac: pending.derived.sign(MAC_PROOF),
+                        nonce,
+                        sealed_config,
                     })),
-                    pairing: Some(Pairing::new(&pending.derived.key, pending.peer)),
+                    pairing: Some(Pairing::new(
+                        &pending.derived.key,
+                        pending.peer,
+                        self.relay.take(),
+                    )),
                     error: None,
                 })
             }
@@ -447,13 +560,19 @@ impl CodeJoiner {
                 PairingStep::Accepted {
                     attempt: received,
                     mac,
+                    nonce,
+                    sealed_config,
                 },
             ) if attempt == received => {
                 if !derived.verifies(MAC_PROOF, &mac) {
                     return Err(Error::AuthenticationFailed);
                 }
                 Ok(PairingUpdate {
-                    pairing: Some(Pairing::new(&derived.key, peer)),
+                    pairing: Some(Pairing::new(
+                        &derived.key,
+                        peer,
+                        derived.open_config(&sealed_config, &attempt, &nonce)?,
+                    )),
                     ..Default::default()
                 })
             }
@@ -498,10 +617,49 @@ mod tests {
         (confirmed, joined)
     }
 
+    fn relay() -> RelayConfig {
+        RelayConfig {
+            url: "wss://relay.example".into(),
+            access_token: "b9".repeat(32),
+        }
+    }
+
+    #[test]
+    fn tampered_relay_config_prevents_pairing() {
+        let mut rng = ChaCha20Rng::seed_from_u64(27);
+        let mut holder = CodeHolder::with_rng(mac(), Some(relay()), 0, &mut rng).unwrap();
+        let (mut joiner, join) =
+            CodeJoiner::join_with_rng(phone(), holder.code(), 1, &mut rng).unwrap();
+        let offer = holder
+            .receive_with_rng(join, 2, &mut rng)
+            .unwrap()
+            .outbound
+            .unwrap();
+        let proof = joiner.receive(offer, 3).unwrap().outbound.unwrap();
+        let mut accepted = holder
+            .receive_with_rng(proof, 4, &mut rng)
+            .unwrap()
+            .outbound
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&accepted)
+                .unwrap()
+                .contains(&relay().access_token)
+        );
+        let PairingStep::Accepted { sealed_config, .. } = &mut accepted.body else {
+            panic!("expected acceptance");
+        };
+        sealed_config[0] ^= 1;
+        assert!(matches!(
+            joiner.receive(accepted, 5),
+            Err(Error::AuthenticationFailed)
+        ));
+    }
+
     #[test]
     fn success_and_confirmation() {
         let mut rng = ChaCha20Rng::seed_from_u64(42);
-        let mut holder = CodeHolder::with_rng(mac(), 0, &mut rng).unwrap();
+        let mut holder = CodeHolder::with_rng(mac(), Some(relay()), 0, &mut rng).unwrap();
         let code = holder.code().to_owned();
         assert_eq!(code.len(), 6);
         let (a, b) = attempt(&mut holder, &code, &mut rng);
@@ -510,12 +668,17 @@ mod tests {
         assert_eq!(a.peer(), phone());
         assert_eq!(b.peer(), mac());
         assert_eq!(a.room_id(), b.room_id());
+        for pairing in [a, b] {
+            let config = pairing.relay.as_ref().unwrap();
+            assert_eq!(config.url, relay().url);
+            assert!(config.access_token == relay().access_token);
+        }
     }
 
     #[test]
     fn wrong_code_and_lockout() {
         let mut rng = ChaCha20Rng::seed_from_u64(54);
-        let mut holder = CodeHolder::with_rng(mac(), 0, &mut rng).unwrap();
+        let mut holder = CodeHolder::with_rng(mac(), None, 0, &mut rng).unwrap();
         let code = holder.code().to_owned();
         let wrong = if code == "000000" { "000001" } else { "000000" };
         for n in 1..=MAX_ATTEMPTS {
@@ -541,7 +704,7 @@ mod tests {
     #[test]
     fn expired_code_cannot_be_used() {
         let mut rng = ChaCha20Rng::seed_from_u64(91);
-        let mut holder = CodeHolder::with_rng(mac(), 0, &mut rng).unwrap();
+        let mut holder = CodeHolder::with_rng(mac(), None, 0, &mut rng).unwrap();
         let (_, start) =
             CodeJoiner::join_with_rng(phone(), holder.code(), CODE_LIFETIME_MS, &mut rng).unwrap();
         assert!(matches!(

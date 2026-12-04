@@ -23,6 +23,7 @@ pub(super) fn paired() -> (Pairing, Pairing) {
             peer_device_id: device.id,
             peer_name: device.name,
             peer_kind: device.kind,
+            relay: None,
         }
     }
     (pair(phone()), pair(mac()))
