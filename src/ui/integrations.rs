@@ -342,15 +342,25 @@ impl App {
         self.app_icon = id;
         let v = crate::appicon::get(id);
         crate::appicon::save(self.backend.data_dir(), id);
-        if cfg!(windows) {
-            crate::appicon::set_window_icon(v);
-        } else if let Some(icon) = v.icon_data() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
-        }
+        show_window_icon(ctx, v);
+        // `sync_window_icon` puts its art for while music plays back if it has any.
+        self.icon_playing = false;
         crate::appicon::sync_shortcuts(id, self.backend.data_dir());
         // `tray_window` makes it again with the new icon.
         self.tray = None;
         log::info!("app icon: {id}");
+    }
+
+    /// An icon with art for while music plays (sound bars) shows it on the window and taskbar,
+    /// or the Dock, then: a song or a station. "Playing" while a song is starting too, so it
+    /// holds between songs.
+    pub(super) fn sync_window_icon(&mut self, ctx: &egui::Context) {
+        let v = crate::appicon::get(self.app_icon);
+        let playing = v.has_playing_art() && (self.playing() || self.buffering || super::radio::heard(self));
+        if playing != self.icon_playing {
+            self.icon_playing = playing;
+            show_window_icon(ctx, &v.shown(playing));
+        }
     }
 
     /// Automatic update checks: shortly after launch, then every six hours.
@@ -624,6 +634,15 @@ fn back_from_tray(focused: bool, left_focus: &mut bool) -> bool {
 /// YouTube ID can't point outside the folder.
 fn file_safe(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
+}
+
+/// `v` on the window and taskbar, or a Mac's Dock.
+fn show_window_icon(ctx: &egui::Context, v: &crate::appicon::Variant) {
+    if cfg!(any(windows, target_os = "macos")) {
+        crate::appicon::set_window_icon(v);
+    } else if let Some(icon) = v.icon_data() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+    }
 }
 
 #[cfg(test)]

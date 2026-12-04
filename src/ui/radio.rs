@@ -340,6 +340,11 @@ pub(super) fn sync_media(app: &mut App) {
     m.sync(playing(&snap), false, Duration::from_millis(into as u64));
 }
 
+/// A station is on the bar and to be heard, for the app icon's sound bars.
+pub(super) fn heard(app: &mut App) -> bool {
+    on_bar(app).is_some_and(|snap| playing(&snap))
+}
+
 /// The station is to be heard: it's not paused, and there's still something to play.
 fn playing(snap: &Snapshot) -> bool {
     !snap.paused && !failed(snap)
