@@ -1,4 +1,7 @@
 //! Disposable development receiver. See `examples/handoff-peer.md`.
+mod handoff_peer_mac;
+#[path = "../src/handoff/transport.rs"]
+mod transport;
 #[path = "../src/handoff/wire.rs"]
 mod wire;
 
@@ -76,6 +79,7 @@ struct Peer {
     hold: bool,
     lan: Option<Socket>,
     relay: Option<Socket>,
+    fanout: Option<tokio::sync::broadcast::Sender<transport::Frame>>,
 }
 
 impl Peer {
@@ -94,6 +98,10 @@ impl Peer {
             let update = self.session.apply(event, now_ms()).map_err(protocol_error)?;
             for msg in update.outbound {
                 let bytes = self.codec.seal(msg, now_ms()).map_err(protocol_error)?;
+                if let Some(fanout) = &self.fanout {
+                    let _ = fanout.send(bytes.into());
+                    continue;
+                }
                 let (lan, relay) = tokio::join!(send(&mut self.lan, &bytes), send(&mut self.relay, &bytes));
                 if !lan {
                     self.lan = None;
@@ -139,13 +147,14 @@ impl Peer {
                         queue.push_back(self.local_event());
                     }
                     Effect::PeerStateChanged(state) => println!(
-                        "Mac: {} at {} ms (playing={}) via {:?}",
+                        "{}: {} at {} ms (playing={}) via {:?}",
+                        state.device.name,
                         description(&state),
                         state.position_at(now_ms()),
                         state.playing,
                         self.session.last_peer_transport()
                     ),
-                    Effect::PeerGone => println!("Mac offline"),
+                    Effect::PeerGone => println!("peer offline"),
                     Effect::TransferFailed { transfer_id, reason } => {
                         if self.pending.as_ref() == Some(&transfer_id) {
                             self.pending = None;
@@ -169,7 +178,10 @@ async fn send(socket: &mut Option<Socket>, bytes: &[u8]) -> bool {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let address = std::env::args().nth(1).context("usage: handoff-peer ws://LAN-HOST:PORT")?;
+    let address = std::env::args().nth(1).context("usage: handoff-peer ws://LAN-HOST:PORT | --role mac")?;
+    if address == "--role" && std::env::args().nth(2).as_deref() == Some("mac") {
+        return handoff_peer_mac::run().await;
+    }
     if !address.starts_with("ws://") {
         bail!("pair using a local ws:// address");
     }
@@ -217,6 +229,7 @@ async fn main() -> Result<()> {
         hold: false,
         lan: Some(socket),
         relay: None,
+        fanout: None,
     };
     let event = peer.local_event();
     peer.apply(event).await?;

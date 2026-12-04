@@ -24,3 +24,10 @@ reconnection with the same keys and sequences.
 - `lan`, `relay`, `both`: select the transports. `relay` closes the LAN link;
   it uses only the configuration received in encrypted pairing.
 - `quit`: announce departure and close the peer.
+
+For an iPhone Simulator check without the Mac app, run
+`cargo run --locked --example handoff-peer -- --role mac`. It advertises
+**Peach Music Test Mac**, prints its one-time code to the terminal, and simulates
+playing a fixture track. Use Ctrl+C to quit; restart and re-pair for a new
+session. Don't save the terminal output containing the PIN. If built with the
+Mac app's relay environment, this fixture also joins the configured relay.

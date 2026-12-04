@@ -47,6 +47,14 @@ pub fn valid_relay(relay: &RelayConfig) -> bool {
     relay_request(relay, "").is_some()
 }
 
+pub fn default_relay() -> Option<RelayConfig> {
+    let relay = RelayConfig {
+        url: option_env!("PEACH_HANDOFF_RELAY_URL")?.into(),
+        access_token: option_env!("PEACH_HANDOFF_RELAY_TOKEN")?.into(),
+    };
+    valid_relay(&relay).then_some(relay)
+}
+
 pub async fn connect_relay(pairing: &Pairing) -> Option<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     let request = relay_request(pairing.relay.as_ref()?, &pairing.room_id())?;
     // The async upgrade performs exactly one handshake, unlike tungstenite's sync connect.
