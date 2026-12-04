@@ -1508,20 +1508,34 @@ impl LibraryDb {
         let mut stmt = conn.prepare(
             "SELECT id, station, heard_at_ms, title, artist, track_json, sure FROM radio_captures ORDER BY heard_at_ms DESC LIMIT ?1",
         )?;
-        let rows = stmt
-            .query_map([limit], |r| {
-                Ok(RadioCapture {
-                    id: r.get(0)?,
-                    station: r.get(1)?,
-                    heard_at_ms: r.get(2)?,
-                    title: r.get(3)?,
-                    artist: r.get(4)?,
-                    track_json: r.get(5)?,
-                    sure: r.get::<_, i32>(6)? != 0,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let rows = stmt.query_map([limit], Self::radio_capture_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// The capture of this song (title and artist, in any ASCII case) on `station` in the
+    /// same airing: heard within `within_ms` of `at_ms`, the nearest if more. However many
+    /// captures came since.
+    pub fn radio_capture_near(&self, station: &str, title: &str, artist: &str, at_ms: i64, within_ms: i64) -> Result<Option<RadioCapture>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, station, heard_at_ms, title, artist, track_json, sure FROM radio_captures
+             WHERE station = ?1 AND title = ?2 COLLATE NOCASE AND artist = ?3 COLLATE NOCASE
+               AND heard_at_ms > ?4 - ?5 AND heard_at_ms < ?4 + ?5
+             ORDER BY ABS(heard_at_ms - ?4) LIMIT 1",
+        )?;
+        Ok(stmt.query_row(params![station, title, artist, at_ms, within_ms], Self::radio_capture_row).optional()?)
+    }
+
+    fn radio_capture_row(r: &rusqlite::Row) -> rusqlite::Result<RadioCapture> {
+        Ok(RadioCapture {
+            id: r.get(0)?,
+            station: r.get(1)?,
+            heard_at_ms: r.get(2)?,
+            title: r.get(3)?,
+            artist: r.get(4)?,
+            track_json: r.get(5)?,
+            sure: r.get::<_, i32>(6)? != 0,
+        })
     }
 
     pub fn remove_radio_capture(&self, id: &str) -> Result<()> {
@@ -2519,5 +2533,29 @@ mod tests {
         assert_eq!(db.radio_stations().unwrap()[0].name, "A renamed");
         db.remove_radio_station("https://a/stream").unwrap();
         assert!(db.radio_stations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_same_airing_is_found_however_many_captures_came_since() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let t = 1_700_000_000_000;
+        let add = |id: &str, station: &str, title: &str, at: i64| {
+            db.add_radio_capture(&RadioCapture { id: id.into(), station: station.into(), heard_at_ms: at, title: title.into(), artist: "Artist".into(), track_json: None, sure: true }).unwrap();
+        };
+        add("a", "Rinse FM", "Song A", t);
+        add("a-earlier", "Rinse FM", "Song A", t - 10 * 60_000);
+        // Twelve songs since, newer than it, and the same song on another station.
+        for n in 0..12 {
+            add(&format!("n{n}"), "Rinse FM", &format!("Song {n}"), t + (n + 1) * 4 * 60_000);
+        }
+        add("other", "NTS 1", "Song A", t + 60_000);
+        let near = |station: &str, title: &str, artist: &str, at: i64| db.radio_capture_near(station, title, artist, at, 15 * 60_000).unwrap().map(|c| c.id);
+        // Rewound to A an hour of captures later: A's, in any case, the nearest of two.
+        assert_eq!(near("Rinse FM", "song a", "ARTIST", t + 2 * 60_000).as_deref(), Some("a"));
+        assert_eq!(near("Rinse FM", "Song A", "Artist", t - 9 * 60_000).as_deref(), Some("a-earlier"));
+        // Another station's, or long after: none.
+        assert_eq!(near("NTS 2", "Song A", "Artist", t).as_deref(), None);
+        assert_eq!(near("Rinse FM", "Song A", "Artist", t + 16 * 60_000).as_deref(), None);
+        assert_eq!(near("Rinse FM", "Song A", "Someone Else", t).as_deref(), None);
     }
 }

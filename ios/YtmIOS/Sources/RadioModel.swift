@@ -66,6 +66,8 @@ public final class RadioModel: ObservableObject {
     private let recognition = RadioRecognition()
     private var timeline = RadioTimeline()
     private var cadence = RadioCadence(now: 0)
+    /// Which ask is `capture`'s: only it may say what it found, or end it.
+    private var tickets = RadioCaptureTickets()
 
     public init() {
         stations = radioJSON([RadioStation].self, ytm_core_radio_stations_json(nil)) ?? []
@@ -133,7 +135,7 @@ public final class RadioModel: ObservableObject {
     public func tune(_ station: RadioStation) {
         stop()
         currentStation = station
-        cadence = RadioCadence(now: Self.uptime)
+        cadence = RadioCadence(now: Self.uptime, busy: cadence.busy)
         do {
             // The radio is the player from here, whether or not the station plays: a song
             // gives way, and the mini player and Now Playing say why it won't.
@@ -205,7 +207,7 @@ public final class RadioModel: ObservableObject {
     public func stop() {
         network?.cancel(); network = nil
         poll?.cancel(); poll = nil
-        capture?.cancel(); capture = nil
+        dropCapture()
         output = nil
         ring = nil
         currentStation = nil
@@ -219,7 +221,6 @@ public final class RadioModel: ObservableObject {
         bufferRange = nil
         shown = nil
         timeline = RadioTimeline()
-        captureState = .idle
         interrupted = false
         lastFailedChunk = nil
         followingLive = true
@@ -239,6 +240,7 @@ public final class RadioModel: ObservableObject {
         isPaused = true
         followingLive = false
         isLive = false
+        dropCapture()
         // The source keeps rendering zeros so background recording survives a pause.
         output.pause(true)
         updateNowPlaying()
@@ -280,6 +282,7 @@ public final class RadioModel: ObservableObject {
         if isPaused { play() }
         followingLive = false
         timeline.jump(to: to)
+        dropCapture()
         cadence.moved(now: Self.uptime)
         output.seek(to)
     }
@@ -297,6 +300,7 @@ public final class RadioModel: ObservableObject {
         followingLive = true
         lastLiveRefresh = .now
         timeline.jump(to: nil)
+        dropCapture()
         cadence.moved(now: Self.uptime)
         output?.seek(nil)
     }
@@ -321,8 +325,15 @@ public final class RadioModel: ObservableObject {
     public func setCapturing(_ on: Bool) {
         guard on != capturing else { return }
         capturing = on
-        cadence = RadioCadence(now: Self.uptime)
-        if !on, capture != nil {
+        cadence = RadioCadence(now: Self.uptime, busy: cadence.busy)
+        if !on { dropCapture() }
+    }
+
+    /// The ask under way, if any, is no longer wanted (a seek, a pause, a stop, a new station,
+    /// or switched off): it's cancelled, and nothing it finds is said, saved or counted.
+    private func dropCapture() {
+        tickets.void()
+        if capture != nil {
             capture?.cancel(); capture = nil
             captureState = .idle
         }
@@ -344,27 +355,39 @@ public final class RadioModel: ObservableObject {
     private static var uptime: Double { ProcessInfo.processInfo.systemUptime }
 
     /// Asks Shazam once what's at the playhead (the debug probe's, and song capture's), and
-    /// says what came of it.
+    /// says what came of it. Only while it's still capture's own ask (see `dropCapture`):
+    /// checked after every wait, before asking Shazam, and before saving or saying.
     func identify(then done: ((RadioCadence.Asked) -> Void)? = nil) {
         guard capture == nil, let station = currentStation, let ring, let span = ring.span() else { return }
         let at = min(span.live_ms, max(span.oldest_ms, position ?? span.live_ms))
         let from = max(span.oldest_ms, at - Self.listenMs)
+        let ticket = tickets.take()
         captureState = .listening
         capture = Task { [weak self, recognition] in
-            defer { if self?.ring === ring { self?.capture = nil } }
+            /// Still capture's own ask: not cancelled, and nothing has made it stale.
+            @MainActor func owns() -> Bool {
+                guard !Task.isCancelled, let self else { return false }
+                return self.tickets.owns(ticket)
+            }
             var outcome = RadioCadence.Asked.nothing
-            defer { if !Task.isCancelled { done?(outcome) } }
+            defer {
+                if owns() {
+                    self?.capture = nil
+                    done?(outcome)
+                }
+            }
             do {
                 let build = Task.detached(priority: .userInitiated) { try RadioFingerprint.make(ring: ring, from: from, to: at) }
                 let fingerprint = try await withTaskCancellationHandler { try await build.value } onCancel: { build.cancel() }
-                try Task.checkCancellation()
+                guard owns() else { return }
                 guard let fingerprint else { self?.captureState = .failed(RadioError.noAudio.localizedDescription); return }
                 self?.captureState = .identifying
-                guard let heard = try await recognition.recognize(fingerprint) else {
-                    if !Task.isCancelled { self?.captureState = .noMatch }
+                let found = try await recognition.recognize(fingerprint)
+                guard owns() else { return }
+                guard let heard = found else {
+                    self?.captureState = .noMatch
                     return
                 }
-                try Task.checkCancellation()
                 outcome = .named
                 // Asked again about the song already caught (still on, or gone back to):
                 // that entry, not a second one.
@@ -375,7 +398,7 @@ public final class RadioModel: ObservableObject {
                 }
                 self?.captureState = .matching
                 let (track, sure) = (try? await recognition.match(heard)) ?? (nil, false)
-                try Task.checkCancellation()
+                guard owns() else { return }
                 let item = RadioCapture(id: UUID().uuidString, station: station.name, heard_at_ms: from,
                                         title: heard.title, artist: heard.subtitle ?? "", track_json: track, sure: sure)
                 guard let store = self?.store, store.saveRadioCapture(item) else { throw RadioError.storage }
@@ -383,9 +406,12 @@ public final class RadioModel: ObservableObject {
                 self?.captureState = .saved(item)
             } catch {
                 if case RadioError.rateLimited = error {
-                    outcome = .busy(until: Self.uptime + (await recognition.waitLeft()))
+                    // Shazam's wait holds whoever asked.
+                    let until = Self.uptime + (await recognition.waitLeft())
+                    self?.cadence.wait(until: until)
+                    outcome = .busy(until: until)
                 }
-                if !Task.isCancelled { self?.captureState = .failed(error.localizedDescription) }
+                if owns() { self?.captureState = .failed(error.localizedDescription) }
             }
         }
     }

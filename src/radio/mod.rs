@@ -80,8 +80,58 @@ struct Capture {
     cool_down: Option<Instant>,
     /// The playhead was moved (a seek, or going live) since capture last looked.
     moved: bool,
+    /// Counts asks: one under way is stale, and comes to nothing, once this has moved on.
+    ask: u64,
     /// The song it named last, saved or already heard: what the result card shows.
     identified: Option<String>,
+}
+
+/// One ask's claim to what it finds: good while nothing has made it stale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ticket {
+    run: u64,
+    ask: u64,
+}
+
+impl Capture {
+    /// An ask begins, for song capture's run `run`.
+    fn begin(&mut self, run: u64) -> Ticket {
+        self.asking = true;
+        Ticket { run, ask: self.ask }
+    }
+
+    /// Whether what `t`'s ask finds is still wanted: capture is on, in the same run, and
+    /// nothing has happened since it began that makes it about something else.
+    fn owns(&self, t: Ticket) -> bool {
+        self.on && self.run == t.run && self.ask == t.ask
+    }
+
+    /// An ask under way is no longer wanted: what it finds isn't asked about, saved or shown.
+    fn stale(&mut self) {
+        self.ask += 1;
+        self.asking = false;
+    }
+
+    /// The playhead was moved (a seek, or going live): what was being asked about isn't
+    /// what's heard, and what is will be asked about soon.
+    fn seeked(&mut self) {
+        self.stale();
+        self.moved = true;
+    }
+
+    /// Paused, stopped, or another station: nothing to ask about until it plays again.
+    fn halted(&mut self) {
+        self.stale();
+    }
+
+    /// Switched on or off; either way a new run, and nothing older is wanted.
+    fn switch(&mut self, on: bool) -> u64 {
+        self.stale();
+        self.on = on;
+        self.problem = None;
+        self.run += 1;
+        self.run
+    }
 }
 
 /// What came of one ask.
@@ -97,22 +147,36 @@ enum Asked {
 
 /// When song capture asks next: at once when switched on (or on a new station), every
 /// `CAPTURE_EVERY` while songs keep being named, backing off to `CAPTURE_MOST` after
-/// nothing is named twice running, and only while the station plays.
+/// nothing is named twice running, and only while the station plays. Never before Shazam
+/// said it may be asked again, whatever else moves the next ask.
 #[derive(Clone, Copy, Debug)]
 struct Cadence {
     due: Instant,
     /// Asks running that named nothing.
     misses: u32,
+    /// Shazam asked to be left alone until then.
+    busy: Option<Instant>,
 }
 
 impl Cadence {
-    fn new(now: Instant) -> Self {
-        Self { due: now, misses: 0 }
+    /// Switched on (or a new station) at `now`, with Shazam's wait, if it set one.
+    fn new(now: Instant, busy: Option<Instant>) -> Self {
+        Self { due: now, misses: 0, busy: busy.filter(|until| *until > now) }
+    }
+
+    /// When it asks next: when due, and not before Shazam's wait is over.
+    fn next(&self) -> Instant {
+        self.busy.map_or(self.due, |until| until.max(self.due))
     }
 
     /// Whether to ask now: due, and the station is to be heard (not paused or stopped).
     fn ready(&self, now: Instant, playing: bool) -> bool {
-        playing && now >= self.due
+        playing && now >= self.next()
+    }
+
+    /// Shazam asked to be left alone until `until` (this ask's or another's answer).
+    fn busy(&mut self, until: Instant) {
+        self.busy = Some(self.busy.map_or(until, |b| b.max(until)));
     }
 
     /// The playhead moved somewhere else: what's there is asked about soon, from the
@@ -128,7 +192,7 @@ impl Cadence {
         let every = (CAPTURE_EVERY * 2u32.pow(self.misses.saturating_sub(1).min(2))).min(CAPTURE_MOST);
         self.due = now + every;
         if let Asked::Busy(until) = outcome {
-            self.due = self.due.max(until);
+            self.busy(until);
         }
     }
 }
@@ -206,7 +270,12 @@ impl Radio {
         self.backend.spawn(ingest::run(http, station.url.clone(), buffer.clone(), live.clone(), stop.clone(), move || wake_backend.wake()));
         self.output.play_mode(buffer.clone(), output::LIVE, paused);
         *self.session.lock().unwrap() = Some(Session { station, buffer, live, stop });
-        if self.capture.lock().unwrap().on {
+        let on = {
+            let mut c = self.capture.lock().unwrap();
+            c.halted();
+            c.on
+        };
+        if on {
             self.start_capture();
         }
     }
@@ -214,11 +283,15 @@ impl Radio {
     pub fn stop(&self) {
         self.session.lock().unwrap().take();
         self.output.stop();
+        self.capture.lock().unwrap().halted();
     }
 
     pub fn set_paused(&self, paused: bool) {
         if self.session.lock().unwrap().is_some() {
             self.output.set_paused(paused);
+            if paused {
+                self.capture.lock().unwrap().halted();
+            }
         }
     }
 
@@ -233,7 +306,7 @@ impl Radio {
             && let Some(seq) = s.buffer.seq_at(at_ms)
         {
             self.output.play(s.buffer.clone(), seq);
-            self.capture.lock().unwrap().moved = true;
+            self.capture.lock().unwrap().seeked();
         }
     }
 
@@ -241,7 +314,7 @@ impl Radio {
         let s = self.session.lock().unwrap();
         if let Some(s) = s.as_ref() {
             self.output.play(s.buffer.clone(), output::LIVE);
-            self.capture.lock().unwrap().moved = true;
+            self.capture.lock().unwrap().seeked();
         }
     }
 
@@ -270,23 +343,14 @@ impl Radio {
     /// Song capture ("What's this song?") on or off; it stays on across stations until
     /// switched off, and is off when the app starts.
     pub fn set_capture(self: &Arc<Self>, on: bool) {
-        {
-            let mut c = self.capture.lock().unwrap();
-            c.on = on;
-            c.run += 1;
-            c.problem = None;
-        }
+        self.capture.lock().unwrap().switch(on);
         if on {
             self.start_capture();
         }
     }
 
     fn start_capture(self: &Arc<Self>) {
-        let run = {
-            let mut c = self.capture.lock().unwrap();
-            c.run += 1;
-            c.run
-        };
+        let run = self.capture.lock().unwrap().switch(true);
         let this = self.clone();
         self.backend.spawn(async move { this.capture_loop(run).await });
     }
@@ -297,21 +361,28 @@ impl Radio {
     }
 
     async fn capture_loop(self: Arc<Self>, run: u64) {
-        let mut cadence = Cadence::new(Instant::now());
-        if let Some(until) = self.capture.lock().unwrap().cool_down {
-            cadence.asked(Instant::now(), Asked::Busy(until));
-        }
+        let mut cadence = Cadence::new(Instant::now(), self.capture.lock().unwrap().cool_down);
         while self.capture_running(run) {
             let now = Instant::now();
-            if std::mem::take(&mut self.capture.lock().unwrap().moved) {
-                cadence.moved(now);
+            {
+                let mut c = self.capture.lock().unwrap();
+                if std::mem::take(&mut c.moved) {
+                    cadence.moved(now);
+                }
+                if let Some(until) = c.cool_down {
+                    cadence.busy(until);
+                }
             }
             let window = self.listening_to();
             if cadence.ready(now, window.is_some())
                 && let Some((from, to)) = window
             {
-                let outcome = self.identify_window(from, to, run).await;
-                cadence.asked(Instant::now(), outcome);
+                let ticket = self.capture.lock().unwrap().begin(run);
+                // A stale ask (seeked, paused, stopped, switched off) leaves the cadence as
+                // what made it stale left it.
+                if let Some(outcome) = self.identify_window(from, to, ticket).await {
+                    cadence.asked(Instant::now(), outcome);
+                }
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -331,63 +402,91 @@ impl Radio {
         (start >= from).then_some((start, at))
     }
 
-    /// Asks Shazam about the stream from `from_ms` to `to_ms`, saving a song it names unless
-    /// it was heard on this station just before. `run`: song capture's run, which a newer one
-    /// or switching it off cancels.
-    async fn identify_window(&self, from_ms: i64, to_ms: i64, run: u64) -> Asked {
-        let (chunks, codec, station) = {
-            let s = self.session.lock().unwrap();
-            let Some(s) = s.as_ref() else { return Asked::Nothing };
-            let Some(codec) = s.buffer.codec() else { return Asked::Nothing };
-            (s.buffer.window(from_ms, to_ms), codec, s.station.name.clone())
-        };
-        if chunks.is_empty() {
-            return Asked::Nothing;
+    /// Whether `ticket`'s ask is still wanted (see `Capture::owns`), and the station still
+    /// plays: checked after every wait, before asking Shazam and before saving or showing.
+    fn owns(&self, ticket: Ticket) -> bool {
+        self.capture.lock().unwrap().owns(ticket) && !self.output.paused.load(Ordering::Relaxed)
+    }
+
+    /// The ask ends; what it ran into (`Some`: a problem or none) is said only if it's still
+    /// wanted. Shazam's wait is kept either way.
+    fn done(&self, ticket: Ticket, problem: Option<Option<CaptureProblem>>, cool_down: Option<Instant>) {
+        let current = self.owns(ticket);
+        {
+            let mut c = self.capture.lock().unwrap();
+            if cool_down.is_some() {
+                c.cool_down = cool_down;
+            }
+            if c.owns(ticket) {
+                c.asking = false;
+                if current && let Some(problem) = problem {
+                    c.problem = problem;
+                }
+            }
         }
+        self.backend.wake();
+    }
+
+    /// Asks Shazam about the stream from `from_ms` to `to_ms`, saving a song it names unless
+    /// it's a capture already made of the same airing. `None`: the ask went stale (see
+    /// `Capture::owns`) and came to nothing; nothing it found is saved or shown.
+    async fn identify_window(&self, from_ms: i64, to_ms: i64, ticket: Ticket) -> Option<Asked> {
+        let found = {
+            let s = self.session.lock().unwrap();
+            s.as_ref().and_then(|s| Some((s.buffer.window(from_ms, to_ms), s.buffer.codec()?, s.station.name.clone())))
+        };
+        let Some((chunks, codec, station)) = found.filter(|(chunks, ..)| !chunks.is_empty()) else {
+            self.done(ticket, None, None);
+            return Some(Asked::Nothing);
+        };
         let heard_at = chunks[0].at_ms;
-        self.capture.lock().unwrap().asking = true;
         self.backend.wake();
         let decoded = tokio::task::spawn_blocking(move || decode::mono(codec, &chunks)).await.ok().flatten();
-        let answer = match decoded {
-            // Not about silence (a station between shows).
-            Some((audio, rate)) if audio.len() >= rate as usize * 3 && audio.iter().any(|s| s.abs() > 1e-3) => crate::recognize::identify(&self.backend.http(), audio, rate).await,
-            _ => Ok(None),
+        // Not about silence (a station between shows), and not once it's stale: no quota spent.
+        let audio = decoded.filter(|(audio, rate)| audio.len() >= *rate as usize * 3 && audio.iter().any(|s| s.abs() > 1e-3));
+        if !self.owns(ticket) {
+            self.done(ticket, None, None);
+            return None;
+        }
+        let answer = match audio {
+            Some((audio, rate)) => crate::recognize::identify(&self.backend.http(), audio, rate).await,
+            None => Ok(None),
         };
         match &answer {
             Ok(h) => log::info!("radio: {station}, {} s from {heard_at_ms}: Shazam heard {h:?}", (to_ms - from_ms) / 1000, heard_at_ms = from_ms),
             Err(p) => log::warn!("radio: {station}: Shazam: {p:?}"),
         }
-        let cancelled = !self.capture_running(run);
-        {
-            let mut c = self.capture.lock().unwrap();
-            c.asking = false;
-            c.problem = match &answer {
-                Err(Problem::Offline) => Some(CaptureProblem::Offline),
-                Err(Problem::RateLimited(until)) => {
-                    c.cool_down = Some(*until);
-                    Some(CaptureProblem::RateLimited)
-                }
-                Err(_) => Some(CaptureProblem::NoAnswer),
-                Ok(_) => None,
-            };
-        }
-        self.backend.wake();
-        let heard = match answer {
-            Ok(Some(heard)) => heard,
-            Err(Problem::RateLimited(until)) => return Asked::Busy(until),
-            _ => return Asked::Nothing,
+        let (problem, cool_down) = match &answer {
+            Err(Problem::Offline) => (Some(CaptureProblem::Offline), None),
+            Err(Problem::RateLimited(until)) => (Some(CaptureProblem::RateLimited), Some(*until)),
+            Err(_) => (Some(CaptureProblem::NoAnswer), None),
+            Ok(_) => (None, None),
         };
-        if cancelled {
-            return Asked::Named;
+        let current = self.owns(ticket);
+        self.done(ticket, Some(problem), cool_down);
+        let outcome = match &answer {
+            Ok(Some(_)) => Asked::Named,
+            Err(Problem::RateLimited(until)) => Asked::Busy(*until),
+            _ => Asked::Nothing,
+        };
+        let Ok(Some(heard)) = answer else { return current.then_some(outcome) };
+        if !current {
+            return None;
         }
-        let recent = self.db.radio_captures(10).unwrap_or_default();
-        if let Some(again) = same_airing(&recent, &station, &heard.title, &heard.artist, heard_at) {
-            // Still on, or asked about again: that capture, not a second.
-            self.capture.lock().unwrap().identified = Some(again.id.clone());
-            self.backend.wake();
-            return Asked::Named;
+        match self.db.radio_capture_near(&station, &heard.title, &heard.artist, heard_at, SAME_SONG.as_millis() as i64) {
+            Ok(Some(again)) => {
+                // Still on, or gone back to: that capture, not a second.
+                self.capture.lock().unwrap().identified = Some(again.id);
+                self.backend.wake();
+                return Some(Asked::Named);
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("radio: looking for the same airing: {e:#}"),
         }
         let found = crate::ytm::recognized_song(&self.backend.api(), &heard.title, &heard.artist).await;
+        if !self.owns(ticket) {
+            return None;
+        }
         let (track, sure) = match found {
             Ok(Ok(t)) => (Some(t), true),
             Ok(Err(top)) => (top, false),
@@ -412,17 +511,8 @@ impl Radio {
         }
         self.captures_changed.fetch_add(1, Ordering::Relaxed);
         self.backend.wake();
-        Asked::Named
+        Some(Asked::Named)
     }
-}
-
-/// The capture of this song on `station` in the same airing, if there is one: heard within
-/// `SAME_SONG` of `at_ms`, the nearest if more. The iPhone's `heardBefore`.
-fn same_airing<'a>(captures: &'a [RadioCapture], station: &str, title: &str, artist: &str, at_ms: i64) -> Option<&'a RadioCapture> {
-    captures
-        .iter()
-        .filter(|c| c.station == station && c.title.eq_ignore_ascii_case(title) && c.artist.eq_ignore_ascii_case(artist) && (at_ms - c.heard_at_ms).abs() < SAME_SONG.as_millis() as i64)
-        .min_by_key(|c| (at_ms - c.heard_at_ms).abs())
 }
 
 /// Where "go back" starts for a capture: a little before it was heard, since the song had
@@ -441,7 +531,7 @@ mod tests {
     /// each ask comes to, and `playing` whether the station plays then.
     fn asks(secs: u64, named: impl Fn(usize) -> Asked, playing: impl Fn(u64) -> bool) -> Vec<u64> {
         let t0 = Instant::now();
-        let mut cadence = Cadence::new(t0);
+        let mut cadence = Cadence::new(t0, None);
         let mut at = Vec::new();
         for s in 0..secs {
             let now = t0 + S(s);
@@ -476,7 +566,7 @@ mod tests {
     #[test]
     fn capture_waits_as_long_as_shazam_says_and_a_seek_starts_afresh() {
         let t0 = Instant::now();
-        let mut c = Cadence::new(t0);
+        let mut c = Cadence::new(t0, None);
         c.asked(t0, Asked::Busy(t0 + S(300)));
         assert!(!c.ready(t0 + S(299), true) && c.ready(t0 + S(300), true));
         c.asked(t0 + S(300), Asked::Nothing);
@@ -490,17 +580,63 @@ mod tests {
     }
 
     #[test]
-    fn a_song_still_on_is_the_capture_already_made() {
-        let t = 1_700_000_000_000;
-        let caught = |id: &str, title: &str, station: &str, at: i64| RadioCapture { id: id.into(), station: station.into(), heard_at_ms: at, title: title.into(), artist: "Artist".into(), track_json: None, sure: true };
-        let recent = [caught("b", "Song B", "Rinse FM", t + 4 * 60_000), caught("a", "Song A", "Rinse FM", t), caught("a2", "Song A", "Rinse FM", t - 10 * 60_000)];
-        // Asked again 30 s later, in any case: the same airing.
-        assert_eq!(same_airing(&recent, "Rinse FM", "song a", "ARTIST", t + 30_000).map(|c| c.id.as_str()), Some("a"));
-        // Rewound to A after B came on: still A's.
-        assert_eq!(same_airing(&recent, "Rinse FM", "Song A", "Artist", t + 2 * 60_000).map(|c| c.id.as_str()), Some("a"));
-        // Another station, or long after: a new capture.
-        assert!(same_airing(&recent, "NTS 1", "Song A", "Artist", t + 30_000).is_none());
-        assert!(same_airing(&recent, "Rinse FM", "Song A", "Artist", t + 16 * 60_000).is_none());
+    fn a_seek_doesnt_skip_shazams_wait() {
+        let t0 = Instant::now();
+        let mut c = Cadence::new(t0, None);
+        c.asked(t0, Asked::Busy(t0 + S(300)));
+        // Gone back 1 s later: it would ask 2 s on, but Shazam said 5 minutes.
+        c.moved(t0 + S(1));
+        assert!(!c.ready(t0 + S(3), true) && !c.ready(t0 + S(299), true));
+        assert!(c.ready(t0 + S(300), true));
+        // Switched on again while it's waiting: still waits.
+        let again = Cadence::new(t0 + S(10), Some(t0 + S(300)));
+        assert!(!again.ready(t0 + S(10), true) && again.ready(t0 + S(300), true));
+    }
+
+    #[test]
+    fn switched_on_after_shazams_wait_is_over_it_asks_at_once() {
+        let t0 = Instant::now();
+        let c = Cadence::new(t0 + S(400), Some(t0 + S(300)));
+        assert!(c.ready(t0 + S(400), true));
+    }
+
+    #[test]
+    fn an_ask_goes_stale_on_a_seek_pause_stop_new_station_or_switching_off() {
+        let on = || {
+            let mut c = Capture::default();
+            let run = c.switch(true);
+            (c, run)
+        };
+        type Event = fn(&mut Capture);
+        let events: [(&str, Event); 4] = [
+            ("a seek or going live", |c| c.seeked()),
+            ("a pause, a stop or another station", |c| c.halted()),
+            ("switching off", |c| {
+                c.switch(false);
+            }),
+            ("switching off and on again", |c| {
+                c.switch(false);
+                c.switch(true);
+            }),
+        ];
+        for (what, event) in events {
+            let (mut c, run) = on();
+            let ticket = c.begin(run);
+            assert!(c.owns(ticket) && c.asking);
+            event(&mut c);
+            assert!(!c.owns(ticket), "after {what}, the ask under way is stale");
+            assert!(!c.asking, "after {what}, it no longer says it's asking");
+            // And the next ask is wanted, if capture's on.
+            if c.on {
+                let next = c.begin(c.run);
+                assert!(c.owns(next), "after {what}, the next ask is wanted");
+            }
+        }
+        // Nothing happening keeps it wanted, through another ask's claim too.
+        let (mut c, run) = on();
+        let ticket = c.begin(run);
+        let another = c.begin(run);
+        assert!(c.owns(ticket) && c.owns(another));
     }
 
     /// Tunes in to each preset for a while, decodes what came and asks Shazam about it.

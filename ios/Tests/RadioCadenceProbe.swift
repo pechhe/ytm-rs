@@ -41,8 +41,27 @@ struct RadioCadenceProbe {
         c.asked(now: 342, .nothing)
         check(c.ready(now: 372, playing: true), "one miss after the seek: still 30 s")
 
+        // A seek doesn't skip Shazam's wait, nor does switching on again while it lasts.
+        var busy = RadioCadence(now: 0)
+        busy.asked(now: 0, .busy(until: 300))
+        busy.moved(now: 1)
+        check(!busy.ready(now: 3, playing: true) && busy.ready(now: 300, playing: true), "a seek waits out Shazam's 300 s")
+        let again = RadioCadence(now: 10, busy: busy.busy)
+        check(!again.ready(now: 10, playing: true) && again.ready(now: 300, playing: true), "switched on again, it still waits")
+        check(RadioCadence(now: 400, busy: busy.busy).ready(now: 400, playing: true), "once the wait's over, it asks at once")
+
+        // Off, then on: the first ask's ending doesn't touch the second's.
+        var tickets = RadioCaptureTickets()
+        let first = tickets.take()
+        tickets.void()
+        let second = tickets.take()
+        check(!tickets.owns(first) && tickets.owns(second), "switched off and on, only the new ask is capture's own")
+        // A seek while an ask is out: its answer doesn't set when the next ask is.
+        tickets.void()
+        check(!tickets.owns(second), "after a seek, the ask under way is stale")
+
         if failures.isEmpty {
-            print("PASS: song capture asks at once, every 30 s while it names songs, backs off, and waits while paused")
+            print("PASS: song capture asks at once, every 30 s while it names songs, backs off, waits while paused and as long as Shazam says, and only its own ask counts")
         } else {
             print(failures.joined(separator: "\n"))
             exit(1)
