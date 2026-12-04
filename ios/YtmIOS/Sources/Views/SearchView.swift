@@ -5,8 +5,6 @@ struct SearchView: View {
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
     @Binding var query: String
-    /// Set by the bar's Search button: the cursor goes in the field, and this is cleared.
-    @Binding var focus: Bool
 
     private var localMatches: [TrackRecordDTO] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -60,34 +58,5 @@ struct SearchView: View {
         .onSubmit(of: .search) {
             Task { await client.search(query: query) }
         }
-        .focusingSearch($focus)
-    }
-}
-
-private extension View {
-    /// Puts the cursor in the search field each time `request` is set, then clears it.
-    @ViewBuilder
-    func focusingSearch(_ request: Binding<Bool>) -> some View {
-        if #available(iOS 18.0, *) {
-            modifier(SearchFocus(request: request))
-        } else {
-            self
-        }
-    }
-}
-
-@available(iOS 18.0, *)
-private struct SearchFocus: ViewModifier {
-    @Binding var request: Bool
-    @FocusState private var focused: Bool
-
-    func body(content: Content) -> some View {
-        content
-            .searchFocused($focused)
-            .onChange(of: request, initial: true) { _, now in
-                guard now else { return }
-                focused = true
-                request = false
-            }
     }
 }

@@ -12,7 +12,8 @@ struct SettingsView: View {
     @State private var showingTakeoutCsv = false
     @State private var showingTakeoutJson = false
     @State private var importStatus: String?
-    @AppStorage(ShellStyle.key) private var shellStyle = ShellStyle.apple.rawValue
+    /// Nothing stored is the default layout, as the shell reads it.
+    @AppStorage(ShellStyle.key) private var shellStyle: String?
 
     var body: some View {
         NavigationStack {
@@ -74,17 +75,16 @@ struct SettingsView: View {
 
                 if supportsShellStyles {
                     Section {
-                        Picker("Layout (preview)", selection: $shellStyle) {
+                        Picker("Layout", selection: Binding(get: { ShellStyle(stored: shellStyle) },
+                                                            set: { shellStyle = $0.rawValue })) {
                             ForEach(ShellStyle.allCases) { style in
-                                Text(String(localized: style.name)).tag(style.rawValue)
+                                Text(String(localized: style.name)).tag(style)
                             }
                         }
                         .pickerStyle(.inline)
                         .labelsHidden()
                     } header: {
-                        Text("Layout (preview)")
-                    } footer: {
-                        Text("Layouts to try before one is kept.")
+                        Text("Layout")
                     }
                 }
             }

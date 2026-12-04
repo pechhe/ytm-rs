@@ -118,38 +118,25 @@ struct PlayerActions {
     }
 }
 
-/// The compact player: in the tab bar's accessory, or floating above older tab bars.
+/// The player floating above the tab bar, before iOS 26.1.
 struct MiniPlayer: View {
-    enum Layout { case accessory, floating }
-
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
-    let layout: Layout
 
     var body: some View {
-        let actions = PlayerActions(playing, player: player, radio: radio, handoff: handoff)
         HStack(spacing: 10) {
-            PlayingArt(playing: playing, size: layout == .floating ? 40 : 30, corner: layout == .floating ? 8 : 6)
-            if #available(iOS 26.0, *), layout == .accessory {
-                AccessoryTitles(playing: playing)
-            } else {
-                PlayerTitles(playing: playing, compact: true)
-            }
+            PlayingArt(playing: playing, size: 40, corner: 8)
+            PlayerTitles(playing: playing)
             Spacer(minLength: 0)
-            PlayerButtons(actions: actions, size: .compact)
+            PlayerButtons(actions: PlayerActions(playing, player: player, radio: radio, handoff: handoff))
         }
-        .padding(.leading, layout == .floating ? 12 : 10)
-        .padding(.trailing, layout == .floating ? 12 : 6)
-        .padding(.vertical, layout == .floating ? 8 : 0)
-        // In the accessory, the whole of it: every point of it opens Now Playing.
-        .frame(maxWidth: .infinity, maxHeight: layout == .accessory ? .infinity : nil)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background {
-            if layout == .floating {
-                Capsule().fill(.regularMaterial)
-                    .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
-            }
+            Capsule().fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
         }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isButton)
@@ -157,52 +144,101 @@ struct MiniPlayer: View {
     }
 }
 
-/// In the accessory beside a minimized tab bar, the title alone.
+/// The player in the tab bar's accessory (`AccessoryMetrics`): art, title over artist (on
+/// the radio, what's on over the station), and play/pause. Above the tabs, next
+/// beside it (on the radio, "What's this song?"); beside the one button the tabs shrink
+/// to, on the radio "What's this song?" only. A tap anywhere else opens Now Playing.
 @available(iOS 26.0, *)
-private struct AccessoryTitles: View {
+struct AccessoryPlayer: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
+    let open: () -> Void
 
     var body: some View {
-        if placement == .inline {
-            // Too narrow for the reason or the Mac's line: their signs, which VoiceOver
-            // reads them as.
-            HStack(spacing: 4) {
-                if let problem = playing.problem { ProblemMark(spoken: problem) }
-                if case .remote = playing {
-                    Image(systemName: "laptopcomputer")
-                        .font(.caption)
-                        .foregroundStyle(.pink)
-                        .accessibilityLabel(Text(verbatim: playing.subtitle))
-                }
-                Text(playing.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
+        let inline = placement == .inline
+        let isRadio = if case .radio = playing { true } else { false }
+        HStack(spacing: AccessoryMetrics.buttonsLead) {
+            HStack(spacing: AccessoryMetrics.gap) {
+                PlayingArt(playing: playing,
+                           size: inline ? AccessoryMetrics.inlineArt : AccessoryMetrics.expandedArt,
+                           corner: AccessoryMetrics.corner)
+                PlayerTitles(playing: playing, size: .accessory)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else {
-            PlayerTitles(playing: playing, compact: true)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint("Opens Now Playing")
+            .accessibilityAction(.default, open)
+            .accessibilityShowsLargeContentViewer {
+                Text(verbatim: "\(playing.title), \(playing.subtitle)")
+            }
+            PlayerButtons(actions: PlayerActions(playing, player: player, radio: radio, handoff: handoff),
+                          size: .accessory, showsSecond: !inline || isRadio)
         }
+        .padding(.leading, AccessoryMetrics.leading)
+        .padding(.trailing, AccessoryMetrics.trailing)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: open)
+        // Past this two lines no longer fit the accessory's height; holding the titles
+        // shows them larger instead.
+        .dynamicTypeSize(...AccessoryMetrics.largestText)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Player")
     }
 }
+
+extension AccessoryMetrics {
+    /// The largest text the accessory follows: `largestTitleScale` and
+    /// `largestSubtitleScale` are its sizes' scales.
+    static let largestText = DynamicTypeSize.xLarge
+}
+
+/// How large the player is drawn: in the tab bar's accessory, compact, or a card's.
+enum PlayerSize { case accessory, compact, regular }
 
 /// Title and subtitle; on the radio, Live or how far behind it.
 struct PlayerTitles: View {
     let playing: Playing
-    var compact = true
+    var size: PlayerSize = .compact
+    @ScaledMetric(relativeTo: .subheadline) private var accessoryTitle = AccessoryMetrics.title
+    @ScaledMetric(relativeTo: .footnote) private var accessorySubtitle = AccessoryMetrics.subtitle
+
+    private var titleFont: Font {
+        switch size {
+        case .accessory: .system(size: accessoryTitle, weight: .semibold)
+        case .compact: .subheadline.weight(.semibold)
+        case .regular: .body.weight(.semibold)
+        }
+    }
+
+    private var subtitleFont: Font {
+        switch size {
+        case .accessory: .system(size: accessorySubtitle)
+        case .compact: .caption
+        case .regular: .subheadline
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: size == .accessory ? 0 : 1) {
             Text(playing.title)
-                .font(compact ? .subheadline.weight(.semibold) : .body.weight(.semibold))
+                .font(titleFont)
                 .lineLimit(1)
             if let problem = playing.problem {
                 ProblemText(text: problem)
-                    .font(compact ? .caption : .subheadline)
-                    .lineLimit(compact ? 1 : 2)
+                    .font(subtitleFont)
+                    .lineLimit(size == .regular ? 2 : 1)
             } else {
                 HStack(spacing: 6) {
                     if case .radio = playing {
+                        // Whole, on one line: the station or artist beside it gives way.
                         LiveMark()
+                            .fixedSize()
+                            .layoutPriority(1)
                     }
                     if case .remote = playing {
                         // Not this iPhone's: the devices button's color for the Mac.
@@ -215,7 +251,7 @@ struct PlayerTitles: View {
                             .lineLimit(1)
                     }
                 }
-                .font(compact ? .caption : .subheadline)
+                .font(subtitleFont)
             }
         }
     }
@@ -274,21 +310,23 @@ struct LiveMark: View {
 
 /// Play/pause and the second button, as plain symbols.
 struct PlayerButtons: View {
-    enum Size { case compact, regular }
     let actions: PlayerActions
-    var size: Size = .compact
+    var size: PlayerSize = .compact
     /// Without it, play/pause alone.
     var showsSecond = true
 
     var body: some View {
-        HStack(spacing: size == .compact ? 4 : 10) {
+        HStack(spacing: size == .regular ? 10 : size == .accessory ? 0 : 4) {
             Button(action: actions.toggle) {
                 Image(systemName: actions.toggleSymbol)
-                    .font(size == .compact ? .title3 : .title2)
+                    .font(size == .regular ? .title2 : .title3)
                     .contentTransition(.symbolEffect(.replace))
-                    .frame(width: 40, height: 40)
+                    .frame(width: size == .accessory ? AccessoryMetrics.playWidth : 40,
+                           height: size == .accessory ? 44 : 40)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(String(localized: actions.toggleLabel))
+            .accessibilityShowsLargeContentViewer()
             if showsSecond { second }
         }
         .buttonStyle(.plain)
@@ -296,156 +334,32 @@ struct PlayerButtons: View {
     }
 
     private var second: some View {
-        Button(action: actions.second) {
+        // In the accessory, a circle with nothing around it, so the titles keep the room.
+        let circle: CGFloat = size == .accessory ? AccessoryMetrics.second : 32
+        let frame: CGFloat = size == .accessory ? AccessoryMetrics.second : 40
+        return Button(action: actions.second) {
             Image(systemName: actions.secondSymbol)
-                .font(size == .compact ? .body : .title3)
+                .font(size == .regular ? .title3 : .body)
                 .symbolEffect(.variableColor.iterative, isActive: actions.secondBusy)
                 .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(actions.secondOn ? Color(.systemBackground) : .primary)
                 // On, filled, as "What's this song?" is on the Radio screen.
                 .background {
-                    if actions.secondOn { Circle().fill(.primary).frame(width: 32, height: 32) }
+                    if actions.secondOn { Circle().fill(.primary).frame(width: circle, height: circle) }
                 }
-                .frame(width: 40, height: 40)
+                .frame(width: frame, height: size == .accessory ? 44 : frame)
+                .contentShape(Rectangle())
         }
         .disabled(!actions.canSecond)
         .accessibilityLabel(String(localized: actions.secondLabel))
         .accessibilityAddTraits(actions.secondOn ? .isSelected : [])
+        .accessibilityShowsLargeContentViewer()
     }
 }
 
-// MARK: - The bar: areas, player and Search in one row
+// MARK: - Card: a card that shrinks to a pill
 
-/// The row along the bottom, as Apple Music's minimized tab bar: a round button with the
-/// area's symbol, whose menu picks another area; the player, a pill that opens Now Playing,
-/// while something plays; and a round Search button. The one for where you are is pink.
-/// Only the menu's button has interactive glass: the menu opens over the row, and the
-/// player's or Search's interactive glass would take a tap meant for the menu item above it.
-@available(iOS 26.0, *)
-struct BottomBar: View {
-    let area: Area
-    /// The area the menu's button shows while Search is open.
-    let browsed: Area
-    let playing: Playing?
-    let space: Namespace.ID
-    let select: (Area) -> Void
-    let search: () -> Void
-    let open: () -> Void
-    @ScaledMetric(relativeTo: .body) private var scaledHeight: CGFloat = 52
-    @Namespace private var glass
-
-    private var height: CGFloat { min(scaledHeight, 72) }
-
-    var body: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                areas
-                if let playing {
-                    BarPlayer(playing: playing, height: height, open: open)
-                        .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
-                        .glassEffectID("player", in: glass)
-                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                } else {
-                    Spacer(minLength: 0)
-                }
-                Button(action: search) {
-                    Image(systemName: Area.search.symbol)
-                        .font(.title3.weight(.medium))
-                        .foregroundStyle(area == .search ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-                        .frame(width: height, height: height)
-                        .contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular, in: .circle)
-                .glassEffectID("search", in: glass)
-                .accessibilityLabel(String(localized: Area.search.title))
-                .accessibilityAddTraits(area == .search ? .isSelected : [])
-                .accessibilityShowsLargeContentViewer()
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 2)
-        // Past this the row has no room left; the buttons show larger when held instead.
-        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-        .animation(.smooth(duration: 0.35), value: playing == nil)
-    }
-
-    /// The current area's button, and its menu of the others. In Search, none is ticked.
-    private var areas: some View {
-        let shown = String(localized: browsed.title)
-        return Menu {
-            Picker(selection: Binding(get: { area }, set: select)) {
-                ForEach(Area.browsable) { area in
-                    Label(String(localized: area.title), systemImage: area.symbol).tag(area)
-                }
-            } label: {
-                Text("Areas")
-            }
-            .pickerStyle(.inline)
-        } label: {
-            Image(systemName: browsed.symbol)
-                .font(.title3.weight(.medium))
-                .foregroundStyle(area == .search ? AnyShapeStyle(.primary) : AnyShapeStyle(.tint))
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: height, height: height)
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .circle)
-        .glassEffectID("areas", in: glass)
-        .accessibilityLabel(String(localized: "Areas, \(shown)"))
-        .accessibilityShowsLargeContentViewer {
-            Label(shown, systemImage: browsed.symbol)
-        }
-    }
-}
-
-/// The bar's player: art, title and subtitle, and play/pause; on the radio, "What's this
-/// song?" beside it. A tap anywhere else opens Now Playing.
-@available(iOS 26.0, *)
-private struct BarPlayer: View {
-    @EnvironmentObject private var player: DjAudioEngine
-    @EnvironmentObject private var radio: RadioModel
-    @EnvironmentObject private var handoff: HandoffModel
-    @Environment(\.dynamicTypeSize) private var typeSize
-    let playing: Playing
-    let height: CGFloat
-    let open: () -> Void
-
-    var body: some View {
-        let isRadio = if case .radio = playing { true } else { false }
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                // At the largest sizes the title has the room instead.
-                if !typeSize.isAccessibilitySize {
-                    PlayingArt(playing: playing, size: height - 16, corner: 8)
-                }
-                PlayerTitles(playing: playing, compact: true)
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture(perform: open)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityHint("Opens Now Playing")
-            .accessibilityAction(.default, open)
-            PlayerButtons(actions: PlayerActions(playing, player: player, radio: radio, handoff: handoff),
-                          size: .compact, showsSecond: isRadio)
-        }
-        .padding(.leading, 8)
-        .padding(.trailing, 6)
-        .frame(minHeight: height)
-        .contentShape(.capsule)
-        .onTapGesture(perform: open)
-        .glassEffect(.regular, in: .capsule)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Player")
-    }
-}
-
-// MARK: - C: a card that shrinks to a pill
-
-/// Layout C's player: a card with the song's progress at the top of a list, a pill once
+/// The card layout's player: a card with the song's progress at the top of a list, a pill once
 /// the list scrolls.
 @available(iOS 26.0, *)
 struct PlayerCard: View {
@@ -461,7 +375,7 @@ struct PlayerCard: View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
                 PlayingArt(playing: playing, size: expanded ? 52 : 38, corner: expanded ? 10 : 8)
-                PlayerTitles(playing: playing, compact: !expanded)
+                PlayerTitles(playing: playing, size: expanded ? .regular : .compact)
                 Spacer(minLength: 0)
                 PlayerButtons(actions: actions, size: expanded ? .regular : .compact)
             }
