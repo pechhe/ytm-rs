@@ -787,11 +787,21 @@ pub(super) fn start_handoff(app: &mut App, radio: &ytm_core::handoff::Radio, pla
         app.buffering = false;
     }
     refresh(app);
-    let station = all_stations(app).into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
-        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false, logo: radio.logo_url().map(str::to_owned),
-    });
+    let station = handed_station(all_stations(app), radio);
     tune_mode(app, station, !playing);
     Some(generation(app))
+}
+
+/// The station a handoff tunes to: the one here as it's kept here, else as it was sent. Its
+/// logo is the one here, else the one sent, so one kept here without a logo still shows it.
+fn handed_station(here: Vec<Station>, radio: &ytm_core::handoff::Radio) -> Station {
+    let mut station = here.into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
+        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false, logo: None,
+    });
+    if station.logo.as_deref().is_none_or(str::is_empty) {
+        station.logo = radio.logo_url().map(str::to_owned);
+    }
+    station
 }
 
 pub(super) fn handoff_ready(app: &mut App, expected: u64, playing: bool) -> Option<Result<(), ytm_core::handoff::TransferFailure>> {
@@ -1383,6 +1393,26 @@ fn length(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handed_station_kept_here_without_a_logo_takes_the_one_sent() {
+        let kept = |logo: Option<&str>| Station {
+            url: "https://stream.example/live".into(), name: "Kiosk (mine)".into(), about: "stream.example".into(), added: true,
+            logo: logo.map(Into::into),
+        };
+        let sent = ytm_core::handoff::Radio {
+            station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true,
+            logo: Some("https://kiosk.example/logo.png".into()),
+        };
+        let got = handed_station(vec![kept(None)], &sent);
+        assert_eq!((got.name.as_str(), got.added, got.logo.as_deref()), ("Kiosk (mine)", true, Some("https://kiosk.example/logo.png")));
+        assert_eq!(handed_station(vec![kept(Some(""))], &sent).logo.as_deref(), Some("https://kiosk.example/logo.png"));
+        // One kept here with its own logo keeps it.
+        assert_eq!(handed_station(vec![kept(Some("https://mine.example/a.png"))], &sent).logo.as_deref(), Some("https://mine.example/a.png"));
+        // One not kept here comes as sent; a logo that isn't a web address isn't taken.
+        let other = handed_station(vec![], &ytm_core::handoff::Radio { logo: Some("file:///etc/hosts".into()), ..sent.clone() });
+        assert_eq!((other.name.as_str(), other.added, other.logo), ("Kiosk", false, None));
+    }
 
     #[test]
     fn a_failed_stream_never_has_a_live_badge() {

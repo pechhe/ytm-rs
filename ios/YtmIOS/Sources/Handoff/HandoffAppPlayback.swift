@@ -110,8 +110,10 @@ final class HandoffAppPlayback: HandoffPlayback {
     func start(_ snapshot: HandoffState, positionMs: UInt64) -> UInt64? {
         let from = Double(positionMs) / 1_000
         if let radio = snapshot.radio {
-            let station = self.radio.stations.first { $0.url == radio.station_id }
-                ?? RadioStation(name: radio.station_name, url: radio.station_id, about: "", added: false, logo: radio.logoURL)
+            var station = self.radio.stations.first { $0.url == radio.station_id }
+                ?? RadioStation(name: radio.station_name, url: radio.station_id, about: "", added: false)
+            // Its logo is the one here, else the one sent: one kept here without a logo shows it.
+            if station.logo?.isEmpty ?? true { station.logo = radio.logoURL }
             // A station moves at Live: what was held behind it on the other device isn't here.
             self.radio.tune(station)
             if !snapshot.playing { self.radio.pause() }
