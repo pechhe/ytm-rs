@@ -82,7 +82,7 @@ enum SongActions {
     }
 }
 
-/// The song menu as a context menu's items: long-press on a song row.
+/// The song menu as menu items: a song row's long-press and its "…" button.
 struct SongMenuItems: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
@@ -119,13 +119,6 @@ struct SongMenuItems: View {
         case let .share(url):
             ShareLink(item: url) { Label(action.title, systemImage: action.icon) }
         }
-    }
-}
-
-extension View {
-    /// Long-press for the song menu.
-    func songContextMenu(_ track: TrackInputDTO, from origin: PlaylistOrigin? = nil) -> some View {
-        contextMenu { SongMenuItems(track: track, origin: origin) }
     }
 }
 

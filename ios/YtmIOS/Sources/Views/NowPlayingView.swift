@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// The playing song, full screen: its cover over a gradient of the cover's own colour,
-/// the transport, and the DJ and queue buttons. Sized to fit without scrolling. While the
-/// radio is the player, it's the station's instead.
+/// the transport, and the DJ and queue buttons. Sized to fit without scrolling. It zooms
+/// out of the player, and a drag down takes it back in. While the radio is the player,
+/// it's the station's instead.
 struct NowPlayingView: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
@@ -15,7 +16,6 @@ struct NowPlayingView: View {
     @State private var showMenu = false
     @State private var showDj = false
     @State private var showQueue = false
-    @State private var pull: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -40,7 +40,7 @@ struct NowPlayingView: View {
         }
         .animation(.easeInOut(duration: 0.8), value: backdrop.description)
         .foregroundStyle(.white)
-        .offset(y: pull)
+        .environment(\.colorScheme, .dark)
         .task(id: player.currentTrack?.art_url) {
             let art = player.currentTrack?.art_url
             let color = await Artwork.url(art, px: 600).asyncFlatMap { await ArtworkLoader.shared.backdropColor($0) }
@@ -90,19 +90,6 @@ struct NowPlayingView: View {
         )
     }
 
-    /// Pulling the top bar or cover down closes Now Playing.
-    private var pullToClose: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { pull = max(0, $0.translation.height) }
-            .onEnded { value in
-                if value.translation.height > 140 || value.predictedEndTranslation.height > 320 {
-                    dismiss()
-                } else {
-                    withAnimation(.spring(duration: 0.3)) { pull = 0 }
-                }
-            }
-    }
-
     /// The cover takes what height the rest leaves it, as wide as the screen at most. A
     /// taller screen's height to spare is shared out between the gaps, the cover's up to a
     /// cap so it stays near the top, and the rest below it.
@@ -113,8 +100,6 @@ struct NowPlayingView: View {
                 gap(min: 8, max: 36)
                 cover(track)
             }
-            .contentShape(Rectangle())
-            .gesture(pullToClose)
             .layoutPriority(1)
 
             gap(min: 16, max: .infinity)
@@ -148,8 +133,6 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity)
                 .layoutPriority(1)
             }
-            .contentShape(Rectangle())
-            .gesture(pullToClose)
             .layoutPriority(1)
 
             gap(min: 16, max: .infinity)
@@ -239,7 +222,7 @@ struct NowPlayingView: View {
                 } label: {
                     Image(systemName: liked ? "heart.fill" : "heart")
                         .font(.title2)
-                        .foregroundStyle(liked ? Color.pink : .white)
+                        .foregroundStyle(liked ? Color.red : .white)
                         .frame(width: 44, height: 44)
                 }
                 .padding(.trailing, -8)
@@ -495,22 +478,21 @@ struct QueueSheet: View {
         NavigationStack {
             List {
                 if let current = player.currentItem {
-                    Section("Now playing") {
-                        TrackRowView(track: current.track)
+                    Section("Now Playing") {
+                        SongRow(track: current.track, origin: current.origin)
                     }
                 }
                 let start = (player.currentIndex ?? -1) + 1
                 if start < player.queue.count {
-                    Section("Next up") {
+                    Section("Next Up") {
                         ForEach(Array(player.queue.enumerated().dropFirst(start)), id: \.element.id) { i, item in
-                            TrackRowView(track: item.track)
-                                .contentShape(Rectangle())
-                                .onTapGesture { player.jump(to: i) }
-                                .songContextMenu(item.track.toInput(), from: item.origin)
+                            SongRow(track: item.track, origin: item.origin)
+                                .songRowActions(item.track.toInput(), from: item.origin) { player.jump(to: i) }
                         }
                     }
                 }
             }
+            .listStyle(.plain)
             .navigationTitle("Queue")
             .navigationBarTitleDisplayMode(.inline)
         }

@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000370000000000000001 /* SongRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000370000000000000001 /* SongRow.swift */; };
+		A10000360000000000000001 /* MiniPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000360000000000000001 /* MiniPlayer.swift */; };
+		A10000350000000000000001 /* Shell.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000350000000000000001 /* Shell.swift */; };
 		A10000340000000000000001 /* SmartPlaylistDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000340000000000000001 /* SmartPlaylistDTO.swift */; };
 		A10000010000000000000001 /* YtmCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* YtmCoreBridge.swift */; };
 		A10000020000000000000001 /* YTMClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* YTMClient.swift */; };
@@ -37,6 +40,9 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A20000370000000000000001 /* SongRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SongRow.swift; sourceTree = "<group>"; };
+		A20000360000000000000001 /* MiniPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/MiniPlayer.swift; sourceTree = "<group>"; };
+		A20000350000000000000001 /* Shell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/Shell.swift; sourceTree = "<group>"; };
 		A20000340000000000000001 /* SmartPlaylistDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/SmartPlaylistDTO.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* YtmIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = YtmIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000010000000000000001 /* YtmCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YtmCoreBridge.swift; sourceTree = "<group>"; };
@@ -118,6 +124,9 @@
 				A20000270000000000000001 /* RadioOnAirView.swift */,
 				A20000280000000000000001 /* RadioStationsView.swift */,
 				A20000290000000000000001 /* RadioTapeView.swift */,
+				A20000370000000000000001 /* SongRow.swift */,
+				A20000360000000000000001 /* MiniPlayer.swift */,
+				A20000350000000000000001 /* Shell.swift */,
 				A200000B0000000000000001 /* Artwork.swift */,
 				A200000D0000000000000001 /* Localizable.xcstrings */,
 				A200000E0000000000000001 /* Assets.xcassets */,
@@ -211,6 +220,9 @@
 				A10000270000000000000001 /* RadioOnAirView.swift in Sources */,
 				A10000280000000000000001 /* RadioStationsView.swift in Sources */,
 				A10000290000000000000001 /* RadioTapeView.swift in Sources */,
+				A10000370000000000000001 /* SongRow.swift in Sources */,
+				A10000360000000000000001 /* MiniPlayer.swift in Sources */,
+				A10000350000000000000001 /* Shell.swift in Sources */,
 				A100000B0000000000000001 /* Artwork.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

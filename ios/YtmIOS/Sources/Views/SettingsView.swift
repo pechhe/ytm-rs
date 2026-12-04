@@ -1,7 +1,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Settings, as a sheet from Library's account button: Apple Music has no Settings tab.
 struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
 
@@ -9,11 +11,14 @@ struct SettingsView: View {
     @State private var showingTakeoutCsv = false
     @State private var showingTakeoutJson = false
     @State private var importStatus: String?
+    #if DEBUG
+    @AppStorage(ShellStyle.key) private var shellStyle = ShellStyle.apple.rawValue
+    #endif
 
     var body: some View {
         NavigationStack {
             List {
-                Section("YouTube Music Account") {
+                Section("YouTube Music") {
                     if client.isSignedIn {
                         HStack {
                             Label("Signed in", systemImage: "checkmark.circle.fill")
@@ -40,7 +45,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("Google Takeout History Import") {
+                Section("Import from Google Takeout") {
                     Button {
                         showingTakeoutCsv = true
                     } label: {
@@ -56,15 +61,37 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("Shared Rust Core Index (ytm-core)") {
-                    LabeledContent("Indexed Tracks", value: "\(store.tracks.count)")
-                    LabeledContent("Uploaded Tracks", value: "\(store.tracks.filter { $0.is_upload }.count)")
-                    LabeledContent("DJ Analyzed Tracks", value: "\(store.tracks.filter { $0.bpm != nil }.count)")
+                Section("Library") {
+                    LabeledContent("Songs", value: "\(store.tracks.count)")
+                    LabeledContent("Uploads", value: "\(store.tracks.filter { $0.is_upload }.count)")
+                    LabeledContent("Analyzed for DJ Mixing", value: "\(store.tracks.filter { $0.bpm != nil }.count)")
                     LabeledContent("Smart Playlists", value: "\(store.smartPlaylists.count)")
                     LabeledContent("Playlist Folders", value: "\(store.folders.count)")
                 }
+
+                #if DEBUG
+                Section {
+                    Picker("Layout", selection: $shellStyle) {
+                        ForEach(ShellStyle.allCases) { style in
+                            Text(String(localized: style.name)).tag(style.rawValue)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                } header: {
+                    Text("Layout")
+                } footer: {
+                    Text("Debug builds only, to compare layouts.")
+                }
+                #endif
             }
             .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
             .sheet(isPresented: $showingSignIn) {
                 NavigationStack {
                     YTMWebAuthView { cookies in

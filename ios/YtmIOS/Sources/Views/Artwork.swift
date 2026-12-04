@@ -150,7 +150,14 @@ struct ArtworkImage: View {
                 Image(uiImage: loaded.image).resizable().scaledToFill()
             } else {
                 Rectangle().fill(Color.secondary.opacity(0.18))
-                    .overlay(Image(systemName: placeholder).foregroundStyle(.pink))
+                    .overlay {
+                        GeometryReader { geo in
+                            Image(systemName: placeholder)
+                                .font(.system(size: max(14, geo.size.width * 0.28)))
+                                .foregroundStyle(.pink)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
             }
         }
         .task(id: url) {

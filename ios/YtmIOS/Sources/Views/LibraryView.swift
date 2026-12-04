@@ -10,12 +10,20 @@ struct LibraryView: View {
     @State private var newFolderName = ""
     @State private var showingAudioPicker = false
     @State private var filterMode: FilterMode = .all
+    @State private var path: [PlaylistRoute] = []
+    @State private var showingSettings = false
 
     enum FilterMode: String, CaseIterable, Identifiable {
-        case all = "All"
-        case liked = "Liked"
-        case uploads = "Uploads"
+        case all, liked, uploads
         var id: String { rawValue }
+
+        var title: LocalizedStringResource {
+            switch self {
+            case .all: "All"
+            case .liked: "Liked"
+            case .uploads: "Uploads"
+            }
+        }
     }
 
     private var filteredTracks: [TrackRecordDTO] {
@@ -27,38 +35,28 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 // The account's playlists, as YouTube Music's library lists them
                 if !client.playlists.isEmpty {
-                    Section("Playlists (\(client.playlists.count))") {
+                    Section("Playlists") {
                         ForEach(client.playlists) { pl in
-                            NavigationLink {
-                                PlaylistDetailView(playlistId: pl.id, title: pl.title)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ArtworkView(url: pl.artURL, placeholder: "music.note.list")
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(pl.title).font(.body.weight(.medium)).lineLimit(1)
-                                        Text(pl.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }
+                            NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
+                                PlaylistRow(title: pl.title, subtitle: pl.subtitle) {
+                                    ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 48, corner: 8)
                                 }
                             }
                         }
                     }
                 } else if client.isSignedIn, let status = client.lastStatus {
                     Section("Playlists") {
-                        Text(status).font(.caption).foregroundStyle(.secondary)
+                        Text(status).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
 
-                // Playlist Folders Section (synced from Spotify / Mac ytm-rs / iCloud snapshot)
-                Section {
-                    if store.folders.isEmpty {
-                        Text("No playlist folders yet. Import Spotify folders on Mac or tap + to create one.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
+                // Playlist folders, synced from Spotify, the Mac app or a sync snapshot
+                if !store.folders.isEmpty {
+                    Section("Folders") {
                         ForEach(store.folders) { folder in
                             DisclosureGroup(
                                 isExpanded: Binding(
@@ -66,37 +64,19 @@ struct LibraryView: View {
                                     set: { _ in store.toggleFolder(id: folder.id) }
                                 )
                             ) {
-                                if folder.playlist_ids.isEmpty {
-                                    Text("Empty folder")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    ForEach(folder.playlist_ids, id: \.self) { pid in
-                                        let pl = client.playlists.first(where: { $0.id == pid })
-                                        NavigationLink {
-                                            PlaylistDetailView(playlistId: pid, title: pl?.title ?? pid)
-                                        } label: {
-                                            HStack {
-                                                Image(systemName: "music.note.list")
-                                                    .foregroundStyle(.pink)
-                                                Text(pl?.title ?? pid)
-                                                    .font(.subheadline)
-                                            }
+                                ForEach(folder.playlist_ids, id: \.self) { pid in
+                                    let pl = client.playlists.first(where: { $0.id == pid })
+                                    NavigationLink(value: PlaylistRoute(id: pid, title: pl?.title ?? pid)) {
+                                        PlaylistRow(title: pl?.title ?? pid, subtitle: pl?.subtitle) {
+                                            ArtworkView(url: pl?.artURL, placeholder: "music.note.list", size: 48, corner: 8)
                                         }
                                     }
                                 }
                             } label: {
                                 Label {
-                                    HStack {
-                                        Text(folder.name).fontWeight(.medium)
-                                        Spacer()
-                                        Text("\(folder.playlist_ids.count)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
+                                    LabeledContent(folder.name, value: "\(folder.playlist_ids.count)")
                                 } icon: {
-                                    Image(systemName: "folder.fill")
-                                        .foregroundStyle(.pink)
+                                    Image(systemName: "folder")
                                 }
                             }
                             .swipeActions {
@@ -108,73 +88,78 @@ struct LibraryView: View {
                             }
                         }
                     }
-                } header: {
-                    HStack {
-                        Text("Playlist Folders")
-                        Spacer()
-                        Button {
-                            showingNewFolder = true
-                        } label: {
-                            Image(systemName: "folder.badge.plus")
-                        }
-                    }
                 }
 
-                // Unified Library & Uploads Section
                 Section {
                     Picker("Filter", selection: $filterMode) {
                         ForEach(FilterMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+                            Text(mode.title).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                    .listRowSeparator(.hidden)
 
                     if filteredTracks.isEmpty {
                         ContentUnavailableView(
-                            "No Tracks Indexed",
+                            "No Songs",
                             systemImage: "music.note",
-                            description: Text("Sign in to YouTube Music, import a Mac sync snapshot, or add local audio files.")
+                            description: Text("Sign in to YouTube Music, import a Mac sync snapshot, or add audio files.")
                         )
+                        .listRowSeparator(.hidden)
                     } else {
-                        ForEach(Array(filteredTracks.enumerated()), id: \.element.id) { idx, track in
-                            TrackRowView(track: track)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    player.playList(filteredTracks, startAt: idx, context: "Library")
+                        let tracks = filteredTracks
+                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                            SongRow(track: track)
+                                .songRowActions(track.toInput()) {
+                                    player.playList(tracks, startAt: idx, context: String(localized: "Library"))
                                 }
-                                .songContextMenu(track.toInput())
                         }
                     }
                 } header: {
-                    Text("Tracks (\(filteredTracks.count))")
+                    Text("Songs")
                 }
             }
+            .listStyle(.plain)
+            .headerProminence(.increased)
             .navigationTitle("Library")
+            .navigationDestination(for: PlaylistRoute.self) { route in
+                PlaylistDetailView(playlistId: route.id, title: route.title)
+            }
             .refreshable { await client.syncLibrary(into: store) }
+            .areaRoot()
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingAudioPicker = true
-                    } label: {
-                        Image(systemName: "plus.circle")
-                    }
-                    .accessibilityLabel("Add Local Audio")
+                if client.isSyncing {
+                    ToolbarItem(placement: .topBarTrailing) { ProgressView() }
                 }
-                if client.isSignedIn {
-                    ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
                         Button {
-                            Task { await client.syncLibrary(into: store) }
+                            showingAudioPicker = true
                         } label: {
-                            if client.isSyncing {
-                                ProgressView()
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                            }
+                            Label("Add Audio Files", systemImage: "waveform.badge.plus")
                         }
+                        Button {
+                            showingNewFolder = true
+                        } label: {
+                            Label("New Folder", systemImage: "folder.badge.plus")
+                        }
+                    } label: {
+                        Label("Add", systemImage: "plus")
                     }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    AccountButton { showingSettings = true }
                 }
             }
+            .sheet(isPresented: $showingSettings) { SettingsView() }
+            #if DEBUG
+            .onAppear {
+                if Demo.panel == "settings" { showingSettings = true }
+                if Demo.panel == "playlist", path.isEmpty, let pl = client.playlists.first(where: { $0.id == "PLdemo1" }) {
+                    path.append(PlaylistRoute(id: pl.id, title: pl.title))
+                }
+            }
+            #endif
             .alert("New Playlist Folder", isPresented: $showingNewFolder) {
                 TextField("Folder name", text: $newFolderName)
                 Button("Create") {
@@ -220,52 +205,64 @@ struct LibraryView: View {
     }
 }
 
-struct TrackRowView: View {
-    let track: TrackRecordDTO
+/// A playlist the library opens.
+struct PlaylistRoute: Hashable {
+    let id: String
+    let title: String
+}
+
+/// A playlist in a list: its cover, title and what it holds.
+struct PlaylistRow<Cover: View>: View {
+    let title: String
+    var subtitle: String?
+    @ViewBuilder let cover: () -> Cover
 
     var body: some View {
         HStack(spacing: 12) {
-            ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note")
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(track.title)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(track.artist)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if let bpm = track.bpm {
-                        Text("\(Int(bpm.rounded())) BPM\(track.musical_key.map { " · \($0)" } ?? "")")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.pink.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.pink)
-                    }
-                    if track.is_upload {
-                        Text("Upload")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.purple.opacity(0.2), in: Capsule())
-                            .foregroundStyle(.purple)
-                    }
+            cover()
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.body).lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            Spacer()
-            if track.play_count > 0 {
-                Text("\(track.play_count)×")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
         }
-        .padding(.vertical, 2)
     }
 }
 
-/// A playlist's songs, from the last sync, playable in order or as a DJ mix.
+/// Play and Shuffle, side by side, at the top of a playlist.
+struct PlayShuffleButtons: View {
+    let play: () -> Void
+    let shuffle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: play) {
+                Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity)
+            }
+            Button(action: shuffle) {
+                Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity)
+            }
+        }
+        .font(.body.weight(.semibold))
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 12, trailing: 20))
+    }
+}
+
+/// How long `tracks` play for, for a playlist's footer.
+func songsSummary(_ tracks: [TrackRecordDTO]) -> String {
+    let secs = tracks.reduce(0) { $0 + Int($1.duration_secs ?? 0) }
+    let songs = String(localized: "\(tracks.count) songs")
+    guard secs > 0 else { return songs }
+    let length = Duration.seconds(secs).formatted(.units(allowed: [.hours, .minutes], width: .wide))
+    return "\(songs), \(length)"
+}
+
+/// A playlist's songs, from the last sync, playable in order or shuffled.
 struct PlaylistDetailView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
@@ -291,26 +288,43 @@ struct PlaylistDetailView: View {
                     systemImage: "music.note.list",
                     description: Text("Pull to sync this playlist from YouTube Music.")
                 )
+                .listRowSeparator(.hidden)
             } else {
                 Section {
+                    PlayShuffleButtons {
+                        player.playList(items, startAt: 0, context: title)
+                    } shuffle: {
+                        player.playList(items.shuffled(), startAt: 0, context: title)
+                    }
                     ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
-                        TrackRowView(track: item.track)
-                            .contentShape(Rectangle())
-                            .onTapGesture { player.playList(items, startAt: idx, context: title) }
-                            .songContextMenu(item.track.toInput(), from: item.origin)
+                        SongRow(track: item.track, origin: item.origin)
+                            .songRowActions(item.track.toInput(), from: item.origin) {
+                                player.playList(items, startAt: idx, context: title)
+                            }
                     }
-                } header: {
-                    HStack {
-                        Text("\(items.count) songs")
-                        Spacer()
-                        Button("Shuffle") { player.playList(items.shuffled(), startAt: 0, context: title) }
-                            .font(.caption.weight(.semibold))
-                    }
+                } footer: {
+                    Text(songsSummary(items.map(\.track)))
                 }
             }
         }
+        .listStyle(.plain)
         .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
+        // Large, though layout B's area titles are inline.
+        .toolbarTitleDisplayMode(.large)
         .refreshable { await client.syncLibrary(into: store) }
+        .areaList()
+    }
+}
+
+/// The account, and Settings: where Apple Music keeps them, at the top of Library.
+struct AccountButton: View {
+    @EnvironmentObject private var client: YTMClient
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Image(systemName: client.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
+        }
+        .accessibilityLabel("Account and Settings")
     }
 }

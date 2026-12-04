@@ -14,7 +14,6 @@ struct YtmIOSApp: App {
                 .environmentObject(client)
                 .environmentObject(player)
                 .environmentObject(radio)
-                .preferredColorScheme(.dark)
                 .onAppear {
                     player.bind(store: store, client: client)
                     #if DEBUG
@@ -25,6 +24,7 @@ struct YtmIOSApp: App {
                     if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
                     if Demo.isOn {
                         Demo.seed(store: store, client: client, player: player)
+                        if Demo.radio, let station = radio.stations.first { radio.tune(station) }
                         return
                     }
                     #endif
@@ -40,262 +40,39 @@ struct YtmIOSApp: App {
         if ProcessInfo.processInfo.arguments.contains("--radio-debug") {
             RadioDebugView()
         } else {
-            RootTabView()
+            RootView()
         }
         #else
-        RootTabView()
+        RootView()
         #endif
-    }
-}
-
-struct RootTabView: View {
-    enum Tab: Hashable { case radio, library, smart, search, settings }
-
-    @EnvironmentObject private var player: DjAudioEngine
-    @EnvironmentObject private var client: YTMClient
-    @State private var showNowPlaying = false
-    @State private var tab: Tab = .radio
-    @State private var searchQuery = ""
-
-    var body: some View {
-        TabView(selection: $tab) {
-            RadioView(isActive: tab == .radio)
-                .miniPlayerSpace { showNowPlaying = true }
-                .tabItem { Label("Radio", systemImage: "dot.radiowaves.left.and.right") }
-                .tag(Tab.radio)
-
-            LibraryView()
-                .miniPlayerSpace { showNowPlaying = true }
-                .tabItem { Label("Library", systemImage: "music.note.list") }
-                .tag(Tab.library)
-
-            SmartPlaylistsView()
-                .miniPlayerSpace { showNowPlaying = true }
-                .tabItem { Label("Smart", systemImage: "sparkles") }
-                .tag(Tab.smart)
-
-            SearchView(query: $searchQuery)
-                .miniPlayerSpace { showNowPlaying = true }
-                .tabItem { Label("Search", systemImage: "magnifyingglass") }
-                .tag(Tab.search)
-
-            SettingsView()
-                .miniPlayerSpace { showNowPlaying = true }
-                .tabItem { Label("Settings", systemImage: "gearshape") }
-                .tag(Tab.settings)
-        }
-        .environment(\.searchFor) { query in
-            searchQuery = query
-            tab = .search
-            Task { await client.search(query: query) }
-        }
-        .miniPlayerAccessory { showNowPlaying = true }
-        .tint(.pink)
-        .songNotices()
-        .fullScreenCover(isPresented: $showNowPlaying) {
-            NowPlayingView()
-        }
-        #if DEBUG
-        .onAppear {
-            if Demo.isOn { tab = .library }
-            if Demo.isOn, Demo.panel != "library" { showNowPlaying = true }
-        }
-        #endif
-    }
-}
-
-/// Where the mini player goes: the tab bar's accessory from iOS 26.1, which the system
-/// places above the floating tab bar (and folds into it); before that, a bar in each tab's
-/// bottom safe area, above the tab bar, which the tab's list scrolls clear of. It's the
-/// song's, or the station's while the radio is the player.
-private struct MiniPlayerPlacement: ViewModifier {
-    @EnvironmentObject private var player: DjAudioEngine
-    @EnvironmentObject private var radio: RadioModel
-    let asAccessory: Bool
-    let open: () -> Void
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26.1, *) {
-            if asAccessory {
-                content.tabViewBottomAccessory(isEnabled: player.currentTrack != nil || radio.currentStation != nil) {
-                    bar(chrome: false)
-                        .contentShape(Rectangle())
-                        .onTapGesture(perform: open)
-                }
-            } else {
-                content
-            }
-        } else if asAccessory {
-            content
-        } else {
-            content.safeAreaInset(edge: .bottom, spacing: 0) {
-                bar(chrome: true)
-                    .onTapGesture(perform: open)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-            }
-        }
-    }
-
-    @ViewBuilder private func bar(chrome: Bool) -> some View {
-        if radio.isThePlayer(over: player), let station = radio.currentStation {
-            RadioMiniPlayerBar(station: station, chrome: chrome)
-        } else if let track = player.currentTrack {
-            MiniPlayerBar(track: track, chrome: chrome)
-        }
-    }
-}
-
-private extension View {
-    /// On a tab: room for the mini player where the tab bar has no accessory.
-    func miniPlayerSpace(open: @escaping () -> Void) -> some View {
-        modifier(MiniPlayerPlacement(asAccessory: false, open: open))
-    }
-
-    /// On the tab view: the mini player as its accessory, where there is one.
-    func miniPlayerAccessory(open: @escaping () -> Void) -> some View {
-        modifier(MiniPlayerPlacement(asAccessory: true, open: open))
-    }
-}
-
-struct MiniPlayerBar: View {
-    @EnvironmentObject private var player: DjAudioEngine
-    let track: TrackRecordDTO
-    /// Its own rounded material and shadow; in the tab bar's accessory, the system draws them.
-    var chrome = true
-
-    var body: some View {
-        HStack(spacing: chrome ? 12 : 10) {
-            ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: chrome ? 42 : 32, corner: chrome ? 8 : 6)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                if let banner = player.statusBanner {
-                    Text(banner)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .lineLimit(2)
-                } else {
-                HStack(spacing: 6) {
-                        Text(track.artist)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if let bpm = track.bpm {
-                            Text("\(Int(bpm.rounded())) BPM\(track.musical_key.map { " · \($0)" } ?? "")")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.pink)
-                        }
-                    }
-                }
-            }
-
-            Spacer()
-
-            Button {
-                player.togglePlayPause()
-            } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.title3)
-                    .foregroundStyle(.primary)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                player.next(manual: true)
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, chrome ? 10 : 0)
-        .background {
-            if chrome {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                    .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-            }
-        }
-    }
-}
-
-/// The mini player for the radio: the station, Live or how far behind, play or pause,
-/// and "What's this song?" where the song's has next.
-struct RadioMiniPlayerBar: View {
-    @EnvironmentObject private var radio: RadioModel
-    let station: RadioStation
-    var chrome = true
-
-    var body: some View {
-        HStack(spacing: chrome ? 12 : 10) {
-            StationTile(name: station.name, on: true, size: chrome ? 42 : 32)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: station.name)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                HStack(spacing: 6) {
-                    if radio.isPaused {
-                        Text("Paused").foregroundStyle(.secondary)
-                    } else if radio.bufferRange != nil {
-                        BehindLabel().fontWeight(.semibold)
-                    }
-                    if let line = (radio.isAsking ? radio.captureStatus : nil) ?? radio.onAirLine {
-                        Text(verbatim: line).foregroundStyle(.secondary)
-                    }
-                }
-                .font(.caption)
-                .lineLimit(1)
-            }
-
-            Spacer()
-
-            Button {
-                radio.isPaused ? radio.resume() : radio.pause()
-            } label: {
-                Image(systemName: radio.isPaused ? "play.fill" : "pause.fill")
-                    .font(.title3)
-                    .foregroundStyle(.primary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(radio.isPaused ? "Play" : "Pause")
-
-            Button {
-                radio.identify()
-            } label: {
-                Image(systemName: "shazam.logo")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .symbolEffect(.variableColor.iterative, isActive: radio.isAsking)
-            }
-            .buttonStyle(.plain)
-            .disabled(radio.isAsking || radio.bufferRange == nil)
-            .accessibilityLabel("What's this song?")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, chrome ? 10 : 0)
-        .background {
-            if chrome {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                    .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-            }
-        }
     }
 }
 
 #if DEBUG
 /// Screenshot runs, without signing in or playing audio: `-YtmDemo YES` fills the library
 /// with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
-/// `-YtmDemoPanel library|menu|dj|queue` what's open.
+/// `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue` what's open,
+/// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song.
 enum Demo {
     static var isOn: Bool { UserDefaults.standard.bool(forKey: "YtmDemo") }
     static var panel: String? { UserDefaults.standard.string(forKey: "YtmDemoPanel") }
+    static var radio: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRadio") }
+    static let searchQuery = "e"
+
+    /// Now Playing opens over the area unless the panel is an area or a playlist.
+    static var opensNowPlaying: Bool {
+        isOn && [nil, "menu", "dj", "queue"].contains(panel)
+    }
+
+    static var area: Area? {
+        guard isOn else { return nil }
+        switch panel {
+        case "smart": return .smart
+        case "search": return .search
+        case "radio": return .radio
+        default: return .library
+        }
+    }
 
     private static let songs: [(String, String, String, String, UInt32, String)] = [
         ("NMRhx71bGo4", "Let It Happen", "Tame Impala", "Currents", 468, "J67cuSWAzGMlj8d9orcAZjPHsl8RWcXIXkT1d8mGmx9jmXPvXkYpFzuLnucmaqJwVMqxPlSq1GbqPeQy"),
@@ -332,6 +109,12 @@ enum Demo {
             byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: "PLdemo1", entry: entry)) }
         }
         player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"), context: "Late Night Drives")
+        client.showDemoSearch(Array(inputs.reversed().prefix(5)))
+        store.upsertSmartPlaylist(SmartPlaylistDTO(
+            id: "smart-demo", name: "Loved Lately", match_all: true,
+            rules: [SmartRuleNodeDTO(SmartRuleDTO(field: "PlayCount", op: "GreaterOrEqual", value: "0"))],
+            sort_by: "Title", sort_desc: false, limit: 100, ytm_mirror_playlist_id: nil, created_at: 0, updated_at: 0
+        ))
     }
 }
 #endif

@@ -19,44 +19,44 @@ struct SearchView: View {
     var body: some View {
         NavigationStack {
             List {
-                if !localMatches.isEmpty {
-                    Section("In Your Library & Uploads") {
-                        ForEach(Array(localMatches.enumerated()), id: \.element.id) { idx, track in
-                            TrackRowView(track: track)
-                                .contentShape(Rectangle())
-                                .onTapGesture { player.playList(localMatches, startAt: idx) }
-                                .songContextMenu(track.toInput())
+                let local = localMatches
+                if !local.isEmpty {
+                    Section("In Your Library") {
+                        ForEach(Array(local.enumerated()), id: \.element.id) { idx, track in
+                            SongRow(track: track)
+                                .songRowActions(track.toInput()) { player.playList(local, startAt: idx) }
                         }
                     }
                 }
 
-                if !client.searchResults.isEmpty {
+                if !query.isEmpty, !client.searchResults.isEmpty {
                     Section("YouTube Music") {
                         ForEach(client.searchResults, id: \.video_id) { item in
-                            Button {
-                                store.upsertTrack(item, liked: nil)
-                                if let rec = store.tracks.first(where: { $0.video_id == item.video_id }) {
-                                    player.playList([rec], startAt: 0)
-                                }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ArtworkView(url: item.art_url, placeholder: "music.note")
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title).foregroundStyle(.primary).lineLimit(1)
-                                        Text(item.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            SongRow(song: item)
+                                .songRowActions(item) {
+                                    store.upsertTrack(item, liked: nil)
+                                    if let rec = store.tracks.first(where: { $0.video_id == item.video_id }) {
+                                        player.playList([rec], startAt: 0)
                                     }
                                 }
-                            }
-                            .songContextMenu(item)
                         }
                     }
                 }
             }
-            .navigationTitle("Search")
-            .searchable(text: $query, prompt: "Songs, artists, uploads...")
-            .onSubmit(of: .search) {
-                Task { await client.search(query: query) }
+            .listStyle(.plain)
+            .headerProminence(.increased)
+            .overlay {
+                if query.isEmpty {
+                    ContentUnavailableView("Search", systemImage: "magnifyingglass", description: Text("Find songs in your library and on YouTube Music."))
+                }
             }
+            .navigationTitle("Search")
+            .areaRoot()
+        }
+        // Under the title, always: the tab bar's own search field doesn't show beside the player.
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Songs, artists, uploads")
+        .onSubmit(of: .search) {
+            Task { await client.search(query: query) }
         }
     }
 }

@@ -15,6 +15,15 @@ Native SwiftUI iOS client sharing the exact same Rust core (`crates/ytm-core`) a
    ```
 2. Open `ios/YtmIOS.xcodeproj` in Xcode, select your development team under Signing & Capabilities for physical iPhone deployment, and run on Simulator or iPhone.
 
+## Layouts
+
+The areas are Radio, Library, Smart and Search; Settings opens from the account button at the top of Library. On iOS 26.1 and later, Debug builds offer three shell layouts to compare, picked with `-YtmShell a|b|c` or in Settings > Layout:
+- **A** (default): tabs along the bottom, with the player as the tab bar's accessory.
+- **B**: the player is the whole bottom bar, and the areas are the title's menu (a button on Radio, whose title is its switch).
+- **C**: tabs along the bottom, with the player a card above them that shrinks to a pill as a list scrolls.
+
+In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station.
+
 ## Radio engine
 
 The Radio tab (`RadioView`) opens on On air, with Stations and Tape a switch away; all three read the same `RadioModel`, so switching never interrupts the station or its rewind. While a station is on, the mini player and Now Playing are the radio's (Live or how far behind, play and pause, the rewind bar, What's this song?); a song started over the radio takes them over and pauses the radio in place, still recording, and playing the station again hands them back. The lock screen follows the same `PlaybackSession` owner. `RadioModel` is injected as an environment object. It publishes stations, stream title, connection health, playback position/range, live offset, and captures. Position/range use Unix epoch milliseconds; `behindLive` is in seconds. Tuning, seeking, rewinding, jumping live, playback controls, directory search, and local station/capture management are model methods.

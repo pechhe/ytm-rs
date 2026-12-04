@@ -375,6 +375,11 @@ public final class YTMClient: ObservableObject {
         playlistEntries = entries
         ownPlaylistIds = Set(lists.map(\.id).filter { $0 != "LM" })
     }
+
+    /// Screenshot runs: search results to show without searching.
+    public func showDemoSearch(_ results: [TrackInputDTO]) {
+        searchResults = results
+    }
     #endif
 
     /// Where a song's audio plays from.

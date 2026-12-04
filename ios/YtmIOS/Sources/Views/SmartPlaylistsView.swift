@@ -28,34 +28,18 @@ struct SmartPlaylistsView: View {
     @State private var showingSyncImporter = false
     @State private var showingSyncExporter = false
     @State private var exportDoc: JsonSyncDocument?
-    @State private var toastMessage: String?
 
     var body: some View {
         NavigationStack {
             List {
-                if let toastMessage {
-                    Section {
-                        Text(toastMessage)
-                            .font(.caption)
-                            .foregroundStyle(.pink)
-                    }
-                }
-
-                Section("Smart Playlists") {
+                Section {
                     ForEach(store.smartPlaylists) { sp in
                         let matches = store.evaluateSmartPlaylist(sp, djOrder: false, accountScope: client.smartPlaylistAccountScope)
                         NavigationLink {
                             SmartPlaylistDetailView(playlist: sp)
                         } label: {
-                            HStack {
-                                Image(systemName: "sparkles")
-                                    .foregroundStyle(.pink)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(sp.name).font(.headline)
-                                    Text("\(matches.count) tracks · \(sp.rules.count) rules")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                            PlaylistRow(title: sp.name, subtitle: String(localized: "\(matches.count) songs")) {
+                                MosaicArtwork(urls: MosaicArtwork.covers(matches))
                             }
                         }
                         .swipeActions {
@@ -73,26 +57,35 @@ struct SmartPlaylistsView: View {
                         }
                     }
                 }
-
-                Section("Mac & iOS Sync (iCloud Drive)") {
-                    Button {
-                        if let json = store.exportSyncSnapshotJSON() {
-                            exportDoc = JsonSyncDocument(text: json)
-                            showingSyncExporter = true
-                        }
-                    } label: {
-                        Label("Export Sync Snapshot to Files / iCloud", systemImage: "square.and.arrow.up")
-                    }
-
-                    Button {
-                        showingSyncImporter = true
-                    } label: {
-                        Label("Import Mac Sync Snapshot (JSON)", systemImage: "square.and.arrow.down")
-                    }
+            }
+            .listStyle(.plain)
+            .overlay {
+                if store.smartPlaylists.isEmpty {
+                    ContentUnavailableView("No Smart Playlists", systemImage: "sparkles", description: Text("Tap + to make a playlist that fills itself by rules."))
                 }
             }
             .navigationTitle("Smart Playlists")
+            .areaRoot()
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            if let json = store.exportSyncSnapshotJSON() {
+                                exportDoc = JsonSyncDocument(text: json)
+                                showingSyncExporter = true
+                            }
+                        } label: {
+                            Label("Export Sync Snapshot", systemImage: "square.and.arrow.up")
+                        }
+                        Button {
+                            showingSyncImporter = true
+                        } label: {
+                            Label("Import Mac Sync Snapshot", systemImage: "square.and.arrow.down")
+                        }
+                    } label: {
+                        Label("Sync with Mac", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         let now = Int64(Date().timeIntervalSince1970)
@@ -109,7 +102,7 @@ struct SmartPlaylistsView: View {
                             updated_at: now
                         )
                     } label: {
-                        Image(systemName: "plus")
+                        Label("New Smart Playlist", systemImage: "plus")
                     }
                 }
             }
@@ -125,7 +118,7 @@ struct SmartPlaylistsView: View {
                 defaultFilename: "ytm-rs-sync.json"
             ) { result in
                 if case .success = result {
-                    toastMessage = "Exported sync snapshot"
+                    client.notice = String(localized: "Exported sync snapshot")
                 }
             }
             .fileImporter(
@@ -138,7 +131,7 @@ struct SmartPlaylistsView: View {
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 if let json = try? String(contentsOf: url, encoding: .utf8) {
                     let count = store.mergeSyncSnapshotJSON(json)
-                    toastMessage = count >= 0 ? "Merged \(count) tracks from Mac snapshot" : "Invalid sync snapshot"
+                    client.notice = count >= 0 ? String(localized: "Merged \(count) songs from the Mac snapshot") : String(localized: "That file isn’t a sync snapshot")
                 }
             }
         }
@@ -154,34 +147,32 @@ struct SmartPlaylistDetailView: View {
     var body: some View {
         let matches = store.evaluateSmartPlaylist(playlist, djOrder: false, accountScope: client.smartPlaylistAccountScope)
         List {
-            Section {
-                if !matches.isEmpty {
-                    Button {
+            if matches.isEmpty {
+                ContentUnavailableView("No Matches", systemImage: "sparkles", description: Text("No songs match these rules yet."))
+                    .listRowSeparator(.hidden)
+            } else {
+                Section {
+                    PlayShuffleButtons {
                         player.playList(matches, startAt: 0, context: playlist.name)
-                    } label: {
-                        Label("Play \(matches.count) Tracks", systemImage: "play.fill")
-                            .fontWeight(.semibold)
+                    } shuffle: {
+                        player.playList(matches.shuffled(), startAt: 0, context: playlist.name)
                     }
-                }
-            }
-
-            Section("Matches") {
-                if matches.isEmpty {
-                    Text("No tracks match these rules yet.")
-                        .foregroundStyle(.secondary)
-                } else {
                     ForEach(Array(matches.enumerated()), id: \.element.id) { idx, track in
-                        TrackRowView(track: track)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
+                        SongRow(track: track)
+                            .songRowActions(track.toInput()) {
                                 player.playList(matches, startAt: idx, context: playlist.name)
                             }
-                            .songContextMenu(track.toInput())
                     }
+                } footer: {
+                    Text(songsSummary(matches))
                 }
             }
         }
+        .listStyle(.plain)
         .navigationTitle(playlist.name)
+        // Large, though layout B's area titles are inline.
+        .toolbarTitleDisplayMode(.large)
+        .areaList()
     }
 }
 

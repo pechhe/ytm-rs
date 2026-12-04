@@ -32,6 +32,7 @@ struct RadioView: View {
             }
             .navigationTitle("Radio")
             .navigationBarTitleDisplayMode(.inline)
+            .areaRoot(titleMenu: false)
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     Picker("Radio", selection: $page) {
