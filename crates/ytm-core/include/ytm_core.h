@@ -130,10 +130,21 @@ size_t ytm_radio_read(const YtmRadioSession *handle, uint64_t sequence, uint8_t 
 char *ytm_radio_fingerprint_json(const float *mono_16k, size_t frames);
 char *ytm_radio_playlist_json(const char *base, const char *body);
 char *ytm_radio_directory_json(const char *body);
+// Station logos (radio::logo): the directory questions to ask in turn, what an answer
+// knows ({"favicon","homepage"}, or NULL), the pictures to try best first (any argument
+// may be NULL), and whether a picture's size makes a logo.
+char *ytm_radio_logo_lookups_json(const char *stream_url, const char *name);
+char *ytm_radio_logo_lead_json(const char *body, const char *stream_url, const char *name);
+char *ytm_radio_logo_candidates_json(const char *homepage, const char *html, const char *favicon);
+bool ytm_radio_logo_usable(uint32_t width, uint32_t height);
 
 char *ytm_core_radio_stations_json(const YtmCoreHandle *handle);
 bool ytm_core_radio_save_station(const YtmCoreHandle *handle, const char *url, const char *name);
 bool ytm_core_radio_remove_station(const YtmCoreHandle *handle, const char *url);
+// The user's stations whose logo is yet to be looked for, and what looking found
+// (an address, or "" for none).
+char *ytm_core_radio_logos_wanted_json(const YtmCoreHandle *handle);
+bool ytm_core_radio_set_logo(const YtmCoreHandle *handle, const char *url, const char *logo);
 char *ytm_core_radio_captures_json(const YtmCoreHandle *handle, size_t limit);
 bool ytm_core_radio_save_capture_json(const YtmCoreHandle *handle, const char *body);
 bool ytm_core_radio_remove_capture(const YtmCoreHandle *handle, const char *id);

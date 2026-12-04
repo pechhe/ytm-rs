@@ -1551,7 +1551,7 @@ impl App {
         // address> to that stream (a broken one, say); YTM_RADIO_CAPTURE=1 switches song
         // capture on.
         if let Some(name) = dev_var("YTM_RADIO") {
-            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true });
+            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true, logo: None });
             if let Some(station) = stream.or_else(|| crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))) {
                 radio::tune(&mut app, station);
             }

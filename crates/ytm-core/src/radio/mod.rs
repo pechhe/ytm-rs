@@ -3,6 +3,7 @@
 mod buffer;
 mod frames;
 mod icy;
+pub mod logo;
 mod packed;
 mod playlist;
 mod session;

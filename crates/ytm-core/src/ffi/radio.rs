@@ -177,10 +177,65 @@ pub unsafe extern "C" fn ytm_core_radio_stations_json(handle: *const YtmCoreHand
         let mut stations = radio::presets();
         if let Some(h) = unsafe { handle.as_ref() } {
             let Ok(added) = h.db.radio_stations() else { return null_mut() };
-            stations.extend(added.into_iter().map(|s| radio::Station { name: s.name, url: s.url, about: String::new(), added: true }));
+            stations.extend(added.into_iter().map(|s| radio::Station {
+                name: s.name,
+                url: s.url,
+                about: String::new(),
+                added: true,
+                logo: s.logo.filter(|l| !l.is_empty()),
+            }));
         }
         json_c_string(&stations)
     })
+}
+
+/// The user's stations whose logo is yet to be looked for.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_radio_logos_wanted_json(handle: *const YtmCoreHandle) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let Some(h) = (unsafe { handle.as_ref() }) else { return null_mut() };
+        let Ok(added) = h.db.radio_stations() else { return null_mut() };
+        json_c_string(&added.into_iter().filter(|s| s.logo.is_none()).collect::<Vec<_>>())
+    })
+}
+
+/// What looking for a station's logo found: its address, or empty for none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_radio_set_logo(handle: *const YtmCoreHandle, url: *const c_char, logo: *const c_char) -> bool {
+    ffi_or(false, || {
+        let (Some(h), Some(url), Some(logo)) = (unsafe { handle.as_ref() }, cstr_to_str(url), cstr_to_str(logo)) else { return false };
+        h.db.set_radio_station_logo(url, logo).is_ok()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_lookups_json(stream_url: *const c_char, name: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let (Some(url), Some(name)) = (cstr_to_str(stream_url), cstr_to_str(name)) else { return null_mut() };
+        json_c_string(&radio::logo::lookups(url, name))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_lead_json(body: *const c_char, stream_url: *const c_char, name: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let (Some(body), Some(url), Some(name)) = (cstr_to_str(body), cstr_to_str(stream_url), cstr_to_str(name)) else { return null_mut() };
+        let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(body) else { return null_mut() };
+        radio::logo::lead(&rows, url, name).map_or(null_mut(), |lead| json_c_string(&lead))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_logo_candidates_json(homepage: *const c_char, html: *const c_char, favicon: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let html = cstr_to_str(html).filter(|h| h.len() <= MAX_INPUT);
+        json_c_string(&radio::logo::candidates(cstr_to_str(homepage), html, cstr_to_str(favicon)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_radio_logo_usable(width: u32, height: u32) -> bool {
+    radio::logo::usable(width, height)
 }
 
 #[unsafe(no_mangle)]

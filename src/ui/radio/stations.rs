@@ -61,10 +61,17 @@ fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
                 let art = Rect::from_min_size(rect.min, vec2(tw, tw));
-                station_art(ui, art, &s.name, on.then(|| station_color(s)));
+                let logo = station_art(ui, art, s.logo.as_deref(), &s.name, on.then(|| station_color(s)));
                 if on {
                     let eq = Rect::from_min_size(art.left_bottom() + vec2(14.0, -30.0), vec2(16.0, 16.0));
-                    widgets::equalizer(ui, eq, time, playing(snap), theme::on_fill(station_color(s)));
+                    // Over a logo, on a dark disc of its own, as the play button is.
+                    let ink = if logo {
+                        ui.painter().circle_filled(eq.center(), 16.0, theme::shade(0.6));
+                        Color32::WHITE
+                    } else {
+                        theme::on_fill(station_color(s))
+                    };
+                    widgets::equalizer(ui, eq, time, playing(snap), ink);
                 }
                 if h > 0.0 {
                     let c = art.right_bottom() - vec2(30.0, 30.0);

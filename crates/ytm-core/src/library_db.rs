@@ -157,6 +157,10 @@ pub struct RadioStation {
     pub url: String,
     pub name: String,
     pub added_at: i64,
+    /// Its logo's address once looked for (`radio::logo`): empty when none was found,
+    /// none while it's yet to be looked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
 }
 
 /// Summary of a Google Takeout import run.
@@ -415,6 +419,9 @@ impl LibraryDb {
         }
         if !has_column("smart_playlists", "output_json")? {
             tx.execute_batch("ALTER TABLE smart_playlists ADD COLUMN output_json TEXT;")?;
+        }
+        if !has_column("radio_stations", "logo")? {
+            tx.execute_batch("ALTER TABLE radio_stations ADD COLUMN logo TEXT;")?;
         }
         let now = now_unix();
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('play_events_v1')", [])? != 0 {
@@ -1541,11 +1548,18 @@ impl LibraryDb {
 
     pub fn radio_stations(&self) -> Result<Vec<RadioStation>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT url, name, added_at FROM radio_stations ORDER BY added_at ASC")?;
+        let mut stmt = conn.prepare("SELECT url, name, added_at, logo FROM radio_stations ORDER BY added_at ASC")?;
         let rows = stmt
-            .query_map([], |r| Ok(RadioStation { url: r.get(0)?, name: r.get(1)?, added_at: r.get(2)? }))?
+            .query_map([], |r| Ok(RadioStation { url: r.get(0)?, name: r.get(1)?, added_at: r.get(2)?, logo: r.get(3)? }))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// What looking for a station's logo found: its address, or empty for none.
+    pub fn set_radio_station_logo(&self, url: &str, logo: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE radio_stations SET logo = ?2 WHERE url = ?1", params![url, logo])?;
+        Ok(())
     }
 
     pub fn remove_radio_station(&self, url: &str) -> Result<()> {
@@ -1842,6 +1856,10 @@ impl LibraryDb {
                      WHERE excluded.added_at > radio_stations.added_at",
                     params![s.url, s.name, s.added_at],
                 )?;
+                // A logo found on the other device saves looking for it here.
+                if let Some(logo) = &s.logo {
+                    tx.execute("UPDATE radio_stations SET logo = ?2 WHERE url = ?1 AND logo IS NULL", params![s.url, logo])?;
+                }
             }
             tx.commit()?;
         }
@@ -2164,6 +2182,7 @@ mod tests {
         };
         from.add_radio_capture(&capture).unwrap();
         from.add_radio_station("https://example.test/stream", "Station").unwrap();
+        from.set_radio_station_logo("https://example.test/stream", "https://example.test/logo.png").unwrap();
 
         let json = serde_json::to_string(&from.export_sync_snapshot().unwrap()).unwrap();
         let snapshot = serde_json::from_str(&json).unwrap();
@@ -2173,6 +2192,7 @@ mod tests {
         assert_eq!(to.radio_captures(10).unwrap(), [capture]);
         assert_eq!(to.radio_stations().unwrap(), from.radio_stations().unwrap());
         assert_eq!(to.radio_stations().unwrap().len(), 1);
+        assert_eq!(to.radio_stations().unwrap()[0].logo.as_deref(), Some("https://example.test/logo.png"));
         assert_eq!(
             to.library(0).unwrap().origins["video-id"],
             [Origin { source: Source::Radio, name: "NTS 1".into() }]
@@ -2515,6 +2535,9 @@ mod tests {
         assert_eq!(db.radio_captures(10).unwrap().len(), 2);
 
         db.add_radio_station("https://a/stream", "A").unwrap();
+        assert_eq!(db.radio_stations().unwrap()[0].logo, None, "yet to be looked for");
+        db.set_radio_station_logo("https://a/stream", "").unwrap();
+        assert_eq!(db.radio_stations().unwrap()[0].logo.as_deref(), Some(""), "looked for, none found");
         db.add_radio_station("https://a/stream", "A renamed").unwrap();
         assert_eq!(db.radio_stations().unwrap()[0].name, "A renamed");
         db.remove_radio_station("https://a/stream").unwrap();

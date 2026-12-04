@@ -27,6 +27,9 @@ const HOLDS_MS: i64 = crate::radio::BUFFER_MAX_AGE.as_millis() as i64;
 const LIVE_MS: i64 = 8_000;
 
 type Found = Arc<Mutex<Option<Result<Vec<Station>, String>>>>;
+/// Logos found for the user's stations, to keep: each station's address and its logo's
+/// (empty for none).
+type Logos = Arc<Mutex<Vec<(String, String)>>>;
 
 #[derive(Default)]
 pub struct RadioUi {
@@ -37,6 +40,9 @@ pub struct RadioUi {
     url: String,
     name: String,
     added: Vec<RadioStation>,
+    logos: Logos,
+    /// Stations whose logo is being looked for, or was this run (once a run is enough).
+    logos_asked: std::collections::HashSet<String>,
     history: CaptureHistory,
     /// `Radio::captures_changed` when the lists were read.
     seen: Option<u64>,
@@ -433,12 +439,38 @@ fn refresh(app: &mut App) {
         app.radio_ui.seen = Some(changed);
         app.radio_ui.history = CaptureHistory::new(app.library_db.radio_captures(300).unwrap_or_default());
         app.radio_ui.added = app.library_db.radio_stations().unwrap_or_default();
+        find_logos(app);
+    }
+    for (url, logo) in std::mem::take(&mut *app.radio_ui.logos.lock().unwrap()) {
+        let _ = app.library_db.set_radio_station_logo(&url, &logo);
+        if let Some(s) = app.radio_ui.added.iter_mut().find(|s| s.url == url) {
+            s.logo = Some(logo);
+        }
     }
     if app.radio_ui.searching
         && let Some(r) = app.radio_ui.found.lock().unwrap().take()
     {
         app.radio_ui.results = Some(r);
         app.radio_ui.searching = false;
+    }
+}
+
+/// Looks for the logos of the user's stations that have none yet, off the UI thread.
+fn find_logos(app: &mut App) {
+    for s in &app.radio_ui.added {
+        if s.logo.is_some() || !app.radio_ui.logos_asked.insert(s.url.clone()) {
+            continue;
+        }
+        let (slot, http, backend, url, name) = (app.radio_ui.logos.clone(), app.backend.http(), app.backend.clone(), s.url.clone(), s.name.clone());
+        app.backend.spawn(async move {
+            match crate::radio::stations::find_logo(&http, &url, &name).await {
+                Ok(logo) => {
+                    slot.lock().unwrap().push((url, logo.unwrap_or_default()));
+                    backend.wake();
+                }
+                Err(e) => log::info!("radio: no logo for {name} yet: {e:#}"),
+            }
+        });
     }
 }
 
@@ -564,8 +596,8 @@ impl Sample {
             identified,
             capturing: true,
             added: vec![
-                RadioStation { url: "https://kioskradio.example/stream".into(), name: "Kiosk Radio".into(), added_at: 0 },
-                RadioStation { url: "https://dublab.example/stream".into(), name: "Dublab".into(), added_at: 0 },
+                RadioStation { url: "https://kioskradio.example/stream".into(), name: "Kiosk Radio".into(), added_at: 0, logo: Some(String::new()) },
+                RadioStation { url: "https://dublab.example/stream".into(), name: "Dublab".into(), added_at: 0, logo: Some(String::new()) },
             ],
             next: vec![SONGS[6], SONGS[7]],
         }
@@ -745,7 +777,7 @@ pub(super) fn start_handoff(app: &mut App, radio: &ytm_core::handoff::Radio, pla
     }
     refresh(app);
     let station = all_stations(app).into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
-        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false,
+        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false, logo: None,
     });
     tune_mode(app, station, !playing);
     Some(generation(app))
@@ -796,7 +828,7 @@ fn remove_station(app: &mut App, url: &str) {
 
 fn add_station(app: &mut App, url: String, name: String) {
     if let Some(s) = &mut app.radio_ui.sample {
-        s.added.push(RadioStation { url, name, added_at: now_ms() });
+        s.added.push(RadioStation { url, name, added_at: now_ms(), logo: Some(String::new()) });
         return;
     }
     let _ = app.library_db.add_radio_station(&url, &name);
@@ -937,7 +969,13 @@ impl CaptureHistory {
 /// Every station to pick from: the presets, then the user's own.
 fn all_stations(app: &App) -> Vec<Station> {
     let mut all = crate::radio::stations::presets();
-    all.extend(app.radio_ui.added.iter().map(|a| Station { name: a.name.clone(), url: a.url.clone(), about: host_of(&a.url), added: true }));
+    all.extend(app.radio_ui.added.iter().map(|a| Station {
+        name: a.name.clone(),
+        url: a.url.clone(),
+        about: host_of(&a.url),
+        added: true,
+        logo: a.logo.clone().filter(|l| !l.is_empty()),
+    }));
     all
 }
 
@@ -995,10 +1033,20 @@ fn result_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
 
 // ---- Shared drawing ---------------------------------------------------------------------
 
-/// The station's mark, for stations with no art of their own: its short name on a tile,
-/// `lit` in the station's colour (see `station_color`) while it's the one on.
-fn station_art(ui: &Ui, rect: Rect, name: &str, lit: Option<Color32>) {
+/// The station's tile: its logo, once that has loaded and proved big enough (see
+/// [`logo_shown`]), else its short name, `lit` in the station's colour (see
+/// `station_color`) while it's the one on. True when it's the logo.
+fn station_art(ui: &Ui, rect: Rect, logo: Option<&str>, name: &str, lit: Option<Color32>) -> bool {
     let radius = (rect.width() * 0.14).clamp(6.0, 22.0);
+    match logo.map(|url| logo_shown(ui, rect, radius, url)) {
+        Some(Some(true)) => return true,
+        // Still loading: the tile, without a name that would flash before the logo.
+        Some(None) => {
+            widgets::fill_rounded(ui, rect, radius, theme::glass(0.09));
+            return false;
+        }
+        Some(Some(false)) | None => {}
+    }
     widgets::fill_rounded(ui, rect, radius, lit.unwrap_or(theme::glass(0.09)));
     let mark = name.trim_start_matches("BBC Radio ").trim_end_matches(" FM").trim_end_matches(" Radio");
     let ink = lit.map_or(theme::text(), theme::on_fill);
@@ -1009,6 +1057,43 @@ fn station_art(ui: &Ui, rect: Rect, name: &str, lit: Option<Color32>) {
         g = widgets::galley(ui, mark, theme::bold(size), ink, f32::INFINITY);
     }
     ui.painter().galley(rect.center() - g.size() / 2.0, g, ink);
+    false
+}
+
+/// The station's logo on its tile, on white (what logos are made to sit on, so a dark one
+/// with see-through parts still shows in Dark): a square one to the tile's edges, any
+/// other whole and centred. None while it loads; false if it can't be had, or is too
+/// small or too far from square to be a logo.
+fn logo_shown(ui: &Ui, rect: Rect, radius: f32, url: &str) -> Option<bool> {
+    let texture = match egui::Image::new(url).load_for_size(ui.ctx(), rect.size()) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => texture,
+        Ok(egui::load::TexturePoll::Pending { .. }) => return None,
+        Err(_) => return Some(false),
+    };
+    let size = texture.size;
+    if !ytm_core::radio::logo::usable(size.x as u32, size.y as u32) {
+        return Some(false);
+    }
+    // A plain rounded rectangle, even with squircle corners on: an image's corners can
+    // only be round, and white mustn't show past them.
+    ui.painter().rect_filled(rect, radius, Color32::WHITE);
+    let square = (size.x / size.y - 1.0).abs() < 0.04;
+    let (at, corners) = if square {
+        (rect, radius)
+    } else {
+        let room = rect.shrink(rect.width() * 0.12);
+        let scale = (room.width() / size.x).min(room.height() / size.y);
+        (Rect::from_center_size(rect.center(), size * scale), 0.0)
+    };
+    egui::Image::from_texture(texture).corner_radius(corners).paint_at(ui, at);
+    // Its edge, so a white logo doesn't melt into a light page.
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, Color32::from_black_alpha(20)), egui::StrokeKind::Inside);
+    Some(true)
+}
+
+/// The station on's logo, if it has one.
+fn logo_of(snap: &Snapshot) -> Option<&str> {
+    snap.station.as_ref().and_then(|s| s.logo.as_deref())
 }
 
 /// A station's own colour, for its mark: the same every time, whatever song played last
@@ -1170,7 +1255,7 @@ fn search_results(app: &mut App, ui: &mut Ui) {
                 if h > 0.0 {
                     ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
                 }
-                station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(36.0, 36.0)), &s.name, None);
+                station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(36.0, 36.0)), s.logo.as_deref(), &s.name, None);
                 let tw = rect.width() - 150.0;
                 widgets::text_at(ui, pos2(rect.left() + 54.0, rect.top() + 7.0), &s.name, theme::semibold(13.5), theme::text(), tw);
                 widgets::text_at(ui, pos2(rect.left() + 54.0, rect.top() + 26.0), &s.about, theme::regular(12.0), theme::text_dim(), tw);

@@ -94,7 +94,7 @@ fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let art = Rect::from_min_size(rect.min, vec2(64.0, 64.0));
     let name = station_name(snap);
-    station_art(ui, art, &name, mark_of(snap));
+    station_art(ui, art, logo_of(snap), &name, mark_of(snap));
     let x = art.right() + 18.0;
     let compact = rect.width() < 655.0;
     let tw = rect.right() - x - if compact { 0.0 } else { 450.0 };
