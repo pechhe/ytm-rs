@@ -135,8 +135,8 @@ pub struct AudioStatus {
     pub staged_gen: AtomicU64,
     /// Most recent generation to start, including after pause or EOF.
     started_gen: AtomicU64,
-    /// Generation loaded in the main player, including while paused (0 = empty).
-    loaded_gen: AtomicU64,
+    /// Generation whose heard deck can continue in place (0 = none).
+    resumable_gen: AtomicU64,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
     stream_ms: AtomicU64,
     /// f32 bits
@@ -285,10 +285,27 @@ impl AudioStatus {
         generation != 0 && self.started_gen.load(Ordering::Acquire) == generation
     }
 
-    /// Whether the main player can resume this generation without loading it again.
-    pub fn paused(&self, generation: u64) -> bool {
-        generation != 0 && self.loaded_gen.load(Ordering::Acquire) == generation
+    /// Whether this generation is paused with a deck that can resume in place.
+    pub fn paused_and_resumable(&self, generation: u64) -> bool {
+        generation != 0 && self.resumable_gen.load(Ordering::Acquire) == generation
             && self.hushed.load(Ordering::Relaxed) && !self.playing.load(Ordering::Relaxed)
+    }
+
+    fn publish_resumable(&self, current: u64, player: &Player, preroll: Option<&DjPreroll>, fading: &[Fading], rewind: Option<Duration>) {
+        let generation = if let Some(p) = preroll.filter(|p| !p.link.heard()) {
+            // A can stay paused while B is downloading or installed. The same A deck
+            // can be retained at EOF for seek recovery, but Resume can't continue it.
+            if fading.iter().any(|f| f.dj.as_ref().is_some_and(|l| Arc::ptr_eq(l, &p.link)) && !f.player.empty()) {
+                p.request.out_gen
+            } else {
+                0
+            }
+        } else if !player.empty() || rewind.is_some() {
+            current
+        } else {
+            0
+        };
+        self.resumable_gen.store(generation, Ordering::Release);
     }
 
     /// The length the song asked for as `generation` has by its stream, once started.
@@ -2216,7 +2233,7 @@ fn run(
             seekable = p.seekable;
             prepared_seek = p.prepared_seek;
             current = p.request.out_gen;
-            status.loaded_gen.store(current, Ordering::Release);
+            status.publish_resumable(current, &player, None, &fading, rewind);
             ending_sent = false;
             prepare_sent = false;
             quiet_from = None;
@@ -2368,7 +2385,6 @@ fn run(
                 // A new slot: a seek still being built for the last song keeps the old one.
                 prepared_seek = start_prepared_seek(&s, seekable);
                 ending_sent = false;
-                status.loaded_gen.store(generation, Ordering::Release);
                 if !mixing {
                     status.stream_ms.store(s.duration_ms, Ordering::Relaxed);
                     status.started_gen.store(generation, Ordering::Release);
@@ -2419,7 +2435,7 @@ fn run(
                         q.shared.cancel();
                     }
                     current = 0;
-                    status.loaded_gen.store(0, Ordering::Release);
+                    status.resumable_gen.store(0, Ordering::Release);
                     continue;
                 }
                 let _ = status.staged_gen.compare_exchange(q.generation, 0, Ordering::AcqRel, Ordering::Relaxed);
@@ -2447,7 +2463,7 @@ fn run(
                 length = status.duration();
                 show_norm(&status, Some(&q.shared));
                 status.stream_ms.store(q.shared.duration_ms, Ordering::Relaxed);
-                status.loaded_gen.store(q.generation, Ordering::Release);
+                status.publish_resumable(current, &player, dj_preroll.as_ref(), &fading, rewind);
                 status.started_gen.store(q.generation, Ordering::Release);
                 status.set_position(status.playback_position(song_pos(&song_ms), position_start).as_millis() as u64);
                 status.playing.store(true, Ordering::Relaxed);
@@ -2494,7 +2510,7 @@ fn run(
                         // The UI will reload this track. Do not emit Finished for
                         // the exhausted decoder and advance the queue again.
                         current = 0;
-                        status.loaded_gen.store(0, Ordering::Release);
+                        status.resumable_gen.store(0, Ordering::Release);
                         shared = None;
                         status.playing.store(false, Ordering::Relaxed);
                     }
@@ -2517,6 +2533,7 @@ fn run(
                 player.pause();
                 fading.iter().for_each(|f| f.player.pause());
                 status.set_heard(song_pos(&song_ms), position_start);
+                status.publish_resumable(current, &player, dj_preroll.as_ref(), &fading, rewind);
                 status.playing.store(false, Ordering::Relaxed);
                 wake();
             }
@@ -2533,6 +2550,7 @@ fn run(
                     let after = if status.instant_pause.load(Ordering::Relaxed) { INSTANT_PAUSE_AFTER } else { PAUSE_AFTER };
                     pause_at = Some(Instant::now() + after);
                 }
+                status.publish_resumable(current, &player, dj_preroll.as_ref(), &fading, rewind);
                 status.playing.store(false, Ordering::Relaxed);
                 // So the UI (and the system media controls it syncs) see it even when idle.
                 wake();
@@ -2624,7 +2642,6 @@ fn run(
                 fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), outro, dj: link, song_ms: Some(song_ms.clone()) });
                 current = 0;
                 seek_progress.pending = None;
-                status.loaded_gen.store(0, Ordering::Release);
                 prepared_seek = Prepared::default();
                 if !mixing {
                     status.playing.store(false, Ordering::Relaxed);
@@ -2676,7 +2693,7 @@ fn run(
                 }
                 current = 0;
                 seek_progress.pending = None;
-                status.loaded_gen.store(0, Ordering::Release);
+                status.resumable_gen.store(0, Ordering::Release);
                 prepared_seek = Prepared::default();
                 // Also stops a seek still waiting on this download.
                 if let Some(old) = shared.take() {
@@ -2990,7 +3007,8 @@ fn run(
         }
         // Only the device callback can commit B. A running out or starting its fade
         // does not imply B has played anything (B may still be paused).
-        if dj_waiting.as_ref().is_some_and(|l| l.heard()) {
+        let mixed_in = dj_waiting.as_ref().is_some_and(|l| l.heard());
+        if mixed_in {
             dj_waiting = None;
             dj_preroll = None;
             // Empty decks were retained only so a pre-commit seek could reopen A.
@@ -3001,6 +3019,9 @@ fn run(
             if let Some(d) = length {
                 status.duration_ms.store(d.as_millis() as u64, Ordering::Relaxed);
             }
+        }
+        status.publish_resumable(current, &player, dj_preroll.as_ref(), &fading, rewind);
+        if mixed_in {
             let _ = events.send(AudioEvent::MixedIn { generation: current });
             wake();
         }
@@ -3126,7 +3147,7 @@ fn run(
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 let event = finish_track(&mut shared, current, song_pos(&song_ms), status.dj_mix());
                 current = 0;
-                status.loaded_gen.store(0, Ordering::Release);
+                status.resumable_gen.store(0, Ordering::Release);
                 let _ = events.send(event);
                 status.playing.store(false, Ordering::Relaxed);
                 wake();
@@ -3347,18 +3368,19 @@ mod tests {
     #[test]
     fn only_a_loaded_paused_song_can_resume_in_place() {
         let status = AudioStatus::default();
+        let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
+        let player = Player::connect_new(&mixer);
         status.wanted_gen.store(1, Ordering::Relaxed);
-        assert!(!status.paused(1), "requesting a song does not load it");
-        status.loaded_gen.store(1, Ordering::Release);
-        assert!(!status.paused(1), "not paused just because playing is not yet published");
-        status.playing.store(true, Ordering::Relaxed);
+        assert!(!status.paused_and_resumable(1), "requesting a song does not load it");
+        player.append(rodio::buffer::SamplesBuffer::new(rodio::nz!(1), rodio::nz!(48_000), vec![0.5; 100]));
+        status.publish_resumable(1, &player, None, &[], None);
+        assert!(!status.paused_and_resumable(1), "not paused just because playing is not yet published");
         status.hushed.store(true, Ordering::Relaxed);
-        status.playing.store(false, Ordering::Relaxed);
-        assert!(status.paused(1));
-        assert!(!status.paused(2), "a different generation needs a new load");
-        status.loaded_gen.store(0, Ordering::Release);
-        assert!(!status.paused(1), "stopping unloads even a paused song");
-        assert!(!status.paused(0), "an empty player cannot resume");
+        assert!(status.paused_and_resumable(1));
+        assert!(!status.paused_and_resumable(2), "a different generation needs a new load");
+        status.publish_resumable(0, &Player::connect_new(&mixer), None, &[], None);
+        assert!(!status.paused_and_resumable(1), "stopping unloads even a paused song");
+        assert!(!status.paused_and_resumable(0), "an empty player cannot resume");
     }
 
     #[test]
@@ -3745,6 +3767,38 @@ mod tests {
         let player = Player::connect_new(mixer);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.5; 96_000]));
         Fading { player, shared: None, norm: Arc::default(), out: Arc::default(), waiting: Some((Instant::now(), None)), outro: false, dj: Some(link.clone()), song_ms: Some(Arc::new(AtomicU64::new(pos_ms))) }
+    }
+
+    #[test]
+    fn radio_capture_can_resume_the_paused_outgoing_song_until_the_next_is_heard() {
+        let status = AudioStatus::default();
+        status.hushed.store(true, Ordering::Relaxed);
+        status.started_gen.store(1, Ordering::Release);
+        status.wanted_gen.store(2, Ordering::Relaxed);
+        let (mixer, _source) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
+        let link = dj::DjLink::for_plan(None, status.dj_live.clone(), status.speed.clone(), status.hushed.clone());
+        let preroll = DjPreroll {
+            request: DjRequest { out_gen: 1, in_gen: 2, armed: None, automatic: true },
+            link: link.clone(), slot: dj::DeckSlot::default(), length: None, tail: None,
+            position_start: Duration::ZERO, seekable: false, prepared_seek: Prepared::default(),
+        };
+        let mut fading = [mixing_out_at(&mixer, &link, 500)];
+        fading[0].player.pause();
+        let player = Player::connect_new(&mixer);
+        player.pause();
+        for current in [0, 2] {
+            if current == 2 {
+                player.append(rodio::buffer::SamplesBuffer::new(rodio::nz!(1), rodio::nz!(48_000), vec![0.25; 100]));
+            }
+            status.publish_resumable(current, &player, Some(&preroll), &fading, None);
+            assert!(status.paused_and_resumable(1), "A resumes in place (installed generation: {current})");
+            assert!(!status.paused_and_resumable(2), "B hasn't been heard");
+        }
+        fading[0].player = Player::connect_new(&mixer); // A remains only for EOF seek recovery.
+        status.publish_resumable(2, &player, Some(&preroll), &fading, None);
+        assert!(status.has_started(1));
+        assert!(!status.paused_and_resumable(1), "the exhausted deck cannot resume");
+        assert!(!status.paused_and_resumable(2), "running out of A does not commit B");
     }
 
     #[test]
