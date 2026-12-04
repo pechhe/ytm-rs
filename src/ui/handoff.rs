@@ -610,6 +610,11 @@ fn state_line(state: Option<&State>) -> String {
     tr!("handoff-nothing-playing").to_owned()
 }
 
+/// Whether the paired device can be reached: the bars light their Devices button while it can.
+pub(super) fn devices_online(app: &App) -> bool {
+    app.device_handoff.as_ref().and_then(crate::handoff::Mac::peer_transport).is_some()
+}
+
 pub(super) fn devices_menu(app: &mut App, button: &egui::Response) {
     let popup = widgets::menu_popup(button)
         .align(egui::RectAlign::TOP_END)

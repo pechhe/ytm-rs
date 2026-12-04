@@ -1,11 +1,11 @@
 //! The player bar while a station is on: the song player's grid, with the station where the
 //! song goes, its transport over the rewind in the middle, and song capture beside the
-//! volume on the right.
+//! volume on the right, with Devices on macOS.
 
 use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::*;
-use super::super::shell;
+use super::super::{handoff, shell};
 
 /// Between the right-hand controls.
 const GAP: f32 = 8.0;
@@ -13,6 +13,8 @@ const GAP: f32 = 8.0;
 const BUTTON_STEP: f32 = 40.0;
 /// Between the transport's outer buttons and a label over the rewind.
 const LABEL_GAP: f32 = 12.0;
+/// The Devices button's step, on macOS only, as on the song player.
+const DEVICES: f32 = if cfg!(target_os = "macos") { BUTTON_STEP } else { 0.0 };
 /// Between the middle and what's either side of it.
 const CLEAR: f32 = 16.0;
 /// The least room the station's name and the line under it keep before Live or how far
@@ -126,6 +128,19 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
         stop(app);
     }
     rx -= BUTTON_STEP;
+    // Devices, as on the song player: beside the volume, lit while the paired device is
+    // there, its menu sending the station to it.
+    if cfg!(target_os = "macos") {
+        let online = handoff::devices_online(app);
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(pos2(rx - 18.0, cy), Vec2::splat(34.0))));
+        c.multiply_opacity(chrome.icon_alpha.clamp(0.5, 1.0));
+        let devices = widgets::icon_button(&mut c, icon::MONITOR_SPEAKER, 18.0, crate::tr!("handoff-devices"), online);
+        if online {
+            ui.painter().circle_filled(pos2(devices.rect.center().x, (devices.rect.bottom() + 2.0).min(dot_floor)), 2.0, accent);
+        }
+        handoff::devices_menu(app, &devices);
+        rx -= BUTTON_STEP;
+    }
     let vol = shell::volume_control(app, ui, full, rx, cy, plan.compact_vol);
     rx = vol.left() - GAP;
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(plan.right_start, cy - 20.0), pos2(rx, cy + 20.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -187,7 +202,8 @@ struct Sizes {
 
 /// Where the bar's parts go across it. As the room runs out the volume folds into its
 /// icon, then "What's this song?" into its own, then the held time goes, then the
-/// station's name and the line under it are cut shorter; Live or how far behind it stays.
+/// station's name and the line under it are cut shorter, then the transport moves over
+/// from the song player's place; Live or how far behind it stays.
 #[derive(Clone, Copy, Debug)]
 struct Plan {
     /// The transport's middle.
@@ -215,15 +231,19 @@ impl Plan {
         let most = s.text.min(if song_middle { 260.0 } else { 110.0 });
         let rooms = std::iter::successors(Some(most), |&r| (r > TEXT_MIN).then(|| (r - 20.0).max(TEXT_MIN)));
         let stages = [(false, false), (true, false), (true, true)];
-        let plans: Vec<Self> = rooms.flat_map(|room| stages.map(|(compact_vol, ask_icon)| Self::at(span, song_middle, transport_x, s, want, room, compact_vol, ask_icon))).collect();
+        let plans: Vec<Self> = rooms.flat_map(|room| stages.map(|(compact_vol, ask_icon)| Self::at(span, song_middle, transport_x, s, want, room, compact_vol, ask_icon, false))).collect();
         let full_text = &plans[..stages.len()];
-        full_text.iter().find(|p| p.held && p.state).or_else(|| plans.iter().find(|p| p.state)).copied().unwrap_or(plans[plans.len() - 1])
+        // Last, with everything folded and the name at its shortest, the transport gives way
+        // from the song player's place, as far as Live needs.
+        let give = || Self::at(span, song_middle, transport_x, s, want, most.min(TEXT_MIN), true, true, true);
+        full_text.iter().find(|p| p.held && p.state).or_else(|| plans.iter().find(|p| p.state)).copied().unwrap_or_else(give)
     }
 
-    /// `room`: the most the station's text keeps from the rewind.
+    /// `room`: the most the station's text keeps from the rewind. `give`: the transport may
+    /// leave the song player's place to keep Live.
     #[allow(clippy::too_many_arguments)]
-    fn at(span: egui::Rangef, song_middle: bool, transport_x: f32, s: &Sizes, want: f32, room: f32, compact_vol: bool, ask_icon: bool) -> Self {
-        let cluster = BUTTON_STEP + if compact_vol { 36.0 } else { 136.0 } + GAP + 34.0 + GAP + if ask_icon { 34.0 } else { s.ask };
+    fn at(span: egui::Rangef, song_middle: bool, transport_x: f32, s: &Sizes, want: f32, room: f32, compact_vol: bool, ask_icon: bool, give: bool) -> Self {
+        let cluster = BUTTON_STEP + DEVICES + if compact_vol { 36.0 } else { 136.0 } + GAP + 34.0 + GAP + if ask_icon { 34.0 } else { s.ask };
         let right_start = span.max - cluster;
         let th = s.transport_half;
         let need_held = th + LABEL_GAP + s.held;
@@ -236,7 +256,7 @@ impl Plan {
             let reach = art_max - half_art - CLEAR;
             // Where the song player's transport is, or right of it, as far as the held time
             // needs, while Live still fits on the other side.
-            let cx = (span.min + need_held).min(reach - need_state).max(transport_x);
+            let cx = (span.min + need_held).min(reach - need_state).max(if give { transport_x.min(span.min + th) } else { transport_x });
             let centred = (span.min + span.max) / 2.0 - block / 2.0 + half_art;
             let art_x = centred.max(cx + want + CLEAR + half_art).min(art_max).max(cx + th + CLEAR + half_art);
             let right = cx + (art_x - half_art - CLEAR - cx).min(want).max(th);
@@ -246,7 +266,7 @@ impl Plan {
             let text_x = art_x + half_art + 14.0;
             // The station's name keeps some room, the rewind the rest.
             let lo = text_x + room + CLEAR;
-            let cx = transport_x;
+            let cx = if give { transport_x.min(right_start - CLEAR - need_state).max(lo + th) } else { transport_x };
             (cx, cx - (cx - lo).min(want).max(th), cx + (right_start - CLEAR - cx).min(want).max(th), art_x)
         };
         let text_x = art_x + half_art + 14.0;
@@ -353,6 +373,21 @@ mod tests {
         // With the station in the middle too.
         let wide = plan(1200.0, true);
         assert!(wide.state && wide.held && !wide.ask_icon, "{wide:?}");
+    }
+
+    /// The transport stays where the song player's is unless Live can't fit otherwise:
+    /// switching between a song and a station doesn't move it on a wide enough bar.
+    #[test]
+    fn the_transport_keeps_the_song_players_place_while_there_is_room() {
+        for song_middle in [false, true] {
+            let width = 1200.0;
+            let transport_x = if song_middle { 16.0 + 130.0 } else { width / 2.0 };
+            let p = plan(width, song_middle);
+            assert!((p.cx - transport_x).abs() < 0.5 || (song_middle && p.cx > transport_x), "{p:?}");
+        }
+        // At the narrowest it gives way, and only as far as Live needs.
+        let narrow = plan(760.0, false);
+        assert!(narrow.cx <= 380.0 && narrow.cx > 380.0 - BUTTON_STEP, "{narrow:?}");
     }
 
     /// In every theme, a line under the station's name too long to fit (an identified song's

@@ -2642,8 +2642,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         app.toggle_lyrics();
     }
     if cfg!(target_os = "macos") {
-        let online = app.device_handoff.as_ref().and_then(crate::handoff::Mac::peer_transport).is_some();
-        let button = right_btn(ui, icon::MONITOR_SPEAKER, crate::tr!("handoff-devices"), online);
+        let button = right_btn(ui, icon::MONITOR_SPEAKER, crate::tr!("handoff-devices"), super::handoff::devices_online(app));
         super::handoff::devices_menu(app, &button);
     } else {
         // Where the music plays: the speaker is lit only while playback goes to it.
