@@ -59,9 +59,26 @@ struct PendingCapture {
 
 impl PendingCapture {
     fn take_retry(pending: &mut Option<Self>, audio: &crate::audio::AudioHandle) -> Option<Track> {
+        Self::drop_superseded(pending, audio);
+        Self::take_refused(pending)?.claim_retry(audio)
+    }
+
+    /// Forgets a request something newer has claimed playback from, without waiting for
+    /// the engine's answer. Only a shortcut: [`Self::claim_retry`] decides.
+    fn drop_superseded(pending: &mut Option<Self>, audio: &crate::audio::AudioHandle) {
         pending.take_if(|p| !audio.owns_playback(p.epoch));
-        let request = pending.take_if(|p| p.resumed.get().is_some())?;
-        (request.resumed.get() == Some(&false)).then_some(request.track)
+    }
+
+    /// The request, once the engine has answered it: only if it refused. The engine's
+    /// answer is read before ownership, so a claim made meanwhile is still seen.
+    fn take_refused(pending: &mut Option<Self>) -> Option<Self> {
+        pending.take_if(|p| p.resumed.get().is_some()).filter(|p| p.resumed.get() == Some(&false))
+    }
+
+    /// The capture to load again, claiming playback for it in the same step as checking
+    /// that nothing newer (a click, a media key, the tray) has claimed it since the request.
+    fn claim_retry(self, audio: &crate::audio::AudioHandle) -> Option<Track> {
+        audio.claim_playback_from(self.epoch).then_some(self.track)
     }
 }
 
@@ -984,6 +1001,63 @@ mod tests {
         assert!(!direct.handle(&MediaControlEvent::Stop));
         assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
         assert!(!ui.capture_resume_pending());
+    }
+
+    /// The steps of `take_retry`, with a media Stop and the engine's answer landing in
+    /// between: whichever step it falls before, A isn't loaded again over the newer Stop.
+    #[test]
+    fn a_media_stop_inside_the_retry_check_still_cancels_the_capture_retry() {
+        use souvlaki::MediaControlEvent;
+        let audio = crate::audio::AudioHandle::disconnected();
+        let direct = crate::media::Direct::new(audio.clone());
+        let request = || PendingCapture { track: Track { id: "a".into(), ..Default::default() }, epoch: audio.claim_playback(), resumed: Arc::new(OnceLock::new()) };
+
+        // The window sees the old epoch, then a Stop claims playback, then the engine
+        // refuses the resume, then the window reads the refusal.
+        let mut pending = Some(request());
+        let reply = pending.as_ref().unwrap().resumed.clone();
+        PendingCapture::drop_superseded(&mut pending, &audio);
+        assert!(pending.is_some(), "nothing newer yet");
+        assert!(!direct.handle(&MediaControlEvent::Stop));
+        reply.set(false).unwrap();
+        let refused = PendingCapture::take_refused(&mut pending).expect("the engine refused");
+        assert!(refused.claim_retry(&audio).is_none(), "the retry's Start would lift the newer Stop");
+
+        // The window has read the refusal when the Stop comes in.
+        let mut pending = Some(request());
+        pending.as_ref().unwrap().resumed.set(false).unwrap();
+        PendingCapture::drop_superseded(&mut pending, &audio);
+        let refused = PendingCapture::take_refused(&mut pending).unwrap();
+        assert!(!direct.handle(&MediaControlEvent::Stop));
+        assert!(refused.claim_retry(&audio).is_none());
+
+        // With nothing newer, the retry claims playback: a Stop after it supersedes it.
+        let mut pending = Some(request());
+        let epoch = pending.as_ref().unwrap().epoch;
+        pending.as_ref().unwrap().resumed.set(false).unwrap();
+        assert_eq!(PendingCapture::take_retry(&mut pending, &audio).unwrap().id, "a");
+        assert!(!audio.owns_playback(epoch));
+    }
+
+    #[test]
+    fn a_websocket_next_after_the_drain_keeps_its_queue() {
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        refused_capture(&mut ui, &audio);
+        let claimer = audio.clone();
+        let hooks = crate::remote::Hooks {
+            wake: Arc::new(|| {}),
+            claim: Arc::new(move || {
+                claimer.claim_playback();
+            }),
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // Comes in on the server's thread after this frame's `remote.drain`, so the
+        // window applies it after the retry would have replaced the queue.
+        hooks.arrived(crate::remote::Cmd::Next, &tx);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none(), "the retry would replace the queue Next skips in");
+        assert!(!ui.capture_resume_pending());
+        assert_eq!(rx.try_recv().unwrap(), crate::remote::Cmd::Next);
     }
 
     #[test]

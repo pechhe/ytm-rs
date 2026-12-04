@@ -718,6 +718,17 @@ impl AudioHandle {
         *self.status.ownership.lock().unwrap() == epoch
     }
 
+    /// Claims playback for the holder of `epoch` if nothing has claimed it since, in one
+    /// step: a claim can't land between the check and the claim. Whether it did.
+    pub fn claim_playback_from(&self, epoch: u64) -> bool {
+        let mut owner = self.status.ownership.lock().unwrap();
+        if *owner != epoch {
+            return false;
+        }
+        *owner += 1;
+        true
+    }
+
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.status.volume.load(Ordering::Relaxed))
     }

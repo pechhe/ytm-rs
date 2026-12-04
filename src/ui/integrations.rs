@@ -172,8 +172,13 @@ impl App {
             return;
         }
         if !self.remote.is_running() {
-            let wake = ctx.clone();
-            self.remote.start(move || wake.request_repaint());
+            let (wake, audio) = (ctx.clone(), self.audio.clone());
+            self.remote.start(crate::remote::Hooks {
+                wake: Arc::new(move || wake.request_repaint()),
+                claim: Arc::new(move || {
+                    audio.claim_playback();
+                }),
+            });
         }
         let track = self.playing_track();
         self.remote.publish(crate::remote::Snapshot {
