@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import ImageIO
 import MediaPlayer
 import YtmCoreC
 
@@ -56,6 +57,8 @@ public final class RadioModel: ObservableObject {
     /// there, what's left to hear is what's held after it, not after the old playhead.
     private var seeking: (to: Int64, at: ContinuousClock.Instant)?
     private let recognition = RadioRecognition()
+    /// Stations whose logo is being looked for, or was this run (once a run is enough).
+    private var logosAsked = Set<String>()
 
     public init() {
         stations = radioJSON([RadioStation].self, ytm_core_radio_stations_json(nil)) ?? []
@@ -76,10 +79,27 @@ public final class RadioModel: ObservableObject {
         self.store = store
         stations = store.radioStations()
         captures = store.radioCaptures()
+        findLogos()
         imports = store.$radioImportRevision.dropFirst().sink { [weak self, weak store] _ in
             guard let self, let store else { return }
             self.stations = store.radioStations()
             self.captures = store.radioCaptures()
+            self.findLogos()
+        }
+    }
+
+    /// Looks for the logos of the user's stations that have none yet, off the main thread.
+    private func findLogos() {
+        guard let store else { return }
+        for wanted in store.radioLogosWanted() where logosAsked.insert(wanted.url).inserted {
+            Task { [weak self] in
+                let found: String?
+                do { found = try await RadioLogos.find(url: wanted.url, name: wanted.name) } catch {
+                    return  // Offline, most likely: looked for again next launch.
+                }
+                guard let self, let store = self.store, store.setRadioLogo(url: wanted.url, logo: found ?? "") else { return }
+                self.stations = store.radioStations()
+            }
         }
     }
 
@@ -112,6 +132,7 @@ public final class RadioModel: ObservableObject {
         if let existing = stations.first(where: { !$0.added && $0.url == url.absoluteString }) { return existing }
         guard let store, store.saveRadioStation(url: url.absoluteString, name: name) else { throw RadioError.storage }
         stations = store.radioStations()
+        findLogos()
         return stations.first { $0.url == url.absoluteString } ?? .init(name: name, url: url.absoluteString, about: "", added: true)
     }
 
@@ -530,5 +551,64 @@ public final class RadioModel: ObservableObject {
             MPNowPlayingInfoPropertyIsLiveStream: isLive,
             MPNowPlayingInfoPropertyPlaybackRate: isPaused || needsRetry ? 0.0 : 1.0
         ]
+    }
+}
+
+/// A logo for a station the user added: the shared core (`radio::logo`) says where to look
+/// and which pictures to try, best first; this fetches them. The first picture that loads
+/// and is big and square enough wins, or none does. Throws when the station directory
+/// couldn't be asked.
+enum RadioLogos {
+    private struct Lead: Decodable {
+        let favicon: String?
+        let homepage: String?
+    }
+
+    static func find(url: String, name: String) async throws -> String? {
+        let lookups = url.withCString { u in name.withCString { radioJSON([String].self, ytm_radio_logo_lookups_json(u, $0)) } } ?? []
+        var lead: Lead?
+        for lookup in lookups {
+            let body = String(decoding: try await fetch(lookup, cap: 4 << 20), as: UTF8.self)
+            lead = body.withCString { b in url.withCString { u in name.withCString { radioJSON(Lead.self, ytm_radio_logo_lead_json(b, u, $0)) } } }
+            if lead != nil { break }
+        }
+        guard let lead else { return nil }
+        // Only its <head> matters, which comes first.
+        var html: String?
+        if let page = lead.homepage, let body = try? await fetch(page, cap: 1 << 20) {
+            html = String(decoding: body, as: UTF8.self)
+        }
+        let candidates = cString(lead.homepage) { h in cString(html) { p in cString(lead.favicon) { f in
+            radioJSON([String].self, ytm_radio_logo_candidates_json(h, p, f))
+        } } } ?? []
+        for candidate in candidates {
+            guard let data = try? await fetch(candidate, cap: 4 << 20),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
+                  ytm_radio_logo_usable(UInt32(clamping: width), UInt32(clamping: height))
+            else { continue }
+            return candidate
+        }
+        return nil
+    }
+
+    /// Whether a picture `width` × `height` px is big and square enough to be a logo.
+    static func usable(width: CGFloat, height: CGFloat) -> Bool {
+        ytm_radio_logo_usable(UInt32(clamping: Int(width.rounded())), UInt32(clamping: Int(height.rounded())))
+    }
+
+    private static func fetch(_ address: String, cap: Int) async throws -> Data {
+        guard let url = URL(string: address) else { throw RadioError.unsupported }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.setValue(RadioStream.agent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { throw RadioError.badResponse(http.statusCode) }
+        return data.prefix(cap)
+    }
+
+    private static func cString<T>(_ string: String?, _ body: (UnsafePointer<CChar>?) -> T) -> T {
+        guard let string else { return body(nil) }
+        return string.withCString { body($0) }
     }
 }

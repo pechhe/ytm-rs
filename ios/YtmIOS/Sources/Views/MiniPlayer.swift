@@ -60,7 +60,7 @@ struct PlayingArt: View {
         case let .song(track, _):
             ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: size, corner: corner)
         case let .radio(station, _, _):
-            StationTile(name: station.name, on: true, size: size)
+            StationTile(name: station.name, logo: station.logo, on: true, size: size)
         case let .remote(state):
             RemoteArtwork(state: state, size: size, corner: corner)
         }

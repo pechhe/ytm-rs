@@ -206,6 +206,19 @@ public final class YtmCoreStore: ObservableObject {
         return url.withCString { u in name.withCString { ytm_core_radio_save_station(handle, u, $0) } }
     }
 
+    /// The user's stations whose logo is yet to be looked for.
+    func radioLogosWanted() -> [(url: String, name: String)] {
+        struct Wanted: Decodable { let url: String; let name: String }
+        guard let handle else { return [] }
+        return (radioJSON([Wanted].self, ytm_core_radio_logos_wanted_json(handle)) ?? []).map { ($0.url, $0.name) }
+    }
+
+    /// What looking for a station's logo found: its address, or empty for none.
+    func setRadioLogo(url: String, logo: String) -> Bool {
+        guard let handle else { return false }
+        return url.withCString { u in logo.withCString { ytm_core_radio_set_logo(handle, u, $0) } }
+    }
+
     func removeRadioStation(_ url: String) -> Bool {
         guard let handle else { return false }
         return url.withCString { ytm_core_radio_remove_station(handle, $0) }

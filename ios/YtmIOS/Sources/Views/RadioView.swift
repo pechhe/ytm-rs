@@ -294,11 +294,17 @@ struct CaptureMenu: View {
 
 // MARK: - Shared pieces
 
-/// A station's tile: its short name, in pink while it's the one on.
+/// A station's tile: its logo, once that has loaded and proved big enough, else its short
+/// name, in pink while it's the one on.
 struct StationTile: View {
     let name: String
+    var logo: String? = nil
     var on = false
     var size: CGFloat = 64
+
+    /// The logo shown, with the address it came from; `failed` once it can't be.
+    @State private var loaded: (url: String, image: UIImage)?
+    @State private var failed: String?
 
     /// The short mark drawn on its tile: "Rinse", "NTS 1", "6 Music".
     static func mark(_ name: String) -> String {
@@ -310,7 +316,22 @@ struct StationTile: View {
     }
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
+        Group {
+            if let loaded, loaded.url == logo {
+                logoTile(loaded.image, shape: shape)
+            } else if let logo, failed != logo {
+                // Still loading: the tile, without a name that would flash before the logo.
+                shape.fill(Color.primary.opacity(0.09)).frame(width: size, height: size)
+            } else {
+                nameTile(shape)
+            }
+        }
+        .task(id: logo) { await load() }
+    }
+
+    private func nameTile(_ shape: RoundedRectangle) -> some View {
+        shape
             .fill(on ? Color.pink : Color.primary.opacity(0.09))
             .frame(width: size, height: size)
             .overlay {
@@ -321,6 +342,36 @@ struct StationTile: View {
                     .padding(.horizontal, size * 0.1)
                     .foregroundStyle(on ? Color.black : .primary)
             }
+    }
+
+    /// On white, what logos are made to sit on, so a dark one with see-through parts still
+    /// shows in Dark: a square one to the tile's edges, any other whole and centred.
+    private func logoTile(_ image: UIImage, shape: RoundedRectangle) -> some View {
+        let square = abs(image.size.width / max(image.size.height, 1) - 1) < 0.04
+        return shape.fill(.white)
+            .frame(width: size, height: size)
+            .overlay {
+                if square {
+                    Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
+                } else {
+                    Image(uiImage: image).resizable().interpolation(.high).scaledToFit().padding(size * 0.12)
+                }
+            }
+            .clipShape(shape)
+            // Its edge, so a white logo doesn't melt into a light page.
+            .overlay { shape.strokeBorder(Color.black.opacity(0.08), lineWidth: 1) }
+    }
+
+    private func load() async {
+        guard let logo, let url = URL(string: logo) else { return }
+        var image = ArtworkLoader.shared.cachedLogo(url)
+        if image == nil { image = await ArtworkLoader.shared.logo(url) }
+        guard !Task.isCancelled else { return }
+        if let image, RadioLogos.usable(width: image.size.width * image.scale, height: image.size.height * image.scale) {
+            loaded = (logo, image)
+        } else {
+            failed = logo
+        }
     }
 }
 

@@ -70,7 +70,7 @@ struct RadioTapeView: View {
 
     private func header(_ station: RadioStation) -> some View {
         HStack(spacing: 12) {
-            StationTile(name: station.name, on: true, size: 48)
+            StationTile(name: station.name, logo: station.logo, on: true, size: 48)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: station.name).font(.headline).lineLimit(1)
                 if let problem = radio.streamProblem {

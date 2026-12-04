@@ -8,6 +8,8 @@ public struct RadioStation: Codable, Hashable, Identifiable {
     public let url: String
     public let about: String
     public let added: Bool
+    /// Its logo's address, when it has one (see `RadioLogos`): else its tile shows its name.
+    public var logo: String? = nil
 }
 
 public struct RadioCapture: Codable, Hashable, Identifiable {

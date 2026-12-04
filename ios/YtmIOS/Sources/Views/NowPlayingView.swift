@@ -140,7 +140,7 @@ struct NowPlayingView: View {
                 topBar(context: String(localized: "Radio"), menu: false)
                 gap(min: 8, max: 36)
                 GeometryReader { g in
-                    StationTile(name: station.name, on: true, size: min(g.size.width, g.size.height))
+                    StationTile(name: station.name, logo: station.logo, on: true, size: min(g.size.width, g.size.height))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .aspectRatio(1, contentMode: .fit)

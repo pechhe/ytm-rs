@@ -43,7 +43,7 @@ struct RadioOnAirView: View {
 
     private func hero(_ station: RadioStation) -> some View {
         HStack(alignment: .center, spacing: 16) {
-            StationTile(name: station.name, on: true, size: 112)
+            StationTile(name: station.name, logo: station.logo, on: true, size: 112)
             VStack(alignment: .leading, spacing: 4) {
                 let show = RadioFormat.worthShowing(radio.nowPlaying)
                 HStack(spacing: 6) {
@@ -89,7 +89,7 @@ struct RadioOnAirView: View {
                     ForEach(radio.stations) { s in
                         let on = s.url == radio.currentStation?.url
                         VStack(alignment: .leading, spacing: 6) {
-                            StationTile(name: s.name, on: on, size: 84)
+                            StationTile(name: s.name, logo: s.logo, on: on, size: 84)
                             Text(verbatim: s.name).font(.caption.weight(.semibold)).lineLimit(1).frame(width: 84, alignment: .leading)
                         }
                         .contentShape(Rectangle())
