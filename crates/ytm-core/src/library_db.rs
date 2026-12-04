@@ -86,6 +86,9 @@ pub struct SyncSnapshot {
     pub radio_captures: Vec<RadioCapture>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub radio_stations: Vec<RadioStation>,
+    /// Shows followed, and unfollowed (so the unfollow carries over too).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub radio_follows: Vec<crate::radio::follow::Follow>,
 }
 
 /// An album's star rating (1-5), by its browse id, with its title and artist for showing
@@ -279,6 +282,13 @@ impl LibraryDb {
                 url TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 added_at INTEGER NOT NULL
+            );
+
+            -- Shows followed for alerts (radio::follow::Follow as JSON), and those unfollowed.
+            CREATE TABLE IF NOT EXISTS radio_follows (
+                id TEXT PRIMARY KEY,
+                follow_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS smart_series (
@@ -1554,6 +1564,34 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Every show followed, and those unfollowed (`following` false), oldest change first.
+    pub fn radio_follows(&self) -> Result<Vec<crate::radio::follow::Follow>> {
+        Self::read_radio_follows(&self.conn.lock().unwrap())
+    }
+
+    fn read_radio_follows(conn: &Connection) -> Result<Vec<crate::radio::follow::Follow>> {
+        let mut stmt = conn.prepare("SELECT follow_json FROM radio_follows ORDER BY updated_at_ms ASC, id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        // A row a later version wrote differently is skipped rather than failing the rest.
+        Ok(rows.iter().filter_map(|j| serde_json::from_str(j).ok()).collect())
+    }
+
+    /// Keeps `follow` (a follow or an unfollow), unless a later change to the same show is
+    /// kept already. Whether it was kept.
+    pub fn set_radio_follow(&self, follow: &crate::radio::follow::Follow) -> Result<bool> {
+        Self::write_radio_follow(&self.conn.lock().unwrap(), follow)
+    }
+
+    fn write_radio_follow(conn: &Connection, f: &crate::radio::follow::Follow) -> Result<bool> {
+        let n = conn.execute(
+            "INSERT INTO radio_follows (id, follow_json, updated_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET follow_json = excluded.follow_json, updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= radio_follows.updated_at_ms",
+            params![f.id, serde_json::to_string(f)?, f.updated_at_ms],
+        )?;
+        Ok(n != 0)
+    }
+
     pub fn set_liked_at(&self, video_id: &str, liked_at: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1704,6 +1742,7 @@ impl LibraryDb {
             album_ratings: self.album_ratings()?,
             radio_captures: self.radio_captures(i64::MAX as usize)?,
             radio_stations: self.radio_stations()?,
+            radio_follows: self.radio_follows()?,
         })
     }
 
@@ -1821,6 +1860,21 @@ impl LibraryDb {
                     params![r.browse_id, r.title, r.artist, r.stars.clamp(1, 5), r.rated_at],
                 )?;
             }
+        }
+        if !snap.radio_follows.is_empty() {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            for f in &snap.radio_follows {
+                // Only a later change: an older follow doesn't undo an unfollow made since.
+                let newer: bool = tx
+                    .query_row("SELECT updated_at_ms FROM radio_follows WHERE id = ?1", params![f.id], |r| r.get::<_, i64>(0))
+                    .optional()?
+                    .is_none_or(|at| f.updated_at_ms > at);
+                if newer {
+                    Self::write_radio_follow(&tx, f)?;
+                }
+            }
+            tx.commit()?;
         }
         if !snap.radio_captures.is_empty() || !snap.radio_stations.is_empty() {
             let mut conn = self.conn.lock().unwrap();
@@ -2177,6 +2231,46 @@ mod tests {
             to.library(0).unwrap().origins["video-id"],
             [Origin { source: Source::Radio, name: "NTS 1".into() }]
         );
+    }
+
+    #[test]
+    fn follows_sync_with_the_latest_change_winning() {
+        use crate::radio::follow::Follow;
+        use crate::radio::shows::Show;
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let show = Show { title: "THE EARLY BIRD SHOW".into(), hosts: Some("JACK ROLLO".into()), key: Some("ebs".into()), ..Default::default() };
+        let mac = LibraryDb::open_in_memory().unwrap();
+        let phone = LibraryDb::open_in_memory().unwrap();
+        let f = Follow::new(nts, "NTS 1", &show, 100).unwrap();
+        assert!(mac.set_radio_follow(&f).unwrap());
+        phone.merge_sync_snapshot(&mac.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(phone.radio_follows().unwrap(), [f.clone()]);
+        // Unfollowed on the phone later: the Mac's older follow doesn't bring it back, and
+        // the unfollow reaches the Mac.
+        let off = Follow { following: false, updated_at_ms: 200, ..f.clone() };
+        phone.set_radio_follow(&off).unwrap();
+        phone.merge_sync_snapshot(&mac.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(phone.radio_follows().unwrap(), [off.clone()]);
+        assert!(!phone.set_radio_follow(&f).unwrap());
+        mac.merge_sync_snapshot(&phone.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(mac.radio_follows().unwrap(), [off]);
+    }
+
+    #[test]
+    fn a_profile_from_before_follows_opens_with_none() {
+        let dir = std::env::temp_dir().join(format!("ytm-follows-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = LibraryDb::open(&dir).unwrap();
+            db.add_radio_station("https://example.test/stream", "Kept").unwrap();
+            // As a profile from before follows were kept.
+            db.conn.lock().unwrap().execute_batch("DROP TABLE radio_follows;").unwrap();
+        }
+        let db = LibraryDb::open(&dir).unwrap();
+        assert!(db.radio_follows().unwrap().is_empty());
+        assert_eq!(db.radio_stations().unwrap()[0].name, "Kept");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

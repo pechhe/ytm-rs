@@ -1,0 +1,323 @@
+//! Shows followed, and a notification as each starts (and, with the heads-up on, five
+//! minutes before): local ones the OS schedules from the stations' schedules ahead, so
+//! they come with the app closed too. Kept in step on launch, when a show is followed or
+//! unfollowed, when the heads-up setting changes, and when the schedules are read again
+//! every few hours. Pressing one opens the app on that station, live.
+//!
+//! What's followed lives in the library (`radio_follows`), so it travels in the sync
+//! snapshot with the stations. Matching and planning are `ytm_core::radio::follow`'s.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use ytm_core::radio::follow::{self, Ahead, Alert, Follow};
+use ytm_core::radio::shows::{Lineup, Show, source};
+
+use super::ingest::now_ms;
+use crate::library_db::LibraryDb;
+
+#[cfg(target_os = "macos")]
+mod mac;
+
+/// How often the schedules ahead are read again.
+const REFRESH_MS: i64 = 3 * 3_600_000;
+/// The most notifications kept scheduled: iOS's limit, and plenty for the days ahead.
+const CAP: usize = follow::IOS_PENDING_MAX;
+
+/// Whether this copy can schedule notifications: on macOS, an app bundle (a bare binary
+/// has no identity to send them as).
+pub fn available() -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::available();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Before the window opens: notifications pressed (one that launched the app included)
+/// are passed on from here.
+pub fn install() {
+    #[cfg(target_os = "macos")]
+    mac::install();
+}
+
+/// How to wake the UI when one is pressed.
+pub fn set_wake(wake: fn()) {
+    #[cfg(target_os = "macos")]
+    mac::set_wake(wake);
+    #[cfg(not(target_os = "macos"))]
+    let _ = wake;
+}
+
+/// The stations of the notifications pressed since last asked: (address, name).
+pub fn take_opened() -> Vec<(String, String)> {
+    #[cfg(target_os = "macos")]
+    return mac::take_opened();
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
+}
+
+/// Whether the person has turned notifications off for the app (System Settings).
+pub fn denied() -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::denied();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+#[derive(Default)]
+struct State {
+    /// Every follow and unfollow, as kept.
+    follows: Vec<Follow>,
+    /// Each station's shows ahead, by address.
+    ahead: HashMap<String, Arc<Lineup>>,
+    names: HashMap<String, String>,
+    reading: bool,
+    /// When to read the schedules ahead again, in ms since the epoch.
+    due_ms: i64,
+    failures: u32,
+    /// What was last handed to the OS: the alerts and whether with heads-ups.
+    applied: Option<(Vec<Alert>, bool)>,
+    applying: bool,
+    heads_up: bool,
+}
+
+#[derive(Clone)]
+pub struct Alerts {
+    state: Arc<Mutex<State>>,
+    db: Arc<LibraryDb>,
+}
+
+impl Alerts {
+    pub fn new(db: Arc<LibraryDb>) -> Self {
+        let follows = db.radio_follows().unwrap_or_else(|e| {
+            log::warn!("radio follows: {e:#}");
+            Vec::new()
+        });
+        Self { state: Arc::new(Mutex::new(State { follows, ..Default::default() })), db }
+    }
+
+    /// The shows followed, oldest first.
+    pub fn follows(&self) -> Vec<Follow> {
+        self.state.lock().unwrap().follows.iter().filter(|f| f.following).cloned().collect()
+    }
+
+    /// The follow `show` on the station streaming from `url` is of, if it's followed.
+    pub fn followed(&self, url: &str, show: &Show) -> Option<String> {
+        follow::followed(&self.state.lock().unwrap().follows, url, show).map(|f| f.id.clone())
+    }
+
+    /// Follows `show`: its notifications are scheduled at once, asking for permission to
+    /// show them.
+    pub fn follow(&self, url: &str, name: &str, show: &Show) {
+        let Some(f) = Follow::new(url, name, show, now_ms()) else { return };
+        self.keep(f);
+        // The system asks only the first time.
+        #[cfg(target_os = "macos")]
+        mac::ask();
+    }
+
+    pub fn unfollow(&self, id: &str) {
+        let now = now_ms();
+        let Some(f) = self.state.lock().unwrap().follows.iter().find(|f| f.id == id && f.following).cloned() else { return };
+        self.keep(Follow { following: false, updated_at_ms: now, ..f });
+    }
+
+    fn keep(&self, mut f: Follow) {
+        // After what's kept for it, so the change wins in a sync.
+        if let Some(old) = self.state.lock().unwrap().follows.iter().find(|o| o.id == f.id) {
+            f.updated_at_ms = f.updated_at_ms.max(old.updated_at_ms + 1);
+        }
+        if let Err(e) = self.db.set_radio_follow(&f) {
+            log::warn!("radio follows: {e:#}");
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        follow::merge(&mut st.follows, std::slice::from_ref(&f));
+        // Read what's newly followed's station's schedule now; the plan is made again
+        // either way.
+        st.due_ms = 0;
+        st.applied = None;
+    }
+
+    /// The follows as kept now, after a sync snapshot was merged in.
+    pub fn reload(&self) {
+        let Ok(follows) = self.db.radio_follows() else { return };
+        let mut st = self.state.lock().unwrap();
+        st.follows = follows;
+        st.due_ms = 0;
+        st.applied = None;
+    }
+
+    /// Whether the schedules ahead are being read.
+    pub fn reading(&self) -> bool {
+        self.state.lock().unwrap().reading
+    }
+
+    /// When the show followed as `id` is next on, and where: (start, end, station's name).
+    pub fn next(&self, id: &str) -> Option<(i64, i64, String)> {
+        let st = self.state.lock().unwrap();
+        let f = st.follows.iter().find(|f| f.id == id)?;
+        let stations: Vec<(String, String, Arc<Lineup>)> = st.ahead.iter().map(|(u, l)| (u.clone(), st.names.get(u).cloned().unwrap_or_default(), l.clone())).collect();
+        let ahead: Vec<Ahead> = stations.iter().map(|(u, n, l)| Ahead { url: u, name: n, lineup: l }).collect();
+        follow::next_airing(f, &ahead, now_ms()).map(|(st, s)| (s.start_ms, s.end_ms, st.name.to_owned()))
+    }
+
+    /// Every frame: reads the schedules ahead of the stations with followed shows when
+    /// due, and keeps the OS's notifications in step with them and `heads_up`. Cheap when
+    /// nothing's due.
+    pub fn tick(&self, backend: &crate::backend::Backend, heads_up: bool) {
+        let now = now_ms();
+        let mut st = self.state.lock().unwrap();
+        // Nothing ever followed here (an unfollow is kept): the OS's notifications aren't
+        // touched.
+        if st.follows.is_empty() {
+            return;
+        }
+        if st.heads_up != heads_up {
+            st.heads_up = heads_up;
+            st.applied = None;
+        }
+        if !st.reading && st.due_ms <= now {
+            st.reading = true;
+            // The presets and the person's own, as on the Stations page.
+            let mut stations: Vec<(String, String)> = super::stations::presets().into_iter().map(|s| (s.url, s.name)).collect();
+            stations.extend(self.db.radio_stations().unwrap_or_default().into_iter().map(|s| (s.url, s.name)));
+            for (u, n) in &stations {
+                st.names.insert(u.clone(), n.clone());
+            }
+            let urls: Vec<String> = follow::stations_to_read(&st.follows, stations.iter().map(|(u, _)| u.as_str())).into_iter().map(str::to_owned).collect();
+            drop(st);
+            let (this, http, wake) = (self.clone(), backend.http(), backend.clone());
+            backend.spawn(async move {
+                let mut read = HashMap::new();
+                let mut failed = false;
+                for url in urls {
+                    let Some(src) = source(&url) else { continue };
+                    let mut bodies = Vec::new();
+                    super::shows::fetch_all(&http, src.ahead_requests(now_ms()), &mut bodies).await;
+                    match Lineup::from_responses(&src, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str()))) {
+                        Ok(mut l) => {
+                            super::shows::dev_fake(&url, &mut l);
+                            read.insert(url, Arc::new(l));
+                        }
+                        Err(e) => {
+                            log::info!("radio alerts: {url}: {e}");
+                            failed = true;
+                        }
+                    }
+                }
+                this.read(read, failed);
+                wake.wake();
+            });
+            return;
+        }
+        let stale = st.applied.as_ref().is_none_or(|(_, h)| *h != st.heads_up);
+        if st.reading || st.applying || !stale {
+            return;
+        }
+        // Without notifications here, the schedules ahead still say when each is next on.
+        if !available() {
+            st.applied = Some((Vec::new(), st.heads_up));
+            return;
+        }
+        // The plan, handed to the OS off the UI thread (it answers through callbacks).
+        let stations: Vec<(String, String, Arc<Lineup>)> = st.ahead.iter().map(|(u, l)| (u.clone(), st.names.get(u).cloned().unwrap_or_default(), l.clone())).collect();
+        let ahead: Vec<Ahead> = stations.iter().map(|(u, n, l)| Ahead { url: u, name: n, lineup: l }).collect();
+        let plan = follow::plan(&st.follows, &ahead, now, st.heads_up, CAP);
+        st.applying = true;
+        let heads_up = st.heads_up;
+        drop(st);
+        let this = self.clone();
+        let _ = std::thread::Builder::new().name("radio-alerts".into()).spawn(move || {
+            let done = apply(&plan);
+            let mut st = this.state.lock().unwrap();
+            st.applying = false;
+            if done {
+                st.applied = Some((plan, heads_up));
+            } else {
+                // Try again a little later rather than every frame.
+                st.due_ms = st.due_ms.min(now_ms() + 60_000);
+            }
+        });
+    }
+
+    fn read(&self, read: HashMap<String, Arc<Lineup>>, failed: bool) {
+        let now = now_ms();
+        let mut st = self.state.lock().unwrap();
+        st.reading = false;
+        // Only those read: one that failed keeps what it had.
+        st.ahead.extend(read);
+        st.failures = if failed { st.failures + 1 } else { 0 };
+        st.due_ms = now + if failed { ytm_core::radio::shows::retry_in_ms(st.failures) } else { REFRESH_MS };
+        st.applied = None;
+    }
+}
+
+/// The OS's pending notifications made to match `plan`: true once done.
+fn apply(plan: &[Alert]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(pending) = mac::pending() else { return false };
+        let changes = follow::reconcile(&pending, plan);
+        if !changes.remove.is_empty() {
+            mac::remove(&changes.remove);
+        }
+        for a in &changes.add {
+            let (title, body) = text(a);
+            mac::add(a, &title, &body);
+        }
+        if !changes.remove.is_empty() || !changes.add.is_empty() {
+            log::info!("radio alerts: {} scheduled, {} added, {} removed", plan.len(), changes.add.len(), changes.remove.len());
+        }
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = plan;
+        true
+    }
+}
+
+/// A notification's title and the line under it.
+pub fn text(a: &Alert) -> (String, String) {
+    let title = if a.heads_up {
+        crate::tr!("radio-alert-soon", show = a.title.as_str(), station = a.station_name.as_str())
+    } else {
+        crate::tr!("radio-alert-on", show = a.title.as_str(), station = a.station_name.as_str())
+    };
+    let body = a.hosts.as_deref().map(|h| crate::tr!("radio-show-hosts", hosts = h)).unwrap_or_default();
+    (title, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_are_kept_and_unfollowed() {
+        let dir = std::env::temp_dir().join(format!("ytm-radio-alerts-{}", uuid::Uuid::new_v4()));
+        let db = LibraryDb::open(&dir).unwrap();
+        let alerts = Alerts::new(db.clone());
+        let nts = "https://stream-relay-geo.ntslive.net/stream";
+        let show = Show { title: "THE EARLY BIRD SHOW".into(), hosts: Some("JACK ROLLO".into()), key: Some("ebs-jack".into()), ..Default::default() };
+        alerts.follow(nts, "NTS 1", &show);
+        let id = alerts.followed(nts, &show).unwrap();
+        // Another host's episode is the same show.
+        let other = Show { key: Some("ebs-maria".into()), hosts: Some("MARIA SOMERVILLE".into()), ..show.clone() };
+        assert_eq!(alerts.followed(nts, &other).as_deref(), Some(id.as_str()));
+        assert_eq!(Alerts::new(db.clone()).follows().len(), 1);
+        alerts.unfollow(&id);
+        assert!(alerts.followed(nts, &show).is_none());
+        assert!(Alerts::new(db).follows().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn says_what_is_on_where() {
+        let a = Alert { id: String::new(), station_url: String::new(), station_name: "NTS 1".into(), title: "THE EARLY BIRD SHOW".into(), hosts: Some("Jack Rollo".into()), start_ms: 0, fire_at_ms: 0, heads_up: false };
+        let (title, body) = text(&a);
+        assert_eq!(title, crate::tr!("radio-alert-on", show = "THE EARLY BIRD SHOW", station = "NTS 1"));
+        assert_eq!(body, crate::tr!("radio-show-hosts", hosts = "Jack Rollo"));
+        assert_ne!(text(&Alert { heads_up: true, ..a }).0, title);
+    }
+}

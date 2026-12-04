@@ -252,6 +252,105 @@ pub unsafe extern "C" fn ytm_core_radio_remove_capture(handle: *const YtmCoreHan
     })
 }
 
+// ---- Following shows ---------------------------------------------------------------------
+
+/// What to fetch for the shows ahead on the station streaming from `station_url`, for
+/// alerts: a JSON array of addresses, read with `ytm_radio_lineup_json`; null for a
+/// station with no schedule.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_ahead_requests_json(station_url: *const c_char, now_ms: i64) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let Some(source) = cstr_to_str(station_url).and_then(radio::shows::source) else { return null_mut() };
+        json_c_string(&source.ahead_requests(now_ms))
+    })
+}
+
+/// Every show followed and unfollowed (`following` false), as `[Follow]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_radio_follows_json(handle: *const YtmCoreHandle) -> *mut c_char {
+    ffi_or(null_mut(), || unsafe { handle.as_ref() }.and_then(|h| h.db.radio_follows().ok()).map_or(null_mut(), |f| json_c_string(&f)))
+}
+
+/// Follows the show (a `Show` as JSON) on the station streaming from `station_url`: the
+/// `Follow` kept, or null for a station without a schedule.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_radio_follow_json(handle: *const YtmCoreHandle, station_url: *const c_char, station_name: *const c_char, show: *const c_char, now_ms: i64) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let (Some(h), Some(url), Some(name), Some(show)) = (unsafe { handle.as_ref() }, cstr_to_str(station_url), cstr_to_str(station_name), cstr_to_str(show)) else { return null_mut() };
+        let Ok(show) = serde_json::from_str::<radio::shows::Show>(show) else { return null_mut() };
+        let Some(follow) = radio::follow::Follow::new(url, name, &show, now_ms) else { return null_mut() };
+        if h.db.set_radio_follow(&follow).is_err() {
+            return null_mut();
+        }
+        json_c_string(&follow)
+    })
+}
+
+/// Unfollows the show followed as `follow_id`. Whether it was followed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_radio_unfollow(handle: *const YtmCoreHandle, follow_id: *const c_char, now_ms: i64) -> bool {
+    ffi_or(false, || {
+        let (Some(h), Some(id)) = (unsafe { handle.as_ref() }, cstr_to_str(follow_id)) else { return false };
+        let Ok(follows) = h.db.radio_follows() else { return false };
+        let Some(f) = follows.into_iter().find(|f| f.id == id && f.following) else { return false };
+        h.db.set_radio_follow(&radio::follow::Follow { following: false, updated_at_ms: now_ms.max(f.updated_at_ms + 1), ..f }).unwrap_or(false)
+    })
+}
+
+/// Which follow each of `shows` (`[Show]` on the station streaming from `station_url`) is
+/// of, from `follows` (`[Follow]`): a JSON array as long as `shows`, of follow IDs or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_followed_json(follows: *const c_char, station_url: *const c_char, shows: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let (Some(follows), Some(url), Some(shows)) = (cstr_to_str(follows), cstr_to_str(station_url), cstr_to_str(shows)) else { return null_mut() };
+        let (Ok(follows), Ok(shows)) = (serde_json::from_str::<Vec<radio::follow::Follow>>(follows), serde_json::from_str::<Vec<radio::shows::Show>>(shows)) else { return null_mut() };
+        let ids: Vec<Option<&str>> = shows.iter().map(|s| radio::follow::followed(&follows, url, s).map(|f| f.id.as_str())).collect();
+        json_c_string(&ids)
+    })
+}
+
+/// The alerts to have pending, and what to change to get there. `request`:
+/// `{"follows": [Follow], "stations": [{"url", "name", "shows": [Show]}], "now_ms",
+/// "heads_up": bool, "cap", "pending": [id]}`. Returns `{"remove": [id], "add": [Alert],
+/// "next": [{"follow_id", "station_url", "station_name", "title", "hosts", "start_ms",
+/// "end_ms"}]}`, `next` being each followed show's next airing in what was read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_radio_alert_plan_json(request: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        #[derive(serde::Deserialize)]
+        struct Station {
+            url: String,
+            name: String,
+            shows: Vec<radio::shows::Show>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Request {
+            follows: Vec<radio::follow::Follow>,
+            stations: Vec<Station>,
+            now_ms: i64,
+            heads_up: bool,
+            cap: usize,
+            #[serde(default)]
+            pending: Vec<String>,
+        }
+        let Some(Ok(req)) = cstr_to_str(request).filter(|r| r.len() <= MAX_INPUT * 4).map(serde_json::from_str::<Request>) else { return null_mut() };
+        let lineups: Vec<radio::shows::Lineup> = req.stations.iter().map(|s| radio::shows::Lineup::new(s.shows.iter().cloned())).collect();
+        let ahead: Vec<radio::follow::Ahead> = req.stations.iter().zip(&lineups).map(|(s, l)| radio::follow::Ahead { url: &s.url, name: &s.name, lineup: l }).collect();
+        let wanted = radio::follow::plan(&req.follows, &ahead, req.now_ms, req.heads_up, req.cap);
+        let changes = radio::follow::reconcile(&req.pending, &wanted);
+        let next: Vec<serde_json::Value> = req
+            .follows
+            .iter()
+            .filter(|f| f.following)
+            .filter_map(|f| {
+                let (st, show) = radio::follow::next_airing(f, &ahead, req.now_ms)?;
+                Some(serde_json::json!({"follow_id": f.id, "station_url": st.url, "station_name": st.name, "title": show.title, "hosts": show.hosts, "start_ms": show.start_ms, "end_ms": show.end_ms}))
+            })
+            .collect();
+        json_c_string(&serde_json::json!({"remove": changes.remove, "add": changes.add, "next": next}))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +403,40 @@ mod tests {
             assert!(lineup["refresh_at_ms"].as_i64().unwrap() > 1_796_381_100_000);
             assert_eq!(lineup["more_requests"], serde_json::json!([]));
             assert!(ytm_radio_lineup_json(url.as_ptr(), c"[{\"url\":\"x\",\"body\":\"nope\"}]".as_ptr(), 0).is_null());
+        }
+    }
+
+    #[test]
+    fn radio_ffi_follows_and_plans_alerts() {
+        let take = |p: *mut c_char| {
+            assert!(!p.is_null());
+            let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+            unsafe { crate::ffi::ytm_core_free_string(p) };
+            serde_json::from_str::<serde_json::Value>(&s).unwrap()
+        };
+        let cs = |v: &serde_json::Value| std::ffi::CString::new(v.to_string()).unwrap();
+        let db = crate::library_db::LibraryDb::open_in_memory().unwrap();
+        let handle = YtmCoreHandle { db };
+        let nts = c"https://stream-relay-geo.ntslive.net/stream";
+        let h = 3_600_000_i64;
+        let show = |title: &str, key: &str, start: i64| serde_json::json!({"title": title, "hosts": null, "start_ms": start, "end_ms": start + h, "about": null, "image": null, "key": key});
+        unsafe {
+            assert_eq!(take(ytm_radio_ahead_requests_json(nts.as_ptr(), 0)), serde_json::json!(["https://www.nts.live/api/v2/radio/schedule/1"]));
+            let f = take(ytm_core_radio_follow_json(&handle, nts.as_ptr(), c"NTS 1".as_ptr(), cs(&show("THE EARLY BIRD SHOW", "ebs-maria", 0)).as_ptr(), 10));
+            assert_eq!(f["id"], "nts:ebs-maria");
+            let follows = take(ytm_core_radio_follows_json(&handle));
+            let shows = serde_json::json!([show("THE EARLY BIRD SHOW", "ebs-jack", 24 * h), show("OTHER", "other", 25 * h)]);
+            assert_eq!(take(ytm_radio_followed_json(cs(&follows).as_ptr(), nts.as_ptr(), cs(&shows).as_ptr())), serde_json::json!(["nts:ebs-maria", null]));
+            let req = serde_json::json!({"follows": follows, "stations": [{"url": nts.to_str().unwrap(), "name": "NTS 1", "shows": shows}], "now_ms": 0, "heads_up": true, "cap": 64, "pending": ["radio-alert:old", "other-app"]});
+            let plan = take(ytm_radio_alert_plan_json(cs(&req).as_ptr()));
+            assert_eq!(plan["remove"], serde_json::json!(["radio-alert:old"]));
+            assert_eq!(plan["add"].as_array().unwrap().len(), 2);
+            assert_eq!(plan["next"][0]["start_ms"], 24 * h);
+            assert!(ytm_core_radio_unfollow(&handle, c"nts:ebs-maria".as_ptr(), 20));
+            assert!(!ytm_core_radio_unfollow(&handle, c"nts:ebs-maria".as_ptr(), 30));
+            assert_eq!(take(ytm_core_radio_follows_json(&handle))[0]["following"], false);
+            assert!(ytm_core_radio_follow_json(&handle, c"https://example.com/x".as_ptr(), c"X".as_ptr(), cs(&show("A", "a", 0)).as_ptr(), 0).is_null());
+            assert!(ytm_radio_alert_plan_json(c"nope".as_ptr()).is_null());
         }
     }
 

@@ -4,6 +4,7 @@
 //! microphone, nor the sound card), and keeps each song with the moment it was on, to go
 //! back to while the buffer still holds it.
 
+pub mod alerts;
 mod decode;
 mod ingest;
 mod output;
@@ -130,12 +131,15 @@ pub struct Radio {
     pub captures_changed: std::sync::atomic::AtomicU64,
     /// The stations' line-ups.
     pub shows: shows::Shows,
+    /// Shows followed, and their notifications.
+    pub alerts: alerts::Alerts,
 }
 
 impl Radio {
     pub fn new(backend: crate::backend::Backend, db: Arc<LibraryDb>) -> Arc<Self> {
         Arc::new(Self {
             backend,
+            alerts: alerts::Alerts::new(db.clone()),
             db,
             output: output::Output::new(),
             session: Mutex::new(None),

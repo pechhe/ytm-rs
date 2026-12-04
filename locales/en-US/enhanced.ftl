@@ -305,3 +305,20 @@ radio-show-start = Start of this show
 radio-show-start-tip = Go back to the start of { $show }
 radio-show-held-tip = Go back as far as the tape holds of { $show }
 radio-schedule = Today on { $station }
+
+## Following radio shows
+
+radio-follow = Follow
+radio-following = Following
+radio-follow-tip = Get a notification when { $show } is on
+radio-unfollow-tip = Stop notifications for { $show }
+radio-following-title = Following
+radio-following-none = Follow a show from On air to get a notification when it starts.
+radio-following-next = Next: { $when } on { $station }
+radio-following-looking = Looking for its next airing
+radio-following-not-soon = Not on in the next two weeks
+radio-following-heads-up = Also notify me 5 minutes before
+radio-following-denied = Notifications are off for { $app }. Turn them on in System Settings › Notifications.
+radio-following-unavailable = Notifications only work in the installed app.
+radio-alert-on = { $show } is on { $station } now
+radio-alert-soon = { $show } starts on { $station } in 5 minutes

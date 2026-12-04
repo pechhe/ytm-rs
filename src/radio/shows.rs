@@ -60,6 +60,9 @@ impl Shows {
                     fetch_all(&http, more, &mut bodies).await;
                     read = Lineup::from_responses(&src, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str())));
                 }
+                if let Ok(l) = &mut read {
+                    dev_fake(&url, l);
+                }
                 this.finish(&url, read);
                 wake.wake();
             });
@@ -86,8 +89,43 @@ impl Shows {
     }
 }
 
+/// Dev hook, in debug builds: `YTM_RADIO_FAKE_SHOW="<station address>|<title>|<starts in
+/// seconds>|<minutes>"` adds that show to the station's line-up and its schedule ahead,
+/// starting that long after the first read, to try following and its notification
+/// without waiting for a real show. Its ID is `fake`; `<title> w/ <host>` gives it a host.
+pub(super) fn dev_fake(url: &str, lineup: &mut Lineup) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    static FAKE: std::sync::OnceLock<Option<(String, ytm_core::radio::shows::Show)>> = std::sync::OnceLock::new();
+    let fake = FAKE.get_or_init(|| {
+        let v = std::env::var("YTM_RADIO_FAKE_SHOW").ok()?;
+        let mut parts = v.split('|');
+        let (station, title) = (parts.next()?.to_owned(), parts.next()?);
+        let secs: i64 = parts.next()?.trim().parse().ok()?;
+        let mins: i64 = parts.next().and_then(|m| m.trim().parse().ok()).unwrap_or(30);
+        // Whole seconds, so each read agrees on when it starts.
+        let start_ms = (now_ms() / 1_000 + secs) * 1_000;
+        let (title, hosts) = match title.split_once(" w/ ") {
+            Some((t, h)) => (t.to_owned(), Some(h.to_owned())),
+            None => (title.to_owned(), None),
+        };
+        log::info!("radio shows: fake show {title:?} on {station} at {start_ms}");
+        Some((station, ytm_core::radio::shows::Show { title, hosts, start_ms, end_ms: start_ms + mins * 60_000, about: Some("A show added by YTM_RADIO_FAKE_SHOW.".into()), key: Some("fake".into()), ..Default::default() }))
+    });
+    if let Some((station, show)) = fake
+        && station == url
+    {
+        let mut shows = std::mem::take(&mut lineup.shows);
+        // In place of what it overlaps.
+        shows.retain(|s| s.end_ms <= show.start_ms || s.start_ms >= show.end_ms);
+        shows.push(show.clone());
+        *lineup = Lineup::new(shows);
+    }
+}
+
 /// Each of `requests`, together, into `bodies`; those that fail are left out.
-async fn fetch_all(http: &reqwest::Client, requests: Vec<String>, bodies: &mut Vec<(String, String)>) {
+pub(super) async fn fetch_all(http: &reqwest::Client, requests: Vec<String>, bodies: &mut Vec<(String, String)>) {
     let got = futures_util::future::join_all(requests.into_iter().map(|r| async move {
         let body = fetch(http, &r).await;
         (r, body)

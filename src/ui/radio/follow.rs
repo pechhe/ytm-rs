@@ -1,0 +1,122 @@
+//! Following shows: Follow on the show on air and on each show in today's line-up, and
+//! the shows followed on Stations, each with when it's next on. The notifications
+//! themselves are `crate::radio::alerts`'.
+
+use egui::{Rect, Sense, Ui, pos2, vec2};
+
+use super::*;
+use crate::radio::Show;
+
+/// Every frame: keeps the notifications in step.
+pub(super) fn logic(app: &mut App) {
+    app.radio.alerts.tick(&app.backend, app.radio_ui.heads_up);
+}
+
+/// The stations of notifications pressed: the last tuned in to, live.
+pub(super) fn opened(app: &mut App) -> bool {
+    let Some((url, name)) = crate::radio::alerts::take_opened().pop() else { return false };
+    let station = all_stations(app).into_iter().find(|s| s.url == url).unwrap_or_else(|| Station { about: host_of(&url), name, url, added: true });
+    let on = snapshot(app).station.is_some_and(|s| s.url == station.url);
+    if on {
+        go_live(app);
+    } else {
+        tune(app, station);
+    }
+    app.radio_ui.view = View::OnAir;
+    true
+}
+
+/// Who `show` on the station on is, for following: (address, name).
+fn station(snap: &Snapshot) -> Option<(&str, &str)> {
+    snap.station.as_ref().map(|s| (s.url.as_str(), s.name.as_str()))
+}
+
+/// Follow / Following for `show` on the station on, in the hero's row of buttons.
+pub(super) fn pill_for(app: &mut App, ui: &mut Ui, snap: &Snapshot, show: &Show) {
+    let Some((url, name)) = station(snap) else { return };
+    if ytm_core::radio::shows::source(url).is_none() {
+        return;
+    }
+    let id = app.radio.alerts.followed(url, show);
+    let title = show.title.as_str();
+    let (label, glyph, tip) = match id {
+        Some(_) => (crate::tr!("radio-following"), icon::CHECK, crate::tr!("radio-unfollow-tip", show = title)),
+        None => (crate::tr!("radio-follow"), icon::PLUS, crate::tr!("radio-follow-tip", show = title)),
+    };
+    if pill(ui, label, Some(glyph), id.is_some()).on_hover_text(tip).clicked() {
+        toggle(app, url, name, show, id);
+    }
+}
+
+/// The same as a small button, for a show's row in the line-up.
+pub(super) fn button_for(app: &mut App, ui: &mut Ui, at: Rect, snap: &Snapshot, show: &Show) {
+    let Some((url, name)) = station(snap) else { return };
+    let id = app.radio.alerts.followed(url, show);
+    let title = show.title.as_str();
+    let (glyph, tip) = match id {
+        Some(_) => (icon::CHECK, crate::tr!("radio-unfollow-tip", show = title)),
+        None => (icon::PLUS, crate::tr!("radio-follow-tip", show = title)),
+    };
+    let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    if widgets::icon_button(&mut cell, glyph, 15.0, &tip, id.is_some()).clicked() {
+        toggle(app, url, name, show, id);
+    }
+}
+
+fn toggle(app: &mut App, url: &str, name: &str, show: &Show, id: Option<String>) {
+    match id {
+        Some(id) => app.radio.alerts.unfollow(&id),
+        None => app.radio.alerts.follow(url, name, show),
+    }
+}
+
+/// When a followed show is next on, with its day even if that's today.
+fn when(start_ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(start_ms).single().map(|t| t.format("%a %-d %b, %H:%M").to_string()).unwrap_or_default()
+}
+
+const ROW_H: f32 = 56.0;
+
+/// The shows followed, each with when it's next on, and the heads-up setting.
+pub(super) fn list(app: &mut App, ui: &mut Ui) {
+    heading(ui, crate::tr!("radio-following-title"));
+    ui.add_space(8.0);
+    let follows = app.radio.alerts.follows();
+    if follows.is_empty() {
+        dim(ui, crate::tr!("radio-following-none"), 13.5);
+        return;
+    }
+    if !crate::radio::alerts::available() {
+        dim(ui, crate::tr!("radio-following-unavailable"), 13.0);
+        ui.add_space(6.0);
+    } else if crate::radio::alerts::denied() {
+        dim(ui, &crate::tr!("radio-following-denied", app = crate::APP_NAME), 13.0);
+        ui.add_space(6.0);
+    }
+    let mut unfollow = None;
+    for f in &follows {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(720.0), ROW_H), Sense::hover());
+        let x = rect.left() + 2.0;
+        let tw = rect.width() - 60.0;
+        widgets::text_at(ui, pos2(x, rect.top() + 9.0), &f.title, theme::semibold(14.5), theme::text(), tw);
+        let line = match app.radio.alerts.next(&f.id) {
+            Some((start, _, station)) => crate::tr!("radio-following-next", station = station.as_str(), when = when(start).as_str()),
+            None if crate::radio::alerts::available() && app.radio.alerts.reading() => crate::tr!("radio-following-looking").to_owned(),
+            None if crate::radio::alerts::available() => crate::tr!("radio-following-not-soon").to_owned(),
+            None => f.station_name.clone(),
+        };
+        widgets::text_at(ui, pos2(x, rect.top() + 30.0), &line, theme::regular(12.5), theme::text_dim(), tw);
+        let at = Rect::from_min_max(pos2(rect.right() - 40.0, rect.top()), rect.right_bottom());
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let tip = crate::tr!("radio-unfollow-tip", show = f.title.as_str());
+        if widgets::icon_button(&mut cell, icon::X, 14.0, &tip, false).clicked() {
+            unfollow = Some(f.id.clone());
+        }
+    }
+    if let Some(id) = unfollow {
+        app.radio.alerts.unfollow(&id);
+    }
+    ui.add_space(4.0);
+    super::super::pages::toggle(ui, &mut app.radio_ui.heads_up, crate::tr!("radio-following-heads-up"));
+}

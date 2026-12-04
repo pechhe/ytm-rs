@@ -136,9 +136,22 @@ char *ytm_radio_show_requests_json(const char *station_url, int64_t now_ms);
 // "more_requests": [...]}: fetch those next and call again with every response. NULL if
 // none could be read.
 char *ytm_radio_lineup_json(const char *station_url, const char *responses, int64_t now_ms);
+// Following shows (see radio::follow). What to fetch for the shows ahead, read with
+// ytm_radio_lineup_json; NULL with no schedule source.
+char *ytm_radio_ahead_requests_json(const char *station_url, int64_t now_ms);
+// [follow ID or null] for each of shows ([Show]) on the station, from follows ([Follow]).
+char *ytm_radio_followed_json(const char *follows, const char *station_url, const char *shows);
+// {"follows", "stations": [{"url", "name", "shows"}], "now_ms", "heads_up", "cap", "pending"}
+// -> {"remove": [id], "add": [Alert], "next": [{follow_id, station_url, station_name, title,
+// hosts, start_ms, end_ms}]}.
+char *ytm_radio_alert_plan_json(const char *request);
 
 char *ytm_core_radio_stations_json(const YtmCoreHandle *handle);
 bool ytm_core_radio_save_station(const YtmCoreHandle *handle, const char *url, const char *name);
+char *ytm_core_radio_follows_json(const YtmCoreHandle *handle);
+// The Follow kept for show (a Show as JSON), or NULL for a station without a schedule.
+char *ytm_core_radio_follow_json(const YtmCoreHandle *handle, const char *station_url, const char *station_name, const char *show, int64_t now_ms);
+bool ytm_core_radio_unfollow(const YtmCoreHandle *handle, const char *follow_id, int64_t now_ms);
 bool ytm_core_radio_remove_station(const YtmCoreHandle *handle, const char *url);
 char *ytm_core_radio_captures_json(const YtmCoreHandle *handle, size_t limit);
 bool ytm_core_radio_save_capture_json(const YtmCoreHandle *handle, const char *body);

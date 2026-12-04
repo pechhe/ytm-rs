@@ -34,6 +34,8 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     ui.add_space(12.0);
     station_grid(app, ui, snap);
     ui.add_space(28.0);
+    follow::list(app, ui);
+    ui.add_space(28.0);
     heading(ui, crate::tr!("radio-heard"));
     ui.add_space(12.0);
     heard_grid(app, ui, snap);

@@ -1470,7 +1470,7 @@ impl App {
             suggest,
             library_db,
             radio,
-            radio_ui: Default::default(),
+            radio_ui: radio::RadioUi::new(get("radio_heads_up").is_some_and(|v| v == "1")),
             uploader_ui,
             dj: Default::default(),
             folders_cache,
@@ -2114,6 +2114,12 @@ impl eframe::App for App {
             self.bring_back(ctx, wayland);
             self.actions.push(Action::OpenLink(link, false));
         }
+        // A followed show's notification, pressed: its station, live.
+        if radio::notification_opened(self) {
+            self.start_hidden = None;
+            self.bring_back(ctx, wayland);
+            self.actions.push(Action::Go(Page::Radio));
+        }
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);
         }
@@ -2717,6 +2723,7 @@ impl eframe::App for App {
         storage.set_string("tray_click_plays", b(self.tray_click_plays));
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
+        storage.set_string("radio_heads_up", b(self.radio_ui.heads_up));
         let start = START_PAGES.iter().find(|(.., p)| *p == self.start_page).map_or("home", |(k, ..)| k);
         storage.set_string("start_page", start.to_owned());
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));

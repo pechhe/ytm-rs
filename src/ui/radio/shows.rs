@@ -136,7 +136,7 @@ const SCHEDULE_ROWS: usize = 6;
 
 /// Today's line-up on the station on, from the show on now (or the next few, late at
 /// night), with each show's picture.
-pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
+pub(super) fn schedule(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: Color32) {
     let (Some(lineup), Some(station)) = (&snap.shows, &snap.station) else { return };
     let now = now_ms();
     let midnight = {
@@ -154,6 +154,7 @@ pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
     heading(ui, &crate::tr!("radio-schedule", station = station.name.as_str()));
     ui.add_space(8.0);
     let pictures = list.iter().any(|s| s.image.is_some());
+    let followable = ytm_core::radio::shows::source(&station.url).is_some();
     for s in list {
         let on = s.on_at(now);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
@@ -176,10 +177,13 @@ pub(super) fn schedule(ui: &mut Ui, snap: &Snapshot, accent: Color32) {
             show_picture(ui, thumb, url);
         }
         let tx = if pictures { thumb.right() + 12.0 } else { x + 64.0 };
-        let tw = rect.right() - tx - 10.0;
+        let tw = rect.right() - tx - if followable { 46.0 } else { 10.0 };
         widgets::text_at(ui, pos2(tx, rect.top() + 7.0), &title(s), theme::semibold(14.0), theme::text(), tw);
         let line = s.about.clone().unwrap_or_else(|| hours(s));
         widgets::text_at(ui, pos2(tx, rect.top() + 27.0), &line, theme::regular(12.5), theme::text_dim(), tw);
+        if followable {
+            super::follow::button_for(app, ui, Rect::from_min_max(pos2(rect.right() - 40.0, rect.top()), rect.right_bottom()), snap, s);
+        }
     }
     ui.add_space(18.0);
 }
