@@ -153,6 +153,13 @@ struct RadioDebugView: View {
         return condition()
     }
 
+    private var meetsLiveThreshold: Bool {
+        // A network failure can change health before the next playback refresh.
+        guard radio.health == .ready, radio.position != nil else { return false }
+        // Only HLS plays further back to ride out segment publishing jitter.
+        return radio.isSegmented ? radio.behindLive < 15 : radio.isLive
+    }
+
     private func liveProbe() async {
         let names = ["Rinse FM", "NTS 1", "BBC Radio 6 Music"]
         for name in names {
@@ -162,8 +169,8 @@ struct RadioDebugView: View {
                 continue
             }
             radio.tune(station)
-            _ = await wait(30) { (radio.position != nil && radio.health == .ready) || failed }
-            guard let first = radio.position, radio.health == .ready, !failed else {
+            _ = await wait(30) { meetsLiveThreshold || failed }
+            guard meetsLiveThreshold, let first = radio.position else {
                 record("FAIL \(name): \(healthDescription)")
                 continue
             }
@@ -183,11 +190,7 @@ struct RadioDebugView: View {
             let rewound = await wait(5) { (radio.position ?? before) <= before - 27_000 }
             record("\(name): Rewound: \(result(rewound)); \(seconds(radio.behindLive)) s behind live")
             radio.goLive()
-            // Back to live: connected and within 8 s, as on the Mac. Only HLS plays further
-            // back, to ride out its publishing, and says how far: connected, and a few seconds.
-            let live = await wait(10) {
-                radio.isSegmented ? radio.health == .ready && radio.position != nil && radio.behindLive < 15 : radio.isLive
-            }
+            let live = await wait(10) { meetsLiveThreshold }
             record("\(name): Returned to live: \(result(live)); \(seconds(radio.behindLive)) s behind live")
             if radio.captures.isEmpty && name != "Rinse FM" {
                 radio.identify()
