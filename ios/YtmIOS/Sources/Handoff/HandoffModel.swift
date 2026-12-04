@@ -194,6 +194,7 @@ final class HandoffModel: ObservableObject {
         published = nil
         paired = nil
         confirmed = nil
+        phoneOwnsUntil = nil
         playIntent = nil
         showRemote()
         status = .offline
@@ -215,6 +216,7 @@ final class HandoffModel: ObservableObject {
             ticker?.invalidate()
             ticker = nil
             confirmed = nil
+            phoneOwnsUntil = nil
             playIntent = nil
             showRemote()
             // Let the Bye leave before the links close.
@@ -243,6 +245,7 @@ final class HandoffModel: ObservableObject {
             playIntent = nil
             showRemote()
         }
+        if let until = phoneOwnsUntil, now() >= until { refreshPlayer() }
         publishLocal()
         dispatch(HandoffEvent.tick)
         refreshStatus()
@@ -333,17 +336,32 @@ final class HandoffModel: ObservableObject {
     /// Which of two paused devices is the player: the last one that played, or that a
     /// transfer ended on.
     private var macPlayedLast = false
+    /// After our ack, give the source's paused State time to arrive without letting a
+    /// pre-ack heartbeat undo the takeover. Fall back to confirmed State if the ack was lost.
+    private var phoneOwnsUntil: UInt64?
+    private static let sourcePauseGrace: UInt64 = 3_000
 
     private func refreshPlayer() {
+        if let until = phoneOwnsUntil {
+            if now() < until {
+                if remoteIsThePlayer { remoteIsThePlayer = false }
+                return
+            }
+            phoneOwnsUntil = nil
+        }
         var mac = false
-        if let remote, !remote.idle {
+        if let confirmed, !confirmed.idle {
+            // Loading the target can change either device's reported playback before the
+            // source gets the ack. Neither that nor a speculative Resume changes ownership.
+            if pendingStart != nil || transfer == .toMac { return }
             let here = playback?.current().state
             if here == nil || here?.idle == true {
                 mac = true
+                macPlayedLast = true
             } else if here?.playing == true {
                 mac = false
                 macPlayedLast = false
-            } else if remote.playing {
+            } else if confirmed.playing {
                 mac = true
                 macPlayedLast = true
             } else {
@@ -373,25 +391,29 @@ final class HandoffModel: ObservableObject {
         // reply never comes back to the effects at all.
         transferTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(12))
-            if !Task.isCancelled { self?.transfer = nil }
+            if !Task.isCancelled { self?.endTransfer() }
         }
     }
 
     private func endTransfer() {
         transferTimeout?.cancel()
         transfer = nil
+        refreshPlayer()
     }
 
     // MARK: Frames
 
     func receive(_ frame: Data, via transport: HandoffTransport) {
+        // A frame queued during the ack save can be processed after the ack, but it
+        // can't confirm the Mac paused in response to it.
+        let takeoverAtArrival = phoneOwnsUntil
         // A local change goes out before anything else is processed.
         publishLocal()
         serially { [self] in
             // NULL from open means drop this frame; the link stays up.
             guard let codec, let message = codec.open(frame, nowMs: now()) else { return }
             guard await persistCheckpoint() else { return }
-            await dispatchNow(HandoffEvent.inbound(message, via: transport))
+            await dispatchNow(HandoffEvent.inbound(message, via: transport), takeoverAtArrival: takeoverAtArrival)
         }
     }
 
@@ -408,10 +430,10 @@ final class HandoffModel: ObservableObject {
         }
     }
 
-    private func dispatchNow(_ event: Data) async {
+    private func dispatchNow(_ event: Data, takeoverAtArrival: UInt64? = nil) async {
         guard let session, let update = session.apply(event, nowMs: now()) else { return }
         for message in update.outbound { await seal(message) }
-        for effect in update.effects { handle(effect) }
+        for effect in update.effects { handle(effect, takeoverAtArrival: takeoverAtArrival) }
     }
 
     private func seal(_ message: Data) async {
@@ -442,7 +464,7 @@ final class HandoffModel: ObservableObject {
 
     /// Carries out one effect, reading playback as it is now, not as it was when the
     /// effect was produced.
-    func handle(_ effect: HandoffEffect) {
+    func handle(_ effect: HandoffEffect, takeoverAtArrival: UInt64? = nil) {
         switch effect {
         case .apply(let command):
             playback?.apply(command)
@@ -450,18 +472,22 @@ final class HandoffModel: ObservableObject {
         case let .start(snapshot, transferID, deadlineMs):
             start(snapshot, transferID: transferID, deadlineMs: deadlineMs)
         case .pauseLocal(let generation):
-            endTransfer()
             if let playback, playback.current().generation == generation {
                 // The Mac has taken it over, paused or playing.
+                phoneOwnsUntil = nil
                 macPlayedLast = true
                 playback.pause()
                 publishLocal()
-                refreshPlayer()
             }
+            endTransfer()
         case .peerState(let state):
+            if !state.playing, let takeoverAtArrival, takeoverAtArrival == phoneOwnsUntil {
+                phoneOwnsUntil = nil
+            }
             confirm(state.idle ? nil : state)
             refreshStatus()
         case .peerGone:
+            phoneOwnsUntil = nil
             confirm(nil)
             refreshStatus()
         case let .transferFailed(transferID, reason):
@@ -489,6 +515,9 @@ final class HandoffModel: ObservableObject {
         var acking = false
         var watch: Task<Void, Never>?
     }
+
+    /// Whether readiness has put an ack in the job queue (including an in-flight save).
+    var hasQueuedStartAcknowledgment: Bool { pendingStart?.acking == true }
 
     /// How long before the deadline the ack has to leave, so it reaches the Mac in time.
     static let ackMargin: UInt64 = 500
@@ -541,21 +570,29 @@ final class HandoffModel: ObservableObject {
         }
         // The new playback goes out first, so the Mac sees it with the ack.
         if let event = localStateEvent() { await dispatchNow(event) }
-        guard let session, let codec, pendingStart?.id == id,
-              let update = session.apply(HandoffEvent.started(id), nowMs: now()) else { return giveUpStart(id) }
-        let frames = update.outbound.compactMap { codec.seal($0, nowMs: now()) }
-        let saved = !frames.isEmpty ? await persistCheckpoint() : false
-        if saved, pendingStart?.id == id, now() + Self.ackMargin < pending.deadlineMs {
-            pendingStart = nil
-            pending.watch?.cancel()
-            for frame in frames { links.send(frame) }
-            // This iPhone has taken it over, paused or playing.
-            macPlayedLast = false
-            refreshPlayer()
-            endTransfer()
-        } else {
-            giveUpStart(id)
+        // Seal without applying Started: until the save succeeds and the playback still
+        // matches, the core has to keep the transfer pending so StartFailed can report it.
+        guard pendingStart?.id == id,
+              let frame = codec?.seal(HandoffEvent.stagedStarted(id), nowMs: now()),
+              await persistCheckpoint(), pendingStart?.id == id,
+              let playback, playback.current().generation == pending.generation,
+              playback.started(pending.generation) == true else { return giveUpStart(id) }
+        let committedAt = now()
+        guard committedAt + Self.ackMargin < pending.deadlineMs else { return giveUpStart(id) }
+        guard let update = session?.apply(HandoffEvent.started(id), nowMs: committedAt) else {
+            return giveUpStart(id)
         }
+        guard !update.outbound.isEmpty else {
+            for effect in update.effects { handle(effect) }
+            return giveUpStart(id)
+        }
+        pendingStart = nil
+        pending.watch?.cancel()
+        links.send(frame)
+        // This iPhone has taken it over, paused or playing.
+        phoneOwnsUntil = committedAt + Self.sourcePauseGrace
+        macPlayedLast = false
+        endTransfer()
         for effect in update.effects { handle(effect) }
     }
 
@@ -564,8 +601,8 @@ final class HandoffModel: ObservableObject {
     private func giveUpStart(_ id: String) {
         guard let pending = pendingStart, pending.id == id else { return }
         cancelStart()
-        publishLocal()
         dispatch(HandoffEvent.startFailed(id, reason: "start_failed"))
+        publishLocal()
         endTransfer()
         problem = String(localized: "Couldn't play here.")
     }

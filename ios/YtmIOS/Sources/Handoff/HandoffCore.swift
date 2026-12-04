@@ -365,7 +365,16 @@ enum HandoffEvent {
     }
 
     static func started(_ transferID: String) -> Data {
-        object([("type", encoded("started")), ("data", object([("transfer_id", encoded(transferID))]))])
+        object([("type", encoded("started")), ("data", transfer(transferID))])
+    }
+
+    /// The frame payload for Started, staged before committing the event to the session.
+    static func stagedStarted(_ transferID: String) -> Data {
+        object([("type", encoded("handoff_started")), ("data", transfer(transferID))])
+    }
+
+    private static func transfer(_ id: String) -> Data {
+        object([("transfer_id", encoded(id))])
     }
 
     static func startFailed(_ transferID: String, reason: String) -> Data {
