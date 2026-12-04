@@ -161,9 +161,30 @@ fn local_state(app: &mut App, device: ytm_core::handoff::Device) -> (State, u64)
                 &[]
             };
             state.upcoming = app.queue.entries.iter().skip(i + 1).chain(wrap).take(16).map(|e| wire_track(&e.track)).collect();
+            fit(&mut state);
         }
     }
     (state, app.generation)
+}
+
+/// The most JSON a State may take, as the iPhone bounds its own: the State and a handover
+/// carrying it then fit a frame (`MAX_FRAME_BYTES`) with their envelope.
+const STATE_BYTES: usize = 60_000;
+
+/// Fit the State to [`STATE_BYTES`] by its encoded size, trimming the queue from its tail:
+/// the caps per field still leave escape-heavy text (an artwork address of control
+/// characters escapes to six times its length) too big for a frame across 17 songs.
+fn fit(state: &mut State) {
+    fn encoded(value: &impl serde::Serialize) -> usize {
+        serde_json::to_vec(value).map_or(0, |json| json.len())
+    }
+    let mut size = encoded(&*state);
+    while size > STATE_BYTES
+        && let Some(track) = state.upcoming.pop()
+    {
+        // The song and the comma before it, if any song is left before it.
+        size -= encoded(&track) + usize::from(!state.upcoming.is_empty());
+    }
 }
 
 fn local_generation(app: &mut App) -> u64 {
@@ -406,6 +427,56 @@ fn paused_remote_track_is_eligible_with_play_available() {
     assert!(show_remote(&state, false, true));
     assert!(!show_remote(&state, false, false));
     assert_eq!(play_command(state.playing), Command::Resume);
+}
+
+/// Long, escape-heavy titles and artwork addresses: each field within its cap, the queue
+/// would still overflow a frame. The tail goes, and the State and a handover fit.
+#[test]
+fn an_escape_heavy_queue_is_trimmed_from_its_tail_to_fit_a_frame() {
+    use ytm_core::handoff::{MAX_FRAME_BYTES, Message};
+    let song = |n: usize| {
+        wire_track(&model::Track {
+            id: format!("song{n:07}"),
+            title: "\"\\".repeat(200),
+            artists: (0..3).map(|_| model::Link { name: "\"".repeat(200), id: None }).collect(),
+            album: Some(model::Link { name: "\\".repeat(200), id: None }),
+            thumbs: vec![model::Thumb { url: format!("https://example.com/{}", "\u{1}".repeat(492)), width: 544, height: 544 }],
+            ..Default::default()
+        })
+    };
+    let first = song(0);
+    assert_eq!(first.artwork_url.as_ref().map(String::len), Some(512), "the artwork address is within its cap");
+    let queue: Vec<Track> = (1..=16).map(song).collect();
+    let mut state = State {
+        device: ytm_core::handoff::Device { id: "mac".into(), name: "Mac".into(), kind: ytm_core::handoff::DeviceKind::Mac },
+        playing: true,
+        position_ms: 0,
+        sent_at_ms: 0,
+        duration_ms: 0,
+        track: Some(first),
+        upcoming: queue.clone(),
+        current_index: Some(0),
+        context_name: None,
+        repeat: Default::default(),
+        shuffle: false,
+        dj_mode: false,
+        radio: None,
+        idle: false,
+    };
+    assert!(serde_json::to_vec(&state).unwrap().len() > MAX_FRAME_BYTES, "the fixture overflows a frame untrimmed");
+    fit(&mut state);
+    let size = serde_json::to_vec(&state).unwrap().len();
+    assert!(size <= STATE_BYTES, "{size} bytes");
+    assert!(!state.upcoming.is_empty() && state.upcoming.len() < queue.len());
+    assert_eq!(state.upcoming[..], queue[..state.upcoming.len()], "the queue keeps its head");
+    // One song more would not have fit: only what had to go went.
+    let mut more = state.clone();
+    more.upcoming.push(queue[state.upcoming.len()].clone());
+    assert!(serde_json::to_vec(&more).unwrap().len() > STATE_BYTES);
+    // A handover carries the State with room for its envelope, the frame header and tag.
+    let handover = Message::Handoff { snapshot: state.clone(), transfer_id: "f".repeat(64), deadline_ms: u64::MAX, requested: true };
+    assert!(serde_json::to_vec(&handover).unwrap().len() + 512 <= MAX_FRAME_BYTES);
+    assert!(serde_json::to_vec(&Message::State(state)).unwrap().len() + 512 <= MAX_FRAME_BYTES);
 }
 
 pub(super) fn remote_on_bar(app: &App) -> Option<&State> {
