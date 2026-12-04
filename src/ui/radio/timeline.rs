@@ -24,9 +24,19 @@ const SETTLE_S: f64 = 0.25;
 const CONFIRM_MS: i64 = 1_500;
 const CONFIRM_S: f64 = 2.0;
 
-/// A moving reading that hasn't changed for this long isn't taken to have run on further:
-/// longer than an HLS station's segments, so a stalled stream doesn't run on for ever.
+/// A moving end's reading that hasn't changed for this long isn't taken to have run on
+/// further: longer than an HLS station's segments, so a stalled stream doesn't run on for ever.
 const RUNS_ON_S: f64 = 8.0;
+/// The playhead's reading moves with every few ms the sound card plays: one that hasn't
+/// changed for this long is the output stalled, and the playhead drawn stops there too,
+/// rather than running on ahead of what's heard.
+const STALLS_S: f64 = 0.1;
+/// Drawn further ahead of what's heard than this, the playhead goes back to it: one honest
+/// correction, not seconds of waiting for the sound to catch up.
+const CORRECT_MS: i64 = 2_000;
+/// It's kept from going back along a bar (as the ends ease on) only while that keeps it
+/// within this of what's heard: never ahead of the sound for long.
+const KEEP_MS: i64 = 400;
 
 /// One steadied value, in ms since the epoch.
 #[derive(Clone, Copy, Debug, Default)]
@@ -39,8 +49,10 @@ struct Steady {
 
 impl Steady {
     /// The value to draw at `now`, from `reading`. `moving`: it runs a second a second, and
-    /// so doesn't go back.
-    fn follow(&mut self, reading: i64, now: f64, moving: bool) -> i64 {
+    /// so doesn't go back, taking a reading to have run on as long as `runs_on` after it
+    /// was read; `heard`: never past that, so it stops when the readings do (the playhead,
+    /// which mustn't run on ahead of the sound).
+    fn follow(&mut self, reading: i64, now: f64, moving: bool, runs_on: f64, heard: bool) -> i64 {
         let since = match self.read {
             Some((r, t)) if r == reading => now - t,
             _ => {
@@ -50,7 +62,7 @@ impl Steady {
         };
         // Moving, a reading that steps (each chunk, each segment) has run on since it was
         // read: eased toward where it'll be by now, it doesn't sway with each step.
-        let reading = reading as f64 + if moving { since.clamp(0.0, RUNS_ON_S) * 1000.0 } else { 0.0 };
+        let reading = reading as f64 + if moving { since.clamp(0.0, runs_on) * 1000.0 } else { 0.0 };
         let v = match self.last {
             Some((v, t)) => {
                 let dt = (now - t).max(0.0);
@@ -60,6 +72,7 @@ impl Steady {
                     reading
                 } else {
                     let eased = ahead + err * (1.0 - (-dt / if moving { EASE_S } else { SETTLE_S }).exp());
+                    let eased = if heard { eased.min(reading) } else { eased };
                     if moving { eased.max(v) } else { eased }
                 }
             }
@@ -79,6 +92,11 @@ impl Steady {
 
     fn set(&mut self, at: i64, now: f64) {
         self.last = Some((at as f64, now));
+    }
+
+    /// How long its reading has been what it is.
+    fn unchanged(&self, now: f64) -> f64 {
+        self.read.map_or(0.0, |(_, t)| now - t)
     }
 }
 
@@ -148,6 +166,9 @@ pub(super) struct Timeline {
     /// live: what's held (`ratio`) and the last three hours (how far behind live it was). It
     /// doesn't go back from there on either.
     knob: Option<Knob>,
+    /// The output stalled, and the sound hasn't yet got back to where the playhead stopped:
+    /// till then it isn't kept from going back along the bars, which would keep it ahead.
+    stalled: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,8 +194,8 @@ impl Timeline {
         // and drops the oldest as fast as the newest come.
         let coming = !stream_failed(snap) && matches!(snap.live.health, Health::Live | Health::Reconnecting);
         let full = live - from >= HOLDS_MS - 2_000;
-        let live_at = self.live.follow(live, now, coming);
-        let from_at = self.from.follow(from, now, coming && full).min(live_at);
+        let live_at = self.live.follow(live, now, coming, RUNS_ON_S, false);
+        let from_at = self.from.follow(from, now, coming && full, RUNS_ON_S, false).min(live_at);
         let moving = !snap.paused && !failed(snap) && !snap.played_out;
         let behind = snap.position_ms.map_or(0, |p| behind_ms(snap, p));
         // Paused, it isn't live, however near it stopped.
@@ -190,12 +211,15 @@ impl Timeline {
         let (pos, pinned) = if let Some(seek) = self.seek {
             // Not there yet: where it was asked to go, run on as it plays, until the output
             // shows it's there (the readings till then are the old playhead's).
+            // Paused before it got there, it stays where it was drawn (going live too: only
+            // the live end runs on).
             let pos = match seek.to {
                 Some(_) => self.pos.coast(now, moving).unwrap_or(live_at),
-                None => {
+                None if moving => {
                     self.pos.set(live_at, now);
                     live_at
                 }
+                None => self.pos.coast(now, false).unwrap_or(live_at),
             };
             let there = match seek.to {
                 Some(_) => snap.position_ms.is_some_and(|p| (p - pos).abs() <= CONFIRM_MS),
@@ -203,7 +227,7 @@ impl Timeline {
             };
             if there {
                 self.seek = None;
-                (pos, seek.to.is_none())
+                (pos, seek.to.is_none() && moving)
             } else if now - seek.since.unwrap_or(now) >= CONFIRM_S
                 && let Some(p) = snap.position_ms
             {
@@ -214,7 +238,7 @@ impl Timeline {
                 self.pos.set(p, now);
                 (p, false)
             } else {
-                (pos, seek.to.is_none())
+                (pos, seek.to.is_none() && moving)
             }
         } else if live_now {
             // Followed to the live end, so it eases off it rather than hopping when it unpins.
@@ -238,7 +262,22 @@ impl Timeline {
             (pos, false)
         } else {
             let pos = match snap.position_ms {
-                Some(p) => self.pos.follow(p, now, moving),
+                Some(p) => {
+                    let v = self.pos.follow(p, now, moving, STALLS_S, true);
+                    if self.pos.unchanged(now) >= STALLS_S {
+                        self.stalled = true;
+                    } else if v <= p {
+                        self.stalled = false;
+                    }
+                    if v - p > CORRECT_MS {
+                        // Well ahead of the sound (it stalled, or its clock moved back): where it is.
+                        self.pos.set(p, now);
+                        fresh = true;
+                        p
+                    } else {
+                        v
+                    }
+                }
                 None => self.pos.coast(now, false).unwrap_or(live_at),
             };
             (pos, false)
@@ -250,16 +289,20 @@ impl Timeline {
         // outrun it for a frame, and after a pause it's drawn where it stopped while playback
         // starts from a little before. From a seek on too, while it waits for the output
         // (the readings till then are the old playhead's): only the jump itself goes back.
-        // Within a step of the reading; further off is a real change (a stall), drawn as it is.
+        // Only while that keeps it about where it's heard: further ahead is a stall, and the
+        // playhead stops with the sound, however the ends move, so it never stays ahead.
+        if fresh || self.seek.is_some() || !moving {
+            self.stalled = false;
+        }
         if moving && !pinned {
-            if !fresh && let Some(last) = self.knob {
+            if !fresh && !self.stalled && let Some(last) = self.knob {
                 let mut want = from_at + (last.ratio * (live_at - from_at) as f64).ceil() as i64;
                 while want < live_at && along(from_at, live_at, want) < last.ratio {
                     want += 1;
                 }
                 let want = want.max(live_at - last.behind).min(live_at);
                 let heard = if self.seek.is_some() { pos } else { snap.position_ms.unwrap_or(pos) };
-                if want > pos && (want - heard) as f64 <= JUMP_MS {
+                if want > pos && want - heard <= KEEP_MS {
                     pos = want;
                     self.pos.set(want, now);
                 }
@@ -458,5 +501,56 @@ mod tests {
         tl.jump(None);
         let s = tl.show(&reading(5.0, 2_000, 900, None), 5.0).unwrap();
         assert!(s.pinned && s.pos == s.live);
+    }
+
+    #[test]
+    fn after_the_output_stalls_the_playhead_is_drawn_where_it_is_heard_again() {
+        // Playing 30 s behind; the output stalls for 6 s at 10 s (its reading stops) while the
+        // stream keeps coming in, then plays on from where it stopped, 36 s behind.
+        let heard = |t: f64| if t < 10.0 { t } else if t < 16.0 { 10.0 } else { t - 6.0 };
+        let snap = |t: f64| Snapshot { position_ms: reading(heard(t), 30_000, 900, None).position_ms, ..reading(t, 30_000, 900, None) };
+        let mut tl = Timeline::default();
+        // 20 minutes on, at 60 frames a second for the first minute, then 10.
+        let mut shown = run(&mut tl, 0.0, 60.0, snap);
+        shown.extend((0..1_140 * 10).map(|i| 60.0 + i as f64 / 10.0).map(|t| tl.show(&snap(t), t).unwrap()));
+        let at = |i: usize| if i < 3_600 { i as f64 / 60.0 } else { 60.0 + (i - 3_600) as f64 / 10.0 };
+        let mut lead = 0;
+        for (i, w) in shown.windows(2).enumerate().skip(60) {
+            let (a, b, t) = (w[0], w[1], at(i + 1));
+            assert!(b.pos >= a.pos, "at {t:.2} s the playhead went back ({a:?} → {b:?})");
+            // Stalled, it falls behind the live end as the sound does, and waits (within a
+            // second) for the sound to get back to where it stopped; otherwise never back.
+            if !(10.0..16.5).contains(&t) {
+                assert!(b.ratio(b.pos) >= a.ratio(a.pos) && b.hours(b.pos) >= a.hours(a.pos), "at {t:.2} s the knob went back ({a:?} → {b:?})");
+            }
+            // It stops with the sound (a moment after: a reading's not new for a frame or
+            // two), and from 3 s after it plays again it's where it's heard.
+            if (10.5..16.0).contains(&t) {
+                assert_eq!(b.pos, a.pos, "at {t:.2} s, stalled, it ran on");
+            }
+            let off = b.pos - snap(t).position_ms.unwrap();
+            if t >= 19.0 {
+                assert!(off.abs() < 400, "at {t:.2} s it's drawn {off} ms from where it's heard");
+                lead = lead.max(off);
+            }
+        }
+    }
+
+    #[test]
+    fn going_live_then_pausing_before_the_output_gets_there_holds_the_playhead() {
+        let mut tl = Timeline::default();
+        run(&mut tl, 0.0, 5.0, |t| reading(t, 30_000, 900, None));
+        tl.jump(None);
+        // The output was sent live and hasn't played yet (nothing heard), and it's paused.
+        let going = |t: f64| Snapshot { position_ms: None, paused: t >= 5.2, ..reading(t, 30_000, 900, None) };
+        let shown = run(&mut tl, 5.0, 3.0, going);
+        assert!(shown[0].pinned && shown[0].pos == shown[0].live, "drawn live at once");
+        let paused: Vec<_> = shown.iter().skip(13).collect();
+        let at = paused[0].pos;
+        for s in &paused {
+            assert!(!s.pinned, "paused isn't live: {s:?}");
+            assert_eq!(s.pos, at, "paused, the playhead stays put while the live end runs on: {s:?}");
+        }
+        assert!(paused.last().unwrap().live > at + 2_000, "the live end ran on");
     }
 }

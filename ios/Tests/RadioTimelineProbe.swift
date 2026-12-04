@@ -69,7 +69,8 @@ struct RadioTimelineProbe {
         let nearPaused = run(&near, from: 5, secs: 5, behind: 2_500, chunk: 900, pinned: true, paused: 5)
         check(nearPaused.allSatisfy { !$0.pinned && $0.position == wasLive.last!.position },
               "paused near live, it's neither pinned nor run on")
-        let again = run(&near, from: 10, secs: 5, behind: 7_500, chunk: 900, pinned: false)
+        // Played again 7.5 s behind: within the live distance, so live again, as the model says.
+        let again = run(&near, from: 10, secs: 5, behind: 7_500, chunk: 900, pinned: true)
         for (a, b) in zip([nearPaused.last!] + again, again) {
             check(b.position >= a.position, "played again after a pause, it went back (\(a) → \(b))")
         }
@@ -123,10 +124,49 @@ struct RadioTimelineProbe {
             check(abs(all.last!.position - reading(25.98, behind: 21_000, chunk: chunk).1) < 1_000, "\(chunk) ms chunks: then drawn where it's heard")
         }
 
+        // The output stalls for 6 s at 10 s (its reading stops) while the stream comes in,
+        // then plays on from where it stopped: the playhead stops with it, and from 3 s after
+        // it plays again it's drawn where it's heard, for 20 minutes, never going back.
+        var stall = RadioTimeline()
+        func stallHeard(_ t: Double) -> Int64 {
+            reading(t < 10 ? t : t < 16 ? 10 : t - 6, behind: 30_000, chunk: 900).1
+        }
+        let times = (0..<3_600).map { Double($0) / 60 } + (0..<11_400).map { 60 + Double($0) / 10 }
+        let stalled = times.map { t in
+            stall.show(range: reading(t, behind: 30_000, chunk: 900).0, position: stallHeard(t), pinned: false,
+                       coming: true, moving: true, holdsMs: holds, now: t)
+        }
+        for i in 61..<times.count {
+            let (a, b, t) = (stalled[i - 1], stalled[i], times[i])
+            check(b.position >= a.position, "stalled at \(t): the playhead went back (\(a) → \(b))")
+            if !(10..<16.5).contains(t) {
+                check(b.ratio(b.position) >= a.ratio(a.position) && b.ago(b.position) <= a.ago(a.position),
+                      "stalled at \(t): the knob went back (\(a) → \(b))")
+            }
+            if (10.5..<16).contains(t) { check(b.position == a.position, "stalled at \(t): it ran on") }
+            if t >= 19 { check(abs(b.position - stallHeard(t)) < 400, "stalled at \(t): drawn \(b.position - stallHeard(t)) ms from where it's heard") }
+        }
+
+        // Go live, then paused before the output gets there (nothing heard yet): the playhead
+        // stays put, unpinned, while the live end runs on.
+        var goPause = RadioTimeline()
+        _ = run(&goPause, from: 0, secs: 5, behind: 30_000, chunk: 900, pinned: false)
+        goPause.jump(to: nil)
+        let going = (0..<180).map { i -> RadioTimeline.Shown in
+            let t = 5 + Double(i) / 60
+            return goPause.show(range: reading(t, behind: 30_000, chunk: 900).0, position: nil, pinned: false,
+                                coming: true, moving: t < 5.2, holdsMs: holds, now: t)
+        }
+        check(going.first!.pinned && going.first!.position == going.first!.live, "going live is drawn live at once")
+        let pausedGoing = going.dropFirst(13)
+        check(pausedGoing.allSatisfy { !$0.pinned && $0.position == pausedGoing.first!.position },
+              "going live then paused, the playhead stays put: \(pausedGoing.last!)")
+        check(pausedGoing.last!.live > pausedGoing.first!.position + 2_000, "the live end ran on")
+
         if failures.isEmpty {
-            print("PASS: the rewind bars' playhead is pinned while live, stays put paused, goes to a seek at once, and otherwise never goes back or hops")
+            print("PASS: the rewind bars' playhead is pinned while live, stays put paused (going live too), goes to a seek at once, stops with a stalled output and is drawn where it's heard again, and otherwise never goes back or hops")
         } else {
-            print(failures.prefix(10).joined(separator: "\n"))
+            print(failures.prefix(10).joined(separator: "\n")); print("(\(failures.count) failures; last: \(failures.last!))")
             exit(1)
         }
     }
