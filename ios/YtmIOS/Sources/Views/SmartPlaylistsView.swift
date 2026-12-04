@@ -65,7 +65,7 @@ struct SmartPlaylistsView: View {
                 }
             }
             .navigationTitle("Smart Playlists")
-            .areaRoot()
+            .areaList()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {

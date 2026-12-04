@@ -32,92 +32,54 @@ enum Area: String, CaseIterable, Identifiable, Hashable {
     static var browsable: [Area] { allCases.filter { $0 != .search } }
 }
 
-/// The three shell layouts to compare, picked with `-YtmShell a|b|c` or in Settings > Layout
-/// (preview), in every build.
+/// The shell layouts, picked with `-YtmShell bar|tabs|card` or in Settings > Layout, in
+/// every build.
 enum ShellStyle: String, CaseIterable, Identifiable {
+    /// One row along the bottom, as Apple Music's minimized tab bar: the areas' menu, the
+    /// player and Search.
+    case bar
     /// Tabs along the bottom, the player as the tab bar's accessory.
-    case apple = "a"
-    /// The player is the whole bottom bar; the areas are the title's menu.
-    case pill = "b"
+    case apple = "tabs"
     /// Tabs along the bottom, the player a glass card above them that shrinks as a list scrolls.
-    case card = "c"
+    case card
 
     var id: Self { self }
     static let key = "YtmShell"
 
+    /// The layout a stored preference picks. The bar replaced the earlier default ("a") and
+    /// the player bar ("b"), so those, and anything unknown, are the bar.
+    init(stored: String) {
+        self = stored == "c" ? .card : ShellStyle(rawValue: stored) ?? .bar
+    }
+
     var name: LocalizedStringResource {
         switch self {
+        case .bar: "Areas, player and Search in one row"
         case .apple: "Tab bar with player accessory"
-        case .pill: "Player bar, areas in the title"
         case .card: "Tab bar with player card"
         }
     }
 }
 
-/// The title's menu of areas, where the areas aren't tabs (layout B).
-struct AreaSwitch {
-    let current: Area
-    let select: (Area) -> Void
-}
-
 extension EnvironmentValues {
-    @Entry var areaSwitch: AreaSwitch?
     /// Only the shell that honors the layout preference opts in.
     @Entry var supportsShellStyles = false
     /// Told whether an area's list is scrolled away from its top (layout C).
     @Entry var reportScrolled: ((Bool) -> Void)?
-    /// The height of the player B and C draw over an area. A bar outside the area's
+    /// The height of the bar or card drawn over an area. A bar outside the area's
     /// NavigationStack doesn't reach its lists' safe area, so they make room for it
     /// themselves, or their last rows and footers end up under it.
     @Entry var playerClearance: CGFloat = 0
 }
 
 extension View {
-    /// On each area's top-level list: the title's area menu, and scroll reports. A page
-    /// whose title is a control of its own (Radio's switch) has the menu as a button.
-    func areaRoot(titleMenu: Bool = true) -> some View { modifier(AreaRoot(titleMenu: titleMenu)) }
-
-    /// On a pushed list: scroll reports only.
+    /// On an area's list: room for the bar over it, and scroll reports.
     func areaList() -> some View { modifier(AreaScrollReport()) }
 }
 
-private struct AreaRoot: ViewModifier {
-    @Environment(\.areaSwitch) private var areaSwitch
-    let titleMenu: Bool
-
-    func body(content: Content) -> some View {
-        if let areaSwitch, titleMenu {
-            content
-                .toolbarTitleMenu { picker(areaSwitch) }
-                // The title's menu shows only on an inline title.
-                .toolbarTitleDisplayMode(.inline)
-                .areaList()
-        } else if let areaSwitch {
-            content
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Menu { picker(areaSwitch) } label: { Image(systemName: "square.grid.2x2") }
-                            .accessibilityLabel("Areas")
-                    }
-                }
-                .areaList()
-        } else {
-            content.areaList()
-        }
-    }
-
-    private func picker(_ areaSwitch: AreaSwitch) -> some View {
-        Picker("Area", selection: Binding(get: { areaSwitch.current }, set: areaSwitch.select)) {
-            ForEach(Area.allCases) { area in
-                Label(String(localized: area.title), systemImage: area.symbol).tag(area)
-            }
-        }
-    }
-}
-
 /// An area's list: room at the end for the player over it, a hard edge under the bottom
-/// bars, so the player stays legible over busy rows (the default soft edge leaves rows
-/// showing through the accessory), and scroll reports for layout C.
+/// bars, so the player stays legible over busy rows (the default soft edge leaves rows'
+/// text showing through the player's glass), and scroll reports for the card layout.
 private struct AreaScrollReport: ViewModifier {
     @Environment(\.reportScrolled) private var report
     @Environment(\.playerClearance) private var clearance
@@ -148,13 +110,12 @@ private struct AreaScrollReport: ViewModifier {
 struct RootView: View {
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var alerts: RadioAlerts
-    @AppStorage(ShellStyle.key) private var styleKey = ShellStyle.apple.rawValue
+    @AppStorage(ShellStyle.key) private var styleKey = ShellStyle.bar.rawValue
     @State private var area: Area = .radio
     @State private var query = ""
+    @State private var focusSearch = false
     @State private var showNowPlaying = false
     @Namespace private var playerSpace
-
-    private var style: ShellStyle { ShellStyle(rawValue: styleKey) ?? .apple }
 
     var body: some View {
         shell
@@ -169,6 +130,11 @@ struct RootView: View {
             .onChange(of: alerts.opened) { area = .radio }
             .songNotices()
             .nowPlaying(isPresented: $showNowPlaying, from: playerSpace)
+            // A preference from before the bar is kept as the layout it now means.
+            .onAppear {
+                let style = ShellStyle(stored: styleKey)
+                if style.rawValue != styleKey { styleKey = style.rawValue }
+            }
             #if DEBUG
             .onAppear {
                 if let demo = Demo.area { area = demo }
@@ -188,9 +154,9 @@ struct RootView: View {
 
     @available(iOS 26.1, *)
     @ViewBuilder private var modernShell: some View {
-        switch style {
+        switch ShellStyle(stored: styleKey) {
+        case .bar: BarShell(area: $area, query: $query, focusSearch: $focusSearch, space: playerSpace) { showNowPlaying = true }
         case .apple: AppleShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
-        case .pill: PillShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
         case .card: CardShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
         }
     }
@@ -201,13 +167,61 @@ struct AreaContent: View {
     let area: Area
     var isSelected = true
     @Binding var query: String
+    /// Set to put the cursor in Search's field; Search clears it once it has.
+    var focusSearch: Binding<Bool> = .constant(false)
 
     var body: some View {
         switch area {
         case .radio: RadioView(isActive: isSelected)
         case .library: LibraryView()
         case .smart: SmartPlaylistsView()
-        case .search: SearchView(query: $query)
+        case .search: SearchView(query: $query, focus: focusSearch)
+        }
+    }
+}
+
+// MARK: - The bar: areas, player and Search in one row
+
+/// Apple Music's minimized tab bar, always: the current area's button, whose menu picks
+/// another, the player between, and Search. The areas are tabs whose bar is hidden, so each
+/// keeps its place while another shows.
+@available(iOS 26.1, *)
+private struct BarShell: View {
+    @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var handoff: HandoffModel
+    @Binding var area: Area
+    @Binding var query: String
+    @Binding var focusSearch: Bool
+    let space: Namespace.ID
+    let open: () -> Void
+    /// The area the menu's button shows while Search is open: the one Search was opened from.
+    @State private var browsed: Area = .radio
+    @State private var barHeight: CGFloat = 0
+
+    var body: some View {
+        TabView(selection: $area) {
+            ForEach(Area.allCases) { tab in
+                Tab(String(localized: tab.tabTitle), systemImage: tab.symbol, value: tab) {
+                    AreaContent(area: tab, isSelected: area == tab, query: $query, focusSearch: $focusSearch)
+                        .toolbarVisibility(.hidden, for: .tabBar)
+                }
+            }
+        }
+        .environment(\.playerClearance, barHeight)
+        .safeAreaBar(edge: .bottom) {
+            BottomBar(area: area, browsed: browsed, playing: Playing.current(player, radio, handoff), space: space,
+                      select: { area = $0 }, search: {
+                          area = .search
+                          focusSearch = true
+                      }, open: open)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { barHeight = $0 }
+        }
+        // The keyboard covers the bar, as it does a tab bar, rather than lifting it over
+        // what's being searched for.
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .onChange(of: area, initial: true) { _, now in
+            if now != .search { browsed = now }
         }
     }
 }
@@ -244,35 +258,6 @@ private struct AppleShell: View {
                     .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
             }
         }
-    }
-}
-
-// MARK: - B: the player is the bottom bar, the areas the title's menu
-
-@available(iOS 26.1, *)
-private struct PillShell: View {
-    @EnvironmentObject private var player: DjAudioEngine
-    @EnvironmentObject private var radio: RadioModel
-    @EnvironmentObject private var handoff: HandoffModel
-    @Binding var area: Area
-    @Binding var query: String
-    let space: Namespace.ID
-    let open: () -> Void
-    @State private var barHeight: CGFloat = 0
-
-    var body: some View {
-        // One area at a time: switching is a choice from the title's menu, not a tab.
-        AreaContent(area: area, query: $query)
-            .id(area)
-            .environment(\.areaSwitch, AreaSwitch(current: area) { next in area = next })
-            .environment(\.playerClearance, barHeight)
-            .safeAreaBar(edge: .bottom) {
-                PlayerBar(playing: Playing.current(player, radio, handoff), open: open)
-                    .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 2)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { barHeight = $0 }
-            }
     }
 }
 

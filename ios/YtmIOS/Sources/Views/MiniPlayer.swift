@@ -277,6 +277,8 @@ struct PlayerButtons: View {
     enum Size { case compact, regular }
     let actions: PlayerActions
     var size: Size = .compact
+    /// Without it, play/pause alone.
+    var showsSecond = true
 
     var body: some View {
         HStack(spacing: size == .compact ? 4 : 10) {
@@ -287,61 +289,157 @@ struct PlayerButtons: View {
                     .frame(width: 40, height: 40)
             }
             .accessibilityLabel(String(localized: actions.toggleLabel))
-            Button(action: actions.second) {
-                Image(systemName: actions.secondSymbol)
-                    .font(size == .compact ? .body : .title3)
-                    .symbolEffect(.variableColor.iterative, isActive: actions.secondBusy)
-                    .contentTransition(.symbolEffect(.replace))
-                    .foregroundStyle(actions.secondOn ? Color(.systemBackground) : .primary)
-                    // On, filled, as "What's this song?" is on the Radio screen.
-                    .background {
-                        if actions.secondOn { Circle().fill(.primary).frame(width: 32, height: 32) }
-                    }
-                    .frame(width: 40, height: 40)
-            }
-            .disabled(!actions.canSecond)
-            .accessibilityLabel(String(localized: actions.secondLabel))
-            .accessibilityAddTraits(actions.secondOn ? .isSelected : [])
+            if showsSecond { second }
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
     }
+
+    private var second: some View {
+        Button(action: actions.second) {
+            Image(systemName: actions.secondSymbol)
+                .font(size == .compact ? .body : .title3)
+                .symbolEffect(.variableColor.iterative, isActive: actions.secondBusy)
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(actions.secondOn ? Color(.systemBackground) : .primary)
+                // On, filled, as "What's this song?" is on the Radio screen.
+                .background {
+                    if actions.secondOn { Circle().fill(.primary).frame(width: 32, height: 32) }
+                }
+                .frame(width: 40, height: 40)
+        }
+        .disabled(!actions.canSecond)
+        .accessibilityLabel(String(localized: actions.secondLabel))
+        .accessibilityAddTraits(actions.secondOn ? .isSelected : [])
+    }
 }
 
-// MARK: - B: the whole bottom bar
+// MARK: - The bar: areas, player and Search in one row
 
-/// Layout B's bottom bar: the player, full width, even when nothing is playing.
+/// The row along the bottom, as Apple Music's minimized tab bar: a round button with the
+/// area's symbol, whose menu picks another area; the player, a pill that opens Now Playing,
+/// while something plays; and a round Search button. The one for where you are is pink.
+/// Only the menu's button has interactive glass: the menu opens over the row, and the
+/// player's or Search's interactive glass would take a tap meant for the menu item above it.
 @available(iOS 26.0, *)
-struct PlayerBar: View {
+struct BottomBar: View {
+    let area: Area
+    /// The area the menu's button shows while Search is open.
+    let browsed: Area
+    let playing: Playing?
+    let space: Namespace.ID
+    let select: (Area) -> Void
+    let search: () -> Void
+    let open: () -> Void
+    @ScaledMetric(relativeTo: .body) private var scaledHeight: CGFloat = 52
+    @Namespace private var glass
+
+    private var height: CGFloat { min(scaledHeight, 72) }
+
+    var body: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                areas
+                if let playing {
+                    BarPlayer(playing: playing, height: height, open: open)
+                        .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
+                        .glassEffectID("player", in: glass)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                } else {
+                    Spacer(minLength: 0)
+                }
+                Button(action: search) {
+                    Image(systemName: Area.search.symbol)
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(area == .search ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                        .frame(width: height, height: height)
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular, in: .circle)
+                .glassEffectID("search", in: glass)
+                .accessibilityLabel(String(localized: Area.search.title))
+                .accessibilityAddTraits(area == .search ? .isSelected : [])
+                .accessibilityShowsLargeContentViewer()
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 2)
+        // Past this the row has no room left; the buttons show larger when held instead.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .animation(.smooth(duration: 0.35), value: playing == nil)
+    }
+
+    /// The current area's button, and its menu of the others. In Search, none is ticked.
+    private var areas: some View {
+        let shown = String(localized: browsed.title)
+        return Menu {
+            Picker(selection: Binding(get: { area }, set: select)) {
+                ForEach(Area.browsable) { area in
+                    Label(String(localized: area.title), systemImage: area.symbol).tag(area)
+                }
+            } label: {
+                Text("Areas")
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: browsed.symbol)
+                .font(.title3.weight(.medium))
+                .foregroundStyle(area == .search ? AnyShapeStyle(.primary) : AnyShapeStyle(.tint))
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: height, height: height)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .glassEffectID("areas", in: glass)
+        .accessibilityLabel(String(localized: "Areas, \(shown)"))
+        .accessibilityShowsLargeContentViewer {
+            Label(shown, systemImage: browsed.symbol)
+        }
+    }
+}
+
+/// The bar's player: art, title and subtitle, and play/pause; on the radio, "What's this
+/// song?" beside it. A tap anywhere else opens Now Playing.
+@available(iOS 26.0, *)
+private struct BarPlayer: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var handoff: HandoffModel
-    let playing: Playing?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let playing: Playing
+    let height: CGFloat
     let open: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            if let playing {
-                PlayingArt(playing: playing, size: 44, corner: 10)
-                PlayerTitles(playing: playing, compact: false)
-                Spacer(minLength: 0)
-                PlayerButtons(actions: PlayerActions(playing, player: player, radio: radio, handoff: handoff), size: .regular)
-            } else {
-                ArtworkView(url: nil, placeholder: "music.note", size: 44, corner: 10)
-                Text("Not Playing")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.secondary)
+        let isRadio = if case .radio = playing { true } else { false }
+        HStack(spacing: 10) {
+            HStack(spacing: 10) {
+                // At the largest sizes the title has the room instead.
+                if !typeSize.isAccessibilitySize {
+                    PlayingArt(playing: playing, size: height - 16, corner: 8)
+                }
+                PlayerTitles(playing: playing, compact: true)
                 Spacer(minLength: 0)
             }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: open)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint("Opens Now Playing")
+            .accessibilityAction(.default, open)
+            PlayerButtons(actions: PlayerActions(playing, player: player, radio: radio, handoff: handoff),
+                          size: .compact, showsSecond: isRadio)
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 14)
-        .padding(.vertical, 10)
-        .contentShape(Capsule())
-        .onTapGesture { if playing != nil { open() } }
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .padding(.leading, 8)
+        .padding(.trailing, 6)
+        .frame(minHeight: height)
+        .contentShape(.capsule)
+        .onTapGesture(perform: open)
+        .glassEffect(.regular, in: .capsule)
         .accessibilityElement(children: .contain)
-        .accessibilityHint(playing == nil ? "" : String(localized: "Opens Now Playing"))
+        .accessibilityLabel("Player")
     }
 }
 

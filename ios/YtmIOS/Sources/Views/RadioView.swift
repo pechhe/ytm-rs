@@ -34,7 +34,7 @@ struct RadioView: View {
             .onChange(of: alerts.opened) { page = .onAir }
             .navigationTitle("Radio")
             .navigationBarTitleDisplayMode(.inline)
-            .areaRoot(titleMenu: false)
+            .areaList()
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     Picker("Radio", selection: $page) {
