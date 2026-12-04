@@ -125,18 +125,20 @@ impl State {
     }
 
     /// The OS answered the plan made at `generation`: `done` if it took every change. Only
-    /// the plan of what's planned from now counts as applied; one that failed is tried
-    /// again in a minute, then less often (not just at the next read).
+    /// the plan of what's planned from now counts, done or not: one made before a change
+    /// is neither applied nor a failure, and the current plan goes at once. The current
+    /// one failing is tried again in a minute, then less often (not just at the next read).
     fn answered(&mut self, generation: u64, done: bool, now_ms: i64) {
         self.applying = false;
-        if !done {
+        if generation != self.generation {
+            return;
+        }
+        if done {
+            self.apply_failures = 0;
+            self.applied = Some(generation);
+        } else {
             self.apply_failures += 1;
             self.apply_at_ms = now_ms + ytm_core::radio::shows::retry_in_ms(self.apply_failures);
-        } else {
-            self.apply_failures = 0;
-            if generation == self.generation {
-                self.applied = Some(generation);
-            }
         }
     }
 
@@ -428,6 +430,22 @@ mod tests {
         assert!(!st.due_to_apply(60_000 + 119_999) && st.due_to_apply(60_000 + 120_000));
         st.changed();
         assert!(st.due_to_apply(60_001));
+    }
+
+    /// The review's MacEpochProbe: an add handed over, then an unfollow; the add fails.
+    #[test]
+    fn an_obsolete_plan_failing_never_holds_back_the_current_one() {
+        let mut st = State { applying: true, ..Default::default() };
+        let old = st.generation;
+        st.changed();
+        st.answered(old, false, 0);
+        // The unfollow's plan goes at once, not in a minute.
+        assert!(st.due_to_apply(1));
+        assert_eq!((st.apply_failures, st.apply_at_ms), (0, 0));
+        // Nor does an obsolete one's failure count towards the current one's retries.
+        st.applying = true;
+        st.answered(st.generation, false, 1);
+        assert!(!st.due_to_apply(60_000) && st.due_to_apply(60_001));
     }
 
     #[test]
