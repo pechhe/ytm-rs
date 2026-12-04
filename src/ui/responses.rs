@@ -97,6 +97,9 @@ impl App {
             }
         }
         while let Ok(ev) = self.ch.media_rx.try_recv() {
+            if super::radio::media_key(self, &ev) {
+                continue;
+            }
             match ev {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
                 MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),

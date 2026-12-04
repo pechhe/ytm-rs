@@ -2036,15 +2036,18 @@ impl eframe::App for App {
         hotkeys::poll(self, ctx, frame);
         // System media controls and taskbar buttons follow the player however it changed.
         let playing = self.playing() || self.buffering;
+        let radio_shown = radio::sync_media(self);
         if let Some(m) = &mut self.media {
-            // Play and pause from the OS skip the frame while they'd do what `toggle` does.
-            m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest());
-            // Not for a song shown without loading, while the last one may still be stopping.
-            if self.resume_at.is_none() {
-                m.sync_length(self.audio.status.stream_duration(self.generation));
+            if !radio_shown {
+                // Play and pause from the OS skip the frame while they'd do what `toggle` does.
+                m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest());
+                // Not for a song shown without loading, while the last one may still be stopping.
+                if self.resume_at.is_none() {
+                    m.sync_length(self.audio.status.stream_duration(self.generation));
+                }
+                // A song not loaded yet is at its start point; the player may still be stopping.
+                m.sync(playing, self.buffering, self.resume_at.unwrap_or_else(|| self.audio.status.position()));
             }
-            // A song not loaded yet is at its start point; the player may still be stopping.
-            m.sync(playing, self.buffering, self.resume_at.unwrap_or_else(|| self.audio.status.position()));
             if let Some(wait) = m.sync_volume(self.audio.volume()) {
                 ctx.request_repaint_after(wait);
             }
