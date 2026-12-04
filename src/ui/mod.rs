@@ -34,6 +34,8 @@ mod palette;
 mod playback;
 mod queue;
 mod ratings;
+#[cfg(test)]
+pub(crate) use ratings::Loved;
 mod responses;
 mod resume;
 mod row_drag;
@@ -46,6 +48,7 @@ pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as ti
 pub use titlebar::set_view as set_titlebar_view;
 mod radio;
 mod smart_playlists;
+mod suggest;
 mod transfer;
 mod uploader_ui;
 mod recognize;
@@ -118,13 +121,15 @@ pub enum LibTab {
     Podcasts,
     History,
     Uploads,
+    /// Liked songs in none of the playlists picked to sort them into, with suggestions.
+    ToSort,
     /// Songs saved on this computer: played from their files, so offline and signed out too.
     Downloads,
 }
 
 impl LibTab {
-    pub(super) const ALL: [Self; 9] = [
-        Self::Playlists, Self::Saved, Self::Songs, Self::Albums, Self::Artists,
+    pub(super) const ALL: [Self; 10] = [
+        Self::Playlists, Self::Saved, Self::Songs, Self::ToSort, Self::Albums, Self::Artists,
         Self::Podcasts, Self::History, Self::Uploads, Self::Downloads,
     ];
 
@@ -138,6 +143,7 @@ impl LibTab {
             Self::Podcasts => crate::tr!("nav-podcasts"),
             Self::History => crate::tr!("nav-history"),
             Self::Uploads => crate::tr!("nav-uploads"),
+            Self::ToSort => crate::tr!("suggest-to-sort"),
             Self::Downloads => crate::tr!("settings-downloads"),
         }
     }
@@ -246,6 +252,8 @@ pub(super) fn queue_float_layer() -> egui::LayerId {
 /// User intents collected while drawing; applied after the frame's UI pass.
 pub enum Action {
     Play(Vec<Track>, usize),
+    /// Play a captured song, handing off from the live station first.
+    PlayRadioCapture(Track),
     /// The songs a list was narrowed to: they stay the whole queue, however much more of
     /// the list comes in.
     PlayFound(Vec<Track>, usize),
@@ -289,18 +297,20 @@ pub enum Action {
     /// The Song/Video switch on a song: its music video in its place (`true`), or the
     /// song again.
     SongVideo(bool),
-    Like(Track, bool),
+    Like(Track, bool, u64),
     /// The heart of what's playing, in the player bar, the mini player and Now playing's menu.
-    LikeHeard { like: bool, video_id: String, generation: u64 },
+    LikeHeard { like: bool, video_id: String, generation: u64, epoch: u64 },
     /// Like (or unlike) a selection of songs.
-    LikeMany(Vec<Track>, bool),
-    Dislike(Track),
-    RemoveLike(Track),
+    LikeMany(Vec<Track>, bool, u64),
+    Dislike(Track, u64),
+    RemoveLike(Track, u64),
     /// Love a liked song (the heart's second click): marked here, and liked if it isn't.
-    Love(Track),
-    RemoveDislike(String),
+    Love(Track, u64),
+    RemoveDislike(String, u64),
     /// A playlist's "Adding songs likes them" switch.
     LikeOnAdd(String, bool),
+    /// Sort liked songs into the playlist (id, title), or stop.
+    SortTarget(String, String, bool),
     /// Rate an album 1-5 stars (0 clears it): its browse id, title and artist.
     RateAlbum { id: String, title: String, artist: String, stars: u8 },
     Share(Target),
@@ -341,6 +351,20 @@ pub enum Action {
     TogglePlay,
     /// A song chosen on the search page as the Spotify transfer's match.
     TransferPick(Track),
+}
+
+impl Action {
+    fn for_rating_epoch(self, current: u64) -> Option<Self> {
+        match &self {
+            Self::Like(_, _, epoch) | Self::LikeHeard { epoch, .. } | Self::LikeMany(_, _, epoch)
+            | Self::Dislike(_, epoch) | Self::RemoveLike(_, epoch) | Self::Love(_, epoch) | Self::RemoveDislike(_, epoch)
+                if *epoch != current => {
+                    log::warn!("account or channel changed before applying queued song rating");
+                    None
+                }
+            _ => Some(self),
+        }
+    }
 }
 
 enum Unlike {
@@ -905,11 +929,15 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
+    /// Account and channel whose playlists and ratings the UI currently shows.
+    account_epoch: u64,
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
+    /// Playlists to sort liked songs into, and what's suggested for them.
+    pub(super) suggest: suggest::Suggest,
     /// Songs loved (the heart's second click): liked, and marked here.
-    pub(super) loved: Arc<HashSet<String>>,
+    pub(super) loved: ratings::Loved,
     /// Albums' star ratings (1-5), by browse id.
     pub(super) album_stars: HashMap<String, u8>,
     /// Playlists adding to which doesn't like the songs (it does, unless turned off).
@@ -1060,7 +1088,7 @@ impl App {
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let remote_enabled = get("remote_enabled").is_some_and(|v| v == "1");
         let app_icon = crate::appicon::load(backend.data_dir());
-        let offline_playlist_scope = backend.playlist_cache_scope();
+        let (account_epoch, offline_playlist_scope) = backend.playlist_account();
         let offline_playlists = offline_playlists::Snapshots::load(backend.data_dir(), offline_playlist_scope.as_ref());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
         let disable_rtss = crate::rtss::load(backend.data_dir());
@@ -1077,7 +1105,7 @@ impl App {
             get("download_opus_only").is_some_and(|v| v == "1"),
         );
         crate::lastfm::init(backend.data_dir());
-        let logged_in = backend.is_logged_in();
+        let logged_in = offline_playlist_scope.is_some();
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
@@ -1105,6 +1133,7 @@ impl App {
         }
         let library_db = crate::library_db::LibraryDb::open(backend.data_dir())
             .expect("opening local library.db");
+        let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
         let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());
         let mut uploader_ui = uploader_ui::UploaderState::default();
@@ -1289,7 +1318,7 @@ impl App {
             disable_rtss,
             app_icon,
             tray: None,
-            window_title: "YT Music".to_owned(),
+            window_title: crate::APP_NAME.to_owned(),
             song_notifications: get("song_notifications").is_some_and(|v| v == "1"),
             notifier: None,
             notified: None,
@@ -1429,11 +1458,13 @@ impl App {
             lyric_clock: Default::default(),
             record_angle: 0.0,
             logged_in,
+            account_epoch,
             signing_in: Default::default(),
-            loved: Arc::new(library_db.loved_ids().unwrap_or_default()),
+            loved: ratings::Loved::load(&library_db),
             album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
             like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
             smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
+            suggest,
             library_db,
             radio,
             radio_ui: Default::default(),
@@ -1498,6 +1529,7 @@ impl App {
             Ok("liked") => app.go(Page::Library(LibTab::Songs)),
             Ok("history") => app.go(Page::Library(LibTab::History)),
             Ok("downloads") => app.go(Page::Library(LibTab::Downloads)),
+            Ok("tosort") => app.go(Page::Library(LibTab::ToSort)),
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
@@ -1691,6 +1723,9 @@ impl App {
     /// each visit (things change outside the app: likes, other devices, new releases),
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
+        if self.page == Page::Radio {
+            self.radio_ui.enter();
+        }
         self.offline_play_pending = None;
         self.page_changed = -1.0; // stamped with the frame time on the next pass
         // Its marker was over the page that went.
@@ -1757,7 +1792,7 @@ impl App {
             Page::Library(LibTab::Uploads) => self.uploads.is_some(),
             Page::Library(LibTab::Songs) => self.opened(LIKED_MUSIC).is_some(),
             Page::Library(LibTab::Saved) => self.opened(LIBRARY_SONGS).is_some(),
-            Page::Library(LibTab::Downloads) => true,
+            Page::Library(LibTab::Downloads | LibTab::ToSort) => true,
             Page::Library(_) => self.library.is_some(),
             _ => false,
         };
@@ -2042,6 +2077,7 @@ impl eframe::App for App {
         radio::logic(self);
         self.publish_loved(ctx);
         smart_playlists::logic(self, ctx, now);
+        suggest::logic(self, ctx, now);
         if now - self.folders_refresh_at > 4.0 {
             self.folders_cache = self.library_db.list_folders().unwrap_or_default();
             self.folders_refresh_at = now;
@@ -2190,7 +2226,7 @@ impl eframe::App for App {
         if self.fullscreen && !(self.np_open && self.current().is_some()) && dev_var("YTM_FAKE_FULLSCREEN").is_none() {
             self.set_fullscreen(&ctx, false);
         }
-        self.rating_settings.share_unlike_settings(&ctx, self.backend.api().epoch());
+        self.rating_settings.share_unlike_settings(&ctx, self.account_epoch);
         crate::shader::set_glass_on(self.glass_on);
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
@@ -2513,6 +2549,7 @@ impl eframe::App for App {
         shell::suggestions(self, &ctx);
         recognize::inline(self, &ctx);
         shell::toast(self, &ctx, now);
+        suggest::prompt(self, &ctx, now);
 
         // Full screen may have come or gone this frame, and the buttons go with it.
         titlebar::set_fullscreen(&ctx, self.fullscreen);

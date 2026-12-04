@@ -57,6 +57,18 @@ pub struct Unliked {
     was: Vec<(String, Option<LikeEdit>)>,
 }
 
+impl Unliked {
+    pub fn take(&mut self, keep: &HashSet<String>) -> Self {
+        let mut rows: Vec<_> = self.rows.extract_if(.., |row| keep.contains(&row.track.id)).collect();
+        for row in &mut rows {
+            // If the anchor above this row is still out, its fallback position must
+            // account for the rows above it that haven't come back yet.
+            row.at -= self.rows.partition_point(|pending| pending.at < row.at);
+        }
+        Self { rows, was: self.was.extract_if(.., |(id, _)| keep.contains(id)).collect() }
+    }
+}
+
 /// An album or playlist page kept for going back to.
 pub struct Opened {
     pub c: Collection,
@@ -67,6 +79,14 @@ pub struct Opened {
     /// All of it came. A load that failed partway keeps what came, which isn't the whole
     /// playlist: "the end" of it isn't the playlist's.
     pub complete: bool,
+    /// Rows we inserted but neither a read nor a write has confirmed.
+    unconfirmed_adds: HashSet<String>,
+}
+
+impl Opened {
+    pub fn confirmed_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.c.tracks.iter().filter(|t| !self.unconfirmed_adds.contains(&t.id))
+    }
 }
 
 /// Songs of a playlist dragged to new places, not answered yet. A load now could answer
@@ -251,16 +271,18 @@ impl Lists {
         }
         let sent = c.tracks.len();
         self.edits.correct_collection(&mut c);
-        if !more {
-            self.edits.complete_load(&mut c);
-        }
+        let unconfirmed_adds = if more {
+            HashSet::new()
+        } else {
+            self.edits.complete_load(&mut c).into_iter().filter(|t| !self.edits.add_confirmed(&c.id, &t.id)).map(|t| t.id).collect()
+        };
         let id = c.id.clone();
         log::debug!("list {id}: load {load} in, {sent} songs sent, {} after local edits, more={more}", c.tracks.len());
         let at = Some(Instant::now());
         let complete = !more;
         match self.opened.iter_mut().find(|o| o.c.id == id) {
-            Some(o) => *o = Opened { c, load, at, complete },
-            None => self.opened.insert(0, Opened { c, load, at, complete }),
+            Some(o) => *o = Opened { c, load, at, complete, unconfirmed_adds },
+            None => self.opened.insert(0, Opened { c, load, at, complete, unconfirmed_adds }),
         }
         self.trim(keep);
         if more {
@@ -291,7 +313,9 @@ impl Lists {
                 o.complete = !more;
                 if !more {
                     // They go to a queue filling from this load too.
-                    tracks.extend(edits.complete_load(&mut o.c));
+                    let inserted = edits.complete_load(&mut o.c);
+                    o.unconfirmed_adds.extend(inserted.iter().filter(|t| !edits.add_confirmed(id, &t.id)).map(|t| t.id.clone()));
+                    tracks.extend(inserted);
                 }
                 log::debug!("list {id}: load {load} page, {sent} sent, {} added, {} total, more={more}", tracks.len(), o.c.tracks.len());
                 true
@@ -356,6 +380,17 @@ impl Lists {
         }
     }
 
+    /// A confirmed unlike, possibly of a counterpart the optimistic edit didn't know about.
+    pub fn confirm_unliked(&mut self, id: &str) {
+        let listed = self.get(LIKED_MUSIC).and_then(|o| o.c.tracks.iter().find(|t| t.id == id)).cloned();
+        if let Some(t) = listed {
+            self.set_liked(&[t], false);
+        }
+        if let Some((_, _, age)) = self.edits.likes.get_mut(id) {
+            age.confirmed = Some(Instant::now());
+        }
+    }
+
     /// Rows taken out of `list` here that stay after all (an Undo, before YouTube Music
     /// was told): loads list them again, and the kept copy has them back below the entry
     /// each was below, or failing that where it was.
@@ -388,6 +423,7 @@ impl Lists {
         let rows = self.get(LIKED_MUSIC).map_or_else(Vec::new, |o| {
             let mut at: Vec<usize> = tracks.iter().filter_map(|t| o.c.tracks.iter().position(|x| x.id == t.id)).collect();
             at.sort_unstable();
+            at.dedup();
             taken(&o.c, &at)
         });
         Unliked { rows, was: tracks.iter().map(|t| (t.id.clone(), self.edits.likes.get(&t.id).cloned())).collect() }
@@ -411,17 +447,29 @@ impl Lists {
     pub fn added(&mut self, playlist: &str, tracks: &[Track]) {
         self.edits.add(playlist, tracks);
         if let Some(o) = self.opened.iter_mut().find(|o| o.c.id == playlist && o.complete) {
-            self.edits.complete(&mut o.c);
+            let inserted = self.edits.complete(&mut o.c);
+            o.unconfirmed_adds.extend(inserted.into_iter().filter(|t| !self.edits.add_confirmed(playlist, &t.id)).map(|t| t.id));
         }
+    }
+
+    pub fn confirm_add(&mut self, playlist: &str, video_ids: &[String], added: &[Track]) {
+        let confirmed: Vec<String> = added.iter().map(|t| t.id.clone()).collect();
+        self.edits.confirm_add(playlist, &confirmed);
+        if let Some(o) = self.opened.iter_mut().find(|o| o.c.id == playlist) {
+            o.unconfirmed_adds.retain(|id| !confirmed.contains(id));
+        }
+        let skipped: Vec<_> = video_ids.iter().filter(|id| !confirmed.contains(id)).cloned().collect();
+        self.add_failed(playlist, &skipped);
     }
 
     /// Songs shown as added that YouTube Music didn't take: out of the kept copy too.
     pub fn add_failed(&mut self, playlist: &str, video_ids: &[String]) {
         let gone = self.edits.add_failed(playlist, video_ids);
         if let Some(o) = self.opened.iter_mut().find(|o| o.c.id == playlist) {
-            // Its rows that YouTube Music didn't list (no setVideoId).
-            let rows: Vec<usize> = (0..o.c.tracks.len()).filter(|&i| !o.c.set_ids.get(i).is_some_and(Option::is_some) && gone.contains(&o.c.tracks[i].id)).collect();
+            // Don't remove a preexisting entry just because it has no setVideoId.
+            let rows: Vec<usize> = o.c.tracks.iter().enumerate().filter(|(_, t)| o.unconfirmed_adds.contains(&t.id) && gone.contains(&t.id)).map(|(i, _)| i).collect();
             o.c.remove_rows(&rows);
+            o.unconfirmed_adds.retain(|id| !gone.contains(id));
         }
     }
 
@@ -494,6 +542,10 @@ impl RecentEdits {
         self.likes.insert(id.to_owned(), (like, track, EditAge::new()));
     }
 
+    pub fn like_track(&self, id: &str) -> Option<&Track> {
+        self.likes.get(id).and_then(|(_, track, _)| track.as_ref())
+    }
+
     pub fn confirm_likes(&mut self, done: &[String], refused: &[String]) {
         for id in done {
             if let Some((_, _, age)) = self.likes.get_mut(id) {
@@ -549,8 +601,12 @@ impl RecentEdits {
         }
     }
 
+    fn add_confirmed(&self, playlist: &str, id: &str) -> bool {
+        self.adds.get(playlist).is_some_and(|adds| adds.iter().any(|(t, age, _)| t.id == id && age.confirmed.is_some()))
+    }
+
     /// YouTube Music took these songs into the playlist.
-    pub fn confirm_add(&mut self, playlist: &str, video_ids: &[String]) {
+    fn confirm_add(&mut self, playlist: &str, video_ids: &[String]) {
         for (t, age, unanswered) in self.adds.get_mut(playlist).into_iter().flatten() {
             if video_ids.contains(&t.id) {
                 age.confirmed.get_or_insert_with(Instant::now);
@@ -837,6 +893,20 @@ mod tests {
         lists.collection_mut("PL1").unwrap().set_ids.insert(0, Some("set-a".into()));
         lists.put_back("PL1", gone);
         assert_eq!(ids(&lists, "PL1"), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_partial_unlike_undo_restores_only_its_row_at_the_right_position() {
+        let mut lists = Lists::default();
+        let load = start(&mut lists, LIKED_MUSIC);
+        lists.arrived(load, collection(LIKED_MUSIC, &["x", "b", "a", "y"]), false, &[]).unwrap();
+        let tracks = [track("b"), track("a")];
+        let mut was = lists.unliking(&tracks);
+        lists.set_liked(&tracks, false);
+        lists.unlike_undone(was.take(&["a".into()].into()));
+        assert_eq!(ids(&lists, LIKED_MUSIC), ["x", "a", "y"]);
+        lists.unlike_undone(was);
+        assert_eq!(ids(&lists, LIKED_MUSIC), ["x", "b", "a", "y"]);
     }
 
     #[test]

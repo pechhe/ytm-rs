@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{SAVED_PLAYLISTS, arr, confirm_playlist_deleted, grid_continuation_items, grid_next, header, parse_playlist, playlist_continuation};
 use crate::backend::Collection;
-use crate::smart_mirror::MirrorRemote;
+use crate::smart_mirror::{MirrorRemote, WriteCheck};
 use crate::ytmapi::{Api, ApiError, logged_out};
 
 pub(crate) struct Remote<'a> {
@@ -18,6 +18,12 @@ pub(crate) struct Remote<'a> {
 impl Remote<'_> {
     async fn call(&self, endpoint: &str, body: Value) -> anyhow::Result<Value> {
         let v = self.api.call_at(self.epoch, endpoint, body, false).await?;
+        anyhow::ensure!(!logged_out(&v), "mirror request returned signed out");
+        Ok(v)
+    }
+
+    async fn write(&self, endpoint: &str, body: Value, check: &WriteCheck<'_>) -> anyhow::Result<Value> {
+        let v = self.api.call_at_checked(self.epoch, endpoint, body, false, check).await?;
         anyhow::ensure!(!logged_out(&v), "mirror request returned signed out");
         Ok(v)
     }
@@ -103,12 +109,12 @@ impl MirrorRemote for Remote<'_> {
         Ok(rows)
     }
 
-    async fn create(&self, title: &str, marker: &str) -> anyhow::Result<String> {
-        let v = self.call("playlist/create", json!({"title": title, "description": marker, "privacyStatus": "PRIVATE"})).await?;
+    async fn create(&self, title: &str, marker: &str, check: &WriteCheck<'_>) -> anyhow::Result<String> {
+        let v = self.write("playlist/create", json!({"title": title, "description": marker, "privacyStatus": "PRIVATE"}), check).await?;
         v["playlistId"].as_str().filter(|p| p.starts_with("PL")).map(str::to_owned).context("mirror create not confirmed")
     }
 
-    async fn edit(&self, id: &str, description: &str, new_title: Option<&str>, gone: &[(String, String)], new: &[String]) -> anyhow::Result<()> {
+    async fn edit(&self, id: &str, description: &str, new_title: Option<&str>, gone: &[(String, String)], new: &[String], check: &WriteCheck<'_>) -> anyhow::Result<()> {
         let mut actions: Vec<Value> = gone.iter().map(|(video, set)| json!({
             "action": "ACTION_REMOVE_VIDEO", "removedVideoId": video, "setVideoId": set,
         })).collect();
@@ -118,7 +124,7 @@ impl MirrorRemote for Remote<'_> {
             actions.push(json!({"action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": description}));
         }
         if !actions.is_empty() {
-            let v = self.call("browse/edit_playlist", json!({"playlistId": id, "actions": actions})).await?;
+            let v = self.write("browse/edit_playlist", json!({"playlistId": id, "actions": actions}), check).await?;
             anyhow::ensure!(v["status"].as_str().is_some_and(|s| s.contains("SUCCEEDED")), "mirror edit not confirmed");
         }
         Ok(())

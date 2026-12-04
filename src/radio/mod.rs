@@ -4,7 +4,6 @@
 //! microphone, nor the sound card), and keeps each song with the moment it was on, to go
 //! back to while the buffer still holds it.
 
-mod buffer;
 mod decode;
 mod ingest;
 mod output;
@@ -14,8 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buffer::Timeshift;
 pub use stations::Station;
+pub use ytm_core::radio::MAX_AGE as BUFFER_MAX_AGE;
+use ytm_core::radio::Timeshift;
 
 use crate::library_db::{LibraryDb, RadioCapture};
 use crate::recognize::Problem;
@@ -70,6 +70,8 @@ struct Capture {
     asking: bool,
     problem: Option<CaptureProblem>,
     cool_down: Option<Instant>,
+    /// The last successfully saved answer to a manual identification.
+    identified: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +94,7 @@ pub struct Snapshot {
     pub capturing: bool,
     pub asking: bool,
     pub problem: Option<CaptureProblem>,
+    pub identified: Option<String>,
 }
 
 impl Snapshot {
@@ -185,7 +188,7 @@ impl Radio {
         let s = self.session.lock().unwrap();
         let c = self.capture.lock().unwrap();
         let Some(s) = s.as_ref() else {
-            return Snapshot { capturing: c.on, ..Default::default() };
+            return Snapshot { capturing: c.on, identified: c.identified.clone(), ..Default::default() };
         };
         let position = self.output.position_ms.load(Ordering::Relaxed);
         Snapshot {
@@ -197,6 +200,7 @@ impl Radio {
             capturing: c.on,
             asking: c.asking,
             problem: c.problem.clone(),
+            identified: c.identified.clone(),
         }
     }
 
@@ -326,6 +330,8 @@ impl Radio {
         };
         if let Err(e) = self.db.add_radio_capture(&capture) {
             log::warn!("radio: saving a capture: {e:#}");
+        } else if run.is_none() {
+            self.capture.lock().unwrap().identified = Some(capture.id);
         }
         self.captures_changed.fetch_add(1, Ordering::Relaxed);
         self.backend.wake();

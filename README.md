@@ -127,7 +127,7 @@ Download `ytm-rs-setup-<version>-macos-aarch64.dmg` (Apple silicon) or `-macos-x
 The app isn't notarized, so the first time, right-click it and pick **Open**, or run:
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/ytm-rs.app
+xattr -dr com.apple.quarantine '/Applications/Peach Music.app'
 ```
 
 Sign-ins are kept in your login Keychain. Jam links don't open the app on macOS yet; type the code on the **Listen together** page instead.
@@ -163,7 +163,7 @@ Every platform has a portable download that keeps its settings in a `data` folde
 | Platform | File | How to run |
 | --- | --- | --- |
 | Windows | `ytm-rs-portable-<version>.zip`, or `-arm64.zip` only on a Windows on ARM PC | Unzip anywhere and run `ytm-rs.exe`. It stays portable while `portable.txt` is beside it. |
-| macOS | `ytm-rs-portable-<version>-macos-aarch64.zip` or `-macos-x86_64.zip` | Unzip, run `xattr -dr com.apple.quarantine` on the folder, then open `ytm-rs.app`. Without that step macOS runs it from a read-only copy and it uses the normal data location. |
+| macOS | `ytm-rs-portable-<version>-macos-aarch64.zip` or `-macos-x86_64.zip` | Unzip, run `xattr -dr com.apple.quarantine` on the folder, then open `Peach Music.app`. Without that step macOS runs it from a read-only copy and it uses the normal data location. |
 | Linux | `ytm-rs-portable-<version>-linux-x86_64.tar.gz` | Extract anywhere and run `./ytm-rs`. |
 
 Sign-ins are still kept by the system (Credential Manager, Keychain or your keyring), so on another computer you sign in again. Opening jam links needs the installed app; in the portable one, type the code on the **Listen together** page.
@@ -230,7 +230,7 @@ cargo build --release
 sh macos/bundle.sh target/release/ytm-rs "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" target/release
 ```
 
-The app is at `target/release/ytm-rs.app`.
+The app is at `target/release/Peach Music.app`.
 
 </details>
 

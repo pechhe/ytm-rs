@@ -1,0 +1,23 @@
+{
+  "continuationContents": {
+    "musicShelfContinuation": {
+      "contents": [
+        {
+          "musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": "liveTake001"},
+            "flexColumns": [
+              {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                {"text": "Cheap Hotel - Remastered 2011 / Live", "navigationEndpoint": {"watchEndpoint": {
+                  "videoId": "liveTake001", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}
+                }}}
+              ]}}},
+              {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                {"text": "FKA twigs"}, {"text": " • "}, {"text": "3:32"}
+              ]}}}
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

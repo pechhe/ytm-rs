@@ -788,16 +788,17 @@ pub fn request(app: &mut App, cmd: Cmd) {
 /// A guest's action: things that would change the room's playback go to the host
 /// instead. Returns the action if it should run locally.
 pub fn guest_action(app: &mut App, a: Action) -> Option<Action> {
+    let play_song = |app: &mut App, track: Track| {
+        let cmd = if app.current_id() == Some(track.id.as_str()) { Cmd::Toggle } else { Cmd::Add { track } };
+        request(app, cmd);
+    };
     match a {
         Action::Play(tracks, i) | Action::PlayFound(tracks, i) | Action::PlayOffline(tracks, i) => {
             if let Some(t) = tracks.into_iter().nth(i) {
-                if app.current_id() == Some(t.id.as_str()) {
-                    request(app, Cmd::Toggle);
-                } else {
-                    request(app, Cmd::Add { track: t });
-                }
+                play_song(app, t);
             }
         }
+        Action::PlayRadioCapture(t) => play_song(app, t),
         Action::Open(Target::Song(t)) | Action::Radio(t) | Action::Mix(t, _) | Action::Enqueue(t) => request(app, Cmd::Add { track: t }),
         Action::PlayNext(t) => request(app, Cmd::Next { track: t }),
         Action::PlayCollection(..) | Action::QueueCollection(..) | Action::Shuffle(_) => app.toast(crate::tr!("jam-add-one")),

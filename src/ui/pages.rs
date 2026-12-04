@@ -38,7 +38,21 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     // Each page (each album, each search) keeps its own scroll position.
     // A search's Show all too, so closing it goes back to where the results were.
-    let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown())).auto_shrink(false);
+    let radio_view = (page == Page::Radio).then(|| {
+        ui.add_space(18.0 * (1.0 - t) + insets[0]);
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - 20.0).max(0.0));
+            super::radio::tabs(app, ui)
+        }).inner
+    });
+    let radio_snap = radio_view.map(|_| super::radio::prepare(app, ui));
+    let stations_bar_top = radio_snap.as_ref().and_then(|snap| super::radio::stations_bar_top(app, ui, snap));
+    let area = egui::ScrollArea::vertical().auto_shrink(false);
+    let mut area = if let Some(view) = radio_view { area.id_salt(("radio", view)) } else { area.id_salt(("page", &page, app.search_all_shown())) };
+    if let Some(top) = stations_bar_top {
+        // Keep the scroll clip (not just the end of its content) clear of the pinned bar.
+        area = area.max_height((top - 14.0 - ui.cursor().top()).max(0.0));
+    }
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
@@ -47,7 +61,9 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     let out = area.show(ui, |ui| {
         ui.set_max_width((ui.available_width() - 20.0).max(0.0));
-        ui.add_space(18.0 * (1.0 - t) + insets[0]);
+        if radio_view.is_none() {
+            ui.add_space(18.0 * (1.0 - t) + insets[0]);
+        }
         match &page {
             Page::Home => home(app, ui, now),
             Page::Explore => explore(app, ui, now),
@@ -61,10 +77,10 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Smart(id) => super::smart_playlists::page(app, ui, id, now),
             Page::SmartSeries(id) => smart_series(app, ui, id),
             Page::Uploader => super::uploader_ui::page(app, ui),
-            Page::Radio => super::radio::page(app, ui),
+            Page::Radio => super::radio::page(app, ui, radio_snap.as_ref().expect("radio snapshot")),
             Page::Jam => super::jam::page(app, ui),
         }
-        ui.add_space(40.0 + insets[1]);
+        ui.add_space(40.0 + if stations_bar_top.is_some() { 0.0 } else { insets[1] });
     });
     app.page_scrolled = out.state.clamped_offset().y;
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
@@ -537,7 +553,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
                                 None => button(ui, crate::tr!("ui-like"), icon::HEART, false).clicked(),
                             };
                             if rate {
-                                acts.push(Action::LikeMany(picked.clone(), !all_liked));
+                                acts.push(Action::LikeMany(picked.clone(), !all_liked, app.account_epoch));
                             }
                             if button(ui, crate::tr!("ui-add-queue"), icon::LIST_MUSIC, false).clicked() {
                                 acts.extend(picked.iter().cloned().map(Action::Enqueue));
@@ -1384,6 +1400,18 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     ui.label(RichText::new(tr!("playlist-like-on-add")).font(theme::regular(13.5)).color(theme::text_dim()));
                 });
             }
+            // Liked songs are suggested for the playlists this is on for (see `suggest`).
+            if app.logged_in && !matches!(id, "LM" | "SE") && !is_album && c.owned && crate::smart_mirror::can_add_manually(&app.library_db, id) {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut on = app.suggest.is_target(id);
+                    if toggle(ui, &mut on, tr!("suggest-use-for")).changed() {
+                        acts.push(Action::SortTarget(id.to_owned(), c.title.clone(), on));
+                    }
+                    ui.label(RichText::new(tr!("suggest-use-for")).font(theme::regular(13.5)).color(theme::text_dim()));
+                });
+            }
         });
     });
     ui.add_space(26.0);
@@ -1827,6 +1855,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
             list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
         }
+        LibTab::ToSort => super::suggest::page(app, ui, now),
         // Liked Music, and the songs saved to the library: kept like any playlist.
         LibTab::Songs | LibTab::Saved => {
             let id = if tab == LibTab::Songs { super::LIKED_MUSIC } else { super::LIBRARY_SONGS };
@@ -1876,7 +1905,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 LibTab::Albums => lib.map_or(&[], |lib| &lib.albums),
                 LibTab::Artists => lib.map_or(&[], |lib| &lib.artists),
                 LibTab::Podcasts => lib.map_or(&[], |lib| &lib.podcasts),
-                LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
+                LibTab::Songs | LibTab::Saved | LibTab::ToSort | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
             };
             let page = &app.page;
             ui.horizontal(|ui| {
@@ -3976,7 +4005,7 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
         // The row only senses hover, so it's no extra Tab stop: the pill is the one for
         // the keyboard and screen readers.
         let (mut copy, mut on_pill) = (false, false);
-        let row = setting_row_response(ui, &format!("ytm-rs {version}"), Some(tr!("settings-about-tagline")), 210.0, |ui| {
+        let row = setting_row_response(ui, &tr!("window-app-version", name = crate::APP_NAME, version = version.as_str()), Some(tr!("settings-about-tagline")), 210.0, |ui| {
             let p = pill(ui, tr!("settings-copy"), Some(icon::COPY), false);
             (copy, on_pill) = (p.clicked(), p.contains_pointer());
         });
@@ -4030,8 +4059,8 @@ fn settings_sign_off(app: &mut App, ui: &mut Ui) {
     };
     ui.add_space(40.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
-    icon_at(ui, crate::appicon::get(app.app_icon), Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(44.0, 44.0)));
-    ui.painter().text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, "ytm-rs", theme::bold(17.0), theme::text());
+    crate::appicon::get(app.app_icon).paint_at(ui, Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(44.0, 44.0)));
+    ui.painter().text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, crate::APP_NAME, theme::bold(17.0), theme::text());
     ui.painter().text(pos2(rect.center().x, rect.top() + 82.0), Align2::CENTER_CENTER, text, theme::regular(13.0), theme::text_dim());
 }
 
@@ -4206,7 +4235,7 @@ fn app_icon_tile(ui: &mut Ui, v: &crate::appicon::Variant, w: f32, selected: boo
     painter.rect_filled(rect, 12.0, theme::glass(0.03 + 0.04 * h).lerp_to_gamma(theme::with_alpha(accent, 0.14), s));
     let ring = theme::glass(0.06).lerp_to_gamma(accent, s);
     painter.rect_stroke(rect, 12.0, egui::Stroke::new(2.0, ring), egui::StrokeKind::Inside);
-    icon_at(ui, v, Rect::from_center_size(pos2(rect.center().x, rect.top() + 46.0), Vec2::splat(56.0)));
+    v.paint_at(ui, Rect::from_center_size(pos2(rect.center().x, rect.top() + 46.0), Vec2::splat(56.0)));
     // Narrow tiles get a smaller label so "YouTube Music" still fits.
     let font = theme::semibold(if w >= 108.0 { 13.0 } else { 12.0 });
     let label = widgets::galley(ui, v.name(), font.clone(), theme::text(), w - 8.0);
@@ -4227,21 +4256,15 @@ fn icon_preview(ui: &mut Ui, v: &crate::appicon::Variant) {
     }
     let app = Rect::from_center_size(pos2(x + 20.0, rect.center().y), Vec2::splat(40.0));
     painter.rect_filled(app, 6.0, Color32::from_white_alpha(18));
-    icon_at(ui, v, Rect::from_center_size(app.center() - vec2(0.0, 3.0), Vec2::splat(24.0)));
+    v.paint_at(ui, Rect::from_center_size(app.center() - vec2(0.0, 3.0), Vec2::splat(24.0)));
     painter.rect_filled(Rect::from_center_size(pos2(app.center().x, app.bottom() - 5.0), vec2(14.0, 3.0)), 2.0, Color32::from_rgb(108, 180, 255));
     x = app.right() + 10.0;
     painter.vline(x, Rect::from_center_size(rect.center(), vec2(1.0, 24.0)).y_range(), egui::Stroke::new(1.0, Color32::from_white_alpha(30)));
-    icon_at(ui, v, Rect::from_center_size(pos2(x + 20.0, rect.center().y), Vec2::splat(16.0)));
+    v.paint_at(ui, Rect::from_center_size(pos2(x + 20.0, rect.center().y), Vec2::splat(16.0)));
     painter.text(pos2(x + 38.0, rect.center().y), Align2::LEFT_CENTER, "9:41 PM", theme::regular(12.0), Color32::from_gray(230));
 }
 
 /// Paint `v` into `rect`, from the ICO entry that fits its size in physical pixels.
-fn icon_at(ui: &Ui, v: &crate::appicon::Variant, rect: Rect) {
-    let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
-    let png = v.png(px);
-    egui::Image::from_bytes(format!("bytes://app-icon/{}-{}.png", v.id, png.len()), png).paint_at(ui, rect);
-}
-
 /// The font setting: the theme's own, a bundled face, or one installed on this PC.
 /// Returns the new choice ("" for the theme's).
 fn font_picker(ui: &mut Ui) -> Option<String> {

@@ -11,10 +11,10 @@
 //!   YouTube Music to finish processing (~20–60s), then automatically inserts the uploaded
 //!   track into its destination playlist and/or likes it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -35,6 +35,17 @@ pub const NATIVE_UPLOAD_EXTS: &[&str] = &["mp3", "flac", "m4a", "ogg", "wma"];
 /// Additional extensions we can auto-convert to FLAC via ffmpeg before upload.
 pub const CONVERTIBLE_EXTS: &[&str] = &["wav", "aif", "aiff", "opus", "alac"];
 
+// Jobs restored after restart have no stored account/channel identity. Only jobs
+// created in this process remember their original epoch.
+static PENDING_EPOCHS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
+
+fn queue_pending_upload(db: &LibraryDb, job: &PendingUpload, epoch: u64) -> Result<()> {
+    let mut epochs = PENDING_EPOCHS.lock().unwrap();
+    db.add_pending_upload(job)?;
+    epochs.insert(job.id.clone(), epoch);
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TagMetadata {
     pub title: String,
@@ -45,6 +56,7 @@ pub struct TagMetadata {
 
 #[derive(Clone, Debug)]
 pub struct UploadRequest {
+    pub epoch: u64,
     pub path: PathBuf,
     pub meta: TagMetadata,
     pub dest_playlist_id: Option<String>,
@@ -253,12 +265,15 @@ pub async fn upload_with_post_actions(
     req: UploadRequest,
 ) -> Result<UploadOutcome> {
     let session = api.account().ok_or_else(|| anyhow::anyhow!("sign in to upload music"))?;
+    check_upload_epoch(api, req.epoch, &req.meta.title)?;
 
     // 1. Check existing Uploads to skip duplicates and link directly.
-    if let Ok(uploads) = ytm::uploads(api).await
+    let uploads = ytm::uploads_at(api, req.epoch).await;
+    check_upload_epoch(api, req.epoch, &req.meta.title)?;
+    if let Ok(uploads) = uploads
         && let Some(existing) = find_existing_upload(&uploads, &req.meta.title, &req.meta.artist)
     {
-        apply_post_actions(api, db, existing, req.dest_playlist_id.as_deref(), req.like_after, req.liked_at).await?;
+        apply_post_actions(api, req.epoch, db, existing, req.dest_playlist_id.as_deref(), req.like_after, req.liked_at).await?;
         return Ok(UploadOutcome::LinkedExisting(existing.clone()));
     }
 
@@ -278,6 +293,7 @@ pub async fn upload_with_post_actions(
     let prepared = tokio::task::spawn_blocking(move || prepare_and_tag(&path, &meta, cover_bytes)).await??;
 
     // 4. Upload to YouTube Music (if YTM says already uploaded, still watch/place it).
+    check_upload_epoch(api, req.epoch, &req.meta.title)?;
     if let Err(e) = session.upload(http, &prepared.path).await {
         if !crate::webmusic::already_uploaded(&e) {
             return Err(e);
@@ -296,37 +312,74 @@ pub async fn upload_with_post_actions(
         created_at: now_unix(),
         status: "processing".to_owned(),
     };
-    db.add_pending_upload(&pending)?;
+    queue_pending_upload(db, &pending, req.epoch)?;
     Ok(UploadOutcome::QueuedPending(pending))
 }
 
 /// Poll YTM Uploads once and settle any pending uploads whose tracks are now ready.
 /// Returns the number of newly placed tracks.
 pub async fn settle_pending_uploads(api: &Arc<Api>, db: &Arc<LibraryDb>) -> Result<usize> {
-    let pending = db.list_pending_uploads()?;
+    let poll_epoch = api.epoch();
+    let mut pending: Vec<_> = {
+        let epochs = PENDING_EPOCHS.lock().unwrap();
+        db.list_pending_uploads()?.into_iter().map(|job| {
+            let origin = epochs.get(&job.id).copied();
+            (job, origin)
+        }).collect()
+    };
+    let still_current = |(job, origin): &(PendingUpload, Option<u64>)| {
+        if let Some(epoch) = origin && check_upload_epoch(api, *epoch, &job.title).is_err() {
+            finish_pending_upload(db, &job.id, None);
+            false
+        } else {
+            true
+        }
+    };
+    pending.retain(still_current);
     if pending.is_empty() {
         return Ok(0);
     }
-    let uploads = ytm::uploads(api).await?;
+    let uploads = ytm::uploads_at(api, poll_epoch).await;
+    pending.retain(still_current);
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let uploads = uploads?;
     let mut settled = 0;
-    for job in pending {
+    for (job, origin) in pending {
         if let Some(track) = find_existing_upload(&uploads, &job.title, &job.artist) {
-            match apply_post_actions(api, db, track, job.dest_playlist_id.as_deref(), job.like_after, job.liked_at).await {
+            let epoch = origin.unwrap_or(poll_epoch);
+            match apply_post_actions(api, epoch, db, track, job.dest_playlist_id.as_deref(), job.like_after, job.liked_at).await {
                 Ok(()) => {
-                    let _ = db.remove_pending_upload(&job.id);
+                    finish_pending_upload(db, &job.id, None);
                     settled += 1;
+                }
+                Err(_) if api.epoch() != epoch => {
+                    if origin.is_some() {
+                        finish_pending_upload(db, &job.id, None);
+                    }
                 }
                 Err(e) => {
                     log::warn!("post-upload action for {} failed: {e:#}", job.title);
-                    let _ = db.update_pending_upload_status(&job.id, &format!("retrying: {e}"));
+                    finish_pending_upload(db, &job.id, Some(&format!("retrying: {e}")));
                 }
             }
         } else if now_unix() - job.created_at > 60 * 30 {
             // Stop retrying after 30 minutes if YTM never surfaced the file.
-            let _ = db.update_pending_upload_status(&job.id, "timed_out");
+            finish_pending_upload(db, &job.id, Some("timed_out"));
         }
     }
     Ok(settled)
+}
+
+fn finish_pending_upload(db: &LibraryDb, id: &str, status: Option<&str>) {
+    let finished = match status {
+        Some(status) => db.update_pending_upload_status(id, status),
+        None => db.remove_pending_upload(id),
+    };
+    if finished.is_ok() {
+        PENDING_EPOCHS.lock().unwrap().remove(id);
+    }
 }
 
 /// Spawn a background watcher that checks YTM Uploads at progressive intervals until
@@ -348,23 +401,37 @@ pub fn spawn_pending_watcher(api: Arc<Api>, db: Arc<LibraryDb>, on_settled: impl
     });
 }
 
+fn check_upload_epoch(api: &Api, epoch: u64, title: &str) -> Result<()> {
+    if api.epoch() != epoch {
+        log::warn!("skipping post-upload actions for {title}: account or channel changed");
+        bail!("account or channel changed");
+    }
+    Ok(())
+}
+
 async fn apply_post_actions(
-    api: &Arc<Api>,
-    db: &Arc<LibraryDb>,
+    api: &Api,
+    epoch: u64,
+    db: &LibraryDb,
     track: &Track,
     dest_playlist_id: Option<&str>,
     like_after: bool,
     liked_at: Option<i64>,
 ) -> Result<()> {
+    check_upload_epoch(api, epoch, &track.title)?;
     if let Some(pid) = dest_playlist_id.filter(|s| !s.is_empty()) {
         if crate::smart_mirror::can_add_manually(db, pid) {
-            ytm::add_videos(api, pid, std::slice::from_ref(&track.id), ytm::Duplicates::Skip).await?;
+            let result = ytm::add_videos_confirmed_at(api, epoch, pid, std::slice::from_ref(&track.id), ytm::Duplicates::Skip).await;
+            check_upload_epoch(api, epoch, &track.title)?;
+            result?;
         } else {
             log::warn!("skipping post-upload add to protected playlist {pid}");
         }
     }
     if like_after {
-        ytm::set_like(api, &track.id, true).await?;
+        let result = ytm::set_like(api, epoch, &track.id, true).await;
+        check_upload_epoch(api, epoch, &track.title)?;
+        result?;
     }
     let effective_liked = if like_after { Some(true) } else { None };
     let _ = db.upsert_ytm_track(track, true, effective_liked);
@@ -372,6 +439,60 @@ async fn apply_post_actions(
         let _ = db.set_liked_at(&track.id, ts);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pending_post_actions_do_not_follow_a_channel_switch() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for switch_in_flight in [false, true] {
+        let dir = std::env::temp_dir().join(format!("ytm-upload-{}", uuid::Uuid::new_v4()));
+        let db = LibraryDb::open(&dir).unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let api = Arc::new_cyclic(|api: &std::sync::Weak<Api>| {
+            let (api, writes) = (api.clone(), writes.clone());
+            Api::mocked(move |endpoint, _, _| match endpoint {
+                "browse" => {
+                    if switch_in_flight {
+                        api.upgrade().unwrap().switch_mock_account("new");
+                    }
+                    Ok(json!({"contents": {"twoColumnBrowseResultsRenderer": {
+                        "secondaryContents": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {"contents": [
+                            {"musicResponsiveListItemRenderer": {
+                                "playlistItemData": {"videoId": "uploaded"},
+                                "flexColumns": [
+                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song"}]}}},
+                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist"}]}}}
+                                ]
+                            }}
+                        ]}}]}}
+                    }}}))
+                }
+                "browse/edit_playlist" | "like/like" => {
+                    writes.fetch_add(1, Ordering::Relaxed);
+                    Ok(json!({"status": "STATUS_SUCCEEDED"}))
+                }
+                _ => panic!("unexpected request: {endpoint}"),
+            })
+        });
+        api.switch_mock_account("old");
+        let job = PendingUpload {
+            id: uuid::Uuid::new_v4().to_string(), title: "Song".into(), artist: "Artist".into(), album: None,
+            dest_playlist_id: Some("PLold".into()), like_after: true, liked_at: Some(1),
+            created_at: now_unix(), status: "processing".into(),
+        };
+        queue_pending_upload(&db, &job, api.epoch()).unwrap();
+        if !switch_in_flight {
+            api.switch_mock_account("new");
+        }
+        settle_pending_uploads(&api, &db).await.unwrap();
+        assert!(db.list_pending_uploads().unwrap().is_empty(), "the old job must be dropped, not retried");
+        assert_eq!(writes.load(Ordering::Relaxed), 0, "stale jobs must not like or add songs");
+        assert!(db.all_tracks().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// Scan a watched inbox directory for new audio files not yet processed.
@@ -420,9 +541,9 @@ mod tests {
 
         // A signed-out add fails locally, so successful placement here means
         // it skipped the add and still indexed the upload.
-        assert!(apply_post_actions(&api, &db, &track, Some("PLordinary"), false, None).await.is_err());
+        assert!(apply_post_actions(&api, api.epoch(), &db, &track, Some("PLordinary"), false, None).await.is_err());
         for id in ["PLmirror", "PLextra"] {
-            apply_post_actions(&api, &db, &track, Some(id), false, None).await.unwrap();
+            apply_post_actions(&api, api.epoch(), &db, &track, Some(id), false, None).await.unwrap();
         }
         assert!(db.all_tracks().unwrap().iter().any(|t| t.video_id == track.id));
         drop(db);

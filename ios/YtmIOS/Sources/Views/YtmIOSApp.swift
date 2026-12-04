@@ -5,17 +5,21 @@ struct YtmIOSApp: App {
     @StateObject private var store = YtmCoreStore()
     @StateObject private var client = YTMClient()
     @StateObject private var player = DjAudioEngine()
+    @StateObject private var radio = RadioModel()
 
     var body: some Scene {
-        WindowGroup {
-            RootTabView()
+        WindowGroup("Peach Music") {
+            root
                 .environmentObject(store)
                 .environmentObject(client)
                 .environmentObject(player)
+                .environmentObject(radio)
                 .preferredColorScheme(.dark)
                 .onAppear {
                     player.bind(store: store, client: client)
+                    radio.bind(store: store)
                     #if DEBUG
+                    if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
                     if Demo.isOn {
                         Demo.seed(store: store, client: client, player: player)
                         return
@@ -27,6 +31,18 @@ struct YtmIOSApp: App {
                 }
         }
     }
+
+    @ViewBuilder private var root: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--radio-debug") {
+            RadioDebugView()
+        } else {
+            RootTabView()
+        }
+        #else
+        RootTabView()
+        #endif
+    }
 }
 
 struct RootTabView: View {
@@ -35,6 +51,14 @@ struct RootTabView: View {
 
     var body: some View {
         TabView {
+            #if DEBUG
+            // Design options for a Radio tab (`-YtmRadioMock a|b|c`), opened first.
+            if let option = RadioMock.option {
+                RadioMock.view(option)
+                    .tabItem { Label("Radio", systemImage: "dot.radiowaves.left.and.right") }
+            }
+            #endif
+
             LibraryView()
                 .miniPlayerSpace { showNowPlaying = true }
                 .tabItem { Label("Library", systemImage: "music.note.list") }
