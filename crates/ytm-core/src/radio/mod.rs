@@ -1,6 +1,7 @@
 //! Network- and decoder-independent radio primitives shared by desktop and iOS.
 
 mod buffer;
+pub mod follow;
 mod frames;
 mod icy;
 pub mod logo;

@@ -25,7 +25,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     }
     let w = ui.available_width();
     if w < 820.0 {
-        shows::schedule(ui, snap, accent);
+        shows::schedule(app, ui, snap, accent);
         history(app, ui, snap);
         ui.add_space(20.0);
         stations(app, ui, snap, accent);
@@ -42,7 +42,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         ui.add_space(gap);
         ui.vertical(|ui| {
             ui.set_width(w - left - gap);
-            shows::schedule(ui, snap, accent);
+            shows::schedule(app, ui, snap, accent);
             stations(app, ui, snap, accent);
         });
     });
@@ -102,6 +102,9 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let (label, glyph) = if failed(snap) { (crate::tr!("ui-try-again"), icon::PLAY) } else if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
     if pill(&mut row, label, Some(glyph), false).clicked() {
         toggle_pause(app, snap);
+    }
+    if let Some(s) = show {
+        follow::pill_for(app, &mut row, snap, s);
     }
     let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 40.0, rect.top()), pos2(rect.right(), rect.top() + 40.0))));
     if widgets::icon_button(&mut corner, icon::X, 16.0, crate::tr!("radio-stop"), false).clicked() {

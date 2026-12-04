@@ -5,6 +5,7 @@
 //! and keeps each song with the moment it was on, to go back to while the buffer still
 //! holds it.
 
+pub mod alerts;
 mod decode;
 mod ingest;
 pub mod logos;
@@ -348,6 +349,8 @@ pub struct Radio {
     pub captures_changed: std::sync::atomic::AtomicU64,
     /// The stations' line-ups.
     pub shows: shows::Shows,
+    /// Shows followed, and their notifications.
+    pub alerts: alerts::Alerts,
 }
 
 impl Radio {
@@ -356,14 +359,22 @@ impl Radio {
     }
 
     fn with_host(host: Arc<dyn Host>, db: Arc<LibraryDb>) -> Arc<Self> {
+        let alerts = alerts::Alerts::new(db.clone());
+        // A station's line-up read says what's on now and next on it: its followed shows'
+        // alerts are made to match.
+        let shows = shows::Shows::new({
+            let alerts = alerts.clone();
+            move |url, schedule| alerts.lineup_read(url, schedule)
+        });
         Arc::new(Self {
             host,
+            alerts,
+            shows,
             db,
             output: output::Output::new(),
             session: Mutex::new(None),
             capture: Mutex::new(Capture::default()),
             captures_changed: 0.into(),
-            shows: shows::Shows::default(),
         })
     }
 

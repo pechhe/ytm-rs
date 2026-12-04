@@ -19,6 +19,7 @@ struct RadioView: View {
     /// The Radio tab is the one showing: each visit opens on On air.
     let isActive: Bool
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var alerts: RadioAlerts
     @State private var page: Page = .onAir
 
     var body: some View {
@@ -30,6 +31,7 @@ struct RadioView: View {
                 case .tape: RadioTapeView { page = .stations }
                 }
             }
+            .onChange(of: alerts.opened) { page = .onAir }
             .navigationTitle("Radio")
             .navigationBarTitleDisplayMode(.inline)
             .areaRoot(titleMenu: false)
@@ -104,6 +106,15 @@ enum RadioFormat {
     static func aired(_ ms: Int64) -> String {
         let d = date(ms)
         return Calendar.current.isDateInToday(d) ? clock(ms) : d.formatted(.dateTime.weekday(.abbreviated)) + " " + clock(ms)
+    }
+
+    /// When a followed show is next on: "Today, 07:00", "Mon 7 Dec, 07:00".
+    static func day(_ ms: Int64) -> String {
+        let d = date(ms)
+        let day = Calendar.current.isDateInToday(d) ? String(localized: "Today")
+            : Calendar.current.isDateInTomorrow(d) ? String(localized: "Tomorrow")
+            : d.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
+        return day + ", " + clock(ms)
     }
 
     /// "Show with Hosts", or the show.

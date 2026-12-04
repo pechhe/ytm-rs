@@ -134,7 +134,7 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
 
 /// Dev hook: `YTM_SCRIPT="<secs>:<step>;…"` drives a test window that has no mouse or
 /// keyboard, with seconds from the first frame. Steps: `m:x,y` moves the pointer, `c:x,y`
-/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `rd:x,y` and `ru:x,y` with the right button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
+/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `rd:x,y` and `ru:x,y` with the right button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits. In debug builds only, `n:<station address>|<name>` presses a followed show's notification for that station (short of the OS's click) and `l` logs the notifications pending and delivered.
 pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -147,6 +147,10 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         Wheel(f32),
         Swipe(egui::TouchPhase, f32),
         Shot(&'static str),
+        #[cfg(debug_assertions)]
+        Notification(&'static str),
+        #[cfg(debug_assertions)]
+        Report,
         Quit,
     }
     let Some(script) = dev_var("YTM_SCRIPT") else { return };
@@ -183,6 +187,10 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     steps.push((at + 0.11, Step::Swipe(egui::TouchPhase::End, 0.0)));
                 }
                 ("s", _) => steps.push((at, Step::Shot(value))),
+                #[cfg(debug_assertions)]
+                ("n", _) => steps.push((at, Step::Notification(value))),
+                #[cfg(debug_assertions)]
+                ("l", _) => steps.push((at, Step::Report)),
                 ("q", _) => steps.push((at, Step::Quit)),
                 _ => log::warn!("YTM_SCRIPT: can't read {step}"),
             }
@@ -207,6 +215,13 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     raw.events.push(egui::Event::Key { key: *key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
                 }
             }
+            #[cfg(debug_assertions)]
+            Step::Notification(v) => {
+                let (url, name) = v.split_once('|').unwrap_or((v, ""));
+                crate::radio::alerts::dev_press(url, name);
+            }
+            #[cfg(debug_assertions)]
+            Step::Report => crate::radio::alerts::dev_report(),
             Step::Shot(name) => {
                 let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(shot_file(name));
                 ctx.request_screenshot(move |img| {

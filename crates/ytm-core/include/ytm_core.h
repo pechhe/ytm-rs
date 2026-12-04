@@ -161,9 +161,35 @@ char *ytm_radio_show_requests_json(const char *station_url, int64_t now_ms);
 // "more_requests": [...]}: fetch those next and call again with every response. NULL if
 // none could be read.
 char *ytm_radio_lineup_json(const char *station_url, const char *responses, int64_t now_ms);
+// Following shows (see radio::follow). What to fetch for the shows ahead, read with
+// ytm_radio_lineup_json; NULL with no schedule source.
+char *ytm_radio_ahead_requests_json(const char *station_url, int64_t now_ms);
+// Which of stations (JSON [url]) have a show followed on their network: [url].
+char *ytm_radio_stations_to_read_json(const char *follows, const char *stations);
+// [follow ID or null] for each of shows ([Show]) on the station, from follows ([Follow]).
+char *ytm_radio_followed_json(const char *follows, const char *station_url, const char *shows);
+// The responses ([{"url", "body"}]) to requests (a JSON array: ytm_radio_ahead_requests_json's,
+// or the line-up's ytm_radio_show_requests_json's) made at now_ms, those that failed left
+// out, read: {"shows": [Show], "complete", "known": [[from, to]]}, complete only if every one
+// was answered and read; a complete read says what's on from now_ms to its last show's end.
+// NULL if none could be.
+char *ytm_radio_schedule_read_json(const char *station_url, const char *requests, const char *responses, int64_t now_ms);
+// schedule ({"shows", "complete", "known"}) with fresh (a later read of the station's shows,
+// the same shape) taken in where fresh says what's on, the rest kept.
+char *ytm_radio_ahead_overlay_json(const char *schedule, const char *fresh);
+// {"follows", "stations": [{"url", "name", "shows", "complete"}], "now_ms", "heads_up", "cap",
+// "pending"} -> {"remove": [id], "add": [Alert], "next": [{follow_id, station_url,
+// station_name, title, hosts, start_ms, end_ms}]}. A pending alert is cancelled only where a
+// station's read says its airing is gone (complete, or where its shows run unbroken), or
+// for a show unfollowed or a heads-up switched off.
+char *ytm_radio_alert_plan_json(const char *request);
 
 char *ytm_core_radio_stations_json(const YtmCoreHandle *handle);
 bool ytm_core_radio_save_station(const YtmCoreHandle *handle, const char *url, const char *name);
+char *ytm_core_radio_follows_json(const YtmCoreHandle *handle);
+// The Follow kept for show (a Show as JSON), or NULL for a station without a schedule.
+char *ytm_core_radio_follow_json(const YtmCoreHandle *handle, const char *station_url, const char *station_name, const char *show, int64_t now_ms);
+bool ytm_core_radio_unfollow(const YtmCoreHandle *handle, const char *follow_id, int64_t now_ms);
 bool ytm_core_radio_remove_station(const YtmCoreHandle *handle, const char *url);
 // The user's stations whose logo is yet to be looked for ([{"url","name","generation"}]),
 // and what looking found (an address, or "" for none): kept, and true, only while the

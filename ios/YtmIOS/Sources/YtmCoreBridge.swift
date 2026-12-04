@@ -250,6 +250,26 @@ public final class YtmCoreStore: ObservableObject {
         return url.withCString { ytm_core_radio_remove_station(handle, $0) }
     }
 
+    /// Every show followed and unfollowed, or nil if they couldn't be read.
+    func radioFollows() -> [RadioFollow]? {
+        handle.flatMap { RadioFollow.kept(in: $0) }
+    }
+
+    func followRadioShow(_ show: RadioShow, url: String, name: String) -> Bool {
+        guard let handle, let data = try? encoder.encode(show) else { return false }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        return url.withCString { u in
+            name.withCString { n in
+                String(decoding: data, as: UTF8.self).withCString { radioJSON(RadioFollow.self, ytm_core_radio_follow_json(handle, u, n, $0, now)) }
+            }
+        } != nil
+    }
+
+    func unfollowRadioShow(_ id: String) -> Bool {
+        guard let handle else { return false }
+        return id.withCString { ytm_core_radio_unfollow(handle, $0, Int64(Date().timeIntervalSince1970 * 1_000)) }
+    }
+
     func saveRadioCapture(_ capture: RadioCapture) -> Bool {
         guard let handle, let data = try? encoder.encode(capture) else { return false }
         return String(decoding: data, as: UTF8.self).withCString { ytm_core_radio_save_capture_json(handle, $0) }

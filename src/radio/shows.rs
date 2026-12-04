@@ -2,12 +2,15 @@
 //! read off the UI thread from the station's own schedule (see `ytm_core::radio::shows`),
 //! again just after a show ends and otherwise every few minutes. A failed read keeps what
 //! was there, or nothing, and the station's own line shows as before. An NTS episode's
-//! details are read once, by its alias, however often its channel's line-up is.
+//! details are read once, by its alias, however often its channel's line-up is. Each line-up
+//! read is handed on as a `Schedule` to whatever's told of them (followed shows' alerts),
+//! complete if the schedule's every request was read, whatever came of the pictures.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ytm_core::radio::follow::Schedule;
 use ytm_core::radio::shows::{Lineup, MAX_BODY_BYTES, episode_alias, retry_in_ms, source};
 
 use super::ingest::now_ms;
@@ -28,14 +31,23 @@ struct Entry {
 /// The most episodes' details kept: a day or so of both NTS channels' shows.
 const EPISODES_KEPT: usize = 64;
 
+/// Told of each station's line-up read: its address, and the read.
+type OnRead = Arc<dyn Fn(&str, Schedule) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct Shows {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
     /// NTS episodes' details as read, by alias: they don't change.
     episodes: Arc<Mutex<HashMap<String, String>>>,
+    on_read: Option<OnRead>,
 }
 
 impl Shows {
+    /// Line-ups read, each handed to `on_read` too, off the UI thread.
+    pub fn new(on_read: impl Fn(&str, Schedule) + Send + Sync + 'static) -> Self {
+        Self { on_read: Some(Arc::new(on_read)), ..Self::default() }
+    }
+
     /// The line-up of the station streaming from `url`, as last read.
     pub fn lineup(&self, url: &str) -> Option<Arc<Lineup>> {
         self.entries.lock().unwrap().get(url)?.lineup.clone()
@@ -58,18 +70,24 @@ impl Shows {
             entry.reading = true;
             let (this, http, wake, url) = (self.clone(), backend.http(), backend.clone(), url.to_owned());
             backend.spawn(async move {
+                let requests = src.requests(now);
                 let mut bodies = Vec::new();
-                fetch_all(&http, src.requests(now), &mut bodies).await;
-                let mut read = Lineup::from_responses(&src, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str())));
-                // Then what the listings left out (pictures), read with them.
-                if let Ok(more) = read.as_ref().map(|l| l.more_requests(now))
+                fetch_all(&http, requests.clone(), &mut bodies).await;
+                let read_all = |bodies: &[(String, String)]| Schedule::read(&src, &requests, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str())), now);
+                let mut read = read_all(&bodies);
+                // Then what the listings left out (pictures), read with them: complete or
+                // not is the schedule's requests' alone.
+                if let Ok(more) = read.as_ref().map(|s| s.lineup.more_requests(now))
                     && !more.is_empty()
                 {
                     let fetch = this.known_episodes(more, &mut bodies);
                     let before = bodies.len();
                     fetch_all(&http, fetch, &mut bodies).await;
                     this.keep_episodes(&bodies[before..]);
-                    read = Lineup::from_responses(&src, bodies.iter().map(|(r, b)| (r.as_str(), b.as_str())));
+                    read = read_all(&bodies);
+                }
+                if let Ok(s) = &mut read {
+                    dev_fake(&url, &mut s.lineup);
                 }
                 this.finish(&url, read);
                 wake.wake();
@@ -105,16 +123,19 @@ impl Shows {
         }
     }
 
-    fn finish(&self, url: &str, read: Result<Lineup, String>) {
+    fn finish(&self, url: &str, read: Result<Schedule, String>) {
         let now = now_ms();
+        if let (Ok(schedule), Some(on_read)) = (&read, &self.on_read) {
+            on_read(url, schedule.clone());
+        }
         let mut map = self.entries.lock().unwrap();
         let entry = map.entry(url.to_owned()).or_default();
         entry.reading = false;
         match read {
-            Ok(lineup) => {
-                entry.due_ms = lineup.refresh_at(now);
+            Ok(schedule) => {
+                entry.due_ms = schedule.lineup.refresh_at(now);
                 entry.failures = 0;
-                entry.lineup = Some(Arc::new(lineup));
+                entry.lineup = Some(Arc::new(schedule.lineup));
             }
             Err(why) => {
                 entry.failures += 1;
@@ -125,8 +146,48 @@ impl Shows {
     }
 }
 
+/// Dev hook, in debug builds: `YTM_RADIO_FAKE_SHOW="<station address>|<title>|<starts in
+/// seconds>|<minutes>"` adds that show to the station's line-up and its schedule ahead,
+/// starting that long after the first read, to try following and its notification
+/// without waiting for a real show. Its ID is `fake`; `<title> w/ <host>` gives it a host.
+pub(super) fn dev_fake(url: &str, lineup: &mut Lineup) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    static FAKE: std::sync::OnceLock<Option<(String, ytm_core::radio::shows::Show)>> = std::sync::OnceLock::new();
+    let fake = FAKE.get_or_init(|| {
+        let v = std::env::var("YTM_RADIO_FAKE_SHOW").ok()?;
+        let mut parts = v.split('|');
+        let (station, title) = (parts.next()?.to_owned(), parts.next()?);
+        let secs: i64 = parts.next()?.trim().parse().ok()?;
+        let mins: i64 = parts.next().and_then(|m| m.trim().parse().ok()).unwrap_or(30);
+        // Whole seconds, so each read agrees on when it starts.
+        let start_ms = (now_ms() / 1_000 + secs) * 1_000;
+        let (title, hosts) = match title.split_once(" w/ ") {
+            Some((t, h)) => (t.to_owned(), Some(h.to_owned())),
+            None => (title.to_owned(), None),
+        };
+        log::info!("radio shows: fake show {title:?} on {station} at {start_ms}");
+        Some((station, ytm_core::radio::shows::Show { title, hosts, start_ms, end_ms: start_ms + mins * 60_000, about: Some("A show added by YTM_RADIO_FAKE_SHOW.".into()), key: Some("fake".into()), ..Default::default() }))
+    });
+    if let Some((station, show)) = fake
+        && station == url
+    {
+        let mut shows = std::mem::take(&mut lineup.shows);
+        // In place of what it overlaps: the show on before it ends when it starts.
+        shows.retain(|s| s.end_ms <= show.start_ms || s.start_ms >= show.end_ms || s.start_ms < show.start_ms);
+        for s in &mut shows {
+            if s.start_ms < show.start_ms && s.end_ms > show.start_ms {
+                s.end_ms = show.start_ms;
+            }
+        }
+        shows.push(show.clone());
+        *lineup = Lineup::new(shows);
+    }
+}
+
 /// Each of `requests`, together, into `bodies`; those that fail are left out.
-async fn fetch_all(http: &reqwest::Client, requests: Vec<String>, bodies: &mut Vec<(String, String)>) {
+pub(super) async fn fetch_all(http: &reqwest::Client, requests: Vec<String>, bodies: &mut Vec<(String, String)>) {
     let got = futures_util::future::join_all(requests.into_iter().map(|r| async move {
         let body = fetch(http, &r).await;
         (r, body)
@@ -192,7 +253,7 @@ mod tests {
         let url = "https://stream-relay-geo.ntslive.net/stream";
         let now = now_ms();
         let show = Show { title: "A".into(), start_ms: now - 60_000, end_ms: now + 3_600_000, ..Default::default() };
-        shows.finish(url, Ok(Lineup::new([show])));
+        shows.finish(url, Ok(Schedule { lineup: Lineup::new([show]), ..Default::default() }));
         let due = shows.entries.lock().unwrap()[url].due_ms;
         assert!(due > now + 5 * 60_000);
         shows.finish(url, Err("offline".into()));

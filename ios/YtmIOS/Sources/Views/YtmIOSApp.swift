@@ -2,11 +2,13 @@ import SwiftUI
 
 @main
 struct YtmIOSApp: App {
+    @UIApplicationDelegateAdaptor(YtmAppDelegate.self) private var appDelegate
     @StateObject private var store = YtmCoreStore(directory: Self.libraryDirectory)
     @StateObject private var client = YTMClient()
     @StateObject private var player = DjAudioEngine()
     @StateObject private var radio = RadioModel()
     @StateObject private var handoff = HandoffModel.app()
+    @ObservedObject private var alerts = RadioAlerts.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -17,7 +19,14 @@ struct YtmIOSApp: App {
                 .environmentObject(player)
                 .environmentObject(radio)
                 .environmentObject(handoff)
-                .onChange(of: scenePhase, initial: true) { _, phase in handoff.setActive(phase != .background) }
+                .environmentObject(alerts)
+                .onChange(of: scenePhase, initial: true) { old, phase in
+                    handoff.setActive(phase != .background)
+                    // Back in the app: the followed shows' notifications are brought up to
+                    // date; leaving it, background app refresh keeps them going.
+                    if phase == .active, old != .active { alerts.reschedule() }
+                    if phase == .background { RadioAlerts.scheduleBackgroundRefresh() }
+                }
                 .onAppear {
                     player.bind(store: store, client: client)
                     if Self.libraryDirectory == nil { store.removeRadioFixtures() }
@@ -25,8 +34,10 @@ struct YtmIOSApp: App {
                     RadioSample.seed(store: store)
                     #endif
                     radio.bind(store: store)
+                    alerts.bind(store: store, radio: radio)
                     handoff.bind(HandoffAppPlayback(player: player, radio: radio, store: store))
                     #if DEBUG
+                    alerts.openAfterLaunch()
                     if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
                     if Demo.isOn {
                         Demo.seed(store: store, client: client, player: player)
@@ -59,7 +70,7 @@ struct YtmIOSApp: App {
 
     /// The app's own library, but a separate one for a Debug run with fixtures, so they never
     /// reach the real library, nor a Release build installed over this one.
-    private static var libraryDirectory: URL? {
+    static var libraryDirectory: URL? {
         #if DEBUG
         Fixtures.directory
         #else

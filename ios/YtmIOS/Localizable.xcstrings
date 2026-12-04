@@ -452,7 +452,27 @@
     "YouTube Music": {},
     "YouTube Music answered %lld.": {},
     "YouTube Music didn't make the change.": {},
-    "YouTube Music doesn't recognize this sign-in. Sign out and sign in again.": {}
+    "YouTube Music doesn't recognize this sign-in. Sign out and sign in again.": {},
+    "%@ is on %@ now": {},
+    "%@ starts on %@ in 5 minutes": {},
+    "%@ with %@": {},
+    "Also notify me 5 minutes before": {},
+    "Follow": {},
+    "Follow %@": {},
+    "Follow a show from On air to get a notification when it starts.": {},
+    "Following": {},
+    "Get a notification when it starts": {},
+    "Looking for its next airing": {},
+    "Next: %@ at %@": {},
+    "Next: %@ on %@": {},
+    "Not on in the next two weeks": {},
+    "Notifications are off for Peach Music. Turn them on in Settings.": {},
+    "Today": {},
+    "Today on %@": {},
+    "Tomorrow": {},
+    "Unfollow %@": {},
+    "with %@": {},
+    "On now on %@": {}
   },
   "version": "1.0"
 }

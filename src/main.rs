@@ -154,6 +154,9 @@ fn main() -> eframe::Result {
     // taskbar, so automated test runs don't pop up over whatever the user is doing.
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
+    // Before the app finishes launching, so a show's notification that launched it opens
+    // its station.
+    radio::alerts::install();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id("ytm-rs")
@@ -239,6 +242,7 @@ fn main() -> eframe::Result {
 
             // Links from later launches arrive over a pipe (first instance only).
             deeplink::listen(wake);
+            radio::alerts::set_wake(wake);
             // Before the first frame, which then draws in the desktop's light or dark style.
             #[cfg(target_os = "linux")]
             theme::follow_system_scheme(wake);

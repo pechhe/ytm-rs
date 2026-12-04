@@ -20,6 +20,10 @@ use serde_json::Value;
 
 /// How often a line-up is read again when nothing is due to change sooner.
 pub const REFRESH_MS: i64 = 10 * 60_000;
+/// How many days past today the BBC's schedules go.
+const BBC_DAYS_AHEAD: i64 = 7;
+/// How far ahead a Radiocult station's schedule is read for alerts.
+const RADIOCULT_DAYS_AHEAD: u64 = 14;
 /// After a show ends, a moment for the station's schedule to have moved on.
 const SETTLE_MS: i64 = 5_000;
 /// The soonest a line-up is read again, however soon a show starts.
@@ -40,6 +44,11 @@ pub struct Show {
     /// [`Lineup::more_requests`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+    /// The show's own ID at its station, the same for each of its episodes where the
+    /// station has one: NTS's show alias, the BBC brand's or series' PID, Rinse's show
+    /// slug, Radiocult's recurring slot. See `follow` for how shows are told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// The size pictures are asked for at, square: the biggest they're shown (the On air hero
@@ -113,6 +122,57 @@ impl Source {
         }
     }
 
+    /// The stations sharing this one's shows and their IDs: both NTS channels, every BBC
+    /// service, Rinse's channels, and each Radiocult station on its own.
+    pub fn network(&self) -> String {
+        match self {
+            Source::Nts { .. } => "nts".into(),
+            Source::Bbc { .. } => "bbc".into(),
+            Source::Rinse { .. } => "rinse".into(),
+            Source::Radiocult { station } => format!("radiocult:{station}"),
+        }
+    }
+
+    /// What to fetch for the shows from `now_ms` as far ahead as the station lists them,
+    /// for alerts: NTS's two weeks, the BBC's week, Rinse's week's document, and two weeks
+    /// of a Radiocult station's. Read with [`Lineup::from_responses`].
+    pub fn ahead_requests(&self, now_ms: i64) -> Vec<String> {
+        match self {
+            Source::Nts { channel } => vec![format!("https://www.nts.live/api/v2/radio/schedule/{channel}")],
+            Source::Bbc { service } => {
+                // RMS has today and the next seven days; later days are an error.
+                (0..=BBC_DAYS_AHEAD).filter_map(|d| utc_date(now_ms + d * 86_400_000)).map(|d| format!("https://rms.api.bbc.co.uk/v2/experience/inline/schedules/{service}/{d}")).collect()
+            }
+            Source::Rinse { .. } => vec!["https://www.rinse.fm/api/query/v1/schedule/".into()],
+            Source::Radiocult { station } => {
+                let Some(today) = utc_date(now_ms) else { return Vec::new() };
+                let (from, to) = (today, today + Days::new(RADIOCULT_DAYS_AHEAD));
+                vec![format!("https://api.radiocult.fm/api/station/{station}/schedule?startDate={from}T00:00:00Z&endDate={to}T00:00:00Z")]
+            }
+        }
+    }
+
+    /// The time `request` asks for the shows of, where it names one: a Radiocult station's
+    /// dates, from and to; a BBC day, from its midnight in London to the next (23 or 25
+    /// hours when the clocks change). Its answer, read, says what's on throughout, shows or
+    /// none.
+    pub fn window(&self, request: &str) -> Option<(i64, i64)> {
+        let (from, to) = match self {
+            Source::Radiocult { .. } => {
+                let u = url::Url::parse(request).ok()?;
+                let at = |name: &str| u.query_pairs().find(|(n, _)| n == name).and_then(|(_, v)| DateTime::parse_from_rfc3339(&v).ok()).map(|t| t.timestamp_millis());
+                (at("startDate")?, at("endDate")?)
+            }
+            Source::Bbc { service } => {
+                let day = request.strip_prefix("https://rms.api.bbc.co.uk/v2/experience/inline/schedules/")?.strip_prefix(service.as_str())?.strip_prefix('/')?;
+                let day = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+                (london_to_utc(day.and_time(NaiveTime::MIN))?, london_to_utc(day.succ_opt()?.and_time(NaiveTime::MIN))?)
+            }
+            _ => return None,
+        };
+        (from < to).then_some((from, to))
+    }
+
     /// Whether `request`'s shows only fill in what's missing from the others' (their
     /// pictures), rather than being shows of their own.
     fn fills_in(request: &str) -> bool {
@@ -171,6 +231,7 @@ impl Lineup {
                     last.about = last.about.take().or(s.about);
                     last.image = last.image.take().or(s.image);
                     last.details = last.details.take().or(s.details);
+                    last.key = last.key.take().or(s.key);
                 }
                 _ => out.push(s),
             }
@@ -256,6 +317,7 @@ impl Lineup {
                 s.hosts = s.hosts.take().or(e.hosts);
                 s.about = s.about.take().or(e.about);
                 s.image = s.image.take().or(e.image);
+                s.key = s.key.take().or(e.key);
             }
         }
     }
@@ -375,7 +437,7 @@ fn non_empty(text: Option<&str>) -> Option<String> {
 }
 
 /// "Show w/ Host (R)" as the show ("Show (R)") and who presents it.
-fn split_hosts(title: &str) -> (String, Option<String>) {
+pub(crate) fn split_hosts(title: &str) -> (String, Option<String>) {
     let title = clean(title);
     let (body, rerun) = match title.strip_suffix("(R)") {
         Some(b) => (b.trim_end(), " (R)"),
@@ -403,6 +465,7 @@ fn nts_item(v: &Value, details: bool) -> Option<Show> {
         show.image = nts_picture(d);
     }
     show.details = v.get("links").and_then(Value::as_array).and_then(|ls| ls.iter().find(|l| s(l, "rel") == Some("details"))).and_then(|l| s(l, "href")).filter(|h| is_nts_episode(h)).map(str::to_owned);
+    show.key = show.details.as_deref().and_then(nts_alias);
     Some(show)
 }
 
@@ -416,11 +479,18 @@ fn is_nts_episode(url: &str) -> bool {
     url.starts_with("https://www.nts.live/api/v2/shows/") && url.contains("/episodes/")
 }
 
+/// The show an NTS episode's address is of: `…/shows/<alias>/episodes/…`.
+fn nts_alias(url: &str) -> Option<String> {
+    let alias = url.strip_prefix("https://www.nts.live/api/v2/shows/")?.split('/').next()?;
+    (!alias.is_empty()).then(|| alias.to_owned())
+}
+
 /// One episode, as NTS's details of it: what it's about and its picture, at its start.
 fn nts_episode(v: &Value) -> Option<Show> {
     let start_ms = time_ms(s(v, "broadcast"))?;
     let (title, hosts) = split_hosts(s(v, "name")?);
-    Some(Show { title, hosts, start_ms, end_ms: start_ms, about: non_empty(s(v, "description")), image: nts_picture(v), details: None })
+    let key = s(v, "show_alias").filter(|a| !a.is_empty()).map(str::to_owned);
+    Some(Show { title, hosts, start_ms, end_ms: start_ms, about: non_empty(s(v, "description")), image: nts_picture(v), details: None, key })
 }
 
 fn nts_live(v: &Value, channel: u8) -> Option<Vec<Show>> {
@@ -454,6 +524,8 @@ fn bbc(v: &Value) -> Option<Vec<Show>> {
                     about: non_empty(synopsis).or_else(|| non_empty(s(titles, "secondary"))),
                     image: s(i, "image_url").map(|u| u.replace("{recipe}", &format!("{IMAGE_PX}x{IMAGE_PX}"))),
                     details: None,
+                    // The brand's or series' PID: the same for each episode.
+                    key: i.get("container").and_then(|c| s(c, "id")).filter(|id| !id.is_empty()).map(str::to_owned),
                 })
             })
             .collect(),
@@ -482,12 +554,14 @@ fn rinse(v: &Value, mount: &str) -> Option<Vec<Show>> {
                 let title = s(e, "title")?;
                 let start_ms = rinse_start(title, s(e, "episodeDate"), s(e, "episodeTime"))?;
                 let minutes = e.get("episodeLength")?.as_i64().filter(|m| *m > 0)?;
-                let show = e.get("parentShow").and_then(|p| p.get(0)).and_then(|p| s(p, "title"));
+                let parent = e.get("parentShow").and_then(|p| p.get(0));
+                let show = parent.and_then(|p| s(p, "title"));
+                let key = parent.and_then(|p| s(p, "slug").or_else(|| s(p, "id"))).filter(|k| !k.is_empty()).map(str::to_owned);
                 let name = show.map(clean).filter(|t| !t.is_empty()).unwrap_or_else(|| clean(title.split(" - ").next().unwrap_or(title)));
                 let about = non_empty(s(e, "extract")).or_else(|| non_empty(s(e, "displayTitle"))).or_else(|| non_empty(s(e, "subtitle")));
                 // The episode's own picture, else its show's.
                 let image = rinse_image(e).or_else(|| e.get("parentShow").and_then(|p| p.get(0)).and_then(rinse_image));
-                Some(Show { title: name, hosts: None, start_ms, end_ms: start_ms + minutes * 60_000, about, image, details: None })
+                Some(Show { title: name, hosts: None, start_ms, end_ms: start_ms + minutes * 60_000, about, image, details: None, key })
             })
             .collect(),
     )
@@ -609,7 +683,7 @@ fn wwfm_items(items: &[Value]) -> Vec<Show> {
             let start_ms = london_to_utc(day.and_time(time))?;
             let minutes = i.get("duration")?.as_i64().filter(|m| *m > 0)?;
             let image = s(i, "picture").filter(|p| p.starts_with("https://")).map(imgix_square);
-            Some(Show { title: clean(s(i, "name")?), hosts: None, start_ms, end_ms: start_ms + minutes * 60_000, about: None, image, details: None })
+            Some(Show { title: clean(s(i, "name")?), hosts: None, start_ms, end_ms: start_ms + minutes * 60_000, about: None, image, details: None, key: None })
         })
         .collect()
 }
@@ -635,6 +709,8 @@ fn radiocult(v: &Value) -> Option<Vec<Show>> {
                     about: i.get("description").and_then(doc_text),
                     image: None,
                     details: None,
+                    // A recurring show's slot, the same each time it airs.
+                    key: s(i, "originalId").or_else(|| s(i, "id")).filter(|k| !k.is_empty()).map(str::to_owned),
                 })
             })
             .collect(),
@@ -834,6 +910,24 @@ mod tests {
         assert!(wwfm_page("<html></html>").is_none());
         assert!(Lineup::from_responses(&src, [(reqs[0].as_str(), RADIOCULT), (reqs[1].as_str(), "<html>")]).is_ok());
         assert_eq!(doc_text(&serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Deep cuts"}]},{"type":"paragraph","content":[{"type":"text","text":"and more"}]}]})).as_deref(), Some("Deep cuts and more"));
+    }
+
+    #[test]
+    fn each_show_has_its_id_at_the_station() {
+        let nts = Source::Nts { channel: 1 };
+        let reqs = nts.requests(0);
+        let lineup = Lineup::from_responses(&nts, [(reqs[0].as_str(), NTS_LIVE), (reqs[1].as_str(), NTS_SCHEDULE)]).unwrap();
+        assert_eq!(lineup.on_at(at("2026-12-04T10:45:00Z")).unwrap().key.as_deref(), Some("breakfast"));
+        assert!(lineup.shows.iter().all(|s| s.key.is_some()));
+        assert_eq!(nts_episode(&serde_json::from_str(NTS_EPISODE).unwrap()).unwrap().key.as_deref(), Some("guests"));
+        let bbc = Lineup::from_responses(&Source::Bbc { service: "bbc_6music".into() }, [("x", BBC)]).unwrap();
+        assert_eq!(bbc.shows.iter().find(|s| s.title == "6 Music's Jukebox").unwrap().key.as_deref(), Some("b00rz6v1"));
+        let kool = Lineup::from_responses(&Source::Rinse { mount: "https://admin.stream.rinse.fm/proxy/kool/stream".into() }, [("x", RINSE)]).unwrap();
+        assert_eq!(kool.shows.iter().find(|s| s.title == "Teej").unwrap().key.as_deref(), Some("teej"));
+        let wwfm = Lineup::from_responses(&Source::Radiocult { station: "worldwide-fm".into() }, [("x", RADIOCULT)]).unwrap();
+        assert_eq!(wwfm.shows[0].key.as_deref(), Some("0e22e8a6-0120-45ca-9ec7-af1a733648b1"));
+        assert_eq!(Source::Nts { channel: 2 }.network(), Source::Nts { channel: 1 }.network());
+        assert_ne!(Source::Radiocult { station: "a".into() }.network(), Source::Radiocult { station: "b".into() }.network());
     }
 
     #[test]

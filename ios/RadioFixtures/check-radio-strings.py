@@ -11,7 +11,7 @@ def main():
     strings = json.loads(catalog.read_text())["strings"]
     build = Path(sys.argv[1])
     missing = set()
-    for name in ("RadioStream", "RadioDebugView", "RadioView", "RadioOnAirView", "RadioStationsView", "RadioTapeView",
+    for name in ("RadioStream", "RadioAlerts", "RadioDebugView", "RadioView", "RadioOnAirView", "RadioStationsView", "RadioTapeView",
                  "HandoffModel", "DevicesSettingsView", "DevicePickerSheet", "RemoteNowPlaying"):
         keys = {
             item["key"]

@@ -20,6 +20,7 @@ struct RadioStationsView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 16) {
                     ForEach(radio.stations) { StationCell(station: $0) }
                 }
+                FollowingList().padding(.top, 10)
                 Text("Heard on the radio").font(.title3.bold()).padding(.top, 10)
                 if radio.captures.isEmpty {
                     Text("Nothing heard yet. Play a station and turn on What's this song?")
@@ -201,5 +202,54 @@ struct CaptureCard: View {
             return Text("Just identified · \(RadioFormat.clock(capture.heard_at_ms)) · \(capture.station)")
         }
         return Text(verbatim: "\(RadioFormat.aired(capture.heard_at_ms)) · \(capture.station)")
+    }
+}
+
+/// The shows followed, each with when it's next on, to unfollow; and the heads-up.
+private struct FollowingList: View {
+    @EnvironmentObject private var alerts: RadioAlerts
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Following").font(.title3.bold())
+            if alerts.follows.isEmpty {
+                Text("Follow a show from On air to get a notification when it starts.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                if alerts.denied {
+                    Text("Notifications are off for Peach Music. Turn them on in Settings.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(alerts.follows) { follow in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: follow.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            nextLine(follow).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        Button { alerts.unfollow(follow.id) } label: {
+                            Image(systemName: "xmark").font(.footnote.weight(.semibold)).foregroundStyle(.secondary).frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Unfollow \(follow.title)"))
+                    }
+                    .padding(.vertical, 4).padding(.horizontal, 12)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                Toggle("Also notify me 5 minutes before", isOn: $alerts.headsUp)
+                    .font(.subheadline)
+                    .tint(.pink)
+            }
+        }
+    }
+
+    private func nextLine(_ follow: RadioFollow) -> Text {
+        if let next = alerts.next[follow.id], next.start_ms <= Int64(Date().timeIntervalSince1970 * 1_000) {
+            return Text("On now on \(next.station_name)")
+        }
+        if let next = alerts.next[follow.id] {
+            return Text("Next: \(RadioFormat.day(next.start_ms)) on \(next.station_name)")
+        }
+        return alerts.reading ? Text("Looking for its next airing") : Text("Not on in the next two weeks")
     }
 }

@@ -87,6 +87,7 @@ struct RadioOnAirView: View {
                         Text("Next: \(RadioFormat.title(next)) at \(RadioFormat.clock(next.start_ms))")
                             .font(.footnote.weight(.semibold)).lineLimit(1)
                     }
+                    FollowButton(show: show, station: station).padding(.top, 4)
                 } else if !station.about.isEmpty {
                     Text(verbatim: station.about).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -161,9 +162,52 @@ private struct ShowSchedule: View {
                 Text(verbatim: show.about ?? RadioFormat.hours(show)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
+            if RadioAlerts.canFollow(on: station.url) {
+                FollowButton(show: show, station: station, compact: true)
+            }
         }
         .padding(.vertical, 6).padding(.horizontal, 8)
         .background(on ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+/// Follow / Following for a show: a notification each time it starts. Compact, a bell
+/// for a row of the line-up.
+private struct FollowButton: View {
+    @EnvironmentObject private var alerts: RadioAlerts
+    let show: RadioShow
+    let station: RadioStation
+    var compact = false
+
+    var body: some View {
+        if RadioAlerts.canFollow(on: station.url) {
+            let id = alerts.followIDs([show], on: station.url).first ?? nil
+            let action = {
+                if let id { alerts.unfollow(id) } else { alerts.follow(show, on: station) }
+            }
+            Group {
+                if compact {
+                    Button(action: action) {
+                        Image(systemName: id == nil ? "bell" : "bell.fill")
+                            .font(.body)
+                            .foregroundStyle(id == nil ? Color.secondary : Color.pink)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                } else if id == nil {
+                    Button(action: action) { Label("Follow", systemImage: "bell").font(.subheadline.weight(.semibold)) }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button(action: action) { Label("Following", systemImage: "bell.fill").font(.subheadline.weight(.semibold)) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .tint(.pink)
+            .accessibilityLabel(id == nil ? Text("Follow \(show.title)") : Text("Unfollow \(show.title)"))
+            .accessibilityHint(id == nil ? Text("Get a notification when it starts") : Text(verbatim: ""))
+        }
     }
 }
 

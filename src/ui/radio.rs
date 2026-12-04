@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod bar;
+mod follow;
 mod on_air;
 mod shows;
 mod stations;
@@ -70,6 +71,8 @@ pub struct RadioUi {
     pending_capture: Option<PendingCapture>,
     /// The picture fetched for the OS's media controls, where the OS can't fetch it itself.
     media_cover: Option<MediaCover>,
+    /// A followed show's notification 5 minutes before it starts, as well as at its start.
+    pub(super) heads_up: bool,
 }
 
 struct PendingCapture {
@@ -125,6 +128,7 @@ pub(super) fn logic(app: &mut App) {
     if app.radio_ui.front && !was && app.np_open {
         app.actions.push(Action::OpenNowPlaying(false));
     }
+    follow::logic(app);
     let gain = app.audio.slider_gain();
     if app.radio_ui.gain != Some(gain) {
         app.radio_ui.gain = Some(gain);
@@ -154,6 +158,10 @@ pub(super) enum View {
 }
 
 impl RadioUi {
+    pub(super) fn new(heads_up: bool) -> Self {
+        Self { heads_up, ..Default::default() }
+    }
+
     pub(super) fn enter(&mut self) {
         self.view = View::default();
         self.scrub = None;
@@ -957,6 +965,11 @@ fn tune_mode(app: &mut App, station: Station, paused: bool) {
     }
     hush_songs(app);
     app.radio.play(station, paused);
+}
+
+/// A followed show's notification was pressed: its station is on, live. Whether one was.
+pub(super) fn notification_opened(app: &mut App) -> bool {
+    follow::opened(app)
 }
 
 pub(super) fn generation(app: &App) -> u64 { app.radio_ui.generation }

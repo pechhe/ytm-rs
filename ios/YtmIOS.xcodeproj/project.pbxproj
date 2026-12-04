@@ -35,6 +35,8 @@
 		A10000210000000000000001 /* RadioDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000210000000000000001 /* RadioDecoder.swift */; };
 		A10000220000000000000001 /* RadioOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000220000000000000001 /* RadioOutput.swift */; };
 		A10000230000000000000001 /* RadioRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000230000000000000001 /* RadioRecognition.swift */; };
+		A100004B0000000000000001 /* RadioAlerts.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004B0000000000000001 /* RadioAlerts.swift */; };
+		A100004C0000000000000001 /* RadioAlertPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004C0000000000000001 /* RadioAlertPlan.swift */; };
 		A10000240000000000000001 /* RadioModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000240000000000000001 /* RadioModel.swift */; };
 		A10000480000000000000001 /* RadioTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000480000000000000001 /* RadioTimeline.swift */; };
 		A10000490000000000000001 /* RadioCadence.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000490000000000000001 /* RadioCadence.swift */; };
@@ -82,6 +84,8 @@
 		A20000210000000000000001 /* RadioDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioDecoder.swift; sourceTree = "<group>"; };
 		A20000220000000000000001 /* RadioOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioOutput.swift; sourceTree = "<group>"; };
 		A20000230000000000000001 /* RadioRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioRecognition.swift; sourceTree = "<group>"; };
+		A200004B0000000000000001 /* RadioAlerts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioAlerts.swift; sourceTree = "<group>"; };
+		A200004C0000000000000001 /* RadioAlertPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioAlertPlan.swift; sourceTree = "<group>"; };
 		A20000240000000000000001 /* RadioModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioModel.swift; sourceTree = "<group>"; };
 		A20000480000000000000001 /* RadioTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioTimeline.swift; sourceTree = "<group>"; };
 		A20000490000000000000001 /* RadioCadence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioCadence.swift; sourceTree = "<group>"; };
@@ -134,6 +138,8 @@
 				A20000210000000000000001 /* RadioDecoder.swift */,
 				A20000220000000000000001 /* RadioOutput.swift */,
 				A20000230000000000000001 /* RadioRecognition.swift */,
+				A200004B0000000000000001 /* RadioAlerts.swift */,
+				A200004C0000000000000001 /* RadioAlertPlan.swift */,
 				A20000240000000000000001 /* RadioModel.swift */,
 				A20000480000000000000001 /* RadioTimeline.swift */,
 				A20000490000000000000001 /* RadioCadence.swift */,
@@ -242,6 +248,8 @@
 				A10000210000000000000001 /* RadioDecoder.swift in Sources */,
 				A10000220000000000000001 /* RadioOutput.swift in Sources */,
 				A10000230000000000000001 /* RadioRecognition.swift in Sources */,
+				A100004B0000000000000001 /* RadioAlerts.swift in Sources */,
+				A100004C0000000000000001 /* RadioAlertPlan.swift in Sources */,
 				A10000240000000000000001 /* RadioModel.swift in Sources */,
 				A10000480000000000000001 /* RadioTimeline.swift in Sources */,
 				A10000490000000000000001 /* RadioCadence.swift in Sources */,
