@@ -83,6 +83,32 @@ pub struct TrackInput {
     pub first_artist: Option<String>,
 }
 
+/// Whether `credit` names `first` first: all of it, or it then a break ("Diplo, …", "Diplo &
+/// …", "Diplo feat. …"), not a longer name ("Diplomat"), case and Unicode form aside. A
+/// song's kept first artist counts only while its credit does this: an older build that
+/// changes the credit leaves the name beside it as it was.
+pub fn credit_starts_with(credit: &str, first: &str) -> bool {
+    let (credit, first) = (folded(credit), folded(first));
+    !first.is_empty() && credit.starts_with(&first) && credit[first.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric())
+}
+
+/// Whether two artists' names are the same one, case and Unicode form aside.
+pub fn same_name(a: &str, b: &str) -> bool {
+    folded(a) == folded(b)
+}
+
+fn folded(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.trim().nfc().collect::<String>().to_lowercase()
+}
+
+impl TrackRecord {
+    /// The first credited artist's name, while the credit still starts with it.
+    pub fn trusted_first_artist(&self) -> Option<&str> {
+        self.first_artist.as_deref().filter(|f| credit_starts_with(&self.artist, f))
+    }
+}
+
 /// Cross-device sync snapshot (Mac <-> iOS via iCloud Drive or JSON file).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SyncSnapshot {
@@ -546,6 +572,23 @@ impl LibraryDb {
         Self::write_track(&self.conn.lock().unwrap(), track, liked)
     }
 
+    /// The first artist a song keeps once `artist` (empty: the credit it has) and
+    /// `incoming` are written: either, only while the credit starts with it, and the one
+    /// kept over a broader one ("Diplo" over "Diplo & DJ Fresh", a capture's whole credit).
+    fn first_artist_after(conn: &Connection, video_id: &str, artist: &str, incoming: Option<&str>) -> Result<Option<String>> {
+        let kept: Option<(String, Option<String>)> =
+            conn.query_row("SELECT artist, first_artist FROM tracks WHERE video_id = ?1", [video_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let credit = if artist.is_empty() { kept.as_ref().map_or("", |(a, _)| a.as_str()) } else { artist };
+        let trusted = |f: &&str| credit_starts_with(credit, f);
+        let incoming = incoming.filter(trusted);
+        let kept = kept.as_ref().and_then(|(_, f)| f.as_deref()).filter(trusted);
+        Ok(match (incoming, kept) {
+            (Some(new), Some(old)) if !same_name(new, old) && credit_starts_with(new, old) => Some(old),
+            (new, old) => new.or(old),
+        }
+        .map(str::to_owned))
+    }
+
     fn write_track(conn: &Connection, track: &TrackInput, liked: Option<bool>) -> Result<()> {
         let now = now_unix();
         let liked_at = match liked {
@@ -568,11 +611,7 @@ impl LibraryDb {
                     WHEN excluded.artist != '' AND excluded.artist != tracks.artist THEN NULL
                     ELSE tracks.artist_id
                 END,
-                first_artist = CASE
-                    WHEN excluded.first_artist IS NOT NULL THEN excluded.first_artist
-                    WHEN excluded.artist != '' AND excluded.artist != tracks.artist THEN NULL
-                    ELSE tracks.first_artist
-                END,
+                first_artist = ?14,
                 duration_secs = COALESCE(excluded.duration_secs, tracks.duration_secs),
                 art_url = COALESCE(excluded.art_url, tracks.art_url),
                 is_upload = MAX(tracks.is_upload, excluded.is_upload),
@@ -601,7 +640,7 @@ impl LibraryDb {
                 },
                 track.album_id,
                 track.artist_id,
-                track.first_artist,
+                Self::first_artist_after(conn, &track.video_id, &track.artist, track.first_artist.as_deref())?,
             ],
         )?;
         Ok(())
@@ -864,6 +903,13 @@ impl LibraryDb {
                 album_id: r.get(22)?,
                 artist_id: r.get(23)?,
                 first_artist: r.get(24)?,
+            })
+            .map(|mut t| {
+                // An older build may have changed the credit since.
+                if t.trusted_first_artist().is_none() {
+                    t.first_artist = None;
+                }
+                t
             })
         })?;
         let mut out = Vec::new();
@@ -2008,8 +2054,7 @@ impl LibraryDb {
                         album_id = COALESCE(tracks.album_id, excluded.album_id),
                         artist_id = CASE WHEN excluded.artist != '' AND excluded.artist != tracks.artist
                             THEN excluded.artist_id ELSE COALESCE(tracks.artist_id, excluded.artist_id) END,
-                        first_artist = CASE WHEN excluded.artist != '' AND excluded.artist != tracks.artist
-                            THEN excluded.first_artist ELSE COALESCE(tracks.first_artist, excluded.first_artist) END",
+                        first_artist = ?25",
                     params![
                         t.video_id,
                         t.title,
@@ -2035,7 +2080,7 @@ impl LibraryDb {
                         t.first_played_at,
                         t.album_id,
                         t.artist_id,
-                        t.first_artist,
+                        Self::first_artist_after(&tx, &t.video_id, &t.artist, t.first_artist.as_deref())?,
                     ],
                 )?;
                 merged += 1;
@@ -2250,7 +2295,9 @@ fn capture_input(json: &str) -> Option<TrackInput> {
         is_upload: false,
         album_id: text(&v["album"]["id"]),
         artist_id: text(&v["artists"][0]["id"]),
-        first_artist: text(&v["artists"][0]["name"]),
+        // Named beside a credit kept whole (an iPhone's match); else the first of a credit
+        // read link by link. One name alone may be a whole credit ("Diplo & DJ Fresh").
+        first_artist: text(&v["first_artist"]).or_else(|| (artists.len() > 1).then(|| artists[0].to_owned())),
     })
 }
 
@@ -2981,19 +3028,48 @@ mod tests {
         let song = |artist: &str, first_artist: Option<&str>| TrackInput {
             video_id: "v1".into(), title: "Earthquake".into(), artist: artist.into(), first_artist: first_artist.map(str::to_owned), ..Default::default()
         };
+        let stored = |db: &LibraryDb| db.conn.lock().unwrap().query_row("SELECT first_artist FROM tracks", [], |r| r.get::<_, Option<String>>(0)).unwrap();
         db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
         assert_eq!(first(&db).as_deref(), Some("Diplo"));
         db.upsert_track(&song("Diplo & DJ Fresh", None), None).unwrap();
         assert_eq!(first(&db).as_deref(), Some("Diplo"), "kept while the credit is");
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo & DJ Fresh")), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"), "not replaced by a broader one (a capture's whole credit)");
+        db.upsert_track(&song("", Some("Diplomat")), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"), "nor by one the credit doesn't start with");
         db.upsert_track(&song("Someone Else", None), None).unwrap();
         assert_eq!(first(&db), None, "a new credit's first artist isn't the old one's");
+        // A broad one gives way to a narrower one.
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo & DJ Fresh")), None).unwrap();
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("diplo")), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("diplo"));
+        // An older build changes the credit and leaves the column as it was: the name no
+        // longer counts, read or written over.
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE tracks SET artist = 'Someone Else'", []).unwrap();
+        assert_eq!((stored(&db).as_deref(), first(&db)), (Some("Diplo"), None));
+        assert_eq!(db.all_tracks().unwrap()[0].trusted_first_artist(), None);
+        db.upsert_track(&song("Someone Else", None), None).unwrap();
+        assert_eq!(stored(&db), None, "dropped once written again");
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
         let other = LibraryDb::open_in_memory().unwrap();
         other.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
         db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
         assert_eq!(first(&db).as_deref(), Some("Diplo"));
-        // A capture's match names its first artist.
+        // A capture's match names its first artist: link by link, or beside a whole credit.
         let input = capture_input(r#"{"id":"v2","title":"T","artists":[{"name":"Diplo"},{"name":"DJ Fresh","id":"UCfresh"}]}"#).unwrap();
         assert_eq!((input.first_artist.as_deref(), input.artist_id), (Some("Diplo"), None));
+        let input = capture_input(r#"{"id":"v1","title":"T","artists":[{"name":"Diplo & DJ Fresh"}],"first_artist":"Diplo"}"#).unwrap();
+        assert_eq!((input.artist.as_str(), input.first_artist.as_deref()), ("Diplo & DJ Fresh", Some("Diplo")));
+        // An older iPhone's, its credit whole as one name: none, and the song's kept.
+        let old = r#"{"id":"v1","title":"T","artists":[{"name":"Diplo & DJ Fresh","id":"UCdiplo"}]}"#;
+        assert_eq!(capture_input(old).unwrap().first_artist, None);
+        let capture = |json: &str| RadioCapture {
+            id: uuid::Uuid::new_v4().to_string(), station: "S".into(), heard_at_ms: 1, title: "T".into(), artist: "A".into(), track_json: Some(json.into()), sure: true,
+        };
+        db.add_radio_capture(&capture(old)).unwrap();
+        db.add_radio_capture(&capture(r#"{"id":"v1","title":"T","artists":[{"name":"Diplo & DJ Fresh"}],"first_artist":"Diplo & DJ Fresh"}"#)).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"), "a capture never widens it");
     }
 
     #[test]

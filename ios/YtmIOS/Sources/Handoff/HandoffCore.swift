@@ -22,6 +22,10 @@ struct HandoffTrack: Codable, Equatable {
     /// The first credited artist's page (`UC…`), if the sender knows it. Optional on the
     /// wire: an older peer neither sends nor reads it, and the core drops one that isn't an id.
     var artist_id: String? = nil
+    /// The first credited artist's name, if the sender knows it: `artists` is the credit as
+    /// shown, which can name several in one ("Diplo & DJ Fresh"). Optional on the wire, as
+    /// `artist_id`.
+    var first_artist: String? = nil
 
     /// `artist_id`, if it's an id: as the core's, 1–64 letters, digits, `_` and `-`.
     var artistID: String? {
@@ -32,17 +36,20 @@ struct HandoffTrack: Codable, Equatable {
 
 extension HandoffTrack {
     private enum CodingKeys: String, CodingKey {
-        case video_id, title, artists, album, artwork_url, duration_ms, artist_id
+        case video_id, title, artists, album, artwork_url, duration_ms, artist_id, first_artist
     }
 
-    /// As synthesized, but an `artist_id` that isn't a string (a number, say) reads as none
-    /// rather than losing the State, as the core reads it.
+    /// As synthesized, but an `artist_id` or `first_artist` that isn't a string (a number,
+    /// say) reads as none rather than losing the State, as the core reads it, as does an
+    /// empty name.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(video_id: try c.decode(String.self, forKey: .video_id), title: try c.decode(String.self, forKey: .title),
                   artists: try c.decode([String].self, forKey: .artists), album: try c.decodeIfPresent(String.self, forKey: .album),
                   artwork_url: try c.decodeIfPresent(String.self, forKey: .artwork_url), duration_ms: try c.decode(UInt64.self, forKey: .duration_ms),
-                  artist_id: (try? c.decodeIfPresent(String.self, forKey: .artist_id)) ?? nil)
+                  artist_id: (try? c.decodeIfPresent(String.self, forKey: .artist_id)) ?? nil,
+                  first_artist: ((try? c.decodeIfPresent(String.self, forKey: .first_artist)) ?? nil)
+                      .flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 })
     }
 }
 

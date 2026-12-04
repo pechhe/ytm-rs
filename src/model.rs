@@ -60,6 +60,15 @@ pub struct Track {
     /// as the song YouTube Music matched it to, and the like is the video's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stands_for: Option<String>,
+    /// The first credited artist's name, where the credit is kept whole as shown ("Diplo
+    /// & DJ Fresh": a song kept in the library, or handed over) and its link doesn't name
+    /// them: what Go to Artist looks up without an id. It counts only while the credit
+    /// starts with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_artist: Option<String>,
+    /// One of the account's uploads, which has no artist page on YouTube Music to find.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upload: bool,
 }
 
 impl Track {
@@ -77,6 +86,25 @@ impl Track {
     /// Diplo" with only Diplo linked is no id, not Diplo's).
     pub fn first_artist_id(&self) -> Option<&str> {
         self.artists.first()?.id.as_deref()
+    }
+
+    /// The first credited artist's name, where it's known: the one kept beside a whole
+    /// credit while the credit starts with it, else the first link's of a credit read with
+    /// its links (its names are each one artist's). A credit kept without either, split at
+    /// its commas, doesn't say.
+    pub fn first_artist_name(&self) -> Option<&str> {
+        let kept = self.first_artist.as_deref().filter(|f| ytm_core::library_db::credit_starts_with(&self.artist_line(), f));
+        kept.or_else(|| self.artists.iter().any(|a| a.id.is_some()).then(|| self.artists[0].name.as_str()))
+    }
+
+    /// One of the account's uploads, or a file here: neither has a YouTube Music artist page
+    /// to look for by name.
+    pub fn uploaded_or_local(&self) -> bool {
+        let uploads_page = |l: &Link| l.id.as_deref().is_some_and(crate::ytm::uploaded);
+        self.upload
+            || !crate::jam::is_video_id(&self.id)
+            || self.artists.iter().chain(&self.album).any(uploads_page)
+            || crate::ytm::upload_entity(&self.id).is_some()
     }
 }
 

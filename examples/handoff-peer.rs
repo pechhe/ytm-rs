@@ -276,7 +276,7 @@ async fn main() -> Result<()> {
                     "track" => {
                         let (id, title) = args.split_once(' ').unwrap_or((args, "Peer fixture"));
                         if id.is_empty() { println!("usage: track VIDEO_ID TITLE"); continue; }
-                        peer.state.track = Some(Track { video_id: id.into(), title: title.into(), artists: Vec::new(), album: None, artwork_url: None, duration_ms: 0, artist_id: None });
+                        peer.state.track = Some(Track { video_id: id.into(), title: title.into(), artists: Vec::new(), album: None, artwork_url: None, duration_ms: 0, artist_id: None, first_artist: None });
                         peer.state.radio = None;
                         peer.state.idle = false;
                         peer.state.playing = true;

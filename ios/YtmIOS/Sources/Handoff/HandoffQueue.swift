@@ -1,54 +1,56 @@
 import Foundation
 
-/// The songs a Handoff from the Mac plays here, as this library knows them.
+/// The songs a Handoff carries, as this library knows them and as it sends them.
 enum HandoffQueue {
     /// The song and what's up next, each as kept here where it is (its plays, its cues),
-    /// else as sent. A kept one without its artist's id takes the one sent with it while
-    /// the credits agree, as do its first artist's name: a song saved before ids were opens
-    /// the artist the Mac had.
+    /// else as sent, with what the sender knew of its first artist where this one doesn't
+    /// know it: a song saved before ids were opens the artist the Mac had.
     static func records(_ state: HandoffState, known: [TrackRecordDTO]) -> [TrackRecordDTO] {
         guard let first = state.track else { return [] }
         let kept = Dictionary(known.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
         return ([first] + state.upcoming).map { sent in kept[sent.video_id].map { filled($0, from: sent) } ?? record(sent) }
     }
 
-    /// The song as sent: its first artist's id is the credit's first name's.
+    /// A song kept here, as sent: its credit as shown, with its id and its first artist's
+    /// name where it has them.
+    static func sent(_ t: TrackRecordDTO) -> HandoffTrack {
+        HandoffTrack(video_id: t.video_id, title: t.title, artists: t.artist.isEmpty ? [] : [t.artist], album: t.album,
+                     artwork_url: t.art_url, duration_ms: UInt64(t.duration_secs ?? 0) * 1_000, artist_id: t.artist_id,
+                     first_artist: t.trustedFirstArtist)
+    }
+
+    /// The song as sent.
     static func record(_ t: HandoffTrack) -> TrackRecordDTO {
-        TrackRecordDTO(video_id: t.video_id, title: t.title, artist: t.artists.joined(separator: ", "), album: t.album,
-                       duration_secs: t.duration_ms > 0 ? UInt32(t.duration_ms / 1_000) : nil, art_url: t.artwork_url,
-                       is_upload: false, liked_at: nil, first_seen_at: 0, play_count: 0, skip_count: 0, last_played_at: nil,
-                       release_year: nil, bpm: nil, musical_key: nil, beat_offset_ms: nil, outro_cue_ms: nil, intro_cue_ms: nil,
-                       source: "handoff", spotify_uri: nil, artist_id: t.artistID, first_artist: t.artists.first)
+        let credit = t.artists.joined(separator: ", ")
+        return TrackRecordDTO(video_id: t.video_id, title: t.title, artist: credit, album: t.album,
+                              duration_secs: t.duration_ms > 0 ? UInt32(t.duration_ms / 1_000) : nil, art_url: t.artwork_url,
+                              is_upload: false, liked_at: nil, first_seen_at: 0, play_count: 0, skip_count: 0, last_played_at: nil,
+                              release_year: nil, bpm: nil, musical_key: nil, beat_offset_ms: nil, outro_cue_ms: nil, intro_cue_ms: nil,
+                              source: "handoff", spotify_uri: nil, artist_id: t.artistID,
+                              first_artist: firstArtist(t).flatMap { ArtistName.starts(credit, with: $0) ? $0 : nil })
     }
 
-    /// `local`, with the sent song's artist's id where it has none and its credit starts
-    /// with the same first artist ("Diplo & DJ Fresh" here, ["Diplo", "DJ Fresh"] sent).
+    /// The first artist the sender names: the name it sends, else, with an id, the first
+    /// of its credit (an older Mac sends its names one link each). Without either it
+    /// doesn't say: a credit kept on the Mac split at its commas ("Tyler", "The Creator")
+    /// isn't one name per artist.
+    static func firstArtist(_ t: HandoffTrack) -> String? {
+        t.first_artist ?? (t.artistID != nil ? t.artists.first : nil)
+    }
+
+    /// `local`, with what the sent song knows of its first artist where it doesn't know it.
+    /// A first artist kept here counts over the sender's: its id is taken only for that
+    /// same name ("Simon & Garfunkel" kept, Simon's id sent: not taken). Without one, the
+    /// sender's name and id are, while the credit here starts with that name.
     static func filled(_ local: TrackRecordDTO, from sent: HandoffTrack) -> TrackRecordDTO {
-        guard local.artist_id == nil, let id = sent.artistID, let first = sent.artists.first,
-              credits(local.artist, first: first) else { return local }
+        guard let first = firstArtist(sent) else { return local }
         var out = local
-        out.artist_id = id
-        if out.first_artist == nil { out.first_artist = first }
+        if let mine = local.trustedFirstArtist {
+            if local.artist_id == nil, let id = sent.artistID, ArtistName.same(mine, first) { out.artist_id = id }
+        } else if ArtistName.starts(local.artist, with: first) {
+            out.first_artist = first
+            if local.artist_id == nil, let id = sent.artistID { out.artist_id = id }
+        }
         return out
-    }
-
-    /// The names a song kept here is sent with: its credit whole, as shown ("Tyler, The
-    /// Creator" is one artist), and its id the credit's; or, without its id but with its
-    /// first artist's name, that name first, so the Mac looks them up and not the credit.
-    static func artists(of t: TrackRecordDTO) -> [String] {
-        let credit = t.artist.trimmingCharacters(in: .whitespaces)
-        guard !credit.isEmpty else { return [] }
-        guard t.artist_id == nil, let first = t.first_artist?.trimmingCharacters(in: .whitespaces), first != credit,
-              credits(credit, first: first) else { return [credit] }
-        let rest = credit.dropFirst(first.count).drop { $0.isWhitespace || $0 == "," || $0 == "&" }
-        return rest.isEmpty ? [first] : [first, String(rest)]
-    }
-
-    /// Whether `credit` names `first` first: all of it, or it then a break ("Diplo, …",
-    /// "Diplo & …", "Diplo feat. …"), not a longer name ("Diplomat").
-    static func credits(_ credit: String, first: String) -> Bool {
-        let credit = credit.trimmingCharacters(in: .whitespaces), first = first.trimmingCharacters(in: .whitespaces)
-        guard !first.isEmpty, let range = credit.range(of: first, options: [.caseInsensitive, .anchored]) else { return false }
-        return credit[range.upperBound...].first.map { !$0.isLetter && !$0.isNumber } ?? true
     }
 }

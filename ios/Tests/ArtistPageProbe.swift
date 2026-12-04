@@ -260,42 +260,91 @@ struct ArtistPageProbe {
         let older = store.tracks.first { $0.video_id == "olderkept01" }
         check(older?.first_artist == nil && older.flatMap { ArtistRoute.of($0.toInput()) }?.name == "Doja Cat, The Weeknd",
               "kept before: the credit, which the lookup splits at its comma")
+
+        // An older build changed the credit and left the name: it doesn't count.
+        var changed = kept!.toInput()
+        changed = TrackInputDTO(video_id: changed.video_id, title: changed.title, artist: "Someone Else", album: nil, duration_secs: nil,
+                                art_url: nil, is_upload: false, first_artist: "Diplo")
+        check(changed.trustedFirstArtist == nil && ArtistRoute.of(changed)?.name == "Someone Else", "credit changed by an older build: its credit, not Diplo")
+        check(ArtistRoute.of(TrackInputDTO(video_id: "v", title: "t", artist: "Diplomat", album: nil, duration_secs: nil, art_url: nil, is_upload: false,
+                                           first_artist: "Diplo"))?.name == "Diplomat", "Diplo isn't Diplomat")
+        check(ArtistName.starts("Beyonc\u{E9} & JAY-Z", with: "BEYONCE\u{301}") && ArtistName.same("Straße", "straße") && !ArtistName.same("Simon", "Simon & Garfunkel"),
+              "names: case and Unicode form aside")
+
+        // A capture of it names its first artist as parsed, and never widens the one kept.
+        let partly = YtmTrack(videoId: "earthquake1", title: "Earthquake", artist: "Diplo & DJ Fresh", album: nil, durationSecs: nil, artURL: nil,
+                              setVideoId: nil, artistId: nil, firstArtist: "Diplo")
+        let json = try RadioRecognition.capture(partly)
+        let written = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        check(written?["first_artist"] as? String == "Diplo" && (written?["artists"] as? [[String: Any]])?.first?["name"] as? String == "Diplo & DJ Fresh"
+              && (written?["artists"] as? [[String: Any]])?.first?["id"] == nil, "capture: the credit as shown, Diplo beside it, no id")
+        let broad = #"{"id":"earthquake1","title":"Earthquake","artists":[{"name":"Diplo & DJ Fresh"}],"first_artist":"Diplo & DJ Fresh"}"#
+        let older0 = #"{"id":"earthquake1","title":"Earthquake","artists":[{"name":"Diplo & DJ Fresh","id":"UCdiplo"}]}"#
+        for (i, capture) in [json, broad, older0].enumerated() {
+            check(store.saveRadioCapture(RadioCapture(id: "c\(i)", station: "S", heard_at_ms: Int64(i), title: "Earthquake", artist: "Diplo & DJ Fresh",
+                                                      track_json: capture, sure: true)), "capture \(i) saved")
+        }
+        store.refresh()
+        check(store.tracks.first { $0.video_id == "earthquake1" }?.first_artist == "Diplo", "captured: Diplo kept, not widened to the credit")
     }
 
-    /// A song from the Mac that's kept here plays as kept, its plays and cues, with the
-    /// Mac's artist id where it has none, whether it's the song playing or one up next.
+    /// A song from the Mac that's kept here plays as kept, its plays and cues, with what the
+    /// Mac knew of its first artist where it doesn't know it, whether it's the song playing
+    /// or one up next; and a song goes to the Mac with its credit as shown.
     static func handedOver() {
-        func local(_ id: String, _ artist: String, artistID: String? = nil) -> TrackRecordDTO {
+        func local(_ id: String, _ artist: String, artistID: String? = nil, first: String? = nil) -> TrackRecordDTO {
             TrackRecordDTO(video_id: id, title: "Kept \(id)", artist: artist, album: nil, duration_secs: 200, art_url: nil, is_upload: false,
                            liked_at: nil, first_seen_at: 1, play_count: 7, skip_count: 0, last_played_at: nil, release_year: nil, bpm: 120,
-                           musical_key: nil, beat_offset_ms: nil, outro_cue_ms: nil, intro_cue_ms: nil, source: "ytm", spotify_uri: nil, artist_id: artistID)
+                           musical_key: nil, beat_offset_ms: nil, outro_cue_ms: nil, intro_cue_ms: nil, source: "ytm", spotify_uri: nil,
+                           artist_id: artistID, first_artist: first)
         }
-        func sent(_ id: String, _ artists: [String], _ artistID: String?) -> HandoffTrack {
-            HandoffTrack(video_id: id, title: "Sent \(id)", artists: artists, album: nil, artwork_url: nil, duration_ms: 200_000, artist_id: artistID)
+        func sent(_ id: String, _ artists: [String], _ artistID: String?, first: String? = nil) -> HandoffTrack {
+            HandoffTrack(video_id: id, title: "Sent \(id)", artists: artists, album: nil, artwork_url: nil, duration_ms: 200_000, artist_id: artistID,
+                         first_artist: first)
         }
         var state = HandoffState.idle(HandoffDevice(id: "", name: "", kind: "mac"))
-        state.track = sent("current0001", ["Diplo", "DJ Fresh"], "UCdiplo")
-        state.upcoming = [sent("upcoming001", ["Tyler, The Creator"], "UCtyler"), sent("uncached001", ["Phoenix"], "UCphoenix"),
-                          sent("otherartist", ["Diplo"], "UCdiplo"), sent("hasitsown01", ["Doja Cat"], "UCsent"),
-                          sent("longername1", ["Diplo"], "UCdiplo")]
+        state.track = sent("current0001", ["Diplo", "DJ Fresh"], "UCdiplo", first: "Diplo")
+        state.upcoming = [
+            sent("upcoming001", ["Tyler, The Creator"], "UCtyler"), sent("uncached001", ["Phoenix"], "UCphoenix"),
+            sent("otherartist", ["Diplo"], "UCdiplo"), sent("hasitsown01", ["Doja Cat"], "UCsent"), sent("longername1", ["Diplo"], "UCdiplo"),
+            sent("simongarfun", ["Simon", "Garfunkel"], "UCsimon", first: "Simon"), sent("duoitself01", ["Simon & Garfunkel"], "UCduo", first: "simon & garfunkel"),
+            sent("noidsent001", ["DJ Fresh", "Diplo"], nil, first: "DJ Fresh"), sent("splitonmac1", ["Tyler", "The Creator"], nil),
+            sent("stalehere01", ["Diplo", "DJ Fresh"], "UCdiplo", first: "Diplo"),
+        ]
         let known = [local("current0001", "Diplo & DJ Fresh"), local("upcoming001", "Tyler, The Creator"),
-                     local("otherartist", "Someone Else"), local("hasitsown01", "Doja Cat", artistID: "UCkept"), local("longername1", "Diplomat")]
+                     local("otherartist", "Someone Else"), local("hasitsown01", "Doja Cat", artistID: "UCkept"), local("longername1", "Diplomat"),
+                     local("simongarfun", "Simon & Garfunkel", first: "Simon & Garfunkel"), local("duoitself01", "Simon & Garfunkel", first: "Simon & Garfunkel"),
+                     local("noidsent001", "DJ Fresh & Diplo"), local("splitonmac1", "Tyler, The Creator"),
+                     local("stalehere01", "Diplo & DJ Fresh", first: "Someone Else")]
         let items = HandoffQueue.records(state, known: known)
         let by = Dictionary(uniqueKeysWithValues: items.map { ($0.video_id, $0) })
-        check(items.map(\.video_id) == ["current0001", "upcoming001", "uncached001", "otherartist", "hasitsown01", "longername1"], "handed over: the queue in order")
+        check(items.map(\.video_id) == ([state.track!] + state.upcoming).map(\.video_id), "handed over: the queue in order")
         check(by["current0001"]?.artist_id == "UCdiplo" && by["current0001"]?.first_artist == "Diplo" && by["current0001"]?.play_count == 7,
-              "handed over: the song playing, kept here, takes the Mac's id and stays as kept")
+              "handed over: the song playing, kept here, takes the Mac's id and name and stays as kept")
         check(by["upcoming001"]?.artist_id == "UCtyler" && by["upcoming001"]?.title == "Kept upcoming001", "handed over: a song up next, kept here, takes the Mac's id")
         check(by["uncached001"]?.artist_id == "UCphoenix" && by["uncached001"]?.source == "handoff", "handed over: one not kept here, as sent")
         check(by["otherartist"]?.artist_id == nil, "handed over: a credit that doesn't agree takes no id")
         check(by["hasitsown01"]?.artist_id == "UCkept", "handed over: one with its own id keeps it")
         check(by["longername1"]?.artist_id == nil, "handed over: Diplo isn't Diplomat")
-        // And sent from here: the first artist's name first, where it's known and the id isn't.
-        var partly = local("earthquake1", "Diplo & DJ Fresh")
-        partly.first_artist = "Diplo"
-        check(HandoffQueue.artists(of: partly) == ["Diplo", "DJ Fresh"], "sent: a partly linked song, its first artist first (\(HandoffQueue.artists(of: partly)))")
-        check(HandoffQueue.artists(of: local("t", "Tyler, The Creator", artistID: "UCtyler")) == ["Tyler, The Creator"], "sent: with its id, the credit whole")
-        check(HandoffQueue.artists(of: local("o", "Doja Cat, The Weeknd")) == ["Doja Cat, The Weeknd"], "sent: kept before, the credit whole")
+        check(by["simongarfun"]?.artist_id == nil && by["simongarfun"]?.first_artist == "Simon & Garfunkel",
+              "handed over: Simon & Garfunkel kept as one artist doesn't take Simon's id")
+        check(by["duoitself01"]?.artist_id == "UCduo", "handed over: the same first artist, case aside, takes its id")
+        check(by["noidsent001"]?.artist_id == nil && by["noidsent001"]?.first_artist == "DJ Fresh", "handed over: no id sent, the name kept all the same")
+        check(by["splitonmac1"]?.first_artist == nil, "handed over: no id and no name sent, the names a split credit's, not taken")
+        check(by["stalehere01"]?.artist_id == "UCdiplo" && by["stalehere01"]?.first_artist == "Diplo", "handed over: a name here that no longer counts gives way")
+        let record = HandoffQueue.record(sent("v", ["Diplo & DJ Fresh"], nil, first: "Diplo"))
+        check(record.artist == "Diplo & DJ Fresh" && record.first_artist == "Diplo", "handed over, not kept: the credit as sent, its first artist's name beside it")
+
+        // And sent from here: the credit as shown, the name beside it while it counts.
+        for credit in ["Diplo & DJ Fresh", "Simon & Garfunkel feat. Straße", "STRASSE x Diplo"] {
+            var song = local("v", credit)
+            song.first_artist = "Diplo"
+            let out = HandoffQueue.sent(song)
+            check(out.artists == [credit] && out.first_artist == (ArtistName.starts(credit, with: "Diplo") ? "Diplo" : nil),
+                  "sent: \(credit) as shown (\(out.artists)), \(out.first_artist ?? "no name")")
+        }
+        check(HandoffQueue.sent(local("t", "Tyler, The Creator", artistID: "UCtyler")).artists == ["Tyler, The Creator"], "sent: with its id, the credit whole")
+        check(HandoffQueue.sent(local("o", "Someone Else", first: "Diplo")).first_artist == nil, "sent: a name that no longer counts isn't")
     }
 
     /// A radio capture's song carries its first artist's id when the match has one, as the

@@ -57,6 +57,8 @@ mod undo;
 mod vector;
 mod wheel;
 mod widgets;
+#[cfg(test)]
+pub(crate) use widgets::go_to_artist;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -370,7 +372,7 @@ impl Action {
 
 enum Unlike {
     Track(Track),
-    Versions(Track, Track),
+    Versions(Box<(Track, Track)>),
     Selection(Vec<Track>),
     Rating(Track),
 }

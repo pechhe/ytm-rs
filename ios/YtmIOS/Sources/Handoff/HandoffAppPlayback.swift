@@ -55,9 +55,9 @@ final class HandoffAppPlayback: HandoffPlayback {
             let duration = player.durationSecs > 0 ? player.durationSecs : Double(track.duration_secs ?? 0)
             state.duration_ms = UInt64(max(0, duration) * 1_000)
             state.position_ms = UInt64(max(0, player.positionSecs) * 1_000)
-            state.track = Self.track(track)
+            state.track = HandoffQueue.sent(track)
             // The model trims this to what fits in a frame.
-            state.upcoming = player.queue.dropFirst(index + 1).prefix(200).map { Self.track($0.track) }
+            state.upcoming = player.queue.dropFirst(index + 1).prefix(200).map { HandoffQueue.sent($0.track) }
             state.current_index = UInt32(index)
             state.context_name = player.contextName
             state.repeat = switch player.repeatMode {
@@ -75,11 +75,6 @@ final class HandoffAppPlayback: HandoffPlayback {
             generation += 1
         }
         return (state, generation)
-    }
-
-    private static func track(_ t: TrackRecordDTO) -> HandoffTrack {
-        HandoffTrack(video_id: t.video_id, title: t.title, artists: HandoffQueue.artists(of: t), album: t.album,
-                     artwork_url: t.art_url, duration_ms: UInt64(t.duration_secs ?? 0) * 1_000, artist_id: t.artist_id)
     }
 
     func apply(_ command: HandoffCommand) {

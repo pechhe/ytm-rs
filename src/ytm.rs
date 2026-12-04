@@ -1853,7 +1853,7 @@ fn upload_rows(shelf: &Value) -> Vec<Track> {
 /// An uploaded song's row. Some may name the song only in their menu (Play next, Add to
 /// queue), which is where ytmusicapi reads it from.
 fn upload_row(r: &Value) -> Option<Track> {
-    let t = list_item(r).or_else(|| {
+    let mut t = list_item(r).or_else(|| {
         let id = arr(&r["menu"]["menuRenderer"]["items"]).iter().find_map(|i| {
             let queued = &i["menuServiceItemRenderer"]["serviceEndpoint"]["queueAddEndpoint"]["queueTarget"]["videoId"];
             queued.as_str().or_else(|| i["menuNavigationItemRenderer"]["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())
@@ -1870,6 +1870,7 @@ fn upload_row(r: &Value) -> Option<Track> {
     if let Some(e) = entity {
         UPLOAD_ENTITIES.lock().unwrap().insert(t.id.clone(), e.to_owned());
     }
+    t.upload = true;
     Some(t)
 }
 
@@ -2584,6 +2585,8 @@ fn two_row(r: &Value) -> Option<Card> {
             video: has_video(&[nav]),
             explicit: explicit(&r["subtitleBadges"]),
             stands_for: None,
+            first_artist: None,
+            upload: false,
         })
     } else if let Some(playlist) = nav["watchPlaylistEndpoint"]["playlistId"].as_str() {
         Target::Playlist(playlist.to_owned())
@@ -2783,7 +2786,7 @@ fn list_item(r: &Value) -> Option<Track> {
     }
     let track_nr = text(&r["index"]).and_then(|n| n.parse().ok());
     let stands_for = like_target(&r["menu"]).filter(|v| *v != id);
-    Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]), stands_for })
+    Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]), stands_for, first_artist: None, upload: false })
 }
 
 /// The video a row's menu likes or unlikes. In Liked Music, a video liked on YouTube is
@@ -2826,6 +2829,8 @@ fn panel_item(r: &Value) -> Option<Track> {
         video: has_video(&[&r["navigationEndpoint"]]),
         explicit: explicit(&r["badges"]),
         stands_for: None,
+        first_artist: None,
+        upload: false,
     })
 }
 
@@ -3457,6 +3462,28 @@ mod tests {
         // Those pages open in the app; Library › Uploads' own tabs aren't one of them.
         assert!(uploaded(ARTIST) && uploaded(ALBUM));
         assert!(!uploaded("FEmusic_library_privately_owned_tracks") && !uploaded("MPREb_54uxDZG0XOp"));
+    }
+
+    /// An upload without its artist's link has no artist page to look for by name, read
+    /// from the uploads page or a list, or kept in the library; with it, its uploads page.
+    #[test]
+    fn an_unlinked_upload_has_no_artist_to_go_to() {
+        use crate::ui::{Action, go_to_artist};
+        let unlinked = UPLOAD_ROW.replacen(r#","navigationEndpoint":{"browseEndpoint":{"browseId":"FEmusic_library_privately_owned_artist_detaila_po_CICr2crg7OWpchIIY29sZHBsYXk","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_UNKNOWN"}}}}"#, "", 1);
+        assert_ne!(unlinked, UPLOAD_ROW);
+        let listed = upload_row(&row(&unlinked)).unwrap();
+        assert_eq!((listed.artists[0].name.as_str(), listed.artists[0].id.as_deref()), ("Coldplay", None));
+        assert!(go_to_artist(&listed).is_none(), "from the uploads page");
+        assert!(go_to_artist(&list_item(&row(&unlinked)).unwrap()).is_none(), "from a list, by its album's uploads page");
+        let kept: ytm_core::library_db::TrackRecord = serde_json::from_value(json!({
+            "video_id": listed.id, "title": "A Sky Full Of Stars", "artist": "Coldplay", "album": null, "duration_secs": null, "art_url": null,
+            "is_upload": true, "liked_at": null, "first_seen_at": 0, "play_count": 0, "skip_count": 0, "last_played_at": null, "release_year": null,
+            "bpm": null, "musical_key": null, "beat_offset_ms": null, "outro_cue_ms": null, "intro_cue_ms": null, "source": "upload", "spotify_uri": null,
+        }))
+        .unwrap();
+        assert!(go_to_artist(&crate::library_db::TrackRecordExt::to_track(&kept)).is_none(), "kept in the library");
+        let linked = list_item(&row(UPLOAD_ROW)).unwrap();
+        assert!(matches!(go_to_artist(&linked), Some(Action::Open(crate::model::Target::Artist(id))) if uploaded(&id)));
     }
 
     #[test]

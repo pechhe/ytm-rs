@@ -8,17 +8,17 @@ use crate::model::{Card, CoverKind, Link, Target, Thumb, Track, pick_thumb, size
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
 
-/// Where Go to Artist goes: the first credited artist's page, or, without their link (only a
-/// later one of them linked, as "DJ Fresh & Diplo" with Diplo's alone, or none, as a song
-/// kept from before links were), a search for their name, never another artist's page. A
-/// song not from YouTube Music (a file, an upload) has nowhere to go.
+/// Where Go to Artist goes: the first credited artist's page (an upload's, its uploads
+/// page), or, without their link (only a later one of them linked, as "DJ Fresh & Diplo"
+/// with Diplo's alone, or none, as a song kept from before links were), a search for their
+/// name, never another artist's page. An upload or a file without a link has nowhere to go.
 pub fn go_to_artist(t: &Track) -> Option<Action> {
     let first = t.artists.first()?;
-    match &first.id {
-        Some(id) => Some(Action::Open(Target::Artist(id.clone()))),
-        None => (crate::jam::is_video_id(&t.id) && !crate::ytm::uploaded(&t.id) && !first.name.trim().is_empty())
-            .then(|| Action::Go(super::Page::Search(first.name.trim().to_owned()))),
+    if let Some(id) = &first.id {
+        return Some(Action::Open(Target::Artist(id.clone())));
     }
+    let name = t.first_artist_name().unwrap_or(&first.name).trim();
+    (!t.uploaded_or_local() && !name.is_empty()).then(|| Action::Go(super::Page::Search(name.to_owned())))
 }
 
 /// The pointer is over `resp` with no other layer on top there. egui's own `contains_pointer`
@@ -2976,5 +2976,21 @@ mod go_to_artist_tests {
         // A file has no artist page to look for.
         assert!(go_to_artist(&Track { id: "file:///Music/a.mp3".into(), ..credit(&[("A local file", None)]) }).is_none());
         assert!(go_to_artist(&credit(&[])).is_none());
+    }
+
+    /// A credit kept whole ("Diplo & DJ Fresh", kept or handed over) looks up the first
+    /// artist kept beside it, while the credit starts with it; once an older build has
+    /// changed the credit, the credit's own first name.
+    #[test]
+    fn go_to_artist_looks_up_the_first_artist_kept_beside_a_whole_credit() {
+        let whole = Track { first_artist: Some("Diplo".into()), ..credit(&[("Diplo & DJ Fresh", None)]) };
+        assert!(matches!(go_to_artist(&whole), Some(Action::Go(Page::Search(q))) if q == "Diplo"));
+        let changed = Track { first_artist: Some("Diplo".into()), ..credit(&[("Someone Else", None)]) };
+        assert!(matches!(go_to_artist(&changed), Some(Action::Go(Page::Search(q))) if q == "Someone Else"));
+        let longer = Track { first_artist: Some("Diplo".into()), ..credit(&[("Diplomat", None)]) };
+        assert!(matches!(go_to_artist(&longer), Some(Action::Go(Page::Search(q))) if q == "Diplomat"), "Diplo isn't Diplomat");
+        // Case and Unicode form aside: "BEYONCÉ" decomposed still starts "Beyoncé & Jay-Z".
+        let folded = Track { first_artist: Some("BEYONCE\u{301}".into()), ..credit(&[("Beyonc\u{e9} & Jay-Z", None)]) };
+        assert!(matches!(go_to_artist(&folded), Some(Action::Go(Page::Search(q))) if q == "BEYONCE\u{301}"));
     }
 }

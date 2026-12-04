@@ -178,15 +178,16 @@ final class Mac {
 
     func saw(_ effect: String) -> Bool { effects.contains { $0["type"] as? String == effect } }
 
-    func state(playing: Bool, title: String = "Mac song", artistID: String? = nil, upcoming: [HandoffTrack] = []) -> Data {
+    func state(playing: Bool, title: String = "Mac song", artistID: String? = nil, artists: [String] = ["Mac Artist"], firstArtist: String? = nil,
+               upcoming: [HandoffTrack] = []) -> Data {
         var state = HandoffState.idle(device)
         state.idle = false
         state.playing = playing
         state.position_ms = 30_000
         state.sent_at_ms = HandoffClock.nowMs()
         state.duration_ms = 200_000
-        state.track = HandoffTrack(video_id: "macvideo01", title: title, artists: ["Mac Artist"], album: nil, artwork_url: nil, duration_ms: 200_000,
-                                   artist_id: artistID)
+        state.track = HandoffTrack(video_id: "macvideo01", title: title, artists: artists, album: nil, artwork_url: nil, duration_ms: 200_000,
+                                   artist_id: artistID, first_artist: firstArtist)
         state.upcoming = upcoming
         return HandoffEvent.localState(state, generation: generation)
     }
@@ -282,6 +283,7 @@ enum Probe {
         await onlyChangesAnswerTaps()
         await queueWithNullsFitsInAFrame()
         await artistIDsGoBothWays()
+        await firstArtistsGoBothWays()
         oldSongsWithoutArtistIDsRead()
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
@@ -850,6 +852,26 @@ enum Probe {
         check(model.remote?.track != nil && model.remote?.track?.artist_id == nil, "artist ids: one that isn't an id isn't read")
     }
 
+    /// A song's credit goes across as shown, both ways, and its first artist's name beside
+    /// it; one without the name reads without it.
+    static func firstArtistsGoBothWays() async {
+        let credits = ["Diplo & DJ Fresh", "Simon & Garfunkel feat. Straße"]
+        let next = HandoffTrack(video_id: "phonevideo2", title: "Next", artists: [credits[1]], album: nil, artwork_url: nil, duration_ms: 1_000)
+        var state = song(upcoming: [next])
+        state.track = HandoffTrack(video_id: "phonevideo1", title: "Phone song", artists: [credits[0]], album: nil, artwork_url: nil, duration_ms: 180_000,
+                                   first_artist: "Diplo")
+        let playback = FakePlayback(state)
+        let (model, links, _, mac) = await pair(playback)
+        mac.drain(links)
+        check(mac.peer?.track?.artists == [credits[0]] && mac.peer?.track?.first_artist == "Diplo"
+              && mac.peer?.upcoming.first?.artists == [credits[1]] && mac.peer?.upcoming.first?.first_artist == nil,
+              "first artists: the Mac reads the iPhone's credits as shown, and the name sent (\(String(describing: mac.peer?.track)))")
+        for frame in mac.apply(mac.state(playing: true, artists: ["Diplo & DJ Fresh"], firstArtist: "Diplo", upcoming: [next])).frames { model.receive(frame, via: .lan) }
+        await settle(model)
+        check(model.remote?.track?.artists == ["Diplo & DJ Fresh"] && model.remote?.track?.first_artist == "Diplo" && model.remote?.upcoming.first?.first_artist == nil,
+              "first artists: the iPhone reads the Mac's")
+    }
+
     /// A song from a peer from before artist ids, without the field, reads as one without
     /// an id, in Swift and in the core; one sent with it reads in a Track without the field.
     static func oldSongsWithoutArtistIDsRead() {
@@ -881,6 +903,18 @@ enum Probe {
               && readState?.upcoming.first?.artist_id == nil, "odd id: the State reads, its songs without ids")
         let good = Data(#"{"video_id":"v1","title":"T","artists":["A"],"album":null,"artwork_url":null,"duration_ms":0,"artist_id":"UCx"}"#.utf8)
         check((try? JSONDecoder().decode(HandoffTrack.self, from: good))?.artistID == "UCx", "an id still reads")
+        // A first artist's name the same: read if it's a string with something in it, and
+        // sent only when there is one, which an older peer ignores.
+        for odd in ["42", "{\"name\":\"A\"}", "[\"A\"]", "true", "null", "\"\"", "\"  \""] {
+            let json = Data((#"{"video_id":"v1","title":"T","artists":["A & B"],"album":null,"artwork_url":null,"duration_ms":0,"first_artist":"# + odd + "}").utf8)
+            let read = try? JSONDecoder().decode(HandoffTrack.self, from: json)
+            check(read?.video_id == "v1" && read?.first_artist == nil, "odd first artist \(odd): the song reads, without one")
+        }
+        let named = Data(#"{"video_id":"v1","title":"T","artists":["A & B"],"album":null,"artwork_url":null,"duration_ms":0,"first_artist":"A"}"#.utf8)
+        check((try? JSONDecoder().decode(HandoffTrack.self, from: named))?.first_artist == "A", "a first artist reads")
+        let withName = try? JSONEncoder().encode(HandoffTrack(video_id: "v1", title: "T", artists: ["A & B"], album: nil, artwork_url: nil, duration_ms: 0, first_artist: "A"))
+        check(withName.flatMap { try? JSONDecoder().decode(OldTrack.self, from: $0) }?.artists == ["A & B"], "an older peer reads a song with a first artist, its credit as is")
+        check(none.map { !String(decoding: $0, as: UTF8.self).contains("first_artist") } == true, "no first artist, no field")
     }
 
     static func queueWithNullsFitsInAFrame() async {

@@ -89,6 +89,12 @@ pub struct Track {
     /// none rather than losing the State.
     #[serde(default, skip_serializing_if = "unsendable_id", deserialize_with = "artist_id")]
     pub artist_id: Option<String>,
+    /// The first credited artist's name, if the sender knows it: `artists` is the credit as
+    /// shown, which can name several in one ("Diplo & DJ Fresh"), and the receiver looks
+    /// the first one up by this without `artist_id`. Added with it, and read the same way:
+    /// an older peer neither sends nor reads it, and one that isn't a string reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "name")]
+    pub first_artist: Option<String>,
 }
 
 fn unsendable_id(id: &Option<String>) -> bool {
@@ -104,6 +110,20 @@ fn artist_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
     }
     Ok(match Option::<Sent>::deserialize(d)? {
         Some(Sent::Id(id)) if valid_id(&id) => Some(id),
+        _ => None,
+    })
+}
+
+/// A name, if it's a string with something in it: anything else reads as none.
+fn name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Sent {
+        Name(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Sent>::deserialize(d)? {
+        Some(Sent::Name(name)) if !name.trim().is_empty() => Some(name),
         _ => None,
     })
 }
@@ -319,8 +339,28 @@ mod wire {
             artwork_url: Option<String>,
             duration_ms: u64,
         }
-        let sent = serde_json::to_string(&Track { artist_id: Some("UCdiplo".into()), ..tests::state().track.unwrap() }).unwrap();
-        assert!(sent.contains("UCdiplo") && serde_json::from_str::<Old>(&sent).is_ok());
+        let sent = serde_json::to_string(&Track { artist_id: Some("UCdiplo".into()), first_artist: Some("Diplo".into()), ..tests::state().track.unwrap() }).unwrap();
+        assert!(sent.contains("UCdiplo") && sent.contains("\"first_artist\":\"Diplo\"") && serde_json::from_str::<Old>(&sent).is_ok());
+        assert!(!serde_json::to_string(&tests::state().track.unwrap()).unwrap().contains("first_artist"), "none, not sent");
+    }
+
+    /// A song's first artist's name goes across beside its credit, which goes as shown; one
+    /// that isn't a string, or is empty, is left out, the State read.
+    #[test]
+    fn a_songs_first_artist_goes_across_beside_its_credit() {
+        let mut state = tests::state();
+        let credit = Track { artists: vec!["Diplo & DJ Fresh".into()], first_artist: Some("Diplo".into()), ..state.track.clone().unwrap() };
+        state.track = Some(credit.clone());
+        state.upcoming = vec![Track { video_id: "next".into(), artists: vec!["Simon & Garfunkel feat. Straße".into()], first_artist: None, ..credit }];
+        let got: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(got, state);
+        assert_eq!(got.track.as_ref().unwrap().artists, ["Diplo & DJ Fresh"], "the credit as shown");
+        let mut json = serde_json::to_value(&state).unwrap();
+        for odd in [serde_json::json!(42), serde_json::json!({"name": "Diplo"}), serde_json::json!(["Diplo"]), serde_json::json!(""), serde_json::json!(null)] {
+            json["track"]["first_artist"] = odd.clone();
+            let got = serde_json::from_value::<State>(json.clone()).unwrap_or_else(|e| panic!("{odd}: {e}"));
+            assert_eq!(got.track.unwrap().first_artist, None, "{odd}");
+        }
     }
 
     #[test]

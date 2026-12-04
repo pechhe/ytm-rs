@@ -68,7 +68,10 @@ impl App {
                 let send = Req::Like { video_id: track.id.clone(), like: false };
                 self.unlike_soon(vec![track], send, epoch);
             }
-            Unlike::Versions(song, video) => self.unlike_versions(song, video, epoch),
+            Unlike::Versions(both) => {
+                let (song, video) = *both;
+                self.unlike_versions(song, video, epoch)
+            }
             Unlike::Selection(tracks) => self.unlike_selection(tracks, epoch),
             Unlike::Rating(track) => {
                 let send = Req::RemoveRating { video_id: track.id.clone(), was_disliked: false };
@@ -295,7 +298,7 @@ impl App {
                     return;
                 }
                 match video {
-                    Some(video) => self.request_unlike(Unlike::Versions(heard, video), epoch),
+                    Some(video) => self.request_unlike(Unlike::Versions(Box::new((heard, video))), epoch),
                     None => self.request_unlike(Unlike::Track(heard), epoch),
                 }
             }

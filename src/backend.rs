@@ -378,7 +378,7 @@ pub enum Req {
     /// Render a transition to hear it ahead: `plan` from the outgoing song
     /// (`out`) into the incoming one, from `from_ms` on the outgoing to `after_ms` past
     /// the transition's end (`Resp::DjPreview`).
-    DjPreview { ask: u64, out: (String, Option<Track>), inn: (String, Option<Track>), plan: Box<crate::audio::dj::Plan>, from_ms: f64, after_ms: f64 },
+    DjPreview { ask: u64, out: (String, Option<Box<Track>>), inn: (String, Option<Box<Track>>), plan: Box<crate::audio::dj::Plan>, from_ms: f64, after_ms: f64 },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
     StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64 },
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
@@ -2188,7 +2188,7 @@ impl Backend {
                     return Ok(None);
                 }
                 Req::DjPreview { ask, out, inn, plan, from_ms, after_ms } => {
-                    let (a, b) = tokio::join!(self.dj_stream(&out.0, out.1.as_ref()), self.dj_stream(&inn.0, inn.1.as_ref()));
+                    let (a, b) = tokio::join!(self.dj_stream(&out.0, out.1.as_deref()), self.dj_stream(&inn.0, inn.1.as_deref()));
                     let mix = match (a, b) {
                         (Some(a), Some(b)) => tokio::task::spawn_blocking(move || crate::audio::dj::preview(a, b, &plan, from_ms, after_ms)).await.ok().flatten(),
                         _ => None,

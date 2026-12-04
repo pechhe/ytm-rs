@@ -21,7 +21,7 @@ pub fn track_input(track: &Track, is_upload: bool) -> TrackInput {
         is_upload,
         album_id: track.album.as_ref().and_then(|a| a.id.clone()),
         artist_id: track.artists.first().and_then(|a| a.id.clone()),
-        first_artist: track.artists.first().map(|a| a.name.clone()).filter(|n| !n.is_empty()),
+        first_artist: track.first_artist_name().map(str::to_owned).filter(|n| !n.is_empty()),
     }
 }
 
@@ -33,17 +33,11 @@ pub trait TrackRecordExt {
 impl TrackRecordExt for TrackRecord {
     fn to_track(&self) -> Track {
         // With its artist's id, the credit opens their page as it is ("Tyler, The Creator" is
-        // one artist); without, its first artist, where kept, and the rest ("Diplo & DJ
-        // Fresh": Diplo, DJ Fresh), else each name of it, stands alone, found by name.
-        let artist = self.artist.trim();
-        let first = self.first_artist.as_deref().map(str::trim).filter(|f| !f.is_empty() && artist.len() > f.len() && artist.starts_with(f));
-        let artists = match (self.artist_id.as_ref().filter(|_| !artist.is_empty()), first) {
-            (Some(id), _) => vec![Link { name: artist.to_owned(), id: Some(id.clone()) }],
-            (None, Some(first)) => {
-                let rest = artist[first.len()..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '&'));
-                [first, rest].into_iter().filter(|n| !n.is_empty()).map(|name| Link { name: name.to_owned(), id: None }).collect()
-            }
-            (None, None) => self
+        // one artist); without, each name of it stands alone, found by name, the first by
+        // the first artist's kept beside it ("Diplo & DJ Fresh": Diplo) while it counts.
+        let artists = match self.artist_id.as_ref().filter(|_| !self.artist.trim().is_empty()) {
+            Some(id) => vec![Link { name: self.artist.trim().to_owned(), id: Some(id.clone()) }],
+            None => self
                 .artist
                 .split(", ")
                 .filter(|s| !s.trim().is_empty())
@@ -62,6 +56,8 @@ impl TrackRecordExt for TrackRecord {
             album: self.album.as_ref().map(|name| Link { name: name.clone(), id: None }),
             duration: self.duration_secs,
             thumbs,
+            first_artist: self.trusted_first_artist().map(str::to_owned),
+            upload: self.is_upload,
             ..Default::default()
         }
     }
@@ -118,7 +114,10 @@ mod tests {
         let artists = |i: usize| kept[i].to_track().artists.into_iter().map(|l| (l.name, l.id)).collect::<Vec<_>>();
         assert_eq!(artists(0), [("Tyler, The Creator".to_owned(), Some("UCo1DYcm1IZ9v3UPkpiAcgtg".to_owned()))]);
         assert_eq!(artists(1), [("Doja Cat".to_owned(), None), ("The Weeknd".to_owned(), None)]);
-        assert_eq!(artists(2), [("Diplo".to_owned(), None), ("DJ Fresh".to_owned(), None)]);
+        // The credit as it was, and its first artist beside it for Go to Artist.
+        let partly = kept[2].to_track();
+        assert_eq!((partly.artist_line(), partly.first_artist_name()), ("Diplo & DJ Fresh".to_owned(), Some("Diplo")));
+        assert_eq!(kept[1].to_track().first_artist_name(), None, "split at its commas, it doesn't say");
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

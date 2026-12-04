@@ -676,7 +676,7 @@ fn mixer(app: &mut App, ui: &mut Ui, w: f32, ids: (&str, &str), p: &Plan, a: &Tr
                 let from_ms = (p.mix_out_ms - PREVIEW_BARS * bar).max(0.0);
                 app.dj.preview = Some(Preview { ask, pair: (out.id.clone(), inn.id.clone()), from_ms, playing: None, resume: false });
                 let (so, si) = (app.song_of(&out), app.song_of(&inn));
-                app.backend.request(Req::DjPreview { ask, out: (out.id, so), inn: (inn.id, si), plan: Box::new(*p), from_ms, after_ms: PREVIEW_BARS * bar });
+                app.backend.request(Req::DjPreview { ask, out: (out.id, so.map(Box::new)), inn: (inn.id, si.map(Box::new)), plan: Box::new(*p), from_ms, after_ms: PREVIEW_BARS * bar });
             }
         }
     }
