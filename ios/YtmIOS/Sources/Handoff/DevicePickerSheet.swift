@@ -61,7 +61,9 @@ struct DevicePickerSheet: View {
                         DeviceRow(symbol: "laptopcomputer", name: mac.name,
                                   detail: handoff.remote?.summary ?? statusLine,
                                   playing: handoff.remote?.playing == true) {
-                            if let remote = handoff.remote, remote.playing || handoff.remoteIsThePlayer {
+                            // Playing or paused, the Mac's song or station can be played or paused
+                            // from here, whichever device is the player.
+                            if let remote = handoff.remote, !remote.idle {
                                 Button {
                                     handoff.remoteTogglePlay()
                                 } label: {

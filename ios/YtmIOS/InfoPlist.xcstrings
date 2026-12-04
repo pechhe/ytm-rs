@@ -1,0 +1,18 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSLocalNetworkUsageDescription": {
+      "comment": "The local network permission prompt: why the app looks for the Mac.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peach Music finds your Mac on this network to show and control what it's playing, and to move playback between them."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

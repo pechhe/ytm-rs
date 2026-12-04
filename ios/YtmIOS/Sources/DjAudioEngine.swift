@@ -63,6 +63,14 @@ public final class DjAudioEngine: ObservableObject {
     private var attachedToken: Int?
     /// Where play `token` starts, and whether paused: a song moved here from another device.
     private var startOffset: (token: Int, seconds: Double, paused: Bool)?
+    /// The start `playList(_:startAt:context:from:paused:)` is asking for.
+    private var carriedStart: (seconds: Double, paused: Bool)?
+    /// The play whose stream is being looked up.
+    private var lookupToken: Int?
+    /// A play paused before its audio arrived: it arrives paused.
+    private var heldToken: Int?
+    /// The play still seeking to where it was moved from: it plays once there.
+    private var seekingToken: Int?
 
     // Real-time Rust DJ filter DSP engine for local audio files & offline playback
     private let audioEngine = AVAudioEngine()
@@ -79,10 +87,21 @@ public final class DjAudioEngine: ObservableObject {
 
     public var currentTrack: TrackRecordDTO? { currentItem?.track }
 
-    /// Each start of a song is a new playback; seeks and pauses aren't.
-    public var playbackInstance: Int { playToken }
+    /// Each start of a song is a new playback, a repeat of it too; seeks and pauses aren't.
+    @Published public private(set) var playbackInstance = 0
     /// The current play's audio is loaded, not still being looked up.
     public var isLoaded: Bool { activePlayer != nil && attachedToken == playToken }
+    /// Loaded, at any position it was moved here from, and able to play.
+    public var isReady: Bool { isLoaded && seekingToken != playToken && activePlayer?.currentItem?.status == .readyToPlay }
+    /// Ready, and its sound is coming out.
+    public var isRendering: Bool { isReady && activePlayer?.timeControlStatus == .playing }
+    /// The current play's audio couldn't load.
+    public var loadFailed: Bool { isLoaded && activePlayer?.currentItem?.status == .failed }
+    /// Where the current play's player actually is.
+    public var playerSeconds: Double? {
+        guard isLoaded, let seconds = activePlayer?.currentTime().seconds, seconds.isFinite else { return nil }
+        return seconds
+    }
 
     public init() {
         PlaybackSession.shared.register(.music, .init(
@@ -141,9 +160,9 @@ public final class DjAudioEngine: ObservableObject {
     /// the playlist entry it was picked from.
     /// Plays `items` from `index`, `seconds` into the song, as another device was.
     public func playList(_ items: [QueueItem], startAt index: Int, context: String?, from seconds: Double, paused: Bool) {
+        carriedStart = (seconds, paused)
         playList(items, startAt: index, context: context)
-        startOffset = (playToken, seconds, paused)
-        positionSecs = seconds
+        carriedStart = nil
     }
 
     public func playNext(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
@@ -247,8 +266,13 @@ public final class DjAudioEngine: ObservableObject {
         }
     }
 
+    /// Holds: a fade into the next song stops (so it can't move on by itself), and a song
+    /// still loading arrives paused.
     public func pause() {
+        fadingToken = nil
         activePlayer?.pause()
+        activePlayer?.volume = 1
+        if attachedToken != playToken { heldToken = playToken }
         isPlaying = false
         updateNowPlayingInfo()
     }
@@ -256,11 +280,19 @@ public final class DjAudioEngine: ObservableObject {
     public func resume() {
         guard currentTrack != nil, acquireAudio() else { return }
         if attachedToken != playToken || activePlayer == nil {
-            startCurrentTrack()
+            if lookupToken == playToken {
+                // Still loading: it plays when it arrives.
+                heldToken = nil
+                isPlaying = true
+                updateNowPlayingInfo()
+            } else {
+                startCurrentTrack()
+            }
             return
         }
-        activePlayer?.play()
         isPlaying = true
+        // Mid-way to a carried-over start, it plays once there.
+        if seekingToken != playToken { activePlayer?.play() }
         updateNowPlayingInfo()
     }
 
@@ -289,6 +321,8 @@ public final class DjAudioEngine: ObservableObject {
     private func playEnded(_ token: Int) {
         guard token == playToken, PlaybackSession.shared.owner == .music else { return }
         if repeatMode == .one {
+            // Playing it again is a new playback.
+            playbackInstance += 1
             fadingToken = nil
             activePlayer?.volume = 1
             seek(to: 0)
@@ -372,14 +406,19 @@ public final class DjAudioEngine: ObservableObject {
     private func startCurrentTrack() {
         guard let track = currentTrack, acquireAudio() else { return }
         playToken += 1
+        playbackInstance += 1
         let token = playToken
         fadingToken = nil
+        heldToken = nil
+        seekingToken = nil
+        startOffset = carriedStart.map { (token, $0.seconds, $0.paused) }
+        carriedStart = nil
         statusBanner = nil
         store?.recordPlay(track.toInput())
         recomputeTransitionPlan()
-        positionSecs = 0
+        positionSecs = startOffset?.seconds ?? 0
         durationSecs = Double(track.duration_secs ?? 0)
-        isPlaying = true
+        isPlaying = startOffset?.paused != true
         updateNowPlayingInfo()
 
         if let obs = timeObserver {
@@ -400,6 +439,7 @@ public final class DjAudioEngine: ObservableObject {
             return
         }
 
+        lookupToken = token
         Task {
             guard let client else { return }
             do {
@@ -409,6 +449,7 @@ public final class DjAudioEngine: ObservableObject {
                 attachAndPlay(url: streamURL, token: token)
             } catch {
                 guard token == playToken else { return }
+                lookupToken = nil
                 statusBanner = String(localized: "Can't play \(track.title): \(error.localizedDescription)")
                 isPlaying = false
             }
@@ -421,19 +462,28 @@ public final class DjAudioEngine: ObservableObject {
         activePlayer?.pause()
         activePlayer = player
         attachedToken = token
+        lookupToken = nil
         let start = startOffset?.token == token ? startOffset : nil
         startOffset = nil
+        let held = heldToken == token || start?.paused == true
+        heldToken = nil
+        isPlaying = !held
         if let start {
-            player.seek(to: CMTime(seconds: start.seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            // Play from the position it was moved from only once the seek there finishes.
+            seekingToken = token
             positionSecs = start.seconds
-        }
-        if start?.paused == true {
-            isPlaying = false
-            updateNowPlayingInfo()
-        } else {
+            player.seek(to: CMTime(seconds: start.seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                Task { @MainActor [weak self] in
+                    guard let self, token == self.playToken else { return }
+                    self.seekingToken = nil
+                    if self.isPlaying { player.play() }
+                    self.updateNowPlayingInfo()
+                }
+            }
+        } else if !held {
             player.play()
-            isPlaying = true
         }
+        updateNowPlayingInfo()
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 // A fade out moves on by itself.
@@ -446,7 +496,8 @@ public final class DjAudioEngine: ObservableObject {
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
-                guard let self, token == self.playToken else { return }
+                // Not mid-way to a carried-over start: that would show the song's beginning.
+                guard let self, token == self.playToken, self.seekingToken != token else { return }
                 self.positionSecs = time.seconds.isFinite ? time.seconds : 0
                 if let dur = player.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
                     self.durationSecs = dur

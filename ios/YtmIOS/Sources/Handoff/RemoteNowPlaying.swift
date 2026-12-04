@@ -195,54 +195,15 @@ private struct RemoteArtwork: View {
     }
 }
 
-/// The Mac's position, moving between its States; a drag seeks the Mac when it ends.
+/// The Mac's position on the seek bar, moving between its States; a seek goes to the Mac.
 private struct RemoteScrubber: View {
     @EnvironmentObject private var handoff: HandoffModel
     let state: HandoffState
-    @State private var dragging: Double?
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { context in
-            let duration = max(1, Double(state.duration_ms) / 1_000)
-            let position = min(dragging ?? Double(handoff.remotePosition(at: context.date)) / 1_000, duration)
-            VStack(spacing: 6) {
-                GeometryReader { geo in
-                    let x = geo.size.width * position / duration
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.25)).frame(height: 4)
-                        Capsule().fill(.white).frame(width: max(0, x), height: 4)
-                        Circle().fill(.white)
-                            .frame(width: dragging == nil ? 12 : 16, height: dragging == nil ? 12 : 16)
-                            .offset(x: x - (dragging == nil ? 6 : 8))
-                    }
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { dragging = min(max(0, $0.location.x / geo.size.width), 1) * duration }
-                            .onEnded { _ in
-                                if let to = dragging { handoff.send(.seekTo(UInt64(to * 1_000))) }
-                                dragging = nil
-                            }
-                    )
-                }
-                .frame(height: 20)
-                HStack {
-                    Text(Self.time(position))
-                    Spacer()
-                    Text("-" + Self.time(duration - position))
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.7))
-            }
-            .accessibilityElement()
-            .accessibilityLabel("Position")
-            .accessibilityValue("\(Self.time(position)) of \(Self.time(duration))")
+            SeekBar(position: Double(handoff.remotePosition(at: context.date)) / 1_000,
+                    duration: Double(state.duration_ms) / 1_000) { handoff.send(.seekTo(UInt64($0 * 1_000))) }
         }
-    }
-
-    static func time(_ secs: Double) -> String {
-        let total = max(0, Int(secs.rounded(.down)))
-        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

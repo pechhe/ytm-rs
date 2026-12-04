@@ -57,6 +57,49 @@ struct HandoffState: Codable, Equatable {
     }
 }
 
+extension HandoffState {
+    /// The JSON one State may take. A frame is at most 64 KiB, sealed with its header,
+    /// tag and envelope, and a State also travels inside a Handoff; this leaves 4 KiB for
+    /// those. Swift's JSON is never smaller than the core's (it also escapes "/").
+    static let maxJSONBytes = 60_000
+
+    /// This State within `budget` bytes of JSON: songs dropped from the end of `upcoming`
+    /// first, then, if the current song alone is too big, its text clipped.
+    func fitted(budget: Int = maxJSONBytes) -> HandoffState {
+        let encoder = JSONEncoder()
+        func size<T: Encodable>(_ value: T) -> Int { (try? encoder.encode(value).count) ?? .max }
+        var out = self
+        out.upcoming = []
+        if size(out) > budget, var track = out.track {
+            track = HandoffTrack(video_id: track.video_id, title: Self.clip(track.title), artists: track.artists.prefix(3).map { Self.clip($0) },
+                                 album: track.album.map { Self.clip($0) }, artwork_url: track.artwork_url.flatMap { $0.utf8.count <= 1_024 ? $0 : nil },
+                                 duration_ms: track.duration_ms)
+            out.track = track
+            out.context_name = out.context_name.map { Self.clip($0) }
+        }
+        var used = size(out)
+        for track in upcoming.prefix(200) {
+            // One more array element: the track and, after the first, a comma.
+            let more = size(track) + (out.upcoming.isEmpty ? 0 : 1)
+            guard used + more <= budget else { break }
+            used += more
+            out.upcoming.append(track)
+        }
+        return out
+    }
+
+    private static func clip(_ text: String, bytes: Int = 512) -> String {
+        var out = ""
+        var used = 0
+        for c in text {
+            used += c.utf8.count
+            if used > bytes { break }
+            out.append(c)
+        }
+        return out
+    }
+}
+
 private extension UInt64 {
     func subtractingClamped(_ other: UInt64) -> UInt64 { self > other ? self - other : 0 }
 }

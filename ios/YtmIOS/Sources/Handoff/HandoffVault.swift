@@ -8,11 +8,22 @@ struct HandoffRecord: Codable, Equatable {
     var checkpoint: Data
 }
 
-/// Called on a background queue, one call at a time.
+/// What the vault holds.
+enum HandoffStored: Equatable {
+    case nothing
+    case record(HandoffRecord)
+    /// Something that isn't a whole record (an old shape, or a pairing without its
+    /// checkpoint): never fill in the rest; clear it and pair again.
+    case unusable
+}
+
+/// Called one call at a time: `load` at launch, the rest on a background queue.
 protocol HandoffVault: AnyObject, Sendable {
-    func load() -> HandoffRecord?
+    /// Throws when the store can't be read right now (before the first unlock).
+    func load() throws -> HandoffStored
     func save(_ record: HandoffRecord) throws
-    func clear()
+    /// Deleting nothing succeeds; failing to delete throws.
+    func clear() throws
 }
 
 /// One Keychain item, this device only, readable in the background while audio plays.
@@ -27,13 +38,18 @@ final class HandoffKeychain: HandoffVault, @unchecked Sendable {
         let status: OSStatus
     }
 
-    func load() -> HandoffRecord? {
+    func load() throws -> HandoffStored {
         var lookup = query
         lookup[kSecReturnData as String] = true
         lookup[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
-        guard SecItemCopyMatching(lookup as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return try? PropertyListDecoder().decode(HandoffRecord.self, from: data)
+        let status = SecItemCopyMatching(lookup as CFDictionary, &out)
+        if status == errSecItemNotFound { return .nothing }
+        guard status == errSecSuccess else { throw Failure(status: status) }
+        guard let data = out as? Data, let record = try? PropertyListDecoder().decode(HandoffRecord.self, from: data) else {
+            return .unusable
+        }
+        return .record(record)
     }
 
     func save(_ record: HandoffRecord) throws {
@@ -49,8 +65,9 @@ final class HandoffKeychain: HandoffVault, @unchecked Sendable {
         guard status == errSecSuccess else { throw Failure(status: status) }
     }
 
-    func clear() {
-        SecItemDelete(query as CFDictionary)
+    func clear() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure(status: status) }
     }
 
     /// This install's device ID, kept beside the pairing so the two survive (or go) together.

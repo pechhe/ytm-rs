@@ -37,6 +37,11 @@ struct DevicesSettingsView: View {
                         } message: {
                             Text("To use it again, pair with a new code from the Mac.")
                         }
+                } footer: {
+                    if handoff.forgetFailed {
+                        Label("Couldn't forget this Mac. Try again.", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
                 }
             } else {
                 if handoff.needsRepair {

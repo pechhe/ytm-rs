@@ -317,14 +317,26 @@ private extension Optional {
     }
 }
 
-/// A slim seek bar with elapsed and remaining time. The song moves when the drag ends.
+/// This iPhone's song on the seek bar.
 private struct Scrubber: View {
     @EnvironmentObject private var player: DjAudioEngine
+
+    var body: some View {
+        SeekBar(position: player.positionSecs, duration: player.durationSecs) { player.seek(to: $0) }
+    }
+}
+
+/// A slim seek bar with elapsed and remaining time. `seek` runs when a drag ends, or for
+/// each VoiceOver adjustment.
+struct SeekBar: View {
+    let position: Double
+    let duration: Double
+    let seek: (Double) -> Void
     @State private var dragging: Double?
 
     var body: some View {
-        let duration = max(1, player.durationSecs)
-        let position = min(dragging ?? player.positionSecs, duration)
+        let duration = max(1, duration)
+        let position = min(dragging ?? position, duration)
         VStack(spacing: 6) {
             GeometryReader { geo in
                 let x = geo.size.width * position / duration
@@ -341,7 +353,7 @@ private struct Scrubber: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { dragging = min(max(0, $0.location.x / geo.size.width), 1) * duration }
                         .onEnded { _ in
-                            if let to = dragging { player.seek(to: to) }
+                            if let to = dragging { seek(to) }
                             dragging = nil
                         }
                 )
@@ -355,12 +367,12 @@ private struct Scrubber: View {
             .font(.caption.monospacedDigit())
             .foregroundStyle(.white.opacity(0.7))
         }
-        .accessibilityElement()
-        .accessibilityLabel("Position")
-        .accessibilityValue("\(Self.time(position)) of \(Self.time(duration))")
-        .accessibilityAdjustableAction { direction in
-            let step: Double = direction == .increment ? 10 : -10
-            player.seek(to: min(max(0, player.positionSecs + step), duration))
+        // VoiceOver gets a standard slider: swiping up or down seeks.
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { position }, set: { seek(min(max(0, $0), duration)) }), in: 0...duration) {
+                Text("Position")
+            }
+            .accessibilityValue("\(Self.time(position)) of \(Self.time(duration))")
         }
     }
 

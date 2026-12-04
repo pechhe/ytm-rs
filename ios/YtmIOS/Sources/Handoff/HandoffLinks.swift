@@ -1,6 +1,7 @@
 import dnssd
 import Foundation
 import Network
+import os
 
 // The two ways to the Mac: its LAN server, found by Bonjour (`/pair` for pairing, `/link`
 // for frames), and the relay. Every frame goes over both; the codec drops the copy that
@@ -394,34 +395,54 @@ enum HandoffPairing {
         case failed
     }
 
+    /// Where an attempt got to, for the log: never a message, PIN or key.
+    private static let log = Logger(subsystem: "com.henrypetch.ytmrs", category: "handoff")
+
     @MainActor
     static func run(service: HandoffService, local: HandoffDevice, code: String) async -> Outcome {
-        guard let base = await HandoffBrowser.resolve(service.endpoint),
-              let joiner = HandoffJoiner(local: local, code: code, nowMs: HandoffClock.nowMs()) else { return .failed }
+        guard let base = await HandoffBrowser.resolve(service.endpoint) else {
+            log.notice("pair: the Mac's address didn't resolve")
+            return .failed
+        }
+        guard let joiner = HandoffJoiner(local: local, code: code, nowMs: HandoffClock.nowMs()) else { return .failed }
         let socket = HandoffSocket(url: base.appendingPathComponent("pair"), maxBytes: 4096)
         defer { socket.close() }
         return await withCheckedContinuation { continuation in
             var finished = false
-            func finish(_ outcome: Outcome) {
+            var step = "before the connection opened"
+            func finish(_ outcome: Outcome, _ why: String) {
                 guard !finished else { return }
                 finished = true
+                log.notice("pair: \(why, privacy: .public)")
                 continuation.resume(returning: outcome)
             }
-            socket.onOpen = { socket.send(text: String(decoding: joiner.join, as: UTF8.self)) }
+            socket.onOpen = {
+                step = "after Join, before Offer"
+                socket.send(text: String(decoding: joiner.join, as: UTF8.self))
+            }
             socket.onText = { text in
-                guard let update = joiner.receive(Data(text.utf8), nowMs: HandoffClock.nowMs()) else { return finish(.failed) }
-                if let outbound = update.outbound { socket.send(text: String(decoding: outbound, as: UTF8.self)) }
+                guard let update = joiner.receive(Data(text.utf8), nowMs: HandoffClock.nowMs()) else {
+                    return finish(.failed, "the Mac's reply didn't verify (\(step))")
+                }
+                if let outbound = update.outbound {
+                    step = "after Proof, before Accepted"
+                    socket.send(text: String(decoding: outbound, as: UTF8.self))
+                }
                 if let pairing = update.pairing {
                     // A pairing always comes with the checkpoint it starts from; without one it can't be used.
-                    finish(update.checkpoint.map { .paired(pairing: pairing, checkpoint: $0) } ?? .failed)
+                    if let checkpoint = update.checkpoint {
+                        finish(.paired(pairing: pairing, checkpoint: checkpoint), "paired")
+                    } else {
+                        finish(.failed, "paired without a checkpoint")
+                    }
                 } else if update.error == "wrong_code" {
-                    finish(.wrongCode)
-                } else if update.error != nil {
-                    finish(.failed)
+                    finish(.wrongCode, "the code didn't match")
+                } else if let error = update.error {
+                    finish(.failed, "the Mac refused (\(error))")
                 }
             }
-            socket.onClose = { finish(.failed) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { finish(.failed) }
+            socket.onClose = { finish(.failed, "the Mac closed the connection \(step)") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { finish(.failed, "timed out \(step)") }
         }
     }
 }

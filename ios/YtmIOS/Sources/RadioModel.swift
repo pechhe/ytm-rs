@@ -153,6 +153,9 @@ public final class RadioModel: ObservableObject {
         PlaybackSession.shared.release(.radio)
     }
 
+    /// The station's sound is coming out: not just tuned or buffering.
+    public var isRendering: Bool { !isPaused && output?.rendered == true }
+
     public func pause() {
         guard let output else { return }
         isPaused = true

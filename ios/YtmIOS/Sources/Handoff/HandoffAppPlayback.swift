@@ -58,6 +58,7 @@ final class HandoffAppPlayback: HandoffPlayback {
             state.duration_ms = UInt64(max(0, duration) * 1_000)
             state.position_ms = UInt64(max(0, player.positionSecs) * 1_000)
             state.track = Self.track(track)
+            // The model trims this to what fits in a frame.
             state.upcoming = player.queue.dropFirst(index + 1).prefix(200).map { Self.track($0.track) }
             state.current_index = UInt32(index)
             state.context_name = player.contextName
@@ -99,46 +100,57 @@ final class HandoffAppPlayback: HandoffPlayback {
         session.pause()
     }
 
-    func start(_ snapshot: HandoffState, positionMs: UInt64, deadline: Date) async -> Bool {
+    /// The start in progress: what it is and the generation it plays as.
+    private var starting: (generation: UInt64, playing: Bool, radio: Bool, from: Double)?
+
+    func start(_ snapshot: HandoffState, positionMs: UInt64) -> UInt64? {
+        let from = Double(positionMs) / 1_000
         if let radio = snapshot.radio {
             let station = self.radio.stations.first { $0.url == radio.station_id }
                 ?? RadioStation(name: radio.station_name, url: radio.station_id, about: "", added: false)
             // A station moves at Live: what was held behind it on the other device isn't here.
             self.radio.tune(station)
-            let ok = await wait(until: deadline) { [weak self] in
-                guard let self else { return false }
-                if case .failed = self.radio.health { return false }
-                return self.radio.position == nil ? nil : true
-            }
-            if ok, !snapshot.playing { self.radio.pause() }
-            return ok
+            if !snapshot.playing { self.radio.pause() }
+        } else if let first = snapshot.track {
+            let known = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
+            let items = ([first] + snapshot.upcoming).map { QueueItem(known[$0.video_id] ?? Self.record($0)) }
+            player.djMixEnabled = snapshot.dj_mode
+            let wanted = player.repeatMode(named: snapshot.repeat)
+            while player.repeatMode != wanted { player.cycleRepeat() }
+            player.playList(items, startAt: 0, context: snapshot.context_name, from: from, paused: !snapshot.playing)
+        } else {
+            return nil
         }
-        guard let first = snapshot.track else { return false }
-        let known = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
-        let items = ([first] + snapshot.upcoming).map { QueueItem(known[$0.video_id] ?? Self.record($0)) }
-        player.djMixEnabled = snapshot.dj_mode
-        player.playList(items, startAt: 0, context: snapshot.context_name, from: Double(positionMs) / 1_000, paused: !snapshot.playing)
-        let target = player.playbackInstance
-        let wanted = player.repeatMode(named: snapshot.repeat)
-        while player.repeatMode != wanted { player.cycleRepeat() }
-        let from = Double(positionMs) / 1_000
-        return await wait(until: deadline) { [weak self] in
-            guard let self, self.player.playbackInstance == target else { return false }
-            if self.player.statusBanner != nil, !self.player.isPlaying { return false }
-            guard self.player.isLoaded else { return nil }
-            // Paused, loaded is ready; playing, it has to be moving.
-            return !snapshot.playing || self.player.positionSecs > from + 0.05 ? true : nil
-        }
+        let generation = current().generation
+        starting = (generation, snapshot.playing, snapshot.radio != nil, from)
+        return generation
     }
 
-    /// Polls `check` (nil: not yet) until it answers or the deadline passes.
-    private func wait(until deadline: Date, _ check: @escaping () -> Bool?) async -> Bool {
-        while Date() < deadline {
-            if Task.isCancelled { return false }
-            if let answer = check() { return answer }
-            try? await Task.sleep(for: .milliseconds(100))
+    func started(_ generation: UInt64) -> Bool? {
+        guard let starting, starting.generation == generation, current().generation == generation else { return false }
+        if starting.radio {
+            if case .failed = radio.health { return false }
+            // Playing, its sound has to be coming out; paused, the stream has to be there.
+            let there = starting.playing ? radio.isRendering : radio.position != nil
+            return there ? true : nil
         }
-        return false
+        if player.loadFailed || (player.statusBanner != nil && !player.isLoaded) { return false }
+        guard player.isReady else { return nil }
+        guard starting.playing else { return true }
+        // Playing, from where it was moved: the seek there has finished and it's moving.
+        guard player.isRendering, let at = player.playerSeconds, at >= starting.from - 1 else { return nil }
+        return true
+    }
+
+    func abandon(_ generation: UInt64) {
+        guard let starting, starting.generation == generation else { return }
+        self.starting = nil
+        guard current().generation == generation else { return }
+        if starting.radio {
+            radio.stop()
+        } else {
+            player.pause()
+        }
     }
 
     private static func record(_ t: HandoffTrack) -> TrackRecordDTO {
