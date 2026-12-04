@@ -301,99 +301,74 @@ fn side_of(sizes: &str) -> Option<u32> {
         .max()
 }
 
-/// The `<base>`, `<link>` and `<meta>` tags in `html`, each with its attributes (names
-/// lowercased), as a browser would apply them. Every tag's attributes are read past, quotes
-/// and all, so what's in a value is never taken for markup. What's in a comment (`<!-- …
-/// -->`, to its first `-->`, or the page's end if it has none) isn't the page's; nor is
-/// what a `<script>`, `<style>`, `<title>` or `<textarea>` holds, as far as its own closing
-/// tag; nor what's in a `<template>`, which a browser leaves inert.
-fn tags(html: &str) -> Vec<(String, Vec<(String, String)>)> {
-    let mut out = Vec::new();
-    let mut rest = html;
-    // How many `<template>`s deep.
-    let mut inert = 0usize;
-    while let Some(at) = rest.find('<') {
-        rest = &rest[at + 1..];
-        if let Some(comment) = rest.strip_prefix("!--") {
-            // `<!-->` and `<!--->` end as soon as they begin.
-            let end = ["->", ">"].iter().find_map(|e| comment.strip_prefix(e)).or_else(|| comment.find("-->").map(|e| &comment[e + 3..]));
-            let Some(after) = end else { break };
-            rest = after;
-            continue;
+/// The `<base>`, `<link>` and `<meta>` tags in `html`'s `<head>`, each with its attributes
+/// (names lowercased), as a browser would apply them: read by html5ever's tokenizer, which
+/// reads comments, quoted values and the text of `<script>`, `<style>`, `<title>` and the
+/// like as a browser does. What a `<template>` holds is inert, as a browser leaves it, and
+/// the reading stops at `<body>`.
+fn tags(html: &str) -> Vec<HeadTag> {
+    use html5ever::tendril::StrTendril;
+    use html5ever::tokenizer::{BufferQueue, Tokenizer};
+    let page = BufferQueue::default();
+    page.push_back(StrTendril::from_slice(html));
+    let reader = Tokenizer::new(Head::default(), Default::default());
+    // Done, or stopped at `<body>` (see `Head`).
+    let _ = reader.feed(&page);
+    reader.end();
+    reader.sink.found.take()
+}
+
+/// A tag's name and its attributes, names lowercased.
+type HeadTag = (String, Vec<(String, String)>);
+
+/// What [`tags`] keeps of the tokens, and how deep in `<template>`s it is.
+#[derive(Default)]
+struct Head {
+    found: std::cell::RefCell<Vec<HeadTag>>,
+    templates: std::cell::Cell<usize>,
+    done: std::cell::Cell<bool>,
+}
+
+impl html5ever::tokenizer::TokenSink for Head {
+    type Handle = ();
+
+    fn process_token(&self, token: html5ever::tokenizer::Token, _line: u64) -> html5ever::tokenizer::TokenSinkResult<()> {
+        use html5ever::tokenizer::states::RawKind;
+        use html5ever::tokenizer::{TagKind, Token, TokenSinkResult};
+        let Token::TagToken(tag) = token else { return TokenSinkResult::Continue };
+        if self.done.get() {
+            return TokenSinkResult::Continue;
         }
-        if let Some(closing) = rest.strip_prefix('/') {
-            if after_name(closing, "template").is_some() {
-                inert = inert.saturating_sub(1);
+        let (name, templates) = (&*tag.name, self.templates.get());
+        if tag.kind == TagKind::EndTag {
+            if name == "template" {
+                self.templates.set(templates.saturating_sub(1));
             }
-            continue;
+            return TokenSinkResult::Continue;
         }
-        if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            continue;
-        }
-        let name_end = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
-        let name = rest[..name_end].to_ascii_lowercase();
-        let (attrs, after) = attributes(&rest[name_end..]);
-        rest = after;
-        match name.as_str() {
-            "body" if inert == 0 => break,
-            "template" => inert += 1,
-            "script" | "style" | "title" | "textarea" => {
-                let Some(after) = closed(rest, &name) else { break };
-                rest = after;
+        match name {
+            "template" => self.templates.set(templates + 1),
+            "body" if templates == 0 => {
+                self.done.set(true);
+                // Hands back to `tags`, which reads no further.
+                return TokenSinkResult::Script(());
             }
-            "base" | "link" | "meta" if inert == 0 => out.push((name, attrs)),
+            "base" | "link" | "meta" if templates == 0 => {
+                let attrs = tag.attrs.iter().map(|a| (a.name.local.to_string(), a.value.to_string())).collect();
+                self.found.borrow_mut().push((name.to_owned(), attrs));
+            }
             _ => {}
         }
-    }
-    out
-}
-
-/// What follows the first `</name` in `text` that closes a `name` tag (not `</names`, say).
-fn closed<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    text.match_indices("</").find_map(|(at, _)| after_name(&text[at + 2..], name))
-}
-
-/// What follows `name` at the start of `tag`, if `tag` is named that: it ends there, at a
-/// space, `/` or `>`. Any case.
-fn after_name<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let after = tag.get(name.len()..)?;
-    let ends = after.starts_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>');
-    (tag[..name.len()].eq_ignore_ascii_case(name) && ends).then_some(after)
-}
-
-/// A tag's attributes, up to its `>`, and what follows it.
-fn attributes(mut s: &str) -> (Vec<(String, String)>, &str) {
-    let mut attrs = Vec::new();
-    loop {
-        s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-        if s.is_empty() || s.starts_with('>') {
-            return (attrs, s.get(1..).unwrap_or_default());
+        // Text, as the tree builder has the tokenizer read it (with scripting off, so
+        // a <noscript> is read for its tags).
+        match name {
+            "title" | "textarea" => TokenSinkResult::RawData(RawKind::Rcdata),
+            "style" | "xmp" | "iframe" | "noembed" | "noframes" => TokenSinkResult::RawData(RawKind::Rawtext),
+            "script" => TokenSinkResult::RawData(RawKind::ScriptData),
+            "plaintext" => TokenSinkResult::Plaintext,
+            _ => TokenSinkResult::Continue,
         }
-        let end = s.find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '>' || c == '/').unwrap_or(s.len()).max(1);
-        let name = s[..end].to_ascii_lowercase();
-        s = s[end..].trim_start();
-        let mut value = String::new();
-        if let Some(v) = s.strip_prefix('=') {
-            let v = v.trim_start();
-            let (val, after) = match v.chars().next() {
-                Some(q @ ('"' | '\'')) => match v[1..].find(q) {
-                    Some(close) => (&v[1..1 + close], &v[close + 2..]),
-                    None => (&v[1..], ""),
-                },
-                _ => {
-                    let e = v.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(v.len());
-                    (&v[..e], &v[e..])
-                }
-            };
-            value = unescape(val);
-            s = after;
-        }
-        attrs.push((name, value));
     }
-}
-
-fn unescape(s: &str) -> String {
-    s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x2F;", "/")
 }
 
 #[cfg(test)]
@@ -558,6 +533,11 @@ mod tests {
         let held = r#"<template><base href='/old/'><template></template><link rel="icon" sizes="512x512" href="/old.png"></template>"#;
         assert_eq!(first(&format!("<head>{held}{icon}</head>")), beside, "a template's");
         assert_eq!(first(&format!("<head><TEMPLATE><body></Template >{icon}</head>")), beside, "a template's <body> ends nothing");
+        let widget = "<template><template-widget></template-widget></template>";
+        assert_eq!(first(&format!("<head>{widget}{icon}</head>")), beside, "a tag only named like a template");
+        assert_eq!(first(&format!("<head><template-widget>{icon}</template-widget></head>")), beside);
+        // Nothing after <body> is the head's.
+        assert_eq!(first(&format!("<head></head><body>{icon}")), Some("https://kiosk.example/apple-touch-icon.png".to_owned()));
     }
 
     #[test]

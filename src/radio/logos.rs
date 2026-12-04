@@ -538,7 +538,9 @@ mod tests {
                 // A homepage that moved on its own site, its icon beside where it went.
                 "/station" => return (302, format!("{web}/stations/kiosk/"), Vec::new()),
                 "/stations/kiosk/" => (200, br#"<html><head><link rel="icon" sizes="128x128" href="logo.png"></head></html>"#.to_vec()),
-                "/stations/kiosk/logo.png" | "/commented/logo.png" | "/scripted/logo.png" => (200, png(128, 128)),
+                "/stations/kiosk/logo.png" | "/commented/logo.png" | "/scripted/logo.png" | "/widget/logo.png" => (200, png(128, 128)),
+                // A tag only named like a template, in a template.
+                "/widget/" => (200, br#"<html><head><template><template-widget></template-widget></template><link rel="icon" sizes="128x128" href="logo.png"></head></html>"#.to_vec()),
                 // A script whose text looks like a closing tag, then a comment's start.
                 "/scripted/" => (200, br#"<html><head><script>var s = "</scripture><!--";</script><link rel="icon" sizes="128x128" href="logo.png"></head></html>"#.to_vec()),
                 // A <base> commented out, which isn't the page's.
@@ -584,6 +586,7 @@ mod tests {
         assert_eq!(find(&["portal-loop.png"]).await, Err(Miss::Unsure), "a sign-in page sent its picture round and round");
         let beside = format!("{web}/stations/kiosk/logo.png");
         assert_eq!(find(&["home/station"]).await, Ok(Some(beside)), "an icon beside where its homepage moved to");
+        assert_eq!(find(&["home/widget/"]).await, Ok(Some(format!("{web}/widget/logo.png"))), "past a template");
         assert_eq!(find(&["home/scripted/"]).await, Ok(Some(format!("{web}/scripted/logo.png"))), "past a script's text");
         assert_eq!(find(&["home/commented/"]).await, Ok(Some(format!("{web}/commented/logo.png"))), "not where a commented-out <base> says");
         let logo = format!("{web}/logo.png");
