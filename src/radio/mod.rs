@@ -890,8 +890,15 @@ mod tests {
         let a = radio.begin_ask(run, Instant::now()).unwrap();
         let r = radio.clone();
         let saving = std::thread::spawn(move || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(r.identify(a)));
-        // Until the save holds the library (another of its readers then waits).
+        // Until the save holds the library (another of its readers then waits): within 4 s,
+        // well inside SQLite's busy wait, or the test fails with what the save came to.
+        let deadline = Instant::now() + Duration::from_secs(4);
         loop {
+            if saving.is_finished() || Instant::now() > deadline {
+                writer.execute_batch("ROLLBACK").unwrap();
+                let outcome = saving.join();
+                panic!("the save never held the library while it waited: it came to {outcome:?}, {} saved", saved(&radio));
+            }
             let db = radio.db.clone();
             let (tx, rx) = crossbeam_channel::bounded(1);
             std::thread::spawn(move || tx.send(db.radio_stations().is_ok()).ok());
