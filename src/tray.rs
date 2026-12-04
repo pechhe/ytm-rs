@@ -83,24 +83,25 @@ struct Icon {
 }
 
 impl Tray {
-    /// `wake` is called (from the UI thread's message loop) after each click.
-    pub fn new(icon: &crate::appicon::Variant, wake: impl Fn() + Send + Sync + Clone + 'static) -> anyhow::Result<Self> {
+    /// `wake` is called (from the UI thread's message loop) after each click, and `claim`
+    /// as Play, Next or Previous is picked, before the window gets to it.
+    pub fn new(icon: &crate::appicon::Variant, wake: impl Fn() + Send + Sync + Clone + 'static, claim: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Self> {
         // The handlers are process-wide and can only be set once.
         static HANDLERS: Once = Once::new();
         HANDLERS.call_once(|| {
             let w = wake.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                    push(Cmd::Click, &w);
+                    push(Cmd::Click, &w, &|| {});
                 }
             }));
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
-                "play" => push(Cmd::PlayPause, &wake),
-                "next" => push(Cmd::Next, &wake),
-                "prev" => push(Cmd::Prev, &wake),
-                "recognize" => push(Cmd::Recognize, &wake),
-                "toggle" => push(Cmd::Toggle, &wake),
-                "quit" => push(Cmd::Quit, &wake),
+                "play" => push(Cmd::PlayPause, &wake, &claim),
+                "next" => push(Cmd::Next, &wake, &claim),
+                "prev" => push(Cmd::Prev, &wake, &claim),
+                "recognize" => push(Cmd::Recognize, &wake, &claim),
+                "toggle" => push(Cmd::Toggle, &wake, &claim),
+                "quit" => push(Cmd::Quit, &wake, &claim),
                 _ => {}
             }));
         });
@@ -365,7 +366,12 @@ mod gtk_thread {
     }
 }
 
-fn push(cmd: Cmd, wake: &impl Fn()) {
+/// A click comes in. Play, Next and Previous claim playback (`AudioHandle::claim_playback`)
+/// as they're picked, so they win over a capture resume the window would retry first.
+pub(crate) fn push(cmd: Cmd, wake: &impl Fn(), claim: &impl Fn()) {
+    if matches!(cmd, Cmd::PlayPause | Cmd::Next | Cmd::Prev) {
+        claim();
+    }
     PENDING.lock().unwrap().push(cmd);
     wake();
 }

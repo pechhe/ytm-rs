@@ -1,11 +1,14 @@
 //! Radio's shared state and actions. The three views arrange the same station, buffer,
 //! capture history, and directory search without owning any playback state.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+mod bar;
 mod on_air;
 mod stations;
 mod tape;
+
+pub(super) use bar::bar;
 
 use std::time::Duration;
 
@@ -43,10 +46,48 @@ pub struct RadioUi {
     gain: Option<f32>,
     /// The song player was playing last frame.
     song_playing: bool,
+    /// The station is what's in front: it was played after the last song started, so the
+    /// player bar is the radio's while it's on (see `on_bar`).
+    front: bool,
+    /// A new tuning, even to the same URL, supersedes any pending handoff acknowledgment.
+    generation: u64,
     view: View,
     /// The search / add-stream panel is open.
     finding: bool,
     sample: Option<Sample>,
+    pending_capture: Option<PendingCapture>,
+}
+
+struct PendingCapture {
+    track: Track,
+    epoch: u64,
+    // One reply slot per click: completion of an older request can't affect this one.
+    resumed: Arc<OnceLock<bool>>,
+}
+
+impl PendingCapture {
+    fn take_retry(pending: &mut Option<Self>, audio: &crate::audio::AudioHandle) -> Option<Track> {
+        Self::drop_superseded(pending, audio);
+        Self::take_refused(pending)?.claim_retry(audio)
+    }
+
+    /// Forgets a request something newer has claimed playback from, without waiting for
+    /// the engine's answer. Only a shortcut: [`Self::claim_retry`] decides.
+    fn drop_superseded(pending: &mut Option<Self>, audio: &crate::audio::AudioHandle) {
+        pending.take_if(|p| !audio.owns_playback(p.epoch));
+    }
+
+    /// The request, once the engine has answered it: only if it refused. The engine's
+    /// answer is read before ownership, so a claim made meanwhile is still seen.
+    fn take_refused(pending: &mut Option<Self>) -> Option<Self> {
+        pending.take_if(|p| p.resumed.get().is_some()).filter(|p| p.resumed.get() == Some(&false))
+    }
+
+    /// The capture to load again, claiming playback for it in the same step as checking
+    /// that nothing newer (a click, a media key, the tray) has claimed it since the request.
+    fn claim_retry(self, audio: &crate::audio::AudioHandle) -> Option<Track> {
+        audio.claim_playback_from(self.epoch).then_some(self.track)
+    }
 }
 
 /// Every frame, wherever the app is: the radio and the song player take turns, and the
@@ -55,14 +96,35 @@ pub(super) fn logic(app: &mut App) {
     let song = app.playing();
     let started = song && !app.radio_ui.song_playing;
     app.radio_ui.song_playing = song;
-    if started && app.radio.playing() {
-        // A song was started: the radio pauses, keeping its place.
-        app.radio.set_paused(true);
+    let snap = snapshot(app);
+    let station_playing = snap.station.is_some() && !snap.paused;
+    if started && station_playing {
+        // A song was started: the radio pauses, keeping its place (and its recording).
+        pause_station(app);
+    }
+    let was = app.radio_ui.front;
+    app.radio_ui.front = in_front(was, started, song, station_playing);
+    // Now playing is the song's, with no way back to it from the radio's bar.
+    if app.radio_ui.front && !was && app.np_open {
+        app.actions.push(Action::OpenNowPlaying(false));
     }
     let gain = app.audio.slider_gain();
     if app.radio_ui.gain != Some(gain) {
         app.radio_ui.gain = Some(gain);
         app.radio.set_volume(gain);
+    }
+}
+
+/// Whether the station is in front of the songs, from whether it was: a song starting puts
+/// the songs in front, and the station playing with no song playing puts it back. Either
+/// paused, the one last in front stays there.
+fn in_front(was: bool, song_started: bool, song_playing: bool, station_playing: bool) -> bool {
+    if song_started {
+        false
+    } else if station_playing && !song_playing {
+        true
+    } else {
+        was
     }
 }
 
@@ -78,6 +140,16 @@ impl RadioUi {
     pub(super) fn enter(&mut self) {
         self.view = View::default();
         self.scrub = None;
+    }
+
+    pub(super) fn cancel_capture_resume(&mut self, audio: &crate::audio::AudioHandle) -> u64 {
+        let epoch = audio.claim_playback();
+        self.pending_capture = None;
+        epoch
+    }
+
+    pub(super) fn capture_resume_pending(&self) -> bool {
+        self.pending_capture.is_some()
     }
 }
 
@@ -134,11 +206,204 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     });
 }
 
-pub(super) fn stations_bar_top(app: &mut App, ui: &Ui, snap: &Snapshot) -> Option<f32> {
-    (app.radio_ui.view == View::Stations && snap.station.is_some()).then(|| {
-        stations::live_bar(app, ui.ctx(), ui.available_rect_before_wrap(), snap).top()
-    })
+/// The station, while the player bar is the radio's: it's on, and in front of the songs.
+pub(super) fn on_bar(app: &mut App) -> Option<Snapshot> {
+    if !app.radio_ui.front || app.playing() {
+        return None;
+    }
+    let snap = snapshot(app);
+    snap.station.is_some().then_some(snap)
 }
+
+/// Play, pause, next and previous from outside the bar: the keyboard, the tray, a shortcut
+/// or the OS's media keys.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Transport {
+    Toggle,
+    Play,
+    Pause,
+    Next,
+    Prev,
+}
+
+impl Transport {
+    /// None: not one of these (a seek, the volume), for the song player as before.
+    fn of_media(ev: &souvlaki::MediaControlEvent) -> Option<Self> {
+        use souvlaki::MediaControlEvent as E;
+        Some(match ev {
+            E::Toggle => Self::Toggle,
+            E::Play => Self::Play,
+            E::Pause | E::Stop => Self::Pause,
+            E::Next => Self::Next,
+            E::Previous => Self::Prev,
+            _ => return None,
+        })
+    }
+}
+
+/// `cmd` for whatever the player bar shows: the station while it's the radio's (see
+/// `to_station`), the song player otherwise.
+pub(super) fn front(app: &mut App, cmd: Transport) {
+    // The bar showing the paired device's playback: play or pause goes to it.
+    if cmd == Transport::Toggle && super::handoff::remote_toggle(app) {
+        return;
+    }
+    if to_station(app, cmd) {
+        return;
+    }
+    match cmd {
+        Transport::Next => app.next(),
+        Transport::Prev => app.prev(),
+        Transport::Toggle | Transport::Play | Transport::Pause => app.toggle(),
+    }
+}
+
+/// The OS's media keys while the bar is the radio's. Whether it was the radio's.
+pub(super) fn media_key(app: &mut App, ev: &souvlaki::MediaControlEvent) -> bool {
+    Transport::of_media(ev).is_some_and(|cmd| to_station(app, cmd))
+}
+
+fn websocket_skip_command(cmd: &crate::remote::Cmd) -> Option<Transport> {
+    match cmd {
+        crate::remote::Cmd::Next => Some(Transport::Next),
+        crate::remote::Cmd::Prev => Some(Transport::Prev),
+        _ => None,
+    }
+}
+
+/// The WebSocket has already claimed playback on arrival. Its skips go to the bar owner,
+/// like the media keys, but the other WebSocket commands keep their existing behavior.
+pub(super) fn websocket_skip(app: &mut App, cmd: &crate::remote::Cmd) -> bool {
+    websocket_skip_command(cmd).is_some_and(|cmd| to_station(app, cmd))
+}
+
+/// `cmd` while the bar is the radio's, as the bar's own buttons: play or pause (or try
+/// again, once the stream has failed), Next goes live and Previous back 30 seconds.
+/// Whether it was the radio's.
+fn to_station(app: &mut App, cmd: Transport) -> bool {
+    let Some(snap) = on_bar(app) else { return false };
+    match RadioKey::of(cmd, playing(&snap)) {
+        RadioKey::Toggle => toggle_pause(app, &snap),
+        RadioKey::Live => go_live(app),
+        RadioKey::Back => rewind_30(app, &snap),
+        RadioKey::Nothing => {}
+    }
+    true
+}
+
+/// What a transport command does to the station.
+#[derive(Debug, PartialEq)]
+enum RadioKey {
+    /// Play or pause, as the bar's middle button.
+    Toggle,
+    Live,
+    /// Back 30 seconds.
+    Back,
+    /// Already as asked (play while playing): the station's still, but the songs keep out.
+    Nothing,
+}
+
+impl RadioKey {
+    fn of(cmd: Transport, playing: bool) -> Self {
+        match cmd {
+            Transport::Toggle => Self::Toggle,
+            Transport::Play if !playing => Self::Toggle,
+            Transport::Pause if playing => Self::Toggle,
+            Transport::Play | Transport::Pause => Self::Nothing,
+            Transport::Next => Self::Live,
+            Transport::Prev => Self::Back,
+        }
+    }
+}
+
+/// What has the player bar, for the OS's media controls.
+pub(super) fn media_owner(app: &mut App) -> crate::media::Owner {
+    use crate::media::Owner;
+    if on_bar(app).is_some() {
+        Owner::Station
+    } else if app.current().is_some() {
+        Owner::Song
+    } else {
+        Owner::Nobody
+    }
+}
+
+/// The OS's media controls while the bar is the radio's: the station, playing or not.
+pub(super) fn sync_media(app: &mut App) {
+    let Some(snap) = on_bar(app) else { return };
+    let (name, line) = (station_name(&snap), media_line(app, &snap));
+    let Some(m) = &mut app.media else { return };
+    m.set_station(&name, &line);
+    // Play and pause come here, for the station, rather than straight to the song player.
+    m.set_direct(false);
+    let into = snap.position_ms.zip(snap.span).map_or(0, |(p, (from, _))| (p - from).max(0));
+    m.sync(playing(&snap), false, Duration::from_millis(into as u64));
+}
+
+/// The station is to be heard: it's not paused, and there's still something to play.
+fn playing(snap: &Snapshot) -> bool {
+    !snap.paused && !failed(snap)
+}
+
+/// The stream gave up, and there's nothing left to play: nothing was held, or playback has
+/// reached the end of what was. Play tries again. Until then what's held plays on, paused
+/// and played as ever, with what went wrong under the station's name.
+fn failed(snap: &Snapshot) -> bool {
+    stream_failed(snap) && (snap.span.is_none() || snap.played_out)
+}
+
+fn stream_failed(snap: &Snapshot) -> bool {
+    matches!(snap.live.health, Health::Failed(_))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackBadge {
+    Live,
+    Behind,
+}
+
+/// At the end of a failed stream there's no live edge to catch up to.
+fn playback_badge(snap: &Snapshot, behind: i64) -> Option<PlaybackBadge> {
+    snap.span?;
+    if failed(snap) {
+        None
+    } else if behind >= LIVE_MS {
+        Some(PlaybackBadge::Behind)
+    } else if stream_failed(snap) {
+        None
+    } else {
+        Some(PlaybackBadge::Live)
+    }
+}
+
+fn behind_label(snap: &Snapshot, behind: i64, pos: Option<i64>) -> String {
+    match pos {
+        Some(pos) if !stream_failed(snap) => crate::tr!("radio-behind-at", time = mmss(behind), at = clock(pos)),
+        _ => crate::tr!("radio-behind-short", time = mmss(behind)),
+    }
+}
+
+/// The OS's line under the station's name: the song captured at what's being heard, or
+/// live, or what's on.
+fn media_line(app: &App, snap: &Snapshot) -> String {
+    match (heard_now(app, snap), snap.position_ms) {
+        (Some(song), _) => song,
+        (None, Some(pos)) if playback_badge(snap, behind_ms(snap, pos)) == Some(PlaybackBadge::Live) => crate::tr!("radio-live").to_owned(),
+        _ => on_air(snap),
+    }
+}
+
+/// The song captured at what's being heard, as "Title · Artist": one heard on this station
+/// in the few minutes before it.
+fn heard_now(app: &App, snap: &Snapshot) -> Option<String> {
+    let pos = snap.position_ms?;
+    let station = &snap.station.as_ref()?.name;
+    let c = app.radio_ui.history.rows.iter().find(|c| c.raw.station == *station && (pos - HEARD_FOR_MS..=pos).contains(&c.raw.heard_at_ms))?;
+    Some(format!("{} · {}", c.raw.title, c.raw.artist))
+}
+
+/// How long a captured song is taken to go on for, a song's usual length.
+const HEARD_FOR_MS: i64 = 4 * 60_000;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -180,6 +445,9 @@ fn refresh(app: &mut App) {
 /// The radio takes over from the song player.
 fn hush_songs(app: &mut App) {
     if app.playing() {
+        // A resume can have committed just before this takeover but not reached
+        // logic() yet. Don't mistake it for a new play after tuning the station.
+        app.radio_ui.song_playing = true;
         app.audio.send(crate::audio::AudioCmd::Pause);
     }
 }
@@ -316,7 +584,9 @@ impl Sample {
             live: Live { health: Health::Live, station_name: None, on_air: Some(self.show.clone()) },
             position_ms: Some(self.position(now)),
             span: Some((self.from_ms, now)),
+            played_out: false,
             paused: self.paused_at.is_some(),
+            output_ready: true,
             capturing: self.capturing,
             identified: self.identified.clone(),
             asking: self.asking_since.is_some(),
@@ -344,6 +614,7 @@ impl Sample {
 // ---- What the options do, to the radio or the sample -----------------------------------
 
 fn seek(app: &mut App, at: i64) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
     if let Some(s) = &mut app.radio_ui.sample {
         s.seek(at, now_ms());
         return;
@@ -353,6 +624,7 @@ fn seek(app: &mut App, at: i64) {
 }
 
 fn go_live(app: &mut App) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
     if let Some(s) = &mut app.radio_ui.sample {
         s.behind_ms = 0;
         s.paused_at = None;
@@ -363,6 +635,14 @@ fn go_live(app: &mut App) {
 }
 
 fn toggle_pause(app: &mut App, snap: &Snapshot) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
+    if failed(snap) {
+        // Tuned in afresh: what was held ended with the stream.
+        if let Some(station) = snap.station.clone() {
+            tune(app, station);
+        }
+        return;
+    }
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
         match s.paused_at.take() {
@@ -379,11 +659,15 @@ fn toggle_pause(app: &mut App, snap: &Snapshot) {
 
 fn capture_toggle(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     if widgets::chip(ui, crate::tr!("radio-capture"), snap.capturing).clicked() {
-        if let Some(sample) = &mut app.radio_ui.sample {
-            sample.capturing = !snap.capturing;
-        } else {
-            app.radio.set_capture(!snap.capturing);
-        }
+        set_capture(app, !snap.capturing);
+    }
+}
+
+fn set_capture(app: &mut App, on: bool) {
+    if let Some(sample) = &mut app.radio_ui.sample {
+        sample.capturing = on;
+    } else {
+        app.radio.set_capture(on);
     }
 }
 
@@ -395,15 +679,27 @@ fn rewind_30(app: &mut App, snap: &Snapshot) {
 
 fn ask(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     if ui.add_enabled_ui(!snap.asking && snap.span.is_some(), |ui| pill(ui, crate::tr!("radio-whats-this"), Some(icon::MIC_VOCAL), true)).inner.clicked() {
-        if let Some(s) = &mut app.radio_ui.sample {
-            s.asking_since = Some(now_ms());
-        } else {
-            app.radio.identify_now();
-        }
+        identify(app);
     }
 }
 
-fn tune(app: &mut App, station: Station) {
+/// "What's this song?": what's on at the moment being heard.
+fn identify(app: &mut App) {
+    if let Some(s) = &mut app.radio_ui.sample {
+        s.asking_since = Some(now_ms());
+    } else {
+        app.radio.identify_now();
+    }
+}
+
+pub(super) fn tune(app: &mut App, station: Station) {
+    tune_mode(app, station, false);
+}
+
+fn tune_mode(app: &mut App, station: Station, paused: bool) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
+    app.radio_ui.generation = app.alloc_generation();
+    app.radio_ui.front = true;
     if let Some(s) = &mut app.radio_ui.sample {
         let now = now_ms();
         s.show = station.about.clone();
@@ -411,11 +707,64 @@ fn tune(app: &mut App, station: Station) {
         s.stopped = false;
         s.from_ms = now - 4 * 60_000;
         s.behind_ms = 0;
-        s.paused_at = None;
+        s.paused_at = paused.then_some(now);
         return;
     }
     hush_songs(app);
-    app.radio.play(station);
+    app.radio.play(station, paused);
+}
+
+pub(super) fn generation(app: &App) -> u64 { app.radio_ui.generation }
+
+/// A command from the paired device while the bar is the radio's, as the media keys: play
+/// and pause as asked, Next goes live and Previous back 30 seconds. Whether it was the radio's.
+pub(super) fn handoff_command(app: &mut App, command: &ytm_core::handoff::Command) -> bool {
+    use ytm_core::handoff::Command;
+    let cmd = match command {
+        Command::Pause => Transport::Pause,
+        Command::Resume => Transport::Play,
+        Command::Next => Transport::Next,
+        Command::Prev => Transport::Prev,
+        // A station has no seeking from the other device.
+        _ => return on_bar(app).is_some(),
+    };
+    to_station(app, cmd)
+}
+
+pub(super) fn start_handoff(app: &mut App, radio: &ytm_core::handoff::Radio, playing: bool) -> Option<u64> {
+    let url = url::Url::parse(&radio.station_id).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() || !url.username().is_empty() || url.password().is_some()
+        || radio.station_id.len() > 2048 || radio.station_name.trim().is_empty() {
+        return None;
+    }
+    if app.buffering {
+        app.generation = app.alloc_generation();
+        app.audio.status.wanted_gen.store(app.generation, std::sync::atomic::Ordering::Release);
+        app.audio.send(crate::audio::AudioCmd::Stop);
+        app.buffering = false;
+    }
+    refresh(app);
+    let station = all_stations(app).into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
+        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false,
+    });
+    tune_mode(app, station, !playing);
+    Some(generation(app))
+}
+
+pub(super) fn handoff_ready(app: &mut App, expected: u64, playing: bool) -> Option<Result<(), ytm_core::handoff::TransferFailure>> {
+    use ytm_core::handoff::TransferFailure;
+    if generation(app) != expected || !app.radio_ui.front {
+        return Some(Err(TransferFailure::Canceled));
+    }
+    let snap = snapshot(app);
+    if snap.station.is_none() || matches!(snap.live.health, Health::Failed(_)) {
+        return Some(Err(TransferFailure::StartFailed));
+    }
+    (snap.output_ready && snap.span.is_some() && if playing { !snap.paused && snap.position_ms.is_some() } else { snap.paused }).then_some(Ok(()))
+}
+
+pub(super) fn cancel_handoff(app: &mut App, expected: u64) {
+    if generation(app) == expected && app.radio_ui.front { stop(app); }
 }
 
 /// A station's tile was pressed: tune in, or pause and carry on if it's the one on.
@@ -428,6 +777,7 @@ fn pick_station(app: &mut App, snap: &Snapshot, s: Station) {
 }
 
 fn stop(app: &mut App) {
+    app.radio_ui.cancel_capture_resume(&app.audio);
     if let Some(s) = &mut app.radio_ui.sample {
         s.stopped = true;
         return;
@@ -455,7 +805,7 @@ fn add_station(app: &mut App, url: String, name: String) {
 
 /// What a captured song's buttons ask for.
 enum Act {
-    Play(Track),
+    App(Action),
     Like(Track, u64),
     AddTo(Track),
     Search(String),
@@ -463,7 +813,16 @@ enum Act {
     Remove(String),
 }
 
-fn pause_station_for_capture(app: &mut App) {
+impl Act {
+    fn play(track: &Track) -> Self {
+        Self::App(Action::PlayRadioCapture(track.clone()))
+    }
+}
+
+/// A song takes over: the station pauses where it is, still recording, and the bar is the
+/// song's.
+pub(super) fn pause_station(app: &mut App) {
+    app.radio_ui.front = false;
     if let Some(s) = &mut app.radio_ui.sample {
         s.paused_at.get_or_insert(now_ms() - s.behind_ms);
     } else {
@@ -472,21 +831,43 @@ fn pause_station_for_capture(app: &mut App) {
 }
 
 pub(super) fn open_capture(app: &mut App, track: Track) {
-    pause_station_for_capture(app);
+    let epoch = app.drop_pending_play();
+    pause_station(app);
     // A failed load leaves its song in the queue but nothing in the player to resume.
-    if app.audio.status.paused(app.generation) && app.playing_song().is(&track.id) {
-        app.toggle();
+    let generation = app.generation;
+    if app.audio.status.paused_and_resumable(generation) && app.playing_song().is(&track.id) {
+        // Media keys must come through the UI while a fallback can still be superseded.
+        if let Some(m) = &app.media {
+            m.set_direct(false);
+        }
+        let resumed = Arc::new(OnceLock::new());
+        let reply = Arc::downgrade(&resumed);
+        app.radio_ui.pending_capture = Some(PendingCapture { track, epoch, resumed });
+        app.audio.send(crate::audio::AudioCmd::ResumeGeneration { generation, epoch, reply });
     } else {
         app.play_list(vec![track], 0);
     }
 }
 
+/// Whether it loaded the capture again, the engine having refused to resume it.
+pub(super) fn finish_capture_resume(app: &mut App) -> bool {
+    let pending = &mut app.radio_ui.pending_capture;
+    if pending.is_none() {
+        return false;
+    }
+    let mut retry = || PendingCapture::take_retry(pending, &app.audio);
+    let track = match &app.device_handoff {
+        Some(mac) => mac.with_capture_retry(retry),
+        None => retry(),
+    };
+    let Some(track) = track else { return false };
+    app.play_list(vec![track], 0);
+    true
+}
+
 fn apply(app: &mut App, act: Act) {
     match act {
-        Act::Play(t) => {
-            pause_station_for_capture(app);
-            app.play_list(vec![t], 0);
-        }
+        Act::App(action) => app.apply(action),
         Act::Like(t, epoch) => {
             if !app.liked.contains(&t.id) {
                 let id = t.id.clone();
@@ -577,6 +958,15 @@ fn on_air(snap: &Snapshot) -> String {
     }
 }
 
+/// Where the rewind goes while nothing's held: connecting, or, once the stream has failed,
+/// nothing. What went wrong is then under the station's name, and the play button says Try
+/// again, as on the player bar.
+fn nothing_held(ui: &mut Ui, snap: &Snapshot) {
+    if !failed(snap) {
+        dim(ui, crate::tr!("radio-connecting"), 13.0);
+    }
+}
+
 /// How far behind live `pos` is.
 fn behind_ms(snap: &Snapshot, pos: i64) -> i64 {
     snap.span.map_or(0, |(_, live)| (live - pos).max(0))
@@ -606,13 +996,12 @@ fn result_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
 // ---- Shared drawing ---------------------------------------------------------------------
 
 /// The station's mark, for stations with no art of their own: its short name on a tile,
-/// in the accent while it's the one on.
-fn station_art(ui: &Ui, rect: Rect, name: &str, on: bool, accent: Color32) {
+/// `lit` in the station's colour (see `station_color`) while it's the one on.
+fn station_art(ui: &Ui, rect: Rect, name: &str, lit: Option<Color32>) {
     let radius = (rect.width() * 0.14).clamp(6.0, 22.0);
-    let fill = if on { accent } else { theme::glass(0.09) };
-    widgets::fill_rounded(ui, rect, radius, fill);
+    widgets::fill_rounded(ui, rect, radius, lit.unwrap_or(theme::glass(0.09)));
     let mark = name.trim_start_matches("BBC Radio ").trim_end_matches(" FM").trim_end_matches(" Radio");
-    let ink = if on { theme::on_fill(accent) } else { theme::text() };
+    let ink = lit.map_or(theme::text(), theme::on_fill);
     let mut size = rect.height() * 0.26;
     let mut g = widgets::galley(ui, mark, theme::bold(size), ink, f32::INFINITY);
     if g.size().x > rect.width() * 0.8 {
@@ -620,6 +1009,29 @@ fn station_art(ui: &Ui, rect: Rect, name: &str, on: bool, accent: Color32) {
         g = widgets::galley(ui, mark, theme::bold(size), ink, f32::INFINITY);
     }
     ui.painter().galley(rect.center() - g.size() / 2.0, g, ink);
+}
+
+/// A station's own colour, for its mark: the same every time, whatever song played last
+/// (the accent follows the song's cover).
+fn station_color(station: &Station) -> Color32 {
+    const COLORS: [Color32; 8] = [
+        theme::RED,
+        Color32::from_rgb(255, 122, 48),
+        Color32::from_rgb(242, 179, 61),
+        Color32::from_rgb(46, 184, 114),
+        Color32::from_rgb(32, 176, 196),
+        Color32::from_rgb(58, 123, 213),
+        Color32::from_rgb(132, 94, 230),
+        Color32::from_rgb(226, 72, 160),
+    ];
+    // FNV-1a of its address, which is what tells stations apart: the same on every run.
+    let hash = station.url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    COLORS[(hash % COLORS.len() as u64) as usize]
+}
+
+/// The mark's colour for the station on.
+fn mark_of(snap: &Snapshot) -> Option<Color32> {
+    snap.station.as_ref().map(station_color)
 }
 
 /// The time a song aired, for a list's time column: today's as a time, older ones with
@@ -684,7 +1096,7 @@ fn capture_row(ui: &mut Ui, entry: &Capture, snap: &Snapshot, liked: &std::colle
                 acts.push(Act::Like(t.clone(), super::ratings::rating_epoch(ui)));
             }
             if widgets::icon_button(&mut row, icon::PLAY, 16.0, crate::tr!("radio-play-song"), false).clicked() {
-                acts.push(Act::Play(t.clone()));
+                acts.push(Act::play(t));
             }
         }
         None => {
@@ -744,7 +1156,7 @@ fn search_row(app: &mut App, ui: &mut Ui, width: f32) {
 }
 
 /// What the search found, each to play or keep.
-fn search_results(app: &mut App, ui: &mut Ui, accent: Color32) {
+fn search_results(app: &mut App, ui: &mut Ui) {
     let mut tune_to = None;
     let mut add = None;
     match &app.radio_ui.results {
@@ -758,7 +1170,7 @@ fn search_results(app: &mut App, ui: &mut Ui, accent: Color32) {
                 if h > 0.0 {
                     ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
                 }
-                station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(36.0, 36.0)), &s.name, false, accent);
+                station_art(ui, Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(36.0, 36.0)), &s.name, None);
                 let tw = rect.width() - 150.0;
                 widgets::text_at(ui, pos2(rect.left() + 54.0, rect.top() + 7.0), &s.name, theme::semibold(13.5), theme::text(), tw);
                 widgets::text_at(ui, pos2(rect.left() + 54.0, rect.top() + 26.0), &s.about, theme::regular(12.0), theme::text_dim(), tw);
@@ -847,20 +1259,309 @@ fn dim(ui: &mut Ui, text: &str, size: f32) {
     ui.label(RichText::new(text).font(theme::regular(size)).color(theme::text_dim()));
 }
 
-/// A length of the buffer, as "1 h 47 min".
+/// A length of the buffer, as "21 s", "7 min", or "1 h 47 min".
 fn length(ms: i64) -> String {
-    let m = ms.max(0) / 60_000;
-    if m >= 60 { crate::tr!("radio-hours", h = m / 60, m = m % 60) } else { crate::tr!("radio-minutes", m = m) }
+    let s = ms.max(0) / 1_000;
+    let m = s / 60;
+    if s < 60 {
+        crate::tr!("radio-seconds", s = s)
+    } else if m < 60 {
+        crate::tr!("radio-minutes", m = m)
+    } else {
+        crate::tr!("radio-hours", h = m / 60, m = m % 60)
+    }
 }
 
-/// Behind live, as "14:05 behind live", or that it's live.
-fn behind_label(ms: i64) -> String {
-    if ms < LIVE_MS { crate::tr!("radio-live").to_owned() } else { crate::tr!("radio-behind", time = mmss(ms)) }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_stream_never_has_a_live_badge() {
+        let mut snap = Snapshot { span: Some((0, 10_000)), ..Snapshot::default() };
+        snap.live.health = Health::Live;
+        assert_eq!(playback_badge(&snap, LIVE_MS - 1), Some(PlaybackBadge::Live));
+        assert_eq!(playback_badge(&snap, LIVE_MS), Some(PlaybackBadge::Behind));
+
+        snap.live.health = Health::Failed("ended".into());
+        assert_eq!(playback_badge(&snap, LIVE_MS), Some(PlaybackBadge::Behind));
+        assert_eq!(behind_label(&snap, LIVE_MS, Some(2_000)), crate::tr!("radio-behind-short", time = mmss(LIVE_MS)));
+        assert_eq!(playback_badge(&snap, LIVE_MS - 1), None);
+        snap.played_out = true;
+        assert_eq!(playback_badge(&snap, 0), None);
+        assert_eq!(playback_badge(&snap, LIVE_MS), None);
+    }
+
+    #[test]
+    fn held_time_uses_seconds_until_a_full_minute() {
+        assert_eq!(length(21_900), crate::tr!("radio-seconds", s = 21));
+        assert_eq!(length(59_999), crate::tr!("radio-seconds", s = 59));
+        assert_eq!(length(60_000), crate::tr!("radio-minutes", m = 1));
+    }
+
+    #[test]
+    fn media_keys_play_the_station_go_live_and_go_back() {
+        use souvlaki::MediaControlEvent as E;
+        let key = |ev: &E, playing: bool| Transport::of_media(ev).map(|cmd| RadioKey::of(cmd, playing));
+        for playing in [false, true] {
+            assert_eq!(key(&E::Toggle, playing), Some(RadioKey::Toggle));
+            assert_eq!(key(&E::Next, playing), Some(RadioKey::Live));
+            assert_eq!(key(&E::Previous, playing), Some(RadioKey::Back));
+            assert_eq!(key(&E::SetVolume(0.5), playing), None);
+        }
+        assert_eq!(key(&E::Play, false), Some(RadioKey::Toggle));
+        assert_eq!(key(&E::Play, true), Some(RadioKey::Nothing));
+        for stop in [E::Pause, E::Stop] {
+            assert_eq!(key(&stop, true), Some(RadioKey::Toggle));
+            assert_eq!(key(&stop, false), Some(RadioKey::Nothing));
+        }
+    }
+
+    #[test]
+    fn tray_and_shortcut_skips_go_live_and_back_as_the_media_keys_do() {
+        // The tray and the shortcuts send these (see `front`), the media keys the same.
+        for playing in [false, true] {
+            assert_eq!(RadioKey::of(Transport::Next, playing), RadioKey::Live);
+            assert_eq!(RadioKey::of(Transport::Prev, playing), RadioKey::Back);
+            assert_eq!(RadioKey::of(Transport::Toggle, playing), RadioKey::Toggle);
+        }
+        use souvlaki::MediaControlEvent as E;
+        assert_eq!(Transport::of_media(&E::Next), Some(Transport::Next));
+        assert_eq!(Transport::of_media(&E::Previous), Some(Transport::Prev));
+    }
+
+    #[test]
+    fn websocket_skips_go_live_and_back_when_the_station_owns_the_bar() {
+        use crate::remote::Cmd;
+        let action = |cmd, playing| websocket_skip_command(cmd).map(|cmd| RadioKey::of(cmd, playing));
+        for playing in [false, true] {
+            assert_eq!(action(&Cmd::Next, playing), Some(RadioKey::Live));
+            assert_eq!(action(&Cmd::Prev, playing), Some(RadioKey::Back));
+            assert_eq!(action(&Cmd::Toggle, playing), None);
+            assert_eq!(action(&Cmd::VolumeUp, playing), None);
+        }
+    }
+
+    #[test]
+    fn a_failed_stream_plays_again_rather_than_pausing() {
+        let station = crate::radio::stations::presets().into_iter().next();
+        let failed_stream = |span: Option<(i64, i64)>, position_ms: Option<i64>| Snapshot {
+            station: station.clone(),
+            live: Live { health: Health::Failed("unsupported stream (application/octet-stream)".into()), ..Default::default() },
+            span,
+            position_ms,
+            ..Default::default()
+        };
+        // Nothing held: not playing, so Play (and Space) try again.
+        let none = failed_stream(None, None);
+        assert!(failed(&none) && !playing(&none));
+        assert_eq!(RadioKey::of(Transport::Play, playing(&none)), RadioKey::Toggle);
+        assert_eq!(RadioKey::of(Transport::Pause, playing(&none)), RadioKey::Nothing);
+        // Held, and played to its end: the same.
+        let at_end = Snapshot { played_out: true, ..failed_stream(Some((0, 600_000)), Some(600_000)) };
+        assert!(failed(&at_end) && !playing(&at_end));
+        // Held and behind: what's held still plays, and pauses.
+        let behind = failed_stream(Some((0, 600_000)), Some(300_000));
+        assert!(!failed(&behind) && playing(&behind));
+        assert_eq!(RadioKey::of(Transport::Toggle, playing(&behind)), RadioKey::Toggle);
+        // In its last few seconds (nearer the end than live is to live), the same: Space
+        // pauses rather than tuning in afresh and losing them.
+        let last_seconds = failed_stream(Some((0, 32_000)), Some(29_000));
+        assert!(!failed(&last_seconds) && playing(&last_seconds));
+        assert_eq!(RadioKey::of(Transport::Pause, playing(&last_seconds)), RadioKey::Toggle);
+        // Reconnecting isn't failed.
+        let reconnecting = Snapshot { live: Live { health: Health::Reconnecting, ..Default::default() }, ..none };
+        assert!(!failed(&reconnecting));
+    }
+
+    #[test]
+    fn each_station_keeps_its_own_color() {
+        let presets = crate::radio::stations::presets();
+        let colors: Vec<_> = presets.iter().map(station_color).collect();
+        assert_eq!(colors, presets.iter().map(station_color).collect::<Vec<_>>());
+        // NTS 1 and Rinse FM, side by side in the list, aren't the same.
+        assert_ne!(colors[0], colors[1]);
+    }
+
+    #[test]
+    fn the_bar_follows_whichever_was_played_last() {
+        // (song started, song playing, station playing) each frame, and the bar's owner after.
+        let frames = [
+            ((false, false, true), true),  // a station is tuned in
+            ((false, false, false), true), // and paused from the bar: still the radio's
+            ((false, false, true), true),  // and resumed
+            ((true, true, true), false),   // a capture card starts a song (the station pauses)
+            ((false, true, false), false),
+            ((false, false, false), false), // the song paused: still the song's
+            ((false, false, true), true),  // the station resumed
+            ((false, true, true), true),   // the song player still stopping
+        ];
+        let mut front = false;
+        for (i, ((started, song, station), want)) in frames.into_iter().enumerate() {
+            front = in_front(front, started, song, station);
+            assert_eq!(front, want, "frame {i}");
+        }
+    }
+
+    #[test]
+    fn capture_resume_failure_retries_only_the_current_request() {
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        let request = |id: &str| PendingCapture {
+            track: Track { id: id.into(), ..Default::default() },
+            epoch: audio.claim_playback(),
+            resumed: Arc::new(OnceLock::new()),
+        };
+        let first = request("a");
+        let late_reply = first.resumed.clone(); // The engine took it before a newer click.
+        ui.pending_capture = Some(first);
+        ui.cancel_capture_resume(&audio);
+        ui.pending_capture = Some(request("b"));
+        late_reply.set(false).unwrap();
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        ui.pending_capture.as_ref().unwrap().resumed.set(false).unwrap();
+        assert_eq!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).unwrap().id, "b");
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+
+        let resumed = request("a");
+        resumed.resumed.set(true).unwrap();
+        ui.pending_capture = Some(resumed);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        assert!(!ui.capture_resume_pending());
+
+        let superseded = request("b");
+        audio.claim_playback(); // An action routed straight to the audio handle.
+        superseded.resumed.set(false).unwrap();
+        ui.pending_capture = Some(superseded);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        assert!(!ui.capture_resume_pending());
+    }
+
+    /// A capture whose resume the engine refused (A drained while the output reopened),
+    /// so the window would load it again.
+    fn refused_capture(ui: &mut RadioUi, audio: &crate::audio::AudioHandle) {
+        let resumed = Arc::new(OnceLock::new());
+        resumed.set(false).unwrap();
+        ui.pending_capture = Some(PendingCapture { track: Track { id: "a".into(), ..Default::default() }, epoch: audio.claim_playback(), resumed });
+    }
+
+    #[test]
+    fn a_tray_skip_picked_before_the_capture_retry_keeps_its_queue() {
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        refused_capture(&mut ui, &audio);
+        // Picked on the tray's thread, applied later in the frame than the retry runs.
+        let claim = || {
+            audio.claim_playback();
+        };
+        crate::tray::push(crate::tray::Cmd::Next, &|| {}, &claim);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none(), "the retry would replace the queue Next skips in");
+        assert!(!ui.capture_resume_pending());
+        assert!(crate::tray::take().contains(&crate::tray::Cmd::Next));
+    }
+
+    #[test]
+    fn a_media_stop_after_the_event_drain_cancels_the_capture_retry() {
+        use souvlaki::MediaControlEvent;
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        // While a capture is pending, the window takes the media keys (not the player).
+        let direct = crate::media::Direct::new(audio.clone());
+        refused_capture(&mut ui, &audio);
+        assert!(!direct.handle(&MediaControlEvent::SetVolume(0.5)));
+        assert!(audio.owns_playback(ui.pending_capture.as_ref().unwrap().epoch), "the volume isn't playback");
+        // Comes in on the OS's thread after this frame's `pump`: loading A again would
+        // start it after the newer Stop.
+        assert!(!direct.handle(&MediaControlEvent::Stop));
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none());
+        assert!(!ui.capture_resume_pending());
+    }
+
+    /// The steps of `take_retry`, with a media Stop and the engine's answer landing in
+    /// between: whichever step it falls before, A isn't loaded again over the newer Stop.
+    #[test]
+    fn a_media_stop_inside_the_retry_check_still_cancels_the_capture_retry() {
+        use souvlaki::MediaControlEvent;
+        let audio = crate::audio::AudioHandle::disconnected();
+        let direct = crate::media::Direct::new(audio.clone());
+        let request = || PendingCapture { track: Track { id: "a".into(), ..Default::default() }, epoch: audio.claim_playback(), resumed: Arc::new(OnceLock::new()) };
+
+        // The window sees the old epoch, then a Stop claims playback, then the engine
+        // refuses the resume, then the window reads the refusal.
+        let mut pending = Some(request());
+        let reply = pending.as_ref().unwrap().resumed.clone();
+        PendingCapture::drop_superseded(&mut pending, &audio);
+        assert!(pending.is_some(), "nothing newer yet");
+        assert!(!direct.handle(&MediaControlEvent::Stop));
+        reply.set(false).unwrap();
+        let refused = PendingCapture::take_refused(&mut pending).expect("the engine refused");
+        assert!(refused.claim_retry(&audio).is_none(), "the retry's Start would lift the newer Stop");
+
+        // The window has read the refusal when the Stop comes in.
+        let mut pending = Some(request());
+        pending.as_ref().unwrap().resumed.set(false).unwrap();
+        PendingCapture::drop_superseded(&mut pending, &audio);
+        let refused = PendingCapture::take_refused(&mut pending).unwrap();
+        assert!(!direct.handle(&MediaControlEvent::Stop));
+        assert!(refused.claim_retry(&audio).is_none());
+
+        // With nothing newer, the retry claims playback: a Stop after it supersedes it.
+        let mut pending = Some(request());
+        let epoch = pending.as_ref().unwrap().epoch;
+        pending.as_ref().unwrap().resumed.set(false).unwrap();
+        assert_eq!(PendingCapture::take_retry(&mut pending, &audio).unwrap().id, "a");
+        assert!(!audio.owns_playback(epoch));
+    }
+
+    #[test]
+    fn a_websocket_next_after_the_drain_keeps_its_queue() {
+        let mut ui = RadioUi::default();
+        let audio = crate::audio::AudioHandle::disconnected();
+        refused_capture(&mut ui, &audio);
+        let claimer = audio.clone();
+        let hooks = crate::remote::Hooks {
+            wake: Arc::new(|| {}),
+            claim: Arc::new(move || {
+                claimer.claim_playback();
+            }),
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // Comes in on the server's thread after this frame's `remote.drain`, so the
+        // window applies it after the retry would have replaced the queue.
+        hooks.arrived(crate::remote::Cmd::Next, &tx);
+        assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none(), "the retry would replace the queue Next skips in");
+        assert!(!ui.capture_resume_pending());
+        assert_eq!(rx.try_recv().unwrap(), crate::remote::Cmd::Next);
+    }
+
+    #[test]
+    fn capture_row_play_dispatches_the_resume_capable_action() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 100.0));
+        let mut entry = Capture::from(sample_capture("Rinse FM", 30, SONGS[0], true));
+        entry.track = Some(Track { id: "heard".into(), ..Default::default() });
+        let mut acts = Vec::new();
+        let mut button = pos2(0.0, 0.0);
+        for pressed in [None, Some(true), Some(false)] {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            if let Some(pressed) = pressed {
+                raw.events.push(egui::Event::PointerMoved(button));
+                raw.events.push(egui::Event::PointerButton {
+                    pos: button, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                // The row's fourth button from the right, after Remove, Add and Like.
+                if pressed.is_none() {
+                    button = pos2(ui.cursor().min.x + ui.available_width() - 122.0, ui.cursor().min.y + CAPTURE_ROW_H / 2.0 - 3.0);
+                }
+                capture_row(ui, &entry, &Snapshot::default(), &Default::default(), &mut acts);
+            });
+            frame.textures_delta.clear();
+        }
+        assert!(matches!(acts.as_slice(), [Act::App(Action::PlayRadioCapture(track))] if track.id == "heard"));
+    }
 
     #[test]
     fn capture_history_keeps_rows_and_orders_only_pins_in_the_active_buffer() {

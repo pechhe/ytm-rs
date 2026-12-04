@@ -28,6 +28,14 @@
 	<string>11.0</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Recognize song listens to what your Mac plays to find out which song it is.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Peach Music uses your local network to pair with your iPhone and to find speakers.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_peach-handoff._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_googlecast._tcp</string>
+	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>

@@ -84,6 +84,33 @@ pub enum Cmd {
     Repeat(Option<RepeatMode>),
 }
 
+impl Cmd {
+    /// Plays, pauses or changes the song, as against the volume, a like or the modes.
+    pub fn moves_playback(&self) -> bool {
+        matches!(self, Self::Toggle | Self::Next | Self::Prev)
+    }
+}
+
+/// What the server calls as a client's command comes in: `wake` for every one, and
+/// `claim` (`AudioHandle::claim_playback`) for one that moves playback, before the
+/// window's next frame applies it, so it wins over a capture resume the window would
+/// otherwise retry first.
+#[derive(Clone)]
+pub struct Hooks {
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub claim: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Hooks {
+    pub(crate) fn arrived(&self, cmd: Cmd, cmds: &Sender<Cmd>) {
+        if cmd.moves_playback() {
+            (self.claim)();
+        }
+        let _ = cmds.send(cmd);
+        (self.wake)();
+    }
+}
+
 pub struct Remote {
     cmds: Receiver<Cmd>,
     cmd_tx: Sender<Cmd>,
@@ -111,14 +138,13 @@ impl Remote {
 
     /// Listen until [`Self::stop`]. A port already taken is retried; the previous
     /// thread may still be letting go of it.
-    pub fn start(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+    pub fn start(&mut self, hooks: Hooks) {
         if self.stop.is_some() {
             return;
         }
         let (stop_tx, stop_rx) = oneshot::channel();
         let cmd_tx = self.cmd_tx.clone();
         let state = self.state.subscribe();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let spawned = std::thread::Builder::new()
             .name("remote".into())
             .spawn(move || {
@@ -132,7 +158,7 @@ impl Remote {
                         return;
                     }
                 };
-                rt.block_on(run(cmd_tx, state, wake, stop_rx));
+                rt.block_on(run(cmd_tx, state, hooks, stop_rx));
             });
         if let Err(e) = spawned {
             log::warn!("remote control: {e}");
@@ -173,7 +199,7 @@ impl Drop for Remote {
 async fn run(
     cmds: Sender<Cmd>,
     state: watch::Receiver<Snapshot>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    hooks: Hooks,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut logged = false;
@@ -187,7 +213,7 @@ async fn run(
                         logged = false;
                         tokio::select! {
                             _ = &mut stop => return,
-                            _ = accept_loop(listener, state.clone(), cmds.clone(), wake.clone()) => {}
+                            _ = accept_loop(listener, state.clone(), cmds.clone(), hooks.clone()) => {}
                         }
                     }
                     Err(e) => {
@@ -229,7 +255,7 @@ async fn accept_loop(
     listener: TcpListener,
     state: watch::Receiver<Snapshot>,
     cmds: Sender<Cmd>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    hooks: Hooks,
 ) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
@@ -237,9 +263,9 @@ async fn accept_loop(
         };
         let state = state.clone();
         let cmds = cmds.clone();
-        let wake = wake.clone();
+        let hooks = hooks.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(stream, state, cmds, wake).await {
+            if let Err(e) = handle(stream, state, cmds, hooks).await {
                 log::debug!("remote client: {e}");
             }
         });
@@ -250,7 +276,7 @@ async fn handle(
     stream: tokio::net::TcpStream,
     mut state: watch::Receiver<Snapshot>,
     cmds: Sender<Cmd>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    hooks: Hooks,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     let ws = tokio_tungstenite::accept_hdr_async_with_config(
         stream,
@@ -274,10 +300,7 @@ async fn handle(
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         match parse_cmd(&text) {
-                            Some(cmd) => {
-                                let _ = cmds.send(cmd);
-                                wake();
-                            }
+                            Some(cmd) => hooks.arrived(cmd, &cmds),
                             None => log::debug!("remote: ignored {}", preview(&text)),
                         }
                     }
@@ -341,6 +364,18 @@ fn parse_cmd(text: &str) -> Option<Cmd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hooks(claim: impl Fn() + Send + Sync + 'static) -> Hooks {
+        Hooks { wake: Arc::new(|| {}), claim: Arc::new(claim) }
+    }
+
+    #[test]
+    fn only_play_pause_and_skips_move_playback() {
+        let moving = [Cmd::Toggle, Cmd::Next, Cmd::Prev];
+        let other = [Cmd::VolumeUp, Cmd::VolumeDown, Cmd::SetVolume(0.5), Cmd::Like(None), Cmd::Shuffle, Cmd::Repeat(None)];
+        assert!(moving.iter().all(Cmd::moves_playback));
+        assert!(!other.iter().any(Cmd::moves_playback));
+    }
 
     #[test]
     fn commands_parse() {
@@ -417,7 +452,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (_tx, rx) = watch::channel(Snapshot::default());
         let (cmd_tx, _cmd_rx) = unbounded();
-        tokio::spawn(accept_loop(listener, rx, cmd_tx, Arc::new(|| {})));
+        tokio::spawn(accept_loop(listener, rx, cmd_tx, hooks(|| {})));
 
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -442,7 +477,11 @@ mod tests {
             ..Snapshot::default()
         });
         let (cmd_tx, cmd_rx) = unbounded();
-        tokio::spawn(accept_loop(listener, rx, cmd_tx, Arc::new(|| {})));
+        let claims = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = claims.clone();
+        tokio::spawn(accept_loop(listener, rx, cmd_tx, hooks(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
@@ -452,12 +491,17 @@ mod tests {
             panic!("expected text, got {msg:?}")
         };
         assert!(text.contains("\"title\":\"Song\""), "{text}");
-        ws.send(Message::text(r#"{"cmd":"next"}"#)).await.unwrap();
-        let cmd = tokio::task::spawn_blocking(move || cmd_rx.recv_timeout(Duration::from_secs(2)))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(cmd, Cmd::Next);
+        // A play or skip is claimed on the server's thread before it's queued for the window.
+        for (text, cmd, claimed) in [(r#"{"cmd":"volume_up"}"#, Cmd::VolumeUp, 0), (r#"{"cmd":"next"}"#, Cmd::Next, 1)] {
+            ws.send(Message::text(text)).await.unwrap();
+            let rx = cmd_rx.clone();
+            let got = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(2)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, cmd);
+            assert_eq!(claims.load(std::sync::atomic::Ordering::SeqCst), claimed, "{text}");
+        }
         drop(tx);
     }
 }

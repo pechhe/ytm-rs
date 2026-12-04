@@ -69,6 +69,34 @@ char *ytm_core_import_takeout_history_json(const YtmCoreHandle *handle, const ch
 char *ytm_core_export_sync_json(const YtmCoreHandle *handle);
 int64_t ytm_core_merge_sync_json(const YtmCoreHandle *handle, const char *snapshot_json);
 
+// Playback handoff. Serialize calls to each handle. All returned strings
+// (including *out_json) are UTF-8 JSON, freed with ytm_core_free_string.
+// NULL indicates invalid input/error. now_ms is Unix wall time in milliseconds.
+// Pairing JSON includes a key and optional relay {url, access_token}; keep it secret.
+// Persist initial_checkpoint with the pairing, then persist the entire updated
+// checkpoint atomically before sending or dispatching. codec_new_json requires it.
+// open_json accepts escaped JSON base64 strings. NULL from open_json means
+// drop this frame, not close the connection.
+// local_state events carry {state, playback_generation}; apply pause_local only
+// if its playback_generation is still current. The session correlates pull replies.
+// See crates/ytm-core/src/handoff/README.md for the JSON schemas and lifecycle.
+typedef struct YtmHandoffJoiner YtmHandoffJoiner;
+typedef struct YtmHandoffCodec YtmHandoffCodec;
+typedef struct YtmHandoffSession YtmHandoffSession;
+YtmHandoffJoiner *ytm_core_handoff_join_json(const char *input, uint64_t now_ms, char **out_json);
+char *ytm_core_handoff_pairing_receive_json(YtmHandoffJoiner *handle, const char *message, uint64_t now_ms);
+void ytm_core_handoff_joiner_free(YtmHandoffJoiner *handle);
+YtmHandoffCodec *ytm_core_handoff_codec_new_json(const char *input);
+char *ytm_core_handoff_seal_json(YtmHandoffCodec *handle, const char *message, uint64_t now_ms);
+char *ytm_core_handoff_open_json(YtmHandoffCodec *handle, const char *frame, uint64_t now_ms);
+char *ytm_core_handoff_checkpoint_json(const YtmHandoffCodec *handle);
+void ytm_core_handoff_codec_free(YtmHandoffCodec *handle);
+YtmHandoffSession *ytm_core_handoff_session_new_json(const char *input);
+char *ytm_core_handoff_session_apply_json(YtmHandoffSession *handle, const char *event, uint64_t now_ms);
+char *ytm_core_handoff_peer_json(const YtmHandoffSession *handle, uint64_t now_ms);
+void ytm_core_handoff_session_free(YtmHandoffSession *handle);
+char *ytm_core_handoff_room_id_json(const char *pairing);
+
 // Network I/O and compressed audio decoding are caller-owned.
 typedef struct YtmRadioSession YtmRadioSession;
 typedef struct {

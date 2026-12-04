@@ -6,6 +6,7 @@
 
 pub mod dj;
 pub mod ffi;
+pub mod handoff;
 pub mod library_db;
 pub mod radio;
 pub mod recipe;

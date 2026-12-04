@@ -20,7 +20,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                     ui.set_width(w * 0.58);
                     search_field(app, ui, w * 0.58 - 112.0);
                     ui.add_space(6.0);
-                    search_results(app, ui, accent);
+                    search_results(app, ui);
                 });
                 ui.add_space(w * 0.06);
                 ui.vertical(|ui| {
@@ -37,7 +37,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     if snap.station.is_none() {
         dim(ui, crate::tr!("radio-pick"), 14.0);
     } else {
-        header(app, ui, snap, accent);
+        header(app, ui, snap);
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             capture_toggle(app, ui, snap);
@@ -90,11 +90,11 @@ fn station_chips(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     }
 }
 
-fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
+fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let art = Rect::from_min_size(rect.min, vec2(64.0, 64.0));
     let name = station_name(snap);
-    station_art(ui, art, &name, true, accent);
+    station_art(ui, art, &name, mark_of(snap));
     let x = art.right() + 18.0;
     let compact = rect.width() < 655.0;
     let tw = rect.right() - x - if compact { 0.0 } else { 450.0 };
@@ -108,7 +108,7 @@ fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     };
     row.spacing_mut().item_spacing.x = 8.0;
     ask(app, &mut row, snap);
-    let (label, glyph) = if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
+    let (label, glyph) = if failed(snap) { (crate::tr!("ui-try-again"), icon::PLAY) } else if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
     if pill(&mut row, label, Some(glyph), false).clicked() {
         toggle_pause(app, snap);
     }
@@ -132,7 +132,7 @@ fn over_pin_card(pointer: egui::Pos2, cover: Rect, card: Rect) -> bool {
 /// The tape: three hours to live, what's held of them, the songs on it and where playback is.
 fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let Some((from, live)) = snap.span else {
-        dim(ui, crate::tr!("radio-connecting"), 13.0);
+        nothing_held(ui, snap);
         return;
     };
     let (panel, _) = ui.allocate_exact_size(vec2(ui.available_width(), 300.0), Sense::hover());
@@ -186,10 +186,12 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         }
         t += quarter;
     }
-    // Live, at the right end.
-    live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, !snap.paused && pos >= live - LIVE_MS);
-    let g = widgets::galley(ui, crate::tr!("radio-live"), theme::semibold(12.0), accent, f32::INFINITY);
-    p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
+    // Live, at the right end, until the stream gives up.
+    if !stream_failed(snap) {
+        live_dot(ui, pos2(band.right() - 6.0, axis.top() + 6.0), accent, playing(snap) && pos >= live - LIVE_MS);
+        let g = widgets::galley(ui, crate::tr!("radio-live"), theme::semibold(12.0), accent, f32::INFINITY);
+        p.galley(pos2(band.right() - g.size().x, axis.top() + 16.0), g, accent);
+    }
 
     // Pins: each song's cover on a stem down to the band, staggered where they'd touch.
     let size = 46.0;
@@ -270,7 +272,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         match &entry.track {
             Some(t) => {
                 if widgets::icon_button(&mut b, icon::PLAY, 16.0, crate::tr!("radio-play-song"), false).clicked() {
-                    acts.push(Act::Play(t.clone()));
+                    acts.push(Act::play(t));
                 }
             }
             None => {
@@ -294,9 +296,14 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         if behind >= LIVE_MS && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
             go_live(app);
         }
-        ui.add_space(8.0);
-        let text = if behind >= LIVE_MS { crate::tr!("radio-behind-at", time = mmss(behind), at = clock(pos)) } else { crate::tr!("radio-live").to_owned() };
-        ui.label(RichText::new(text).font(theme::semibold(13.5)).color(if behind >= LIVE_MS { theme::text() } else { accent }));
+        if let Some(badge) = playback_badge(snap, behind) {
+            ui.add_space(8.0);
+            let (text, ink) = match badge {
+                PlaybackBadge::Live => (crate::tr!("radio-live").to_owned(), accent),
+                PlaybackBadge::Behind => (behind_label(snap, behind, Some(pos)), theme::text()),
+            };
+            ui.label(RichText::new(text).font(theme::semibold(13.5)).color(ink));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let held = crate::tr!("radio-held", time = clock(from), length = length(live - from));
             ui.label(RichText::new(held).font(theme::regular(12.5)).color(theme::text_dim()));

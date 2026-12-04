@@ -172,8 +172,13 @@ impl App {
             return;
         }
         if !self.remote.is_running() {
-            let wake = ctx.clone();
-            self.remote.start(move || wake.request_repaint());
+            let (wake, audio) = (ctx.clone(), self.audio.clone());
+            self.remote.start(crate::remote::Hooks {
+                wake: Arc::new(move || wake.request_repaint()),
+                claim: Arc::new(move || {
+                    audio.claim_playback();
+                }),
+            });
         }
         let track = self.playing_track();
         self.remote.publish(crate::remote::Snapshot {
@@ -451,9 +456,11 @@ impl App {
         self.tray_failed &= self.close_to_tray;
         let want = self.close_to_tray && !self.exiting && !self.tray_failed;
         if want && self.tray.is_none() {
-            let c = ctx.clone();
+            let (c, audio) = (ctx.clone(), self.audio.clone());
             self.tray_error = None;
-            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), move || c.request_repaint()) {
+            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), move || c.request_repaint(), move || {
+                audio.claim_playback();
+            }) {
                 Ok(t) => self.tray = Some(t),
                 // Without an icon there'd be no way back: × just closes.
                 Err(e) => {
@@ -514,9 +521,9 @@ impl App {
                 crate::tray::Cmd::Toggle if shown(self) => hide(self),
                 crate::tray::Cmd::Toggle => show(self),
                 // As the media keys do.
-                crate::tray::Cmd::PlayPause => self.toggle(),
-                crate::tray::Cmd::Next => self.next(),
-                crate::tray::Cmd::Prev => self.prev(),
+                crate::tray::Cmd::PlayPause => super::radio::front(self, super::radio::Transport::Toggle),
+                crate::tray::Cmd::Next => super::radio::front(self, super::radio::Transport::Next),
+                crate::tray::Cmd::Prev => super::radio::front(self, super::radio::Transport::Prev),
                 crate::tray::Cmd::Recognize => super::recognize::toggle(self),
                 crate::tray::Cmd::Quit => self.quit(ctx),
             }

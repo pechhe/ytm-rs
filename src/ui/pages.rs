@@ -46,13 +46,8 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         }).inner
     });
     let radio_snap = radio_view.map(|_| super::radio::prepare(app, ui));
-    let stations_bar_top = radio_snap.as_ref().and_then(|snap| super::radio::stations_bar_top(app, ui, snap));
     let area = egui::ScrollArea::vertical().auto_shrink(false);
     let mut area = if let Some(view) = radio_view { area.id_salt(("radio", view)) } else { area.id_salt(("page", &page, app.search_all_shown())) };
-    if let Some(top) = stations_bar_top {
-        // Keep the scroll clip (not just the end of its content) clear of the pinned bar.
-        area = area.max_height((top - 14.0 - ui.cursor().top()).max(0.0));
-    }
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
@@ -80,7 +75,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Radio => super::radio::page(app, ui, radio_snap.as_ref().expect("radio snapshot")),
             Page::Jam => super::jam::page(app, ui),
         }
-        ui.add_space(40.0 + if stations_bar_top.is_some() { 0.0 } else { insets[1] });
+        ui.add_space(40.0 + insets[1]);
     });
     app.page_scrolled = out.state.clamped_offset().y;
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
@@ -1204,6 +1199,8 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let run = app.download_runs.iter().find(|r| r.key == id).map(|r| (r.done, r.total, r.cancelled));
     // A playlist can be kept downloaded, signed in; an album doesn't change, so its Download is enough.
     let kept = app.lists.get(id).filter(|o| app.logged_in && !o.c.is_album).map(|_| app.wants_downloaded(id));
+    // A playlist's DJ switch: its songs mix into each other when it plays.
+    let dj = app.lists.get(id).is_some_and(|o| !o.c.is_album && !o.c.is_show()).then(|| app.dj_playlist(id));
     let Some(o) = app.lists.get(id) else { return };
     // Sorted once all of it is here: until then it plays as it arrives.
     app.find.hold(&app.page, !o.complete);
@@ -1338,6 +1335,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     } else if !tracks.is_empty() && pill(ui, crate::tr!("settings-download"), Some(icon::DOWNLOAD), false).clicked() {
                         // A whole list goes as it is; a partial one is fetched in full by the backend.
                         acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
+                    }
+                    if let Some(on) = dj
+                        && pill(ui, crate::tr!("dj-playlist-switch"), Some(icon::DISC_3), on).on_hover_text(crate::tr!("dj-playlist-switch-tip")).clicked()
+                    {
+                        acts.push(Action::DjPlaylist(id.to_owned(), !on));
                     }
                     // Only your own playlists can be edited or deleted (mixes and others' playlists can't).
                     let own = app.logged_in && !auto && !is_album && c.owned;
@@ -1978,6 +1980,7 @@ pub(super) enum SettingsTab {
     #[default]
     Account,
     Connections,
+    Devices,
     Discord,
     General,
     Downloads,
@@ -2009,7 +2012,7 @@ mod tab_icons {
 
 impl SettingsTab {
     /// In the order they're listed.
-    pub(super) const ALL: [Self; 18] = [
+    pub(super) const ALL: [Self; if cfg!(target_os = "macos") { 19 } else { 18 }] = [
         Self::Playback,
         Self::Sound,
         Self::Equalizer,
@@ -2022,6 +2025,8 @@ impl SettingsTab {
         Self::AppIcon,
         Self::Account,
         Self::Connections,
+        #[cfg(target_os = "macos")]
+        Self::Devices,
         Self::Discord,
         Self::General,
         Self::Downloads,
@@ -2036,7 +2041,7 @@ impl SettingsTab {
         [
             (tr!("settings-group-listening"), &[Playback, Sound, Equalizer, Lyrics, Videos, Content]),
             (tr!("settings-group-look"), &[Themes, Appearance, Mini, AppIcon]),
-            (tr!("settings-group-accounts"), &[Account, Connections, Discord]),
+            (tr!("settings-group-accounts"), &[Account, Connections, #[cfg(target_os = "macos")] Devices, Discord]),
             (tr!("settings-group-app"), &[General, Downloads, Shortcuts, Advanced, About]),
         ]
     }
@@ -2055,6 +2060,7 @@ impl SettingsTab {
             Self::AppIcon => tr!("settings-app-icon"),
             Self::Account => tr!("settings-account"),
             Self::Connections => tr!("settings-connections"),
+            Self::Devices => tr!("handoff-devices"),
             // A name, as its own section has it.
             Self::Discord => "Discord",
             Self::General => tr!("settings-general"),
@@ -2080,6 +2086,7 @@ impl SettingsTab {
             Self::AppIcon => Path(tab_icons::IMAGE),
             Self::Account => Glyph(icon::CIRCLE_USER),
             Self::Connections => Glyph(icon::LINK),
+            Self::Devices => Glyph(icon::MONITOR_SPEAKER),
             Self::Discord => Path(tab_icons::GAMEPAD),
             Self::General => Glyph(icon::SETTINGS),
             Self::Downloads => Glyph(icon::DOWNLOAD),
@@ -2357,12 +2364,13 @@ fn settings_body(app: &mut App, ui: &mut Ui, rect: Rect) {
         let side = ((w - col) / 2.0).min(127.0) as i8;
         egui::Frame::new().inner_margin(egui::Margin { left: side, right: side, top: 0, bottom: 0 }).show(ui, |ui| {
             ui.set_width(col);
+            let pairing = super::handoff::pairing_above_settings(app, ui);
             if filtering() {
                 for tab in SettingsTab::ALL {
                     FILTER.with_borrow_mut(|f| f.tab = tab.label());
                     settings_tab(app, ui, tab);
                 }
-                if FILTER.with_borrow(|f| f.total == 0) {
+                if !pairing && FILTER.with_borrow(|f| f.total == 0) {
                     ui.add_space(40.0);
                     ui.label(RichText::new(tr!("settings-no-match", query = app.settings_query.trim())).font(theme::regular(14.0)).color(theme::text_dim()));
                 }
@@ -2445,6 +2453,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
             settings_connections(app, ui);
             super::transfer::settings_section(app, ui);
         }
+        SettingsTab::Devices => super::handoff::settings(app, ui),
         SettingsTab::Discord => super::presence::settings(app, ui),
         SettingsTab::General => {
             settings_language(app, ui);
