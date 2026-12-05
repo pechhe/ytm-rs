@@ -212,24 +212,33 @@ struct FollowButton: View {
 }
 
 extension View {
-    /// A station's long-press menu: one you added can be removed.
-    @ViewBuilder
-    func stationMenu(_ station: RadioStation) -> some View {
-        if station.added {
-            modifier(StationMenu(station: station))
-        } else {
-            self
-        }
+    /// A station's long-press menu: one you added can be removed, wherever it's shown;
+    /// with `offerSave`, one you haven't (an NTS mixtape, say) can be saved.
+    func stationMenu(_ station: RadioStation, offerSave: Bool = false) -> some View {
+        modifier(StationMenu(station: station, offerSave: offerSave))
     }
 }
 
 private struct StationMenu: ViewModifier {
     @EnvironmentObject private var radio: RadioModel
     let station: RadioStation
+    let offerSave: Bool
 
-    func body(content: Content) -> some View {
-        content.contextMenu {
-            Button(role: .destructive) { try? radio.removeStation(station) } label: { Label("Remove", systemImage: "xmark") }
+    @ViewBuilder func body(content: Content) -> some View {
+        // The copy in Your stations, if it's there: the one that can be removed.
+        let saved = station.added ? station : radio.stations.first { $0.added && $0.url == station.url }
+        if let saved {
+            content.contextMenu {
+                Button(role: .destructive) { try? radio.removeStation(saved) } label: { Label("Remove", systemImage: "xmark") }
+            }
+        } else if offerSave {
+            content.contextMenu {
+                Button { _ = try? radio.addStation(name: station.name, url: station.url) } label: {
+                    Label("Save station", systemImage: "plus.circle")
+                }
+            }
+        } else {
+            content
         }
     }
 }

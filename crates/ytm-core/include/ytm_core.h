@@ -145,7 +145,7 @@ char *ytm_nts_url(const char *kind, const char *value, size_t offset);
 int64_t ytm_nts_fresh_ms(const char *url);
 char *ytm_nts_mixtapes_json(const char *body);
 char *ytm_nts_tags_json(const char *body, bool moods);
-char *ytm_nts_list_json(const char *body);
+char *ytm_nts_list_json(const char *body, size_t offset);
 char *ytm_nts_episode_json(const char *body);
 // Station logos (radio::logo): the directory questions to ask in turn, what an answer
 // knows ({"favicon","homepage"}, or NULL), the pictures to try best first (any argument

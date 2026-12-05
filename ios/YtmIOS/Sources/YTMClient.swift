@@ -430,7 +430,7 @@ public final class YTMClient: ObservableObject {
         do {
             let id = try await api.createPlaylist(title, videoIds: tracks.map(\.video_id), generation: generation)
             guard scope == smartPlaylistAccountScope else { return nil }
-            for track in tracks { store.upsertTrack(track) }
+            store.upsertTracks(tracks)
             playlists.removeAll { $0.id == id }
             playlists.insert(YtmPlaylistSummary(id: id, title: title, subtitle: String(localized: "\(tracks.count) songs"), artURL: tracks.first?.art_url), at: playlists.first?.id == "LM" ? 1 : 0)
             ownPlaylistIds?.insert(id)

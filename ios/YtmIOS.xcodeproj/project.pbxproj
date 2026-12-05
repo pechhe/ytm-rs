@@ -62,6 +62,7 @@
 		A10000460000000000000001 /* DevicePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000460000000000000001 /* DevicePickerSheet.swift */; };
 		A10000470000000000000001 /* RemoteNowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000470000000000000001 /* RemoteNowPlaying.swift */; };
 		A10000C10000000000000001 /* AccessoryLargeTextUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000001 /* AccessoryLargeTextUITests.swift */; };
+		A10000C10000000000000002 /* NtsMixtapeMenuUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -132,6 +133,7 @@
 		A20000460000000000000001 /* DevicePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/DevicePickerSheet.swift; sourceTree = "<group>"; };
 		A20000470000000000000001 /* RemoteNowPlaying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/RemoteNowPlaying.swift; sourceTree = "<group>"; };
 		A20000C10000000000000001 /* AccessoryLargeTextUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/AccessoryLargeTextUITests.swift; sourceTree = "<group>"; };
+		A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/NtsMixtapeMenuUITests.swift; sourceTree = "<group>"; };
 		A20000C20000000000000001 /* YtmUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = YtmUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -219,6 +221,7 @@
 				A20000100000000000000001 /* YtmCore.xcframework */,
 				A20000110000000000000001 /* Info.plist */,
 				A20000C10000000000000001 /* AccessoryLargeTextUITests.swift */,
+				A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */,
 				A40000020000000000000001 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -360,6 +363,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000C10000000000000001 /* AccessoryLargeTextUITests.swift in Sources */,
+				A10000C10000000000000002 /* NtsMixtapeMenuUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

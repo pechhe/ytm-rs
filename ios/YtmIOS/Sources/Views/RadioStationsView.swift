@@ -124,11 +124,13 @@ struct RadioStationsView: View {
     }
 }
 
-/// A station in the grid: its tile, name and about; a tap tunes in, or pauses and carries
-/// on if it's the one on.
-private struct StationCell: View {
+/// A station in a grid (Your stations, NTS's mixtapes): its tile, name and about; a tap
+/// tunes in, or pauses and carries on if it's the one on. A long press removes one you
+/// saved or, with `offerSave`, saves one you haven't.
+struct StationCell: View {
     @EnvironmentObject private var radio: RadioModel
     let station: RadioStation
+    var offerSave = false
 
     var body: some View {
         let on = station.url == radio.currentStation?.url
@@ -156,7 +158,7 @@ private struct StationCell: View {
         }
         .contentShape(Rectangle())
         .onTapGesture { radio.pick(station) }
-        .stationMenu(station)
+        .stationMenu(station, offerSave: offerSave)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
     }

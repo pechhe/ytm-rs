@@ -110,7 +110,7 @@ fn browsing_addresses() {
 
 #[test]
 fn recently_added_and_searches_read_alike() {
-    let recent = parse_list(RECENT).unwrap();
+    let recent = parse_list(RECENT, 0).unwrap();
     assert_eq!(recent.total, 92202);
     assert_eq!(recent.cards.len(), 3);
     assert_eq!(recent.cards[0], Card {
@@ -120,7 +120,7 @@ fn recently_added_and_searches_read_alike() {
         location: "Paris".into(),
         image: Some("https://media.ntslive.co.uk/crop/400x400/801e1388-23d9-4ab9-bef0-c0704d1f1889_1796342400.jpeg".into()),
     });
-    let genre = parse_list(BY_GENRE).unwrap();
+    let genre = parse_list(BY_GENRE, 0).unwrap();
     assert_eq!((genre.total, genre.cards.len()), (27873, 12));
     // The same episode, from a search: the same card.
     assert_eq!(genre.cards[0].path, recent.cards[0].path);
@@ -129,12 +129,43 @@ fn recently_added_and_searches_read_alike() {
     assert_eq!(genre.cards[0].location, "Paris");
     assert!(genre.cards[0].image.as_deref().is_some_and(|i| i.contains("/crop/400x400/")));
     assert_eq!(genre.cards[2].location, "", "no place where NTS has none");
-    let mood = parse_list(BY_MOOD).unwrap();
+    let mood = parse_list(BY_MOOD, 0).unwrap();
     assert_eq!(mood.cards[0].title, "Image Search w/ Quiet Control");
     assert_eq!(mood.cards[0].date.as_deref(), Some("2026-11-27"));
-    let search = parse_list(SEARCH).unwrap();
+    let search = parse_list(SEARCH, 0).unwrap();
     assert_eq!(search.total, 645);
     assert_eq!(search.cards.iter().map(|c| c.date.as_deref().unwrap()).collect::<Vec<_>>(), ["2026-09-21", "2024-06-03", "2024-03-11"]);
+}
+
+/// A page of `n` recently added rows from `offset`, as NTS sends them when asked for
+/// `PAGE`: it caps the limit, so fewer come.
+fn rows(offset: usize, n: usize, count: usize) -> String {
+    let rows: Vec<String> = (offset..offset + n).map(|i| format!(r#"{{"show_alias":"s","episode_alias":"e{i}","name":"E{i}"}}"#)).collect();
+    format!(r#"{{"metadata":{{"resultset":{{"count":{count},"offset":{offset},"limit":{n}}}}},"results":[{}]}}"#, rows.join(","))
+}
+
+#[test]
+fn the_next_page_starts_after_the_rows_nts_sent_not_the_page_asked_for() {
+    // Asked for 24, NTS sends 12: the next page is from 12, not 24.
+    let first = parse_list(&rows(0, 12, 30), 0).unwrap();
+    assert_eq!((first.cards.len(), first.next), (12, Some(12)));
+    // A search's rows that aren't episodes still count: two of three are kept, on by three.
+    let mixed = r#"{"metadata":{"resultset":{"count":10,"offset":3,"limit":3}},"results":[
+        {"article_type":"show","title":"A show","article":{"path":"/shows/a"}},
+        {"article_type":"episode","title":"B","article":{"path":"/shows/a/episodes/b"}},
+        {"article_type":"episode","title":"C","article":{"path":"/shows/a/episodes/c"}}
+    ]}"#;
+    assert_eq!(parse_list(mixed, 3).unwrap().next, Some(6));
+    // Where NTS doesn't say where it started, where it was asked to.
+    assert_eq!(parse_list(r#"{"metadata":{"resultset":{"count":40}},"results":[{"show_alias":"s","episode_alias":"x","name":"X"}]}"#, 7).unwrap().next, Some(8));
+    // The last page, and an empty one: no more.
+    assert_eq!(parse_list(&rows(24, 6, 30), 24).unwrap().next, None);
+    assert_eq!(parse_list(&rows(12, 0, 30), 12).unwrap().next, None);
+    // Pages together: each episode once, however often it's sent.
+    let mut all = first;
+    all.extend(&parse_list(&rows(10, 12, 30), 12).unwrap());
+    assert_eq!(all.cards.len(), 22);
+    assert_eq!(all.next, Some(22));
 }
 
 #[test]
@@ -143,7 +174,7 @@ fn a_search_keeps_only_episodes() {
         {"article_type":"show","title":"A show","article":{"path":"/shows/a"}},
         {"article_type":"episode","title":"An &amp; episode","article":{"path":"/shows/a/episodes/b"},"local_date":"not a date"}
     ]}"#;
-    let got = parse_list(body).unwrap();
+    let got = parse_list(body, 0).unwrap();
     assert_eq!(got.cards.len(), 1);
     assert_eq!(got.cards[0].title, "An & episode");
     assert_eq!(got.cards[0].date, None);

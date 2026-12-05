@@ -83,10 +83,14 @@ pub(in crate::ui) fn when(start_ms: i64) -> String {
     use chrono::{Datelike, TimeZone};
     let Some(t) = chrono::Local.timestamp_millis_opt(start_ms).single() else { return String::new() };
     const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
     let weekday = crate::tr!("radio-weekday-short", weekday = WEEKDAYS[t.weekday().num_days_from_monday() as usize]);
-    let month = crate::tr!("radio-month-short", month = MONTHS[t.month0() as usize]);
-    crate::tr!("radio-following-when", weekday = weekday, day = t.day(), month = month, time = t.format("%H:%M").to_string())
+    crate::tr!("radio-following-when", weekday = weekday, day = t.day(), month = month_short(t.month0()), time = t.format("%H:%M").to_string())
+}
+
+/// A month (`month0`, from 0 for January), short, in the app's language (`radio-month-short`).
+pub(in crate::ui) fn month_short(month0: u32) -> String {
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    crate::tr!("radio-month-short", month = MONTHS[month0 as usize % 12])
 }
 
 const ROW_H: f32 = 56.0;

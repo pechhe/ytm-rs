@@ -8,8 +8,7 @@ struct RadioNtsView: View {
     @State private var genres: [NtsTag] = []
     @State private var moods: [NtsTag] = []
     @State private var browse: NtsBrowse = .recent
-    @State private var cards: [NtsCard] = []
-    @State private var total = 0
+    @State private var pages = NtsPages()
     @State private var loading = false
     @State private var problem: String?
     @State private var query = ""
@@ -27,7 +26,7 @@ struct RadioNtsView: View {
                     Text("NTS's non-stop themed streams. Rewind them and ask what's playing, as with any station.")
                         .font(.subheadline).foregroundStyle(.secondary)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 16) {
-                        ForEach(mixtapes) { MixtapeCell(station: $0) }
+                        ForEach(mixtapes) { StationCell(station: $0, offerSave: true) }
                     }
                     Text("Episodes").font(.title3.bold()).padding(.top, 10).id("episodes")
                     chips
@@ -60,7 +59,7 @@ struct RadioNtsView: View {
         .navigationDestination(for: NtsCard.self) { NtsEpisodeView(card: $0) }
         .task { await readTags() }
         .task { await readMixtapes() }
-        .task { if cards.isEmpty { show(browse) } }
+        .task { if pages.cards.isEmpty { show(browse) } }
     }
 
     // MARK: Episodes
@@ -98,20 +97,21 @@ struct RadioNtsView: View {
     }
 
     @ViewBuilder private var episodes: some View {
-        if let problem, cards.isEmpty {
+        if let problem, pages.cards.isEmpty {
             Text(verbatim: problem).font(.subheadline).foregroundStyle(.secondary)
-        } else if !loading, cards.isEmpty {
+        } else if !loading, pages.cards.isEmpty {
             Text("No episodes found.").font(.subheadline).foregroundStyle(.secondary)
         }
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 2), alignment: .leading, spacing: 18) {
-            ForEach(cards) { card in
+            ForEach(pages.cards) { card in
                 NavigationLink(value: card) { EpisodeCard(card: card) }.buttonStyle(.plain)
             }
         }
         if loading {
             ProgressView().frame(maxWidth: .infinity).padding(.vertical, 8)
-        } else if cards.count < total {
-            Button("Show more") { more() }
+        } else if let next = pages.next {
+            // The first page, or the next, failed: asked for again. Else there's more.
+            Button(problem == nil ? "Show more" : "Try again") { read(browse, from: next) }
                 .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(.primary)
                 .frame(maxWidth: .infinity)
         }
@@ -120,13 +120,11 @@ struct RadioNtsView: View {
     /// The first page of `pick`'s episodes, in place of what's shown.
     private func show(_ pick: NtsBrowse) {
         browse = pick
-        cards = []
-        total = 0
+        pages = NtsPages()
         read(pick, from: 0)
     }
 
-    private func more() { read(browse, from: cards.count) }
-
+    /// The page from `offset` (where the one before said the next starts), after those shown.
     private func read(_ pick: NtsBrowse, from offset: Int) {
         listTask?.cancel()
         loading = true
@@ -137,77 +135,30 @@ struct RadioNtsView: View {
             var why: String?
             do {
                 guard let url = NtsCore.url(kind, value, offset: offset) else { throw NtsError.unreadable }
-                guard let read = NtsCore.listing(try await NtsReader.shared.body(url)) else { throw NtsError.unreadable }
-                listing = read
+                listing = try await NtsReader.shared.read(url) { NtsCore.listing($0, offset: offset) }
             } catch {
                 why = String(localized: "Can't reach NTS right now.")
             }
             guard !Task.isCancelled, pick == browse else { return }
             loading = false
             problem = why
-            guard let listing else { return }
-            let have = Set(cards.map(\.path))
-            cards += listing.cards.filter { !have.contains($0.path) }
-            total = listing.total
+            if let listing { pages.add(listing) }
         }
     }
 
     private func readTags() async {
         for moods in [false, true] {
             guard let url = NtsCore.url(moods ? "moods" : "genres"),
-                  let body = try? await NtsReader.shared.body(url),
-                  let tags = NtsCore.tags(body, moods: moods) else { continue }
+                  let tags = try? await NtsReader.shared.read(url, { NtsCore.tags($0, moods: moods) }) else { continue }
             if moods { self.moods = tags } else { genres = tags }
         }
     }
 
     /// NTS's current list, over those built in.
     private func readMixtapes() async {
-        guard let url = NtsCore.url("mixtapes"), let body = try? await NtsReader.shared.body(url),
-              let read = NtsCore.mixtapes(body), !read.isEmpty else { return }
+        guard let url = NtsCore.url("mixtapes"),
+              let read = try? await NtsReader.shared.read(url, { NtsCore.mixtapes($0).flatMap { $0.isEmpty ? nil : $0 } }) else { return }
         mixtapes = read
-    }
-}
-
-/// A mixtape in the grid: its artwork, name and what it plays. A tap tunes in, or pauses
-/// and carries on if it's the one on; a long press saves it to Your stations.
-private struct MixtapeCell: View {
-    @EnvironmentObject private var radio: RadioModel
-    let station: RadioStation
-
-    var body: some View {
-        let on = station.url == radio.currentStation?.url
-        let saved = radio.stations.contains { $0.url == station.url }
-        VStack(alignment: .leading, spacing: 6) {
-            GeometryReader { g in
-                StationTile(name: station.name, logo: station.logo, on: on, size: g.size.width)
-                    .overlay(alignment: .bottomLeading) {
-                        if on {
-                            Image(systemName: radio.needsRetry ? "exclamationmark.triangle.fill" : radio.isPaused ? "pause.fill" : "waveform")
-                                .font(.caption.bold())
-                                .foregroundStyle(.white)
-                                .symbolEffect(.variableColor.iterative, isActive: !radio.isPaused && !radio.needsRetry)
-                                .padding(6)
-                                .background(Circle().fill(.black.opacity(0.6)))
-                                .padding(6)
-                        }
-                    }
-            }
-            .aspectRatio(1, contentMode: .fit)
-            Text(verbatim: station.name).font(.caption.weight(.semibold)).lineLimit(1)
-            Text(verbatim: station.about).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture { radio.pick(station) }
-        .contextMenu {
-            if !saved {
-                Button { _ = try? radio.addStation(name: station.name, url: station.url) } label: {
-                    Label("Save station", systemImage: "plus.circle")
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -365,9 +316,8 @@ struct NtsEpisodeView: View {
     private func read() async {
         guard episode == nil else { return }
         do {
-            guard let url = NtsCore.url("episode", card.path),
-                  let read = NtsCore.episode(try await NtsReader.shared.body(url)) else { throw NtsError.unreadable }
-            episode = read
+            guard let url = NtsCore.url("episode", card.path) else { throw NtsError.unreadable }
+            episode = try await NtsReader.shared.read(url) { NtsCore.episode($0) }
         } catch {
             problem = String(localized: "Can't reach NTS right now.")
         }
@@ -381,6 +331,7 @@ struct NtsEpisodeView: View {
 /// playlist named for the episode.
 struct NtsPlaylistSheet: View {
     @StateObject private var match: NtsPlaylistMatch
+    @ObservedObject private var saves = NtsSaves.shared
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var store: YtmCoreStore
     @Environment(\.dismiss) private var dismiss
@@ -403,10 +354,10 @@ struct NtsPlaylistSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(saving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if match.saving {
+                    if saving {
                         ProgressView()
                     } else {
                         Button("Save") { Task { await save() } }
@@ -422,8 +373,13 @@ struct NtsPlaylistSheet: View {
                 }
             }
         }
+        // Not closed mid-save: it closes itself once saved.
+        .interactiveDismissDisabled(saving)
         .task { await match.run() }
     }
+
+    /// This episode's playlist being saved, from this sheet or one closed before.
+    private var saving: Bool { saves.saving.contains(match.episode.path) }
 
     private var status: some View {
         VStack(alignment: .leading, spacing: 4) {

@@ -139,7 +139,7 @@ fn episode_grid(app: &mut App, ui: &mut Ui) {
         });
         ui.add_space(16.0);
     }
-    if list.cards.len() < list.total && pill(ui, crate::tr!("nts-more"), None, false).clicked() {
+    if list.next.is_some() && pill(ui, crate::tr!("nts-more"), None, false).clicked() {
         app.radio_ui.nts.more += 1;
     }
     if open.is_some() {
@@ -172,9 +172,13 @@ fn picture(ui: &Ui, rect: Rect, url: Option<&str>) {
     }
 }
 
-/// "Dec 4, 2026 · Paris", or what there is of it.
+/// "Dec 4, 2026 · Paris", or what there is of it, in the app's language (`nts-aired-date`).
 fn aired(date: Option<&str>, location: &str) -> String {
-    let date = date.and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).map(|d| d.format("%b %-d, %Y").to_string());
+    use chrono::Datelike;
+    let date = date.and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).map(|d| {
+        // The year as it's written, not as a number (no "2,026").
+        crate::tr!("nts-aired-date", month = super::follow::month_short(d.month0()), day = d.day(), year = d.year().to_string())
+    });
     [date.as_deref().unwrap_or_default(), location].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 

@@ -23,6 +23,21 @@ struct NtsCard: Codable, Hashable, Identifiable {
 struct NtsListing: Codable, Hashable {
     let cards: [NtsCard]
     let total: Int
+    /// Where the next page starts, as NTS says (never by the cards here): nil at the end.
+    let next: Int?
+}
+
+/// A list's pages so far: each episode once, and where the next page starts.
+struct NtsPages: Equatable {
+    private(set) var cards: [NtsCard] = []
+    /// Where the next page starts, if there's more: the first page is from 0.
+    private(set) var next: Int? = 0
+
+    mutating func add(_ page: NtsListing) {
+        var have = Set(cards.map(\.path))
+        cards += page.cards.filter { have.insert($0.path).inserted }
+        next = page.next
+    }
 }
 
 struct NtsListen: Codable, Hashable {
@@ -104,8 +119,9 @@ enum NtsCore {
         body.withCString { radioJSON([NtsTag].self, ytm_nts_tags_json($0, moods)) }
     }
 
-    static func listing(_ body: String) -> NtsListing? {
-        body.withCString { radioJSON(NtsListing.self, ytm_nts_list_json($0)) }
+    /// A list's page read from `offset`.
+    static func listing(_ body: String, offset: Int) -> NtsListing? {
+        body.withCString { radioJSON(NtsListing.self, ytm_nts_list_json($0, offset)) }
     }
 
     static func episode(_ body: String) -> NtsEpisode? {
@@ -119,48 +135,66 @@ enum NtsError: LocalizedError {
     var errorDescription: String? { String(localized: "NTS sent something this app can't read.") }
 }
 
-/// NTS's answers: from memory or the caches folder while fresh, else asked again; offline,
-/// what was kept is used however old. Bounded: an answer over 4 MB isn't taken, and the
-/// folder keeps its newest 200 answers.
+/// NTS's answers: from memory or the caches folder while fresh, else asked again; NTS
+/// unreachable, or its answer not one, what was kept is used however old. An answer is
+/// read before it's kept, so a page where one should be (a Wi-Fi sign-in, say) never
+/// replaces it. Bounded: an answer over 4 MB isn't read past that, memory keeps the 32
+/// most recently used, and the folder its newest 200.
 actor NtsReader {
     static let shared = NtsReader()
 
     private let dir: URL
     private let session: URLSession
-    private var memory: [URL: (body: String, at: Date)] = [:]
+    /// Answers by address, the most recently used last.
+    private var memory: [(url: URL, body: String, at: Date)] = []
     private static let maxBytes = 4 << 20
+    private static let keptInMemory = 32
     private static let keptFiles = 200
 
-    init(dir: URL? = nil, session: URLSession = .shared) {
+    init(dir: URL? = nil, session: URLSession = URLSession(configuration: RadioStream.config)) {
         self.dir = dir ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("nts", isDirectory: true)
         self.session = session
     }
 
-    func body(_ url: URL) async throws -> String {
+    /// The answer at `url`, as `parse` reads it: nil from `parse` means it isn't one.
+    func read<T: Sendable>(_ url: URL, _ parse: @Sendable (String) -> T?) async throws -> T {
         let fresh = NtsCore.freshFor(url)
-        if let hit = memory[url], Date().timeIntervalSince(hit.at) < fresh { return hit.body }
+        let remembered = memory.last { $0.url == url }
+        if let remembered, Date().timeIntervalSince(remembered.at) < fresh, let read = parse(remembered.body) {
+            remember(url, remembered.body, at: remembered.at)
+            return read
+        }
         let file = dir.appendingPathComponent(Self.name(url))
-        let kept = (try? Data(contentsOf: file)).map { String(decoding: $0, as: UTF8.self) }
         let keptAt = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        // One kept by an older build, or broken, is as good as none.
+        let kept = (try? Data(contentsOf: file)).map { String(decoding: $0, as: UTF8.self) }.flatMap { body in parse(body).map { (body, $0) } }
         if let kept, let keptAt, Date().timeIntervalSince(keptAt) < fresh {
-            memory[url] = (kept, keptAt)
-            return kept
+            remember(url, kept.0, at: keptAt)
+            return kept.1
         }
         do {
-            var request = URLRequest(url: url, timeoutInterval: 15)
-            request.setValue(RadioStream.agent, forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await session.data(for: request)
-            _ = try RadioStream.checked(response)
-            guard data.count <= Self.maxBytes else { throw NtsError.unreadable }
+            let (data, _) = try await RadioStream.download(url, client: session, limit: Self.maxBytes)
             let body = String(decoding: data, as: UTF8.self)
-            memory[url] = (body, Date())
+            guard let read = parse(body) else { throw NtsError.unreadable }
+            remember(url, body, at: Date())
             keep(data, in: file)
-            return body
+            return read
         } catch {
-            if let kept { return kept }
+            // What was shown stays shown; it's asked for again next time.
+            if let remembered, let read = parse(remembered.body) { return read }
+            if let kept { return kept.1 }
             throw error
         }
     }
+
+    private func remember(_ url: URL, _ body: String, at: Date) {
+        memory.removeAll { $0.url == url }
+        memory.append((url, body, at))
+        if memory.count > Self.keptInMemory { memory.removeFirst(memory.count - Self.keptInMemory) }
+    }
+
+    /// How many answers are in memory, for the probe.
+    var remembered: Int { memory.count }
 
     private func keep(_ data: Data, in file: URL) {
         let fm = FileManager.default
@@ -211,7 +245,6 @@ final class NtsPlaylistMatch: ObservableObject {
 
     let episode: NtsEpisode
     @Published private(set) var rows: [Row]
-    @Published private(set) var saving = false
     @Published private(set) var savedId: String?
 
     /// How many searches go at once, and the pause each takes after: gentle on YouTube
@@ -277,12 +310,27 @@ final class NtsPlaylistMatch: ObservableObject {
         rows[i].picked.toggle()
     }
 
-    /// Saves what's picked as a private playlist named for the episode.
+    /// Saves what's picked as a private playlist named for the episode: not while it's
+    /// being saved already, from this sheet or one opened before.
     func save(client: YTMClient, store: YtmCoreStore) async {
         let songs = picked
-        guard !songs.isEmpty, !saving else { return }
-        saving = true
-        savedId = await client.createPlaylist(episode.playlist_name, tracks: songs, store: store)
-        saving = false
+        guard !songs.isEmpty else { return }
+        savedId = await NtsSaves.shared.save(episode, songs, client: client, store: store)
+    }
+}
+
+/// The episodes whose playlists are being saved. Kept apart from any sheet, so one closed
+/// and opened again while its save is under way can't save it twice.
+@MainActor
+final class NtsSaves: ObservableObject {
+    static let shared = NtsSaves()
+
+    @Published private(set) var saving: Set<String> = []
+
+    /// Makes the playlist, unless it's being made already: its id, or nil.
+    func save(_ episode: NtsEpisode, _ songs: [TrackInputDTO], client: YTMClient, store: YtmCoreStore) async -> String? {
+        guard saving.insert(episode.path).inserted else { return nil }
+        defer { saving.remove(episode.path) }
+        return await client.createPlaylist(episode.playlist_name, tracks: songs, store: store)
     }
 }

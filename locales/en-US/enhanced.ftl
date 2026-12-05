@@ -310,6 +310,9 @@ nts-moods = Moods
 nts-none = No episodes found.
 nts-offline = Can't reach NTS right now.
 nts-more = Show more
+# When an episode aired, as "Dec 4, 2026". $month is radio-month-short's, $day the day of
+# the month and $year the year.
+nts-aired-date = { $month } { $day }, { $year }
 # Back from an episode to NTS's mixtapes and episodes.
 nts-back = NTS
 nts-make-playlist = Make playlist

@@ -223,13 +223,29 @@ pub struct Card {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Listing {
     pub cards: Vec<Card>,
-    /// How many there are in all, for more.
+    /// How many there are in all.
     pub total: usize,
+    /// Where the next page starts, if there's more: where NTS says this one started, on by
+    /// as many rows as it sent (NTS sends fewer than `PAGE` asked for, and a search's
+    /// rows that aren't episodes aren't cards), never by `PAGE` or the cards kept.
+    #[serde(default)]
+    pub next: Option<usize>,
 }
 
-/// The episodes in a list: the recently added collection's episodes, or a search's
-/// results (of which only episodes are kept).
-pub fn parse_list(body: &str) -> Result<Listing, String> {
+impl Listing {
+    /// `page` after these: its cards that aren't here already (by path), and where it
+    /// says the next page starts.
+    pub fn extend(&mut self, page: &Listing) {
+        let mut have: std::collections::HashSet<String> = self.cards.iter().map(|c| c.path.clone()).collect();
+        self.cards.extend(page.cards.iter().filter(|c| have.insert(c.path.clone())).cloned());
+        self.total = page.total;
+        self.next = page.next;
+    }
+}
+
+/// The episodes in a list read from `asked` (the offset asked for): the recently added
+/// collection's episodes, or a search's results (of which only episodes are kept).
+pub fn parse_list(body: &str, asked: usize) -> Result<Listing, String> {
     let v = json(body)?;
     let rows = results(&v)?;
     let cards = rows
@@ -252,8 +268,11 @@ pub fn parse_list(body: &str) -> Result<Listing, String> {
             }
         })
         .collect();
-    let total = v.pointer("/metadata/resultset/count").and_then(Value::as_u64).map_or(0, |n| n as usize);
-    Ok(Listing { cards, total })
+    let set = |key: &str| v.pointer(&format!("/metadata/resultset/{key}")).and_then(Value::as_u64).map(|n| n as usize);
+    let total = set("count").unwrap_or(0);
+    let next = set("offset").unwrap_or(asked) + rows.len();
+    let next = (!rows.is_empty() && next < total).then_some(next);
+    Ok(Listing { cards, total, next })
 }
 
 /// Where the mix can be heard.

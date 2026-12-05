@@ -629,10 +629,11 @@ pub unsafe extern "C" fn ytm_nts_tags_json(body: *const c_char, moods: bool) -> 
     })
 }
 
-/// A list of episodes, as `{"cards": [Card], "total"}`.
+/// A list of episodes read from `offset`, as `{"cards": [Card], "total", "next"}`
+/// (`next` where the next page starts, null at the end).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ytm_nts_list_json(body: *const c_char) -> *mut c_char {
-    ffi_or(null_mut(), || cstr_to_str(body).and_then(|b| crate::nts::parse_list(b).ok()).map_or(null_mut(), |l| json_c_string(&l)))
+pub unsafe extern "C" fn ytm_nts_list_json(body: *const c_char, offset: usize) -> *mut c_char {
+    ffi_or(null_mut(), || cstr_to_str(body).and_then(|b| crate::nts::parse_list(b, offset).ok()).map_or(null_mut(), |l| json_c_string(&l)))
 }
 
 /// An episode, as `Episode` with `playlist_name` and, row by row of its tracklist, the
@@ -853,7 +854,8 @@ mod tests {
             let moods = std::ffi::CString::new(include_str!("../nts/testdata/moods.json")).unwrap();
             assert_eq!(json(ytm_nts_tags_json(moods.as_ptr(), true))[0]["id"], "sedative");
             let list = std::ffi::CString::new(include_str!("../nts/testdata/recently-added.json")).unwrap();
-            assert_eq!(json(ytm_nts_list_json(list.as_ptr()))["cards"].as_array().unwrap().len(), 3);
+            let read = json(ytm_nts_list_json(list.as_ptr(), 0));
+            assert_eq!((read["cards"].as_array().unwrap().len(), &read["next"]), (3, &serde_json::json!(3)));
             let ep = std::ffi::CString::new(include_str!("../nts/testdata/episode-soup-to-nuts.json")).unwrap();
             let ep = json(ytm_nts_episode_json(ep.as_ptr()));
             assert_eq!(ep["playlist_name"], "Soup To Nuts w/ Maï-Linh · Dec 4, 2026");
