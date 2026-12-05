@@ -265,24 +265,6 @@ extension RadioModel {
 }
 
 extension RadioCapture {
-    /// The song YouTube Music matched, saved in the desktop app's track shape.
-    var song: TrackInputDTO? {
-        struct Name: Decodable { let name: String }
-        struct Thumb: Decodable { let url: String }
-        struct Track: Decodable {
-            let id: String
-            let title: String
-            let artists: [Name]?
-            let album: Name?
-            let duration: UInt32?
-            let thumbs: [Thumb]?
-        }
-        guard let json = track_json, let t = try? JSONDecoder().decode(Track.self, from: Data(json.utf8)), !t.id.isEmpty else { return nil }
-        let artist = t.artists?.map(\.name).joined(separator: ", ")
-        return TrackInputDTO(video_id: t.id, title: t.title, artist: artist?.isEmpty == false ? artist! : self.artist,
-                             album: t.album?.name, duration_secs: t.duration, art_url: t.thumbs?.last?.url, is_upload: false)
-    }
-
     /// Where "Go back" starts: a little before it was heard, since the song had begun.
     var goBackPoint: Int64 { heard_at_ms - 30_000 }
 

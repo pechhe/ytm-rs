@@ -494,7 +494,26 @@
     "You're All Set": {},
     "Your library, playlists, likes and mixes come with you. You can listen without signing in, too.": {},
     "Your music, your radio, and the shows you love. A few quick steps and you're in. Skip any of them.": {},
-    "^[%lld station](inflect: true) picked": {}
+    "^[%lld station](inflect: true) picked": {},
+    "%@ Station": {},
+    "Couldn't Load Artist": {},
+    "Couldn't play %@: %@": {},
+    "Couldn't start the station: %@": {},
+    "Explicit": {},
+    "FEATURED ALBUM": {},
+    "FEATURED SINGLE": {},
+    "Play %@": {},
+    "Station": {},
+    "Subscribe": {},
+    "These songs aren't available.": {},
+    "Top Songs": {},
+    "Unsubscribe": {},
+    "YouTube Music has no artist called %@.": {},
+    "Go to Artist": {},
+    "Opens the artist's page": {},
+    "Artists": {},
+    "Couldn't subscribe to %@: %@": {},
+    "Couldn't unsubscribe from %@: %@": {}
   },
   "version": "1.0"
 }

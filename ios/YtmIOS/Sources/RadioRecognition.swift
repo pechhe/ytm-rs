@@ -94,12 +94,24 @@ actor RadioRecognition {
                 && song.artist.compare(heard.subtitle ?? "", options: [.caseInsensitive, .widthInsensitive]) == .orderedSame
         }
         guard let hit = sure ?? hits.first else { return (nil, false) }
+        return (try Self.capture(hit), sure != nil)
+    }
+
+    /// The song a capture keeps, as JSON.
+    static func capture(_ hit: YtmTrack) throws -> String {
         // Encode the desktop Track shape, not the iOS search-result DTO; the same row
         // must reopen on desktop and absent enrichment comes back as nil/defaults.
-        var track: [String: Any] = ["id": hit.videoId, "title": hit.title, "artists": [["name": hit.artist]], "thumbs": []]
+        // The credit as shown, with the first credited artist's page where the match has it
+        // (names can be shared; the parse gives none for a later artist's), and their name
+        // beside it, parsed from the match's runs: the credit can name several in one
+        // ("Diplo & DJ Fresh"), and the library looks the first up by it.
+        var credit: [String: Any] = ["name": hit.artist]
+        if let id = hit.artistId { credit["id"] = id }
+        var track: [String: Any] = ["id": hit.videoId, "title": hit.title, "artists": [credit], "thumbs": []]
+        if let first = hit.firstArtist, ArtistName.starts(hit.artist, with: first) { track["first_artist"] = first }
         if let album = hit.album { track["album"] = ["name": album] }
         if let duration = hit.durationSecs { track["duration"] = duration }
         if let art = hit.artURL { track["thumbs"] = [["url": art, "width": 0, "height": 0]] }
-        return (String(decoding: try JSONSerialization.data(withJSONObject: track), as: UTF8.self), sure != nil)
+        return String(decoding: try JSONSerialization.data(withJSONObject: track), as: UTF8.self)
     }
 }

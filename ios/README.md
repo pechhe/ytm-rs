@@ -23,7 +23,7 @@ The areas are Radio, Library, Smart Playlists and Search; Settings opens from th
 
 A stored preference from earlier layouts (`a`, `b` or `bar`) opens on tabs, and `c` is the card. A fresh install opens on tabs, and Settings ticks the same.
 
-In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station (`-YtmDemoStation <name>` for another, and `-YtmDemoRadioPage stations|tape` to open on that page); `-YtmDemoBroken YES` makes the song (or, with the radio, the station's stream) fail, to show how a failure reads. The demo flags work in Debug builds only, and keep what they seed in a separate fixtures library.
+In every layout Now Playing zooms out of the player, and dragging it down takes it back in. Earlier iOS versions get tabs with a floating player. Screenshot runs: `-YtmDemo YES` with `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue`, and `-YtmDemoRadio YES` to tune in the first station (`-YtmDemoStation <name>` for another, and `-YtmDemoRadioPage stations|tape` to open on that page); `-YtmDemoArtist <UC… id or name>` (with `-YtmDemoPanel artist`) opens that artist's page, read live from YouTube Music; `-YtmDemoBroken YES` makes the song (or, with the radio, the station's stream) fail, to show how a failure reads. The demo flags work in Debug builds only, and keep what they seed in a separate fixtures library.
 
 ## Radio engine
 

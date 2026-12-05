@@ -2159,6 +2159,27 @@ mod tests {
         assert!(matches!(acts.as_slice(), [Act::App(Action::PlayRadioCapture(track))] if track.id == "heard"));
     }
 
+    /// Go to Artist on a song heard (the song menu's `go_to_artist` on the capture's track)
+    /// looks up the first artist an iPhone's capture kept beside a whole credit, while the
+    /// credit starts with them, and a Mac's by its first link.
+    #[test]
+    fn go_to_artist_on_a_capture_is_its_first_artist() {
+        use crate::ui::{go_to_artist, Page};
+        let go = |json: &str| {
+            let raw = RadioCapture { track_json: Some(json.into()), ..sample_capture("Rinse FM", 1, SONGS[0], true) };
+            Capture::from(raw).track.as_ref().and_then(go_to_artist)
+        };
+        let search = |json: &str| match go(json) {
+            Some(Action::Go(Page::Search(q))) => q,
+            _ => panic!("{json}: not a search"),
+        };
+        assert_eq!(search(r#"{"id":"earthquake1","title":"E","thumbs":[],"artists":[{"name":"Diplo & DJ Fresh"}],"first_artist":"Diplo"}"#), "Diplo", "an iPhone's, Diplo kept");
+        assert_eq!(search(r#"{"id":"earthquake1","title":"E","thumbs":[],"artists":[{"name":"Someone Else"}],"first_artist":"Diplo"}"#), "Someone Else", "a name the credit drops");
+        assert_eq!(search(r#"{"id":"earthquake1","title":"E","thumbs":[],"artists":[{"name":"Diplo"},{"name":"DJ Fresh","id":"UCfresh"}]}"#), "Diplo", "a Mac's, partly linked");
+        let linked = go(r#"{"id":"earthquake1","title":"E","thumbs":[],"artists":[{"name":"Diplo","id":"UCdiplo"},{"name":"DJ Fresh","id":"UCfresh"}]}"#);
+        assert!(matches!(linked, Some(Action::Open(crate::model::Target::Artist(id))) if id == "UCdiplo"));
+    }
+
     #[test]
     fn capture_history_keeps_rows_and_orders_only_pins_in_the_active_buffer() {
         let mut unmatched = sample_capture("Rinse FM", 15, SONGS[1], false);

@@ -156,7 +156,14 @@ schema. `Device.kind` is `mac` or `iphone`.
   every 5 s while playing, otherwise a `State` or `Hello` every 10 s, and expires
   a silent peer after 20 s. `PeerGone` clears the last known state.
 - `State`: device, playing/idle, position/duration/sender time, track (video ID,
-  title, artists, album, artwork URL, duration), upcoming tracks, source queue
+  title, artists, album, artwork URL, duration, optional `artist_id`: the first credited
+  artist's page, never a later one's; an older peer ignores it, one sent without it or
+  with something that isn't an ID, a number included, reads as none and the rest of the
+  State still reads; optional `first_artist`: the first credited artist's name where the
+  sender knows it, read the same way (a non-string or empty one reads as none), for the
+  receiver to look them up by without `artist_id`; `artists` is the credit as shown,
+  which can name several in one, "Diplo & DJ Fresh", and is never split to carry it),
+  upcoming tracks, source queue
   index, context name, repeat (`off`, `one`, `all`), shuffle, DJ flag, optional
   radio station (`station_id`, `station_name`, `live`, optional `logo`). `upcoming` excludes the
   current track and is in effective play order; `current_index` is the current

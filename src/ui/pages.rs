@@ -240,10 +240,12 @@ fn play_all(find: &ListFind, page: &Page, tracks: &[Track]) -> Action {
 }
 
 fn card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>) {
-    release_card_row(ui, id, title, cards, acts, false);
+    release_card_row(ui, id, title, cards, None, acts, false);
 }
 
-fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>, more: bool) -> bool {
+/// On `artist`'s page, a release's subtitle leaves out their name, and its kind when the
+/// row's title says it ([`crate::model::release_subtitle`]).
+fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], artist: Option<&str>, acts: &mut Vec<Action>, more: bool) -> bool {
     if cards.is_empty() {
         return false;
     }
@@ -253,7 +255,13 @@ fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &m
     h_scroll(ui, id, nudge, cards.len(), CARD, 18.0, |ui| {
         ui.spacing_mut().item_spacing.x = 18.0;
         for (i, c) in cards.iter().enumerate() {
-            arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, CARD, false, None, acts));
+            arrive::item(ui, g, 1 + i, 16.0, |ui| match artist {
+                Some(own) => {
+                    let subtitle = crate::model::release_subtitle(&c.subtitle, &c.links, Some(own), Some(title));
+                    widgets::card_with(ui, widgets::CardView { subtitle: &subtitle, ..c.into() }, CARD, false, None, acts, Default::default());
+                }
+                None => card(ui, c, CARD, false, None, acts),
+            });
         }
     }).1
 }
@@ -1496,7 +1504,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         return;
     }
     let rows = Rows::new(app, now);
-    let accent = app.accent_color();
+    let tint = page_tint(app).unwrap_or(crate::art::page_tint(app.base_accent(), theme::light()));
+    let above = app.page_insets[0];
     let Some(a) = &mut app.artist else { return };
     let subscribing = app.subscriptions.busy();
     let acts = &mut app.actions;
@@ -1520,71 +1529,54 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     };
     // An artist of your uploads: all your songs by them, as on the website.
     let uploaded = crate::ytm::uploaded(id);
-    // Hero banner fading into the page.
-    let w = ui.available_width();
-    let hero_h = (w * 0.34).clamp(240.0, 380.0);
-    let (hero, _) = ui.allocate_exact_size(vec2(w, hero_h), Sense::hover());
-    if let Some(t) = a.banner.iter().max_by_key(|t| t.width) {
-        let img_ratio = if t.height > 0 { t.width as f32 / t.height as f32 } else { 16.0 / 9.0 };
-        // Cover-fit: crop the image's top band to the hero's aspect.
-        let vis_h = (img_ratio / (w / hero_h)).min(1.0);
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, vis_h));
-        ui.painter().rect_filled(hero, 14.0, theme::glass_panel(0.07));
-        widgets::paint_remote(ui, &t.url, hero, 14.0, uv, Color32::WHITE);
-    } else {
-        ui.painter().rect_filled(hero, 14.0, theme::with_alpha(accent, 0.25));
-    }
-    // The theme's darkening, fading in from 40 px above the middle; its top alpha reaches up
-    // to the banner's top edge instead of starting there in a hard line.
-    let [from, to] = crate::preset::active().app.header_gradient.unwrap_or([0.0, 0.85]).map(|a| a.clamp(0.0, 1.0));
-    let wash = egui::Rangef::new(hero.center().y - 40.0, hero.bottom());
-    super::shell::picture_wash(ui.painter(), hero, egui::CornerRadius::same(14), 14.0, wash, from, to);
-    let base = hero.left_bottom() + vec2(28.0, -30.0);
-    // Behind the name and the subscriber count, at least as dark as the default darkening has
-    // it, so they read on a pale picture whatever the theme's darkening leaves there. What
-    // that takes on top of the theme's, wherever it's needed at all, only grows further down,
-    // so a row just under the count (descenders and all) says how much: held from the name's
-    // top down, fading in above it.
-    let t = egui::remap_clamp(base.y - 10.0, wash.min..=wash.max, 0.0..=1.0);
-    let scrim = 1.0 - (1.0 - 0.85 * t) / (1.0 - egui::lerp(from..=to, t)).max(1e-3);
-    if scrim > 0.002 {
-        super::shell::picture_wash(ui.painter(), hero, egui::CornerRadius::same(14), 14.0, egui::Rangef::new(base.y - 210.0, base.y - 110.0), 0.0, scrim);
-    }
-    ui.painter().text(base - vec2(0.0, 44.0), Align2::LEFT_BOTTOM, &a.name, theme::bold(58.0), Color32::WHITE);
-    if let Some(s) = a.subscribers {
-        ui.painter().text(base - vec2(0.0, 18.0), Align2::LEFT_BOTTOM, crate::tr!("status-subscribers", count = s, shown = crate::i18n::decimal(&compact(s))), theme::regular(14.0), theme::text_dim());
-    }
-    ui.add_space(18.0);
+    artist_hero(ui, a, tint, above);
+    ui.add_space(16.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        play_pill(ui, acts, &Target::Artist(id.to_owned()), &header_tracks, &app.find, &app.page);
-        if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && !header_tracks.is_empty() {
-            acts.push(Action::Shuffle(header_tracks.clone()));
+        ui.spacing_mut().item_spacing.x = 14.0;
+        // Greyed out while a subscribe or unsubscribe runs: a click then wouldn't count.
+        if a.channel_id.is_some() {
+            let name = if a.subscribed { crate::tr!("ui-subscribed") } else { crate::tr!("ui-subscribe") };
+            if ui.add_enabled_ui(!subscribing, |ui| round_button(ui, RoundGlyph::Star(a.subscribed), name, &tint)).inner.clicked() {
+                acts.push(Action::Subscribe(!a.subscribed));
+            }
+        }
+        // Every top song: the playlist the heading opens (the page shows five), or the five
+        // without one. Playing either, it pauses.
+        let full = a.top_playlist.as_ref().filter(|_| !top.is_empty()).map(|pl| Target::Playlist(pl.clone()));
+        let active = full.iter().chain([&Target::Artist(id.to_owned())]).find_map(|t| widgets::active_state(ui, t));
+        let (name, glyph) = if active == Some(true) { (crate::tr!("ui-pause"), icon::PAUSE) } else { (crate::tr!("ui-play"), icon::PLAY) };
+        if round_button(ui, RoundGlyph::Icon(glyph), name, &tint).clicked() {
+            if active.is_some() {
+                acts.push(Action::TogglePlay);
+            } else if let Some(full) = full {
+                acts.push(Action::PlayCollection(full, false));
+            } else if !header_tracks.is_empty() {
+                acts.push(play_all(&app.find, &app.page, &header_tracks));
+            }
         }
         if let Some(first) = header_tracks.first()
-            && pill(ui, crate::tr!("ui-radio"), Some(icon::RADIO), false).clicked() {
+            && round_button(ui, RoundGlyph::Icon(icon::RADIO), crate::tr!("ui-radio"), &tint).clicked() {
                 acts.push(radio(first, &a.mix));
             }
-        // Greyed out while a subscribe or unsubscribe runs: a click then wouldn't count.
-        if a.channel_id.is_some()
-            && ui.add_enabled_ui(!subscribing, |ui| pill(ui, if a.subscribed { crate::tr!("ui-subscribed") } else { crate::tr!("ui-subscribe") }, None, false)).inner.clicked()
-        {
-            acts.push(Action::Subscribe(!a.subscribed));
+        if let Some(s) = a.subscribers {
+            ui.add_space(4.0);
+            ui.label(RichText::new(crate::tr!("status-subscribers", count = s, shown = crate::i18n::decimal(&compact(s)))).font(theme::regular(14.0)).color(tint.dim));
         }
     });
+    if let Some((card, single, shelf)) = featured_release(&a.releases) {
+        ui.add_space(20.0);
+        let run = app.download_runs.iter().find(|r| matches!(&card.target, Target::Album(id) if *id == r.key));
+        featured_card(ui, card, single, (&a.name, shelf), &tint, run.map(|r| r.cancelled), acts);
+    }
     if !top.is_empty() {
-        ui.add_space(26.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(if uploaded { crate::tr!("nav-songs") } else { crate::tr!("nav-top-songs") }).font(theme::bold(24.0)).color(theme::text()));
-            if let Some(pl) = &a.top_playlist {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill(ui, crate::tr!("nav-show-all"), None, false).clicked() {
-                        acts.push(Action::Open(Target::Playlist(pl.clone())));
-                    }
-                });
-            }
-        });
-        ui.add_space(12.0);
+        ui.add_space(28.0);
+        let title = if uploaded { crate::tr!("nav-songs") } else { crate::tr!("nav-top-songs") };
+        if heading_link(ui, title, a.top_playlist.is_some()).clicked()
+            && let Some(pl) = &a.top_playlist
+        {
+            acts.push(Action::Open(Target::Playlist(pl.clone())));
+        }
+        ui.add_space(10.0);
         let plays_col = top.iter().take(5).any(|t| t.plays.is_some());
         // They can be dragged onto a playlist in the sidebar.
         let list = egui::Id::unique(("artist-top", id));
@@ -1621,7 +1613,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         let row_id = format!("a-releases-{id}-{i}");
         let title = if shelf.title.is_empty() { crate::tr!("nav-albums-singles") } else { &shelf.title };
         let more = matches!(shelf.load, ArtistReleaseLoad::Ready(_));
-        let reached_end = release_card_row(ui, &row_id, title, &shelf.cards, acts, more);
+        let reached_end = release_card_row(ui, &row_id, title, &shelf.cards, Some(&a.name), acts, more);
         let clicked = ui.push_id(&row_id, |ui| match shelf.load {
             ArtistReleaseLoad::Ready(_) => pill(ui, crate::tr!("nav-more-releases"), None, false).clicked() || reached_end,
             ArtistReleaseLoad::Loading(_) => {
@@ -1661,12 +1653,174 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if let Some(d) = a.description.as_deref().filter(|d| !d.trim().is_empty()) {
         shelf_header(ui, crate::tr!("settings-about"), None, None, None);
         let trimmed = d.trim();
-        let g = widgets::galley_wrapped(ui, trimmed, theme::regular(14.5), theme::text_dim(), ui.available_width().min(820.0), 8);
+        let g = widgets::galley_wrapped(ui, trimmed, theme::regular(14.5), tint.dim, ui.available_width().min(820.0), 8);
         let resp = ui.label(g.clone());
         if widgets::is_elided(&g, trimmed) {
             resp.on_hover_text(trimmed);
         }
     }
+}
+
+/// The colours an open artist page is tinted with, after its photo (the app's accent without
+/// one); `None` on any other page, or before the artist has loaded.
+pub(super) fn page_tint(app: &App) -> Option<crate::art::PageTint> {
+    let Page::Artist(id) = &app.page else { return None };
+    let a = app.artist.as_ref().filter(|a| a.id == *id)?;
+    Some(crate::art::page_tint(a.tint.unwrap_or_else(|| app.base_accent()), theme::light()))
+}
+
+/// The artist's photo across the whole width of the page (and up under the top bar when
+/// the page runs under it), fading into the page's tint, with their name over its foot.
+/// Without a photo, a wash of the tint carries the name instead.
+fn artist_hero(ui: &mut Ui, a: &crate::backend::ArtistPage, tint: crate::art::PageTint, above: f32) {
+    let clip = ui.clip_rect();
+    let (left, right) = (ui.max_rect().left() - f32::from(super::PAGE_LEFT), clip.right());
+    let w = right - left;
+    let h = (w * 0.4).clamp(280.0, 500.0);
+    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), (h - above).max(0.0)), Sense::hover());
+    let hero = Rect::from_min_max(pos2(left, slot.bottom() - h), pos2(right, slot.bottom()));
+    let mut pic = ui.new_child(egui::UiBuilder::new().max_rect(hero));
+    pic.set_clip_rect(Rect::from_x_y_ranges(left..=right, clip.y_range()));
+    let p = pic.painter().clone();
+    let clear = Color32::TRANSPARENT;
+    if let Some(t) = a.banner.iter().max_by_key(|t| t.width) {
+        // Cover-fit: the middle of a wider picture, the top of a taller one (faces are high).
+        let (img, room) = (if t.height > 0 { t.width as f32 / t.height as f32 } else { 16.0 / 9.0 }, w / h);
+        let uv = if img > room {
+            let f = room / img;
+            Rect::from_min_max(pos2((1.0 - f) / 2.0, 0.0), pos2((1.0 + f) / 2.0, 1.0))
+        } else {
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, img / room))
+        };
+        p.rect_filled(hero, 0.0, tint.raised);
+        widgets::paint_remote(&pic, &t.url, hero, 0.0, uv, Color32::WHITE);
+    } else {
+        super::shell::vgradient(&p, hero, tint.raised, tint.bg);
+    }
+    // Into the page's colour: gently over the middle, then solid by the foot, where the
+    // name sits on what is all but the tint itself (so it reads in either mode).
+    let knee = hero.bottom() - h * 0.16;
+    super::shell::vgradient(&p, Rect::from_min_max(pos2(left, hero.top() + h * 0.4), pos2(right, knee)), clear, theme::with_alpha(tint.bg, 0.8));
+    super::shell::vgradient(&p, Rect::from_min_max(pos2(left, knee), hero.right_bottom()), theme::with_alpha(tint.bg, 0.8), tint.bg);
+    let x = slot.left();
+    let room = (right - 24.0 - x).max(80.0);
+    let size = (w * 0.05).clamp(38.0, 64.0);
+    let mut g = p.layout_no_wrap(a.name.clone(), theme::bold(size), theme::text());
+    if g.size().x > room {
+        // A long name shrinks to fit, down to a point, and is cut short past that.
+        g = p.layout(a.name.clone(), theme::bold((size * room / g.size().x).max(28.0)), theme::text(), room);
+    }
+    let top = hero.bottom() - 14.0 - g.size().y;
+    p.galley(pos2(x, top), g, theme::text());
+}
+
+/// What a round button on the artist page shows.
+enum RoundGlyph {
+    Icon(char),
+    /// Subscribe: a star, filled while subscribed.
+    Star(bool),
+}
+
+/// One of the round buttons under the artist's name: a disc of the page's raised tint,
+/// named for screen readers and on hover.
+fn round_button(ui: &mut Ui, glyph: RoundGlyph, name: &str, tint: &crate::art::PageTint) -> egui::Response {
+    const D: f32 = 52.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(D), Sense::click());
+    let resp = named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hover = theme::anim_bool(ui.ctx(), ("round-button", resp.id), resp.hovered() && ui.is_enabled(), 0.12);
+    let c = rect.center();
+    let p = ui.painter();
+    p.circle_filled(c, D / 2.0, theme::lerp_color(tint.raised, tint.hover, hover));
+    let ink = theme::text();
+    match glyph {
+        RoundGlyph::Icon(g) => {
+            // A play triangle sits a touch right of the middle, where it looks centered.
+            let nudge = if g == icon::PLAY { vec2(1.5, 0.0) } else { Vec2::ZERO };
+            widgets::icon_at(ui, c + nudge, g, 22.0, ink);
+        }
+        RoundGlyph::Star(true) => {
+            p.add(super::ratings::star_mesh(c, 11.0, 5, 0.45, ink));
+        }
+        RoundGlyph::Star(false) => {
+            p.add(egui::Shape::closed_line(super::ratings::star_points(c, 11.0, 5, 0.45), egui::Stroke::new(1.8, ink)));
+        }
+    }
+    widgets::focus_ring(ui, &resp, rect, D / 2.0);
+    resp
+}
+
+/// The release to feature: the newest album, or the newest single without one. Newest by
+/// the year on its card; between releases of the same year, the first listed (YouTube Music
+/// lists the latest first). True for a single; and the title of the shelf it's on.
+fn featured_release(shelves: &[crate::backend::ArtistReleaseShelf]) -> Option<(&Card, bool, &str)> {
+    let year = |c: &Card| c.subtitle.rsplit(" • ").next().and_then(|y| y.trim().parse::<u16>().ok()).unwrap_or(0);
+    let newest = |single: bool| {
+        shelves.iter().filter(|s| s.title.starts_with("Single") == single).flat_map(|s| s.cards.iter().map(|c| (c, s.title.as_str())))
+            .filter(|(c, _)| matches!(c.target, Target::Album(_)))
+            .fold(None, |best: Option<(&Card, &str)>, (c, shelf)| if best.is_none_or(|(b, _)| year(c) > year(b)) { Some((c, shelf)) } else { best })
+    };
+    newest(false).map(|(c, s)| (c, false, s)).or_else(|| newest(true).map(|(c, s)| (c, true, s)))
+}
+
+/// The featured release as a card: its cover, what it is, its title, its kind and year, and
+/// a round button that downloads it (or, while it downloads, stops that). The card opens it.
+fn featured_card(ui: &mut Ui, card: &Card, single: bool, (artist, shelf): (&str, &str), tint: &crate::art::PageTint, run: Option<bool>, acts: &mut Vec<Action>) {
+    let Target::Album(id) = &card.target else { return };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(460.0), 88.0), Sense::click());
+    let dl = Rect::from_center_size(pos2(rect.right() - 34.0, rect.center().y), Vec2::splat(36.0));
+    let dl_resp = ui.interact(dl, resp.id.with("download"), Sense::click());
+    let resp = named(resp, &card.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hover = theme::anim_bool(ui.ctx(), ("featured", &card.title), resp.hovered() && !dl_resp.hovered(), 0.12);
+    let p = ui.painter();
+    p.rect_filled(rect, 18.0, theme::lerp_color(tint.raised, tint.hover, hover));
+    let img = Rect::from_min_size(rect.min + vec2(12.0, 12.0), Vec2::splat(64.0));
+    paint_cover(ui, img, &card.thumbs, 8.0, 1.0);
+    widgets::download_veil(ui, img, 8.0, id);
+    let x = img.right() + 14.0;
+    let w = dl.left() - 12.0 - x;
+    let label = if single { crate::tr!("nav-featured-single") } else { crate::tr!("nav-featured-album") };
+    widgets::text_at(ui, pos2(x, rect.top() + 17.0), &label.to_uppercase(), theme::semibold(11.0), tint.dim, w);
+    widgets::text_at(ui, pos2(x, rect.top() + 33.0), &card.title, theme::semibold(16.0), theme::text(), w);
+    // As on its shelf: "2025" from Albums, "Single • 2025" from Singles & EPs.
+    let about = crate::model::release_subtitle(&card.subtitle, &card.links, Some(artist), Some(shelf));
+    widgets::text_at(ui, pos2(x, rect.top() + 55.0), &about, theme::regular(13.0), tint.dim, w);
+    let (glyph, name) = match run {
+        Some(_) => (icon::X, crate::tr!("ui-cancel-download")),
+        None => (icon::DOWNLOAD, crate::tr!("settings-download")),
+    };
+    let dl_resp = named(dl_resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let dl_hover = theme::anim_bool(ui.ctx(), ("featured-dl", &card.title), dl_resp.hovered(), 0.12);
+    ui.painter().circle_filled(dl.center(), 18.0, theme::lerp_color(theme::glass(0.08), theme::glass(0.16), dl_hover));
+    widgets::icon_at(ui, dl.center(), glyph, 17.0, if run == Some(true) { tint.dim } else { theme::text() });
+    widgets::focus_ring(ui, &dl_resp, dl, 18.0);
+    if dl_resp.clicked() {
+        match run {
+            // Cancelled already: the songs on their way finish first.
+            Some(true) => {}
+            Some(false) => acts.push(Action::CancelDownload(id.clone())),
+            None => acts.push(Action::DownloadMany(Some(card.target.clone()), card.title.clone(), None)),
+        }
+    } else if resp.clicked() {
+        acts.push(Action::Open(card.target.clone()));
+    }
+}
+
+/// A section's heading, with a chevron when it opens more of itself (Top songs › its
+/// playlist). Clickable only then.
+fn heading_link(ui: &mut Ui, title: &str, more: bool) -> egui::Response {
+    let font = theme::bold(22.0);
+    let g = ui.painter().layout_no_wrap(title.to_owned(), font, theme::text());
+    let size = vec2(g.size().x + if more { 26.0 } else { 0.0 }, g.size().y.max(28.0));
+    let (rect, resp) = ui.allocate_exact_size(size, if more { Sense::click() } else { Sense::hover() });
+    let resp = if more { named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let ink = if more && resp.hovered() { theme::text_dim() } else { theme::text() };
+    let top = rect.center().y - g.size().y / 2.0;
+    ui.painter().galley(pos2(rect.left(), top), g, ink);
+    if more {
+        widgets::icon_at(ui, pos2(rect.right() - 10.0, rect.center().y + 1.0), icon::CHEVRON_RIGHT, 20.0, ink);
+        widgets::focus_ring(ui, &resp, rect.expand(4.0), 6.0);
+    }
+    resp
 }
 
 // ------------------------------------------------------------------ library
@@ -5347,5 +5501,47 @@ mod eq_preset_tests {
         for (name, _) in &crate::audio::eq::PRESETS {
             assert!(super::eq_preset_message(name).is_some(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod featured_release_tests {
+    use super::*;
+    use crate::backend::ArtistReleaseShelf;
+
+    fn shelf(title: &str, cards: &[(&str, &str)]) -> ArtistReleaseShelf {
+        let cards = cards.iter().map(|(id, subtitle)| Card {
+            title: (*id).to_owned(),
+            subtitle: (*subtitle).to_owned(),
+            thumbs: Vec::new(),
+            cover_kind: Default::default(),
+            target: Target::Album((*id).to_owned()),
+            round: false,
+            links: Vec::new(),
+            album: None,
+        }).collect();
+        ArtistReleaseShelf { title: title.to_owned(), cards, load: ArtistReleaseLoad::Exhausted }
+    }
+
+    fn featured(shelves: &[ArtistReleaseShelf]) -> Option<(&str, bool)> {
+        featured_release(shelves).map(|(c, single, _)| (c.title.as_str(), single))
+    }
+
+    /// The newest album, whatever its place on the shelf; the first listed of a year.
+    #[test]
+    fn the_featured_release_is_the_newest_album() {
+        let shelves = [
+            shelf("Albums", &[("old", "Album • A • 2019"), ("new", "Album • A • 2025"), ("also-new", "Album • A • 2025")]),
+            shelf("Singles & EPs", &[("single", "Single • A • 2026")]),
+        ];
+        assert_eq!(featured(&shelves), Some(("new", false)));
+    }
+
+    /// Without albums, the newest single; without a year, the first listed; without any, none.
+    #[test]
+    fn without_an_album_the_newest_single_is_featured() {
+        assert_eq!(featured(&[shelf("Singles & EPs", &[("a", "Single • A • 2020"), ("b", "EP • A • 2024")])]), Some(("b", true)));
+        assert_eq!(featured(&[shelf("Albums", &[("first", "Album • A"), ("second", "Album • A")])]), Some(("first", false)));
+        assert_eq!(featured(&[]), None);
     }
 }

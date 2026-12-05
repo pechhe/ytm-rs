@@ -378,7 +378,7 @@ pub enum Req {
     /// Render a transition to hear it ahead: `plan` from the outgoing song
     /// (`out`) into the incoming one, from `from_ms` on the outgoing to `after_ms` past
     /// the transition's end (`Resp::DjPreview`).
-    DjPreview { ask: u64, out: (String, Option<Track>), inn: (String, Option<Track>), plan: Box<crate::audio::dj::Plan>, from_ms: f64, after_ms: f64 },
+    DjPreview { ask: u64, out: (String, Option<Box<Track>>), inn: (String, Option<Box<Track>>), plan: Box<crate::audio::dj::Plan>, from_ms: f64, after_ms: f64 },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
     StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64 },
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
@@ -719,6 +719,9 @@ pub struct ArtistPage {
     pub library: Vec<Card>,
     pub playlists: Vec<Card>,
     pub similar: Vec<Card>,
+    /// The photo's accent (`art::process`), which the page is tinted after; `None` without
+    /// a photo, or when it couldn't be read in time.
+    pub tint: Option<egui::Color32>,
 }
 
 pub struct Library {
@@ -1590,6 +1593,24 @@ impl Backend {
         self.api.clone()
     }
 
+    /// The accent of an artist's photo, from its smallest copy; given up on after a few
+    /// seconds, so a slow picture never holds up the page (it's shown untinted instead).
+    async fn photo_accent(&self, banner: &[Thumb]) -> Option<egui::Color32> {
+        let url = banner.iter().filter(|t| t.width >= 2 * crate::art::SIZE).min_by_key(|t| t.width).or_else(|| banner.iter().max_by_key(|t| t.width))?.url.clone();
+        let read = async {
+            let bytes = self.http().get(&url).send().await?.error_for_status()?.bytes().await?;
+            anyhow::Ok(tokio::task::spawn_blocking(move || crate::art::process(&bytes)).await??.accent)
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(3), read).await {
+            Ok(Ok(accent)) => Some(accent),
+            Ok(Err(e)) => {
+                log::warn!("artist photo colours: {e:#}");
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     /// The shared client (see `proxy::http`).
     pub fn http(&self) -> reqwest::Client {
         crate::proxy::http()
@@ -1951,7 +1972,11 @@ impl Backend {
                 Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false, account },
                 Req::Playlist { id, load, stream: false, .. } => Resp::Collection { load, c: ytm::playlist(api, &id, me, None).await?, more: false, account },
                 Req::Playlist { id, load, stream: true, .. } => self.stream_playlist(id, load, me, account).await?,
-                Req::Artist(id) => Resp::Artist(ytm::artist(api, &id, me).await?),
+                Req::Artist(id) => {
+                    let mut page = ytm::artist(api, &id, me).await?;
+                    page.tint = self.photo_accent(&page.banner).await;
+                    Resp::Artist(page)
+                }
                 Req::ArtistReleases { id, asked, shelf, source } => {
                     let page = ytm::artist_releases(api, &source, me).await;
                     if let Err(err) = &page {
@@ -2163,7 +2188,7 @@ impl Backend {
                     return Ok(None);
                 }
                 Req::DjPreview { ask, out, inn, plan, from_ms, after_ms } => {
-                    let (a, b) = tokio::join!(self.dj_stream(&out.0, out.1.as_ref()), self.dj_stream(&inn.0, inn.1.as_ref()));
+                    let (a, b) = tokio::join!(self.dj_stream(&out.0, out.1.as_deref()), self.dj_stream(&inn.0, inn.1.as_deref()));
                     let mix = match (a, b) {
                         (Some(a), Some(b)) => tokio::task::spawn_blocking(move || crate::audio::dj::preview(a, b, &plan, from_ms, after_ms)).await.ok().flatten(),
                         _ => None,

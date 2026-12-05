@@ -58,6 +58,8 @@ mod undo;
 mod vector;
 mod wheel;
 mod widgets;
+#[cfg(test)]
+pub(crate) use widgets::go_to_artist;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -371,7 +373,7 @@ impl Action {
 
 enum Unlike {
     Track(Track),
-    Versions(Track, Track),
+    Versions(Box<(Track, Track)>),
     Selection(Vec<Track>),
     Rating(Track),
 }
@@ -492,6 +494,9 @@ type PickedCover = (String, anyhow::Result<Vec<u8>>);
 /// Where a media-controls cover download says it's done: (video id, `file://` path, or
 /// None when it failed).
 type MediaCoverSlot = Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
+/// The page's margin on its left, from the sidebar; a full-bleed picture reaches across it.
+pub(super) const PAGE_LEFT: i8 = 28;
 
 pub struct App {
     backend: Backend,
@@ -2526,8 +2531,21 @@ impl eframe::App for App {
             }
             let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 28, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
+                .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: PAGE_LEFT, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
                 .show(ui, |ui| {
+                    // A page with colours of its own (an artist's) is that colour edge to edge,
+                    // under the top bar too, fading in and out as it's opened and left.
+                    let tint = pages::page_tint(self).map(|t| t.bg);
+                    let tint_id = egui::Id::unique("page-tint");
+                    if let Some(c) = tint {
+                        ctx.data_mut(|d| d.insert_temp(tint_id, c));
+                    }
+                    let shown = theme::anim_bool(&ctx, "page-tint", tint.is_some(), 0.3);
+                    if shown > 0.0 && let Some(c) = tint.or_else(|| ctx.data(|d| d.get_temp::<Color32>(tint_id))) {
+                        let r = ui.max_rect();
+                        let full = egui::Rect::from_min_max(egui::pos2(r.left() - f32::from(PAGE_LEFT), screen.top()), egui::pos2(screen.right(), r.bottom()));
+                        ui.painter().with_clip_rect(full).rect_filled(full, egui::CornerRadius { nw: sheet.1, ..Default::default() }, theme::with_alpha(c, shown));
+                    }
                     let glass = crate::shader::glass_ready() && !light;
                     let under_top = glass && app_style.glass.top_bar.is_some();
                     let under_bar = glass && app_style.glass.bar.is_some() && floating_slot.is_some();

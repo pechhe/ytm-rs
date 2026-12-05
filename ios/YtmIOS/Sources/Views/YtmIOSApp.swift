@@ -133,6 +133,27 @@ enum Demo {
         RadioStation(name: station.name, url: "https://stream.invalid/live", about: station.about, added: false, logo: station.logo)
     }
     static let searchQuery = "e"
+    /// `-YtmDemoArtist <UC… id or name>`: the artist page opened over the area;
+    /// `-YtmDemoArtist song:<video id>`, one of `twoNamesakes`' artist, as Go to Artist opens it.
+    @MainActor static func artist(in store: YtmCoreStore) -> ArtistRoute? {
+        guard isOn, let a = UserDefaults.standard.string(forKey: "YtmDemoArtist"), !a.isEmpty else { return nil }
+        if a.hasPrefix("song:") {
+            store.upsertTracks(twoNamesakes)
+            return store.tracks.first { $0.video_id == a.dropFirst(5) }.flatMap { ArtistRoute.of($0.toInput()) }
+        }
+        return a.hasPrefix("UC") && !a.contains(" ") ? ArtistRoute(browseId: a, name: "") : ArtistRoute(browseId: nil, name: a)
+    }
+
+    /// Songs by two artists both called Phoenix (the French band, a Romanian one), kept
+    /// with their artists' ids as a search or a library sync keeps them.
+    static let twoNamesakes = [
+        TrackInputDTO(video_id: "QXtfX050l9k", title: "Lisztomania", artist: "Phoenix", album: "Wolfgang Amadeus Phoenix", duration_secs: 242,
+                      art_url: "https://yt3.googleusercontent.com/atX0HYZyj-i1Wce_xYDBQN0RpA4bd2ae-eiF5ovyAVvJSACnVLnAn2Q5Yi1ulA0ON4PCrOlCrN3h0kI=w120-h120-l90-rj",
+                      is_upload: false, artist_id: "UCAoGVyUtK3AHYwjJ0xDFbFw"),
+        TrackInputDTO(video_id: "hyPohAVa980", title: "Numai una", artist: "Phoenix", album: "În umbra marelui urs", duration_secs: 344,
+                      art_url: "https://yt3.googleusercontent.com/4JBoHTr3faDhvqEg1J5DHh7Ph5HrkriCEevaDmLzFrJVMqRYY7RIO5DJCoc8JQrC1-P2aoNoMx-NSqSzPQ=w120-h120-l90-rj",
+                      is_upload: false, artist_id: "UCoeZmQNRj50SU1ggwNQR5bA"),
+    ]
 
     /// Now Playing opens over the area unless the panel is an area or a playlist.
     static var opensNowPlaying: Bool {

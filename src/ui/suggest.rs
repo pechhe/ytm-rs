@@ -356,6 +356,8 @@ fn track_of(l: &Liked) -> Track {
         spotify_uri: None,
         first_played_at: None,
         album_id: None,
+        artist_id: None,
+        first_artist: None,
     };
     let mut t = record.to_track();
     if t.thumbs.is_empty() {
@@ -635,7 +637,7 @@ fn add_button(ui: &mut Ui, s: &Suggestion, best: bool, adding: Option<&str>) -> 
 
 /// What a To sort row asked for.
 enum Do {
-    Add(String, Track),
+    Add(String, Box<Track>),
     Dismiss(String),
 }
 
@@ -680,7 +682,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
             }
             for s in suggestions {
                 if add_button(&mut sub, s, false, adding) {
-                    todo = Some(Do::Add(s.playlist_id.clone(), track.clone()));
+                    todo = Some(Do::Add(s.playlist_id.clone(), Box::new(track.clone())));
                 }
             }
             if let Some(best) = suggestions.first() {
@@ -702,7 +704,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
     }
     match todo {
-        Some(Do::Add(id, track)) => app.sort_into(id, track, now),
+        Some(Do::Add(id, track)) => app.sort_into(id, *track, now),
         Some(Do::Dismiss(id)) => app.dismiss_sort(&id),
         None => {}
     }

@@ -50,7 +50,7 @@ pub async fn run() -> Result<()> {
                         if let Some(pairing) = update.pairing {
                             let state = State {
                                 device: local.clone(), playing: true, position_ms: 0, sent_at_ms: now_ms(), duration_ms: 0,
-                                track: Some(Track { video_id: "dQw4w9WgXcQ".into(), title: "Mac playback fixture".into(), artists: vec!["Peach Music".into()], album: None, artwork_url: None, duration_ms: 0 }),
+                                track: Some(Track { video_id: "dQw4w9WgXcQ".into(), title: "Mac playback fixture".into(), artists: vec!["Peach Music".into()], album: None, artwork_url: None, duration_ms: 0, artist_id: None, first_artist: None }),
                                 upcoming: Vec::new(), current_index: Some(0), context_name: None, repeat: Default::default(), shuffle: false, dj_mode: false, radio: None, idle: false,
                             };
                             let mut new = Peer {

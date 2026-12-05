@@ -65,6 +65,10 @@ public final class YTMClient: ObservableObject {
     /// Nil until a sync has read them (a cache from before kept none).
     @Published public private(set) var ownPlaylistIds: Set<String>?
     @Published public private(set) var searchResults: [TrackInputDTO] = []
+    /// The artists a search found, best first.
+    @Published public private(set) var artistResults: [YtmArtistSummary] = []
+    /// What the latest search asked: an answer to any other, come late, is dropped.
+    @Published public private(set) var searchedQuery = ""
     @Published public var lastStatus: String?
     /// What a song menu's action did, shown for a moment.
     @Published public var notice: String?
@@ -162,6 +166,8 @@ public final class YTMClient: ObservableObject {
         recentEdits = []
         ownPlaylistIds = nil
         searchResults = []
+        artistResults = []
+        searchedQuery = ""
         lastStatus = nil
         notice = nil
         if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
@@ -175,8 +181,9 @@ public final class YTMClient: ObservableObject {
         return YTMAPI.youtubeOnly(yt.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
     }
 
-    private static func input(_ t: YtmTrack, upload: Bool = false) -> TrackInputDTO {
-        TrackInputDTO(video_id: t.videoId, title: t.title, artist: t.artist, album: t.album, duration_secs: t.durationSecs, art_url: t.artURL, is_upload: upload)
+    static func input(_ t: YtmTrack, upload: Bool = false) -> TrackInputDTO {
+        TrackInputDTO(video_id: t.videoId, title: t.title, artist: t.artist, album: t.album, duration_secs: t.durationSecs, art_url: t.artURL, is_upload: upload, artist_id: upload ? nil : t.artistId,
+                      first_artist: upload ? nil : t.firstArtist)
     }
 
     /// Reads the library's playlists and every song in them, Liked Music, Library ›
@@ -255,18 +262,84 @@ public final class YTMClient: ObservableObject {
 
     public func search(query: String) async {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
-            searchResults = []
-            return
-        }
+        searchedQuery = q
+        // The last search's rows go at once: none of them is an answer to this one.
+        searchResults = []
+        artistResults = []
+        guard !q.isEmpty else { return }
         let scope = smartPlaylistAccountScope
+        // Songs and, alongside, as Apple Music's search leads with them, artists: each
+        // shown as it comes, and whether or not the other does.
+        async let songs: Void = searchSongs(q, scope: scope)
+        async let artists: Void = searchArtists(q, scope: scope)
+        _ = await (songs, artists)
+    }
+
+    /// Whether an answer to `q` is still wanted: it's the latest search, on the same account.
+    private func isCurrent(_ q: String, _ scope: String?) -> Bool {
+        q == searchedQuery && scope == smartPlaylistAccountScope
+    }
+
+    private func searchSongs(_ q: String, scope: String?) async {
         do {
             let songs = try await api.searchSongs(q)
-            guard scope == smartPlaylistAccountScope else { return }
+            guard isCurrent(q, scope) else { return }
             searchResults = songs.map { Self.input($0) }
         } catch {
-            guard scope == smartPlaylistAccountScope else { return }
+            guard isCurrent(q, scope) else { return }
+            searchResults = []
             lastStatus = "Search failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func searchArtists(_ q: String, scope: String?) async {
+        let found = (try? await api.searchArtists(q)) ?? []
+        guard isCurrent(q, scope) else { return }
+        artistResults = Array(found.prefix(3))
+    }
+
+    // MARK: - Artists
+
+    /// An artist's page.
+    public func artist(_ id: String) async throws -> YtmArtist {
+        try await api.artist(id)
+    }
+
+    /// The artist a song credits by name alone (one kept from before artists' ids were).
+    public func findArtist(named name: String) async throws -> YtmArtistSummary? {
+        try await api.findArtist(named: name)
+    }
+
+    /// Every song of a playlist or release, for playing.
+    public func songs(ofPlaylist id: String) async throws -> [TrackInputDTO] {
+        try await api.playlistTracks(id).tracks.map { Self.input($0) }
+    }
+
+    /// A release's songs from its page, for one whose playlist isn't known.
+    public func songs(ofRelease id: String, title: String, artist: String, artistId: String?, artURL: String?) async throws -> [TrackInputDTO] {
+        try await api.releaseTracks(id, title: title, artist: artist, artistId: artistId, artURL: artURL).map { Self.input($0) }
+    }
+
+    /// The songs of an artist's station.
+    public func station(of artist: YtmArtist) async throws -> [TrackInputDTO] {
+        guard let radio = artist.radio else { return [] }
+        return try await api.station(playlistId: radio.playlistId, videoId: radio.videoId, params: radio.params).map { Self.input($0) }
+    }
+
+    /// Subscribes to an artist (their page's star), or stops. Whether YouTube Music made
+    /// the change; when it didn't, a notice says so.
+    public func setSubscribed(_ artist: YtmArtist, _ on: Bool) async -> Bool {
+        guard let channel = artist.channelId, let scope = smartPlaylistAccountScope else { return false }
+        let generation = api.currentSignInGeneration
+        do {
+            try await api.setSubscribed(channelId: channel, on, generation: generation)
+            return scope == smartPlaylistAccountScope
+        } catch {
+            guard scope == smartPlaylistAccountScope else { return false }
+            notice = on
+                ? String(localized: "Couldn't subscribe to \(artist.name): \(error.localizedDescription)")
+                : String(localized: "Couldn't unsubscribe from \(artist.name): \(error.localizedDescription)")
+            return false
         }
     }
 
