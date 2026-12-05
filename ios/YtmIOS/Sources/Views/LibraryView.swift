@@ -126,7 +126,7 @@ struct LibraryView: View {
                 PlaylistDetailView(playlistId: route.id, title: route.title)
             }
             .refreshable { await client.syncLibrary(into: store) }
-            .areaRoot()
+            .areaList()
             .toolbar {
                 if client.isSyncing {
                     ToolbarItem(placement: .topBarTrailing) { ProgressView() }

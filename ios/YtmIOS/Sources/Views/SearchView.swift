@@ -51,7 +51,7 @@ struct SearchView: View {
                 }
             }
             .navigationTitle("Search")
-            .areaRoot()
+            .areaList()
         }
         // Under the title, always: the tab bar's own search field doesn't show beside the player.
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Songs, artists, uploads")
