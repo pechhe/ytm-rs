@@ -268,10 +268,13 @@ pub fn parse_list(body: &str, asked: usize) -> Result<Listing, String> {
             }
         })
         .collect();
-    let set = |key: &str| v.pointer(&format!("/metadata/resultset/{key}")).and_then(Value::as_u64).map(|n| n as usize);
-    let total = set("count").unwrap_or(0);
-    let next = set("offset").unwrap_or(asked) + rows.len();
-    let next = (!rows.is_empty() && next < total).then_some(next);
+    let set = |key: &str| v.pointer(&format!("/metadata/resultset/{key}")).and_then(Value::as_u64);
+    let total = set("count").map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    // Where NTS says it started (else where it was asked to), on by the rows it sent: a
+    // next page only if that's past where this one was asked for, so a page sent again
+    // (or an offset too big to add to) ends the list rather than asking for it forever.
+    let start = set("offset").map_or(Some(asked), |n| usize::try_from(n).ok());
+    let next = start.and_then(|s| s.checked_add(rows.len())).filter(|&n| !rows.is_empty() && n > asked && n < total);
     Ok(Listing { cards, total, next })
 }
 

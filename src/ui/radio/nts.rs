@@ -7,7 +7,7 @@ use egui::{Rect, RichText, Sense, Ui, pos2, vec2};
 use ytm_core::nts::{Browse, Card, Episode, Tag};
 
 use super::*;
-use crate::radio::nts::Read;
+use crate::radio::nts::{After, Read};
 
 #[derive(Default)]
 pub(super) struct NtsUi {
@@ -119,8 +119,9 @@ fn episode_grid(app: &mut App, ui: &mut Ui) {
             offline(app, ui);
             return;
         }
-        Read::Ready(l) => l,
+        Read::Ready(p) => p,
     };
+    let (after, list) = (list.after, &list.listing);
     if list.cards.is_empty() {
         dim(ui, crate::tr!("nts-none"), 13.5);
         return;
@@ -139,8 +140,17 @@ fn episode_grid(app: &mut App, ui: &mut Ui) {
         });
         ui.add_space(16.0);
     }
-    if list.next.is_some() && pill(ui, crate::tr!("nts-more"), None, false).clicked() {
-        app.radio_ui.nts.more += 1;
+    // After them: Show more; the next page on its way; or, if it couldn't be read, the
+    // cards stay up and Try again asks for it now.
+    match after {
+        After::More(_) => {
+            if pill(ui, crate::tr!("nts-more"), None, false).clicked() {
+                app.radio_ui.nts.more += 1;
+            }
+        }
+        After::Loading => widgets::loader(ui),
+        After::Failed(_) => offline(app, ui),
+        After::End => {}
     }
     if open.is_some() {
         app.radio_ui.nts.episode = open;

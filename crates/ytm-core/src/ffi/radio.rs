@@ -856,6 +856,10 @@ mod tests {
             let list = std::ffi::CString::new(include_str!("../nts/testdata/recently-added.json")).unwrap();
             let read = json(ytm_nts_list_json(list.as_ptr(), 0));
             assert_eq!((read["cards"].as_array().unwrap().len(), &read["next"]), (3, &serde_json::json!(3)));
+            // The same page asked for from further on (NTS sending it again): no next page,
+            // so the iPhone doesn't ask for it forever; nor past the largest offset.
+            assert_eq!(json(ytm_nts_list_json(list.as_ptr(), 3))["next"], serde_json::Value::Null);
+            assert_eq!(json(ytm_nts_list_json(list.as_ptr(), usize::MAX))["next"], serde_json::Value::Null);
             let ep = std::ffi::CString::new(include_str!("../nts/testdata/episode-soup-to-nuts.json")).unwrap();
             let ep = json(ytm_nts_episode_json(ep.as_ptr()));
             assert_eq!(ep["playlist_name"], "Soup To Nuts w/ Maï-Linh · Dec 4, 2026");

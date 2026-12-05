@@ -199,6 +199,13 @@ struct NtsPlaylistProbe {
         }
         precondition(NtsStub.takeOffsets() == [0, 12, 24], "Each page from where the one before ended")
         precondition(pages.cards.map(\.path) == (0..<30).map { "/shows/s/episodes/e\($0)" }, "Every episode once, in order: \(pages.cards.count)")
+        // A page sent again from further on, or past the largest offset: the end, not the
+        // same page asked for forever (nor a crash).
+        let row = #"{"show_alias":"s","episode_alias":"x","name":"X"}"#
+        let repeated = #"{"metadata":{"resultset":{"count":30,"offset":0}},"results":[\#(row)]}"#
+        precondition(NtsCore.listing(repeated, offset: 12).map { $0.next == nil } == true, "A repeated page ends the list")
+        let largest = #"{"metadata":{"resultset":{"count":100,"offset":18446744073709551615}},"results":[\#(row)]}"#
+        precondition(NtsCore.listing(largest, offset: Int.max).map { $0.next == nil } == true, "The largest offset ends the list")
 
         // A page where the moods should be: not taken, and what was read before is used.
         let moodsURL = NtsCore.url("moods")!
@@ -231,7 +238,7 @@ struct NtsPlaylistProbe {
         _ = NtsStub.takeOffsets()
         let remembered = await reader.remembered
         precondition(remembered == 32, "Memory bounded: \(remembered)")
-        print("NTS playlist probe passed: \(match.rows.count) rows matched, \(created.count) private playlist made through the stub, once while closed and opened mid-save; 3 pages of 12 followed, 30 episodes once each; a page in place of an answer neither kept nor shown")
+        print("NTS playlist probe passed: \(match.rows.count) rows matched, \(created.count) private playlist made through the stub, once while closed and opened mid-save; 3 pages of 12 followed, 30 episodes once each, a repeated page and the largest offset ending the list; a page in place of an answer neither kept nor shown")
     }
 
     /// Waits until `condition` holds, for up to five seconds.

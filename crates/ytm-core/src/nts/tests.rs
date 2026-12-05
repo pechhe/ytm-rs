@@ -169,6 +169,25 @@ fn the_next_page_starts_after_the_rows_nts_sent_not_the_page_asked_for() {
 }
 
 #[test]
+fn a_page_sent_again_or_past_the_largest_offset_ends_the_list() {
+    // Asked from 12, NTS sends the first page again: on from it would be 12 again, so no more.
+    assert_eq!(parse_list(&rows(0, 12, 30), 12).unwrap().next, None);
+    // Or a page that ends before where it was asked from.
+    assert_eq!(parse_list(&rows(0, 6, 30), 12).unwrap().next, None);
+    // The largest offset NTS could say, or be asked for: no next page, and no overflow.
+    let max = |asked: usize, said: u64| {
+        let body = format!(r#"{{"metadata":{{"resultset":{{"count":{},"offset":{said}}}}},"results":[{{"show_alias":"s","episode_alias":"x","name":"X"}}]}}"#, u64::MAX);
+        parse_list(&body, asked).unwrap()
+    };
+    assert_eq!(max(0, u64::MAX).next, None);
+    assert_eq!(max(usize::MAX, u64::MAX).next, None);
+    assert_eq!(max(usize::MAX - 1, (usize::MAX - 1) as u64).next, None);
+    // Asked for the largest, NTS not saying where it started.
+    let unsaid = r#"{"metadata":{"resultset":{"count":40}},"results":[{"show_alias":"s","episode_alias":"x","name":"X"}]}"#;
+    assert_eq!(parse_list(unsaid, usize::MAX).unwrap().next, None);
+}
+
+#[test]
 fn a_search_keeps_only_episodes() {
     let body = r#"{"metadata":{"resultset":{"count":2}},"results":[
         {"article_type":"show","title":"A show","article":{"path":"/shows/a"}},

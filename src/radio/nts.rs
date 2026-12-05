@@ -24,7 +24,8 @@ const KEPT_FILES: usize = 200;
 const KEPT_BYTES: u64 = 16 << 20;
 
 /// Whether a body is what NTS answers at its address: checked before it's kept or shown.
-type Check = fn(&str) -> bool;
+pub trait Check: Fn(&str) -> bool + Send + 'static {}
+impl<F: Fn(&str) -> bool + Send + 'static> Check for F {}
 
 /// An answer as read: its body, or why there's none.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,10 +73,10 @@ impl Nts {
         }
     }
 
-    /// The first `pages` pages of these episodes, together; while a later one loads, those
-    /// before it, with no more to ask for yet.
-    pub fn list(&self, backend: &crate::backend::Backend, browse: &Browse, pages: usize) -> Read<Listing> {
-        walk(pages, |offset| self.read(backend, &browse.url(offset), |b| nts::parse_list(b, offset), |b| nts::parse_list(b, 0).is_ok()))
+    /// The first `pages` pages of these episodes, together; while a later one loads, or
+    /// if it couldn't be read, those before it, and which.
+    pub fn list(&self, backend: &crate::backend::Backend, browse: &Browse, pages: usize) -> Read<Pages> {
+        walk(pages, |offset| self.read(backend, &browse.url(offset), |b| nts::parse_list(b, offset), move |b: &str| nts::parse_list(b, offset).is_ok()))
     }
 
     /// The episode at `path` (`/shows/<show>/episodes/<episode>`).
@@ -93,18 +94,11 @@ impl Nts {
 
     /// The answer at `url`, read with `parse` (each frame: they're small) once `check` has
     /// passed it.
-    fn read<T>(&self, backend: &crate::backend::Backend, url: &str, parse: impl Fn(&str) -> Result<T, String>, check: Check) -> Read<T> {
-        match self.body(backend, url, check) {
-            Body::Ready(b) => match parse(&b) {
-                Ok(v) => Read::Ready(Arc::new(v)),
-                Err(e) => Read::Failed(e),
-            },
-            Body::Loading => Read::Loading,
-            Body::Failed(e) => Read::Failed(e),
-        }
+    fn read<T>(&self, backend: &crate::backend::Backend, url: &str, parse: impl Fn(&str) -> Result<T, String>, check: impl Check) -> Read<T> {
+        self.body(backend, url, check).parse(parse)
     }
 
-    fn body(&self, backend: &crate::backend::Backend, url: &str, check: Check) -> Body {
+    fn body(&self, backend: &crate::backend::Backend, url: &str, check: impl Check) -> Body {
         let now = now_ms();
         let mut slots = self.slots.lock().unwrap();
         if !slots.contains_key(url) && slots.len() >= KEPT {
@@ -121,11 +115,7 @@ impl Nts {
                 wake.wake();
             });
         }
-        match (&slot.body, &slot.failed) {
-            (Some(b), _) => Body::Ready(b.clone()),
-            (None, Some(e)) => Body::Failed(e.clone()),
-            (None, None) => Body::Loading,
-        }
+        slot.shown()
     }
 
     fn finish(&self, url: &str, got: Result<Loaded, String>) {
@@ -156,37 +146,84 @@ impl Nts {
     }
 }
 
+impl Slot {
+    /// What's shown of it: what was read, else why it couldn't be, else that it's coming.
+    fn shown(&self) -> Body {
+        match (&self.body, &self.failed) {
+            (Some(b), _) => Body::Ready(b.clone()),
+            (None, Some(e)) => Body::Failed(e.clone()),
+            (None, None) => Body::Loading,
+        }
+    }
+}
+
 enum Body {
     Loading,
     Ready(Arc<str>),
     Failed(String),
 }
 
+impl Body {
+    fn parse<T>(self, parse: impl Fn(&str) -> Result<T, String>) -> Read<T> {
+        match self {
+            Body::Ready(b) => match parse(&b) {
+                Ok(v) => Read::Ready(Arc::new(v)),
+                Err(e) => Read::Failed(e),
+            },
+            Body::Loading => Read::Loading,
+            Body::Failed(e) => Read::Failed(e),
+        }
+    }
+}
+
+/// A list's pages so far, and what comes after them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pages {
+    pub listing: Listing,
+    pub after: After,
+}
+
+/// What comes after a list's pages so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum After {
+    /// Nothing: that's all of them.
+    #[default]
+    End,
+    /// More, from this offset (Show more).
+    More(usize),
+    /// The next page, on its way.
+    Loading,
+    /// The page from this offset, which couldn't be read: it's asked for again in a while,
+    /// or now by Try again, and added after those shown.
+    Failed(usize),
+}
+
 /// The first `pages` pages, each read with `page` from its offset: the first from 0, each
 /// after from where the one before says the next starts. Each episode once.
-fn walk(pages: usize, mut page: impl FnMut(usize) -> Read<Listing>) -> Read<Listing> {
-    let mut all = Listing::default();
+fn walk(pages: usize, mut page: impl FnMut(usize) -> Read<Listing>) -> Read<Pages> {
+    let mut listing = Listing::default();
     let mut offset = 0;
     for n in 0..pages.max(1) {
-        match page(offset) {
+        let after = match page(offset) {
             Read::Ready(l) => {
-                all.extend(&l);
+                listing.extend(&l);
                 match l.next {
-                    Some(next) => offset = next,
-                    None => break,
+                    Some(next) => {
+                        offset = next;
+                        continue;
+                    }
+                    None => After::End,
                 }
             }
             Read::Loading if n == 0 => return Read::Loading,
             Read::Failed(e) if n == 0 => return Read::Failed(e),
-            // A later page loading, or failed: those before stay up, and Show more waits
-            // (a failed one is asked again in a while, or by Try again).
-            Read::Loading | Read::Failed(_) => {
-                all.next = None;
-                break;
-            }
-        }
+            // A later page loading, or failed: those before stay up, with what's become of it.
+            Read::Loading => After::Loading,
+            Read::Failed(_) => After::Failed(offset),
+        };
+        return Read::Ready(Arc::new(Pages { listing, after }));
     }
-    Read::Ready(Arc::new(all))
+    Read::Ready(Arc::new(Pages { listing, after: After::More(offset) }))
 }
 
 /// The least recently asked for of what isn't always wanted.
@@ -210,7 +247,7 @@ pub struct Loaded {
 /// The answer at `url`: as kept in `dir` while it's fresh, else from NTS (and kept, if
 /// `check` passes it: else it's no answer); NTS unreachable or its answer not one, as kept
 /// however old, or the mixtapes built in; else why not.
-pub async fn load(http: &reqwest::Client, dir: &Path, url: &str, check: Check) -> Result<Loaded, String> {
+pub async fn load(http: &reqwest::Client, dir: &Path, url: &str, check: impl Check) -> Result<Loaded, String> {
     let file = file_for(dir, url);
     let on_disk = file.clone();
     let (kept, age_ms) = tokio::task::spawn_blocking(move || (std::fs::read_to_string(&on_disk).ok(), kept_age_ms(&on_disk))).await.unwrap_or_default();
@@ -433,20 +470,76 @@ mod tests {
             panic!("ready")
         };
         assert_eq!(asked, [0, 12, 24]);
-        assert_eq!(all.cards.len(), 36);
-        assert_eq!(all.cards.last().unwrap().path, "/shows/s/episodes/e35");
-        assert_eq!(all.next, Some(36));
+        assert_eq!(all.listing.cards.len(), 36);
+        assert_eq!(all.listing.cards.last().unwrap().path, "/shows/s/episodes/e35");
+        assert_eq!(all.after, After::More(36));
         // Pages that repeat rows: each once, and the next page after what was sent.
         let Read::Ready(all) = walk(2, |offset| Read::Ready(Arc::new(stub_page(offset, 10, 3, 100)))) else { panic!("ready") };
-        assert_eq!(all.cards.len(), 20);
-        assert_eq!(all.next, Some(20));
+        assert_eq!((all.listing.cards.len(), all.after), (20, After::More(20)));
         // The end: no more asked for, and none to show.
         let Read::Ready(all) = walk(5, |offset| Read::Ready(Arc::new(stub_page(offset, 12, 0, 15)))) else { panic!("ready") };
-        assert_eq!((all.cards.len(), all.next), (15, None));
+        assert_eq!((all.listing.cards.len(), all.after), (15, After::End));
         // A later page still loading: those before, with Show more waiting for it.
         let Read::Ready(all) = walk(2, |offset| if offset == 0 { Read::Ready(Arc::new(stub_page(0, 12, 0, 100))) } else { Read::Loading }) else { panic!("ready") };
-        assert_eq!((all.cards.len(), all.next), (12, None));
+        assert_eq!((all.listing.cards.len(), all.after), (12, After::Loading));
         assert_eq!(walk(1, |_| Read::<Listing>::Failed("offline".into())), Read::Failed("offline".into()));
+    }
+
+    /// An address that answers each of `answers` (status, body) in turn, one a request.
+    async fn answering(path: &str, answers: Vec<(u16, String)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (status, body) in answers {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        format!("http://{addr}{path}")
+    }
+
+    #[tokio::test]
+    async fn a_later_page_that_fails_keeps_those_before_and_try_again_adds_it() {
+        let (http, dir, nts) = (reqwest::Client::new(), temp_dir(), Nts::default());
+        let page = |from: usize| {
+            let rows: Vec<String> = (from..from + 12).map(|i| format!(r#"{{"show_alias":"s","episode_alias":"e{i}","name":"E{i}"}}"#)).collect();
+            format!(r#"{{"metadata":{{"resultset":{{"count":100,"offset":{from},"limit":12}}}},"results":[{}]}}"#, rows.join(","))
+        };
+        // Page one reads; page two, from 12, answers 503 and then (asked again) itself.
+        let urls = [answering("/p0", vec![(200, page(0))]).await, answering("/p12", vec![(503, "busy".into()), (200, page(12))]).await];
+        let url = |offset: usize| urls[offset / 12].clone();
+        let check = |offset: usize| move |b: &str| nts::parse_list(b, offset).is_ok();
+        for offset in [0, 12] {
+            nts.finish(&url(offset), load(&http, &dir, &url(offset), check(offset)).await);
+        }
+        // Each frame shows what's been read, page after page (`body`, less its asking).
+        let mut asked = Vec::new();
+        let mut shown = || {
+            walk(2, |offset| {
+                asked.push(offset);
+                nts.slots.lock().unwrap()[&url(offset)].shown().parse(|b| nts::parse_list(b, offset))
+            })
+        };
+        let Read::Ready(first) = shown() else { panic!("page one shown") };
+        assert_eq!((first.listing.cards.len(), first.after), (12, After::Failed(12)));
+        // Not asked for again until its time has come; Try again brings it now.
+        assert!(nts.slots.lock().unwrap()[&url(12)].due_ms > now_ms());
+        nts.retry();
+        let slot_due = |offset: usize| {
+            let slots = nts.slots.lock().unwrap();
+            (slots[&url(offset)].due_ms <= now_ms(), slots[&url(offset)].reading)
+        };
+        assert_eq!((slot_due(12), slot_due(0)), ((true, false), (false, false)));
+        nts.finish(&url(12), load(&http, &dir, &url(12), check(12)).await);
+        let Read::Ready(both) = shown() else { panic!("both shown") };
+        assert_eq!(both.listing.cards.len(), 24);
+        assert_eq!(both.listing.cards[12].path, "/shows/s/episodes/e12");
+        assert_eq!(both.after, After::More(24));
+        assert_eq!(asked, [0, 12, 0, 12]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
