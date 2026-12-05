@@ -18,7 +18,7 @@ struct RadioStationsView: View {
                 results
                 Text("Your stations").font(.title3.bold())
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 16) {
-                    ForEach(radio.stations) { StationCell(station: $0) }
+                    ForEach(radio.listed) { StationCell(station: $0) }
                 }
                 FollowingList().padding(.top, 10)
                 Text("Heard on the radio").font(.title3.bold()).padding(.top, 10)

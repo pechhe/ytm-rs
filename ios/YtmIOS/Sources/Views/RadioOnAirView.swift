@@ -108,7 +108,7 @@ struct RadioOnAirView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
-                    ForEach(radio.stations) { s in
+                    ForEach(radio.listed) { s in
                         let on = s.url == radio.currentStation?.url
                         VStack(alignment: .leading, spacing: 6) {
                             StationTile(name: s.name, logo: s.logo, on: on, size: 84)
@@ -173,7 +173,7 @@ private struct ShowSchedule: View {
 
 /// Follow / Following for a show: a notification each time it starts. Compact, a bell
 /// for a row of the line-up.
-private struct FollowButton: View {
+struct FollowButton: View {
     @EnvironmentObject private var alerts: RadioAlerts
     let show: RadioShow
     let station: RadioStation

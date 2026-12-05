@@ -52,6 +52,7 @@ mod smart_playlists;
 mod suggest;
 mod transfer;
 mod uploader_ui;
+mod welcome;
 mod recognize;
 mod undo;
 mod vector;
@@ -950,6 +951,8 @@ pub struct App {
     /// Live radio: the station playing, its buffer and song capture.
     pub(super) radio: Arc<crate::radio::Radio>,
     pub(super) radio_ui: radio::RadioUi,
+    /// The splash, and the welcome's steps the first time.
+    welcome: welcome::Welcome,
     pub(super) uploader_ui: uploader_ui::UploaderState,
     /// DJ mixing: its switches, songs' analyses and the Edit transition panel.
     dj: dj::Dj,
@@ -1478,7 +1481,8 @@ impl App {
             suggest,
             library_db,
             radio,
-            radio_ui: radio::RadioUi::new(get("radio_heads_up").is_some_and(|v| v == "1")),
+            radio_ui: radio::RadioUi::new(get("radio_heads_up").is_some_and(|v| v == "1"), get("radio_picks").as_deref()),
+            welcome: welcome::Welcome::new(get("welcome").as_deref(), || transfer_handle.saved()),
             uploader_ui,
             dj: Default::default(),
             folders_cache,
@@ -2124,6 +2128,8 @@ impl eframe::App for App {
         }
         // A followed show's notification, pressed: its station, live.
         if radio::notification_opened(self) {
+            // Its station, not the welcome over it: that's back at the next launch.
+            self.welcome.notification_opened();
             self.start_hidden = None;
             self.bring_back(ctx, wayland);
             self.actions.push(Action::Go(Page::Radio));
@@ -2259,7 +2265,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         radio::pass_begins(&mut self.radio_ui);
         self.shortcuts(&ctx);
@@ -2368,6 +2374,10 @@ impl eframe::App for App {
             dev_screenshot(&ctx, now);
             // The mini player's middle clicks too.
             self.autoscroll.after_frame(&ctx);
+            return;
+        }
+        // The splash over what's drawn, or the welcome in place of it.
+        if welcome::gate(self, ui, frame, now) {
             return;
         }
         // Now playing all the way up paints over all of it, under the player bar too.
@@ -2735,6 +2745,8 @@ impl eframe::App for App {
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("radio_heads_up", b(self.radio_ui.heads_up));
+        storage.set_string("radio_picks", self.radio_ui.picked_saved());
+        self.welcome.save(storage);
         let start = START_PAGES.iter().find(|(.., p)| *p == self.start_page).map_or("home", |(k, ..)| k);
         storage.set_string("start_page", start.to_owned());
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));

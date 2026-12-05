@@ -54,6 +54,7 @@ mod radio;
 mod recognize;
 mod remote;
 mod shader;
+mod splash;
 mod sponsorblock;
 mod stream;
 mod theme;

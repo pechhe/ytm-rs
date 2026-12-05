@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(\.supportsShellStyles) private var supportsShellStyles
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var welcome: WelcomeModel
 
     @State private var showingSignIn = false
     @State private var showingTakeoutCsv = false
@@ -73,6 +74,17 @@ struct SettingsView: View {
                     LabeledContent("Playlist Folders", value: "\(store.folders.count)")
                 }
 
+                Section {
+                    Button {
+                        dismiss()
+                        welcome.restart()
+                    } label: {
+                        Label("Show Welcome Again", systemImage: "sparkles")
+                    }
+                } footer: {
+                    Text("Sign in, pick stations and follow shows, as when the app first opened.")
+                }
+
                 if supportsShellStyles {
                     Section {
                         Picker("Layout", selection: Binding(get: { ShellStyle(stored: shellStyle) },
@@ -96,20 +108,7 @@ struct SettingsView: View {
                 }
             }
             .sheet(isPresented: $showingSignIn) {
-                NavigationStack {
-                    YTMWebAuthView { cookies in
-                        client.setCookies(cookies)
-                        showingSignIn = false
-                        Task { await client.syncLibrary(into: store) }
-                    }
-                    .navigationTitle("Sign in to YouTube Music")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { showingSignIn = false }
-                        }
-                    }
-                }
+                YouTubeSignInSheet { showingSignIn = false }
             }
             .fileImporter(isPresented: $showingTakeoutCsv, allowedContentTypes: [.commaSeparatedText]) { result in
                 guard case let .success(url) = result else { return }

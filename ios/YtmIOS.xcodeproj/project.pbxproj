@@ -28,6 +28,7 @@
 		A10000270000000000000001 /* RadioOnAirView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000270000000000000001 /* RadioOnAirView.swift */; };
 		A10000280000000000000001 /* RadioStationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000280000000000000001 /* RadioStationsView.swift */; };
 		A10000290000000000000001 /* RadioTapeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000290000000000000001 /* RadioTapeView.swift */; };
+		A100004E0000000000000001 /* WelcomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004E0000000000000001 /* WelcomeView.swift */; };
 		A100000C0000000000000001 /* SongActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000C0000000000000001 /* SongActions.swift */; };
 		A100000D0000000000000001 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A200000D0000000000000001 /* Localizable.xcstrings */; };
 		A10000F10000000000000001 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A20000F10000000000000001 /* InfoPlist.xcstrings */; };
@@ -41,6 +42,8 @@
 		A10000240000000000000001 /* RadioModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000240000000000000001 /* RadioModel.swift */; };
 		A10000480000000000000001 /* RadioTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000480000000000000001 /* RadioTimeline.swift */; };
 		A10000490000000000000001 /* RadioCadence.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000490000000000000001 /* RadioCadence.swift */; };
+		A100004F0000000000000001 /* Peach.metal in Sources */ = {isa = PBXBuildFile; fileRef = A200004F0000000000000001 /* Peach.metal */; };
+		A100004D0000000000000001 /* Welcome.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004D0000000000000001 /* Welcome.swift */; };
 		A100004A0000000000000001 /* RadioLive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004A0000000000000001 /* RadioLive.swift */; };
 		A10000250000000000000001 /* PlaybackSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000250000000000000001 /* PlaybackSession.swift */; };
 		A10000260000000000000001 /* RadioDebugView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000260000000000000001 /* RadioDebugView.swift */; };
@@ -89,6 +92,7 @@
 		A20000270000000000000001 /* RadioOnAirView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioOnAirView.swift; sourceTree = "<group>"; };
 		A20000280000000000000001 /* RadioStationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioStationsView.swift; sourceTree = "<group>"; };
 		A20000290000000000000001 /* RadioTapeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioTapeView.swift; sourceTree = "<group>"; };
+		A200004E0000000000000001 /* WelcomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/WelcomeView.swift; sourceTree = "<group>"; };
 		A200000C0000000000000001 /* SongActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SongActions.swift; sourceTree = "<group>"; };
 		A200000D0000000000000001 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = YtmIOS/Localizable.xcstrings; sourceTree = "<group>"; };
 		A20000F10000000000000001 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = YtmIOS/InfoPlist.xcstrings; sourceTree = "<group>"; };
@@ -102,6 +106,8 @@
 		A20000240000000000000001 /* RadioModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioModel.swift; sourceTree = "<group>"; };
 		A20000480000000000000001 /* RadioTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioTimeline.swift; sourceTree = "<group>"; };
 		A20000490000000000000001 /* RadioCadence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioCadence.swift; sourceTree = "<group>"; };
+		A200004F0000000000000001 /* Peach.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = YtmIOS/Sources/Peach.metal; sourceTree = "<group>"; };
+		A200004D0000000000000001 /* Welcome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Welcome.swift; sourceTree = "<group>"; };
 		A200004A0000000000000001 /* RadioLive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioLive.swift; sourceTree = "<group>"; };
 		A20000250000000000000001 /* PlaybackSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/PlaybackSession.swift; sourceTree = "<group>"; };
 		A20000260000000000000001 /* RadioDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioDebugView.swift; sourceTree = "<group>"; };
@@ -158,6 +164,8 @@
 				A20000240000000000000001 /* RadioModel.swift */,
 				A20000480000000000000001 /* RadioTimeline.swift */,
 				A20000490000000000000001 /* RadioCadence.swift */,
+				A200004F0000000000000001 /* Peach.metal */,
+				A200004D0000000000000001 /* Welcome.swift */,
 				A200004A0000000000000001 /* RadioLive.swift */,
 				A20000250000000000000001 /* PlaybackSession.swift */,
 				A20000260000000000000001 /* RadioDebugView.swift */,
@@ -173,6 +181,7 @@
 				A20000270000000000000001 /* RadioOnAirView.swift */,
 				A20000280000000000000001 /* RadioStationsView.swift */,
 				A20000290000000000000001 /* RadioTapeView.swift */,
+				A200004E0000000000000001 /* WelcomeView.swift */,
 				A20000370000000000000001 /* SongRow.swift */,
 				A20000360000000000000001 /* MiniPlayer.swift */,
 				A20000350000000000000001 /* Shell.swift */,
@@ -288,6 +297,8 @@
 				A10000240000000000000001 /* RadioModel.swift in Sources */,
 				A10000480000000000000001 /* RadioTimeline.swift in Sources */,
 				A10000490000000000000001 /* RadioCadence.swift in Sources */,
+				A100004F0000000000000001 /* Peach.metal in Sources */,
+				A100004D0000000000000001 /* Welcome.swift in Sources */,
 				A100004A0000000000000001 /* RadioLive.swift in Sources */,
 				A10000250000000000000001 /* PlaybackSession.swift in Sources */,
 				A10000260000000000000001 /* RadioDebugView.swift in Sources */,
@@ -303,6 +314,7 @@
 				A10000270000000000000001 /* RadioOnAirView.swift in Sources */,
 				A10000280000000000000001 /* RadioStationsView.swift in Sources */,
 				A10000290000000000000001 /* RadioTapeView.swift in Sources */,
+				A100004E0000000000000001 /* WelcomeView.swift in Sources */,
 				A10000370000000000000001 /* SongRow.swift in Sources */,
 				A10000360000000000000001 /* MiniPlayer.swift in Sources */,
 				A10000350000000000000001 /* Shell.swift in Sources */,
