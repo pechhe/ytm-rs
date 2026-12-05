@@ -106,8 +106,7 @@ impl Nts {
         }
         let slot = slots.entry(url.to_owned()).or_default();
         slot.used_ms = now;
-        if !slot.reading && slot.due_ms <= now {
-            slot.reading = true;
+        if slot.ask(now) {
             let (this, http, dir, wake, url) = (self.clone(), backend.http(), backend.data_dir().join(DIR), backend.clone(), url.to_owned());
             backend.spawn(async move {
                 let got = load(&http, &dir, &url, check).await;
@@ -147,12 +146,21 @@ impl Nts {
 }
 
 impl Slot {
-    /// What's shown of it: what was read, else why it couldn't be, else that it's coming.
+    /// Whether it's to be asked for now (its time come, and not already being): if so, it's
+    /// being.
+    fn ask(&mut self, now: i64) -> bool {
+        let ask = !self.reading && self.due_ms <= now;
+        self.reading |= ask;
+        ask
+    }
+
+    /// What's shown of it: what was read; else, while it's being asked for (again, after
+    /// Try again or in its own time), that it's coming; else why it couldn't be.
     fn shown(&self) -> Body {
         match (&self.body, &self.failed) {
             (Some(b), _) => Body::Ready(b.clone()),
-            (None, Some(e)) => Body::Failed(e.clone()),
-            (None, None) => Body::Loading,
+            (None, Some(e)) if !self.reading => Body::Failed(e.clone()),
+            (None, _) => Body::Loading,
         }
     }
 }
@@ -483,6 +491,40 @@ mod tests {
         let Read::Ready(all) = walk(2, |offset| if offset == 0 { Read::Ready(Arc::new(stub_page(0, 12, 0, 100))) } else { Read::Loading }) else { panic!("ready") };
         assert_eq!((all.listing.cards.len(), all.after), (12, After::Loading));
         assert_eq!(walk(1, |_| Read::<Listing>::Failed("offline".into())), Read::Failed("offline".into()));
+    }
+
+    #[test]
+    fn while_try_again_asks_a_page_again_it_shows_as_coming_not_failed() {
+        let nts = Nts::default();
+        let page = |from: usize| {
+            let rows: Vec<String> = (from..from + 12).map(|i| format!(r#"{{"show_alias":"s","episode_alias":"e{i}","name":"E{i}"}}"#)).collect();
+            format!(r#"{{"metadata":{{"resultset":{{"count":100,"offset":{from},"limit":12}}}},"results":[{}]}}"#, rows.join(","))
+        };
+        let url = |offset: usize| format!("https://nts.test/list?offset={offset}");
+        let shown = || walk(2, |offset| nts.slots.lock().unwrap().get(&url(offset)).map_or(Body::Loading, Slot::shown).parse(|b| nts::parse_list(b, offset)));
+        let ask = |offset: usize| nts.slots.lock().unwrap().get_mut(&url(offset)).unwrap().ask(now_ms());
+
+        // The first page: failed, Try again, being asked for again: coming, then read.
+        nts.finish(&url(0), Err("503".into()));
+        assert_eq!(shown(), Read::Failed("503".into()));
+        assert!(!ask(0), "not before its time");
+        nts.retry();
+        assert!(ask(0));
+        assert_eq!(shown(), Read::Loading);
+        nts.finish(&url(0), Ok(Loaded { body: page(0), fresh: true }));
+
+        // A later page: those before stay up, with the same.
+        nts.finish(&url(12), Err("503".into()));
+        let Read::Ready(p) = shown() else { panic!("page one") };
+        assert_eq!((p.listing.cards.len(), p.after), (12, After::Failed(12)));
+        nts.retry();
+        assert!(ask(12));
+        let Read::Ready(p) = shown() else { panic!("page one") };
+        assert_eq!((p.listing.cards.len(), p.after), (12, After::Loading));
+        // It fails again: Try again again.
+        nts.finish(&url(12), Err("503".into()));
+        let Read::Ready(p) = shown() else { panic!("page one") };
+        assert_eq!(p.after, After::Failed(12));
     }
 
     /// An address that answers each of `answers` (status, body) in turn, one a request.
