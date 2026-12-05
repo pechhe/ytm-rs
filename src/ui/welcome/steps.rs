@@ -162,15 +162,9 @@ fn enter_is_next(ctx: &egui::Context) -> bool {
 fn opening(app: &mut App, step: Step) {
     match step {
         Step::Stations | Step::Shows | Step::Done => radio::read_stations(app),
-        Step::Spotify => app.welcome.spotify_saved = Some(app.transfer.saved()),
+        Step::Spotify => app.welcome.spotify_saved = app.transfer.saved(),
         Step::Welcome | Step::YouTube => {}
     }
-}
-
-/// Whether Spotify is connected, as far as is known without reading the account (which
-/// would drop a sign-in Spotify turns down): its account already read, or a sign-in saved.
-pub(super) fn spotify_connected(app: &App) -> bool {
-    matches!(*app.transfer.account.lock().unwrap(), Account::SignedIn { .. }) || app.welcome.spotify_saved == Some(true)
 }
 
 impl App {
@@ -285,7 +279,7 @@ fn spotify(app: &mut App, ui: &mut Ui) {
         line(ui, crate::tr!("settings-sign-in-finish"));
         return;
     }
-    match spotify_status(&app.transfer.account.lock().unwrap(), app.welcome.spotify_saved == Some(true)) {
+    match spotify_status(&app.transfer.account.lock().unwrap(), app.welcome.spotify_saved) {
         Connection::As(name) => ticked(ui, &crate::tr!("transfer-signed-in-as", name = name.as_str()), true),
         Connection::Saved => ticked(ui, crate::tr!("welcome-done-spotify"), true),
         Connection::Not => {

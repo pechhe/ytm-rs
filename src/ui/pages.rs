@@ -2891,7 +2891,7 @@ fn settings_welcome(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-setup"), None, None, |ui| {
         setting_row(ui, tr!("settings-setup-again"), Some(tr!("settings-setup-again-desc")), |ui| {
             if pill(ui, tr!("settings-setup-again-button"), None, false).clicked() {
-                app.welcome.restart();
+                app.welcome.restart(app.transfer.saved());
                 app.settings_open = false;
             }
         });

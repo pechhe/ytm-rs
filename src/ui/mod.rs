@@ -1482,7 +1482,7 @@ impl App {
             library_db,
             radio,
             radio_ui: radio::RadioUi::new(get("radio_heads_up").is_some_and(|v| v == "1"), get("radio_picks").as_deref()),
-            welcome: welcome::Welcome::new(get("welcome").as_deref()),
+            welcome: welcome::Welcome::new(get("welcome").as_deref(), || transfer_handle.saved()),
             uploader_ui,
             dj: Default::default(),
             folders_cache,

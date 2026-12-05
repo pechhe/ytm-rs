@@ -15,6 +15,7 @@ use egui::Ui;
 
 use super::{App, Page};
 use crate::radio::Station;
+use crate::transfer::Account;
 
 /// The welcome's steps, in order: each has its key in [`Step::key`], whether it's done in
 /// [`Step::done`], and its screen in `steps`.
@@ -134,14 +135,17 @@ pub(super) struct Welcome {
     hidden: bool,
     /// The step whose screen has read what it shows (`steps::opening`).
     read: Option<Step>,
-    /// Whether a Spotify sign-in is saved, as last read (only when asked: reading it
-    /// changes nothing, unlike reading the account, which drops one Spotify turns down).
-    spotify_saved: Option<bool>,
+    /// Whether a Spotify sign-in is saved, as read when the welcome is set to show (and
+    /// again on its Spotify step): reading it changes nothing, unlike reading the account,
+    /// which drops one Spotify turns down. Before any step is drawn, so one resumed past
+    /// the Spotify step (on Done, say) still counts it.
+    spotify_saved: bool,
 }
 
 impl Welcome {
-    /// With the settings as saved (`welcome`).
-    pub(super) fn new(saved: Option<&str>) -> Self {
+    /// With the settings as saved (`welcome`), and how to read whether a Spotify sign-in
+    /// is saved (read only if the welcome is to show).
+    pub(super) fn new(saved: Option<&str>, spotify_saved: impl FnOnce() -> bool) -> Self {
         // Dev hook: YTM_WELCOME=<step> opens on that step, whatever was saved; `seen`, on
         // the app (the splash alone).
         let progress = match super::dev_var("YTM_WELCOME") {
@@ -149,7 +153,8 @@ impl Welcome {
             Some(key) => Step::from_key(key).map_or(Progress::load(saved), Progress::At),
             None => Progress::load(saved),
         };
-        Self { progress, splash: splash::Clock::default(), opened: None, shows_since: None, last_height: None, hidden: false, read: None, spotify_saved: None }
+        let spotify_saved = progress.step().is_some() && spotify_saved();
+        Self { progress, splash: splash::Clock::default(), opened: None, shows_since: None, last_height: None, hidden: false, read: None, spotify_saved }
     }
 
     pub(super) fn save(&self, storage: &mut dyn eframe::Storage) {
@@ -186,8 +191,9 @@ impl Welcome {
     }
 
     /// Settings › Set up again: the welcome from its first step, now.
-    pub(super) fn restart(&mut self) {
+    pub(super) fn restart(&mut self, spotify_saved: bool) {
         self.progress = Progress::At(Step::Welcome);
+        self.spotify_saved = spotify_saved;
         self.hidden = false;
         self.read = None;
         self.opened = None;
@@ -251,10 +257,16 @@ pub(super) fn gate(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) 
 fn facts(app: &App) -> Facts {
     Facts {
         signed_in: app.logged_in,
-        spotify: steps::spotify_connected(app),
+        spotify: spotify_connected(&app.transfer.account.lock().unwrap(), &app.welcome),
         picked: !valid_picks(&super::radio::listed_stations(app), &app.radio_ui.picked).is_empty(),
         followed: !app.radio.alerts.follows().is_empty(),
     }
+}
+
+/// Whether Spotify is connected, as far as is known without reading the account (which
+/// would drop a sign-in Spotify turns down): its account already read, or a sign-in saved.
+fn spotify_connected(account: &Account, welcome: &Welcome) -> bool {
+    matches!(account, Account::SignedIn { .. }) || welcome.spotify_saved
 }
 
 /// The picks that are still stations, in the order picked: one removed since, or from
@@ -295,7 +307,7 @@ mod tests {
         assert_eq!(p.step(), Some(Step::Welcome));
         // Nothing written until it's been shown.
         assert_eq!(p.saved(), None);
-        let mut w = Welcome::new(None);
+        let mut w = Welcome::new(None, || false);
         w.finish();
         let back = Progress::load(w.progress.saved());
         assert_eq!(back, Progress::Seen);
@@ -304,17 +316,17 @@ mod tests {
 
     #[test]
     fn leaving_partway_opens_on_the_same_step() {
-        let mut w = Welcome::new(None);
+        let mut w = Welcome::new(None, || false);
         w.go(Step::Stations, 1.0);
-        let back = Welcome::new(w.progress.saved());
+        let back = Welcome::new(w.progress.saved(), || false);
         assert_eq!(back.progress.step(), Some(Step::Stations));
     }
 
     #[test]
     fn setting_up_again_starts_over_after_it_was_seen() {
-        let mut w = Welcome::new(Some(SEEN));
+        let mut w = Welcome::new(Some(SEEN), || panic!("not read for a welcome that won't show"));
         assert_eq!(w.progress.step(), None);
-        w.restart();
+        w.restart(false);
         assert_eq!(w.progress.step(), Some(Step::Welcome));
     }
 
@@ -340,6 +352,25 @@ mod tests {
             seen.push(s);
         }
         assert_eq!(seen, Step::ALL);
+    }
+
+    #[test]
+    fn resumed_on_done_a_saved_spotify_sign_in_counts_before_anything_is_drawn() {
+        // Left on Done last time, with a Spotify sign-in saved and its account not read
+        // this run (reading it isn't how the welcome learns of it).
+        let w = Welcome::new(Some("done"), || true);
+        assert_eq!(w.step(), Some(Step::Done));
+        let spotify = spotify_connected(&Account::Unknown, &w);
+        assert!(spotify, "the saved sign-in counts from the first frame");
+        // Done shows the Spotify line and Copy playlists, and its dot is ticked, on this.
+        assert!(Step::Spotify.done(Facts { spotify, ..Facts::default() }));
+        // None saved: not connected, and nothing offered.
+        assert!(!spotify_connected(&Account::Unknown, &Welcome::new(Some("done"), || false)));
+        // Set up again from Settings: read afresh.
+        let mut seen = Welcome::new(Some(SEEN), || unreachable!());
+        assert!(!spotify_connected(&Account::Unknown, &seen));
+        seen.restart(true);
+        assert!(spotify_connected(&Account::Unknown, &seen));
     }
 
     #[test]
@@ -371,7 +402,7 @@ mod tests {
     fn a_notification_puts_the_welcome_away_until_the_next_launch() {
         // Left on Stations last time; this launch (or while it's up) a followed show's
         // notification is pressed, through the hook the OS's press goes through.
-        let mut w = Welcome::new(Some("stations"));
+        let mut w = Welcome::new(Some("stations"), || false);
         assert_eq!(w.step(), Some(Step::Stations));
         #[cfg(all(target_os = "macos", debug_assertions))]
         {
@@ -384,14 +415,14 @@ mod tests {
         assert_eq!(w.splash.phase(0.0, false, false), None);
         // But not seen: the next launch opens where it was left.
         assert_eq!(w.progress.saved(), Some("stations"));
-        assert_eq!(Welcome::new(w.progress.saved()).step(), Some(Step::Stations));
+        assert_eq!(Welcome::new(w.progress.saved(), || false).step(), Some(Step::Stations));
         // Never shown before: still to be shown.
-        let mut fresh = Welcome::new(None);
+        let mut fresh = Welcome::new(None, || false);
         fresh.notification_opened();
         assert_eq!(fresh.step(), None);
-        assert_eq!(Welcome::new(fresh.progress.saved()).step(), Some(Step::Welcome));
+        assert_eq!(Welcome::new(fresh.progress.saved(), || false).step(), Some(Step::Welcome));
         // Asked for again from Settings, it shows.
-        fresh.restart();
+        fresh.restart(false);
         assert_eq!(fresh.step(), Some(Step::Welcome));
     }
 
