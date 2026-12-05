@@ -61,8 +61,9 @@
 		A10000450000000000000001 /* DevicesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000450000000000000001 /* DevicesSettingsView.swift */; };
 		A10000460000000000000001 /* DevicePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000460000000000000001 /* DevicePickerSheet.swift */; };
 		A10000470000000000000001 /* RemoteNowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000470000000000000001 /* RemoteNowPlaying.swift */; };
-		A10000C10000000000000001 /* AccessoryLargeTextUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000001 /* AccessoryLargeTextUITests.swift */; };
+		A10000C10000000000000001 /* CompactBarUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000001 /* CompactBarUITests.swift */; };
 		A10000C10000000000000002 /* NtsMixtapeMenuUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */; };
+		A10000C10000000000000003 /* PlaybackProblemUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000003 /* PlaybackProblemUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -132,8 +133,9 @@
 		A20000450000000000000001 /* DevicesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/DevicesSettingsView.swift; sourceTree = "<group>"; };
 		A20000460000000000000001 /* DevicePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/DevicePickerSheet.swift; sourceTree = "<group>"; };
 		A20000470000000000000001 /* RemoteNowPlaying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/RemoteNowPlaying.swift; sourceTree = "<group>"; };
-		A20000C10000000000000001 /* AccessoryLargeTextUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/AccessoryLargeTextUITests.swift; sourceTree = "<group>"; };
+		A20000C10000000000000001 /* CompactBarUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/CompactBarUITests.swift; sourceTree = "<group>"; };
 		A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/NtsMixtapeMenuUITests.swift; sourceTree = "<group>"; };
+		A20000C10000000000000003 /* PlaybackProblemUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/PlaybackProblemUITests.swift; sourceTree = "<group>"; };
 		A20000C20000000000000001 /* YtmUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = YtmUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -220,8 +222,9 @@
 				A200000E0000000000000001 /* Assets.xcassets */,
 				A20000100000000000000001 /* YtmCore.xcframework */,
 				A20000110000000000000001 /* Info.plist */,
-				A20000C10000000000000001 /* AccessoryLargeTextUITests.swift */,
+				A20000C10000000000000001 /* CompactBarUITests.swift */,
 				A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */,
+				A20000C10000000000000003 /* PlaybackProblemUITests.swift */,
 				A40000020000000000000001 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -362,8 +365,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000C10000000000000001 /* AccessoryLargeTextUITests.swift in Sources */,
+				A10000C10000000000000001 /* CompactBarUITests.swift in Sources */,
 				A10000C10000000000000002 /* NtsMixtapeMenuUITests.swift in Sources */,
+				A10000C10000000000000003 /* PlaybackProblemUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

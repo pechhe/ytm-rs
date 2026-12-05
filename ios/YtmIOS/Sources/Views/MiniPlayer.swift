@@ -144,13 +144,10 @@ struct MiniPlayer: View {
     }
 }
 
-/// The player in the tab bar's accessory (`AccessoryMetrics`): art, title over artist (on
-/// the radio, what's on over the station), and play/pause. Above the tabs, next
-/// beside it (on the radio, "What's this song?"); beside the one button the tabs shrink
-/// to, on the radio "What's this song?" only. A tap anywhere else opens Now Playing.
-@available(iOS 26.0, *)
-struct AccessoryPlayer: View {
-    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+/// The player in the compact bar (`BarMetrics`): art, title over artist (on the radio,
+/// what's on over the station), and play/pause; on the radio "What's this song?" too. A
+/// tap anywhere else opens Now Playing.
+struct BarPlayer: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var handoff: HandoffModel
@@ -158,14 +155,11 @@ struct AccessoryPlayer: View {
     let open: () -> Void
 
     var body: some View {
-        let inline = placement == .inline
         let isRadio = if case .radio = playing { true } else { false }
-        HStack(spacing: AccessoryMetrics.buttonsLead) {
-            HStack(spacing: AccessoryMetrics.gap) {
-                PlayingArt(playing: playing,
-                           size: inline ? AccessoryMetrics.inlineArt : AccessoryMetrics.expandedArt,
-                           corner: AccessoryMetrics.corner)
-                PlayerTitles(playing: playing, size: .accessory)
+        HStack(spacing: BarMetrics.buttonsLead) {
+            HStack(spacing: BarMetrics.gap) {
+                PlayingArt(playing: playing, size: BarMetrics.art, corner: BarMetrics.corner)
+                PlayerTitles(playing: playing, size: .bar)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .accessibilityElement(children: .combine)
@@ -176,40 +170,41 @@ struct AccessoryPlayer: View {
                 Text(verbatim: "\(playing.title), \(playing.subtitle)")
             }
             PlayerButtons(actions: PlayerActions(playing, player: player, radio: radio, handoff: handoff),
-                          size: .accessory, showsSecond: !inline || isRadio)
+                          size: .bar, showsSecond: isRadio)
         }
-        .padding(.leading, AccessoryMetrics.leading)
-        .padding(.trailing, AccessoryMetrics.trailing)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
+        .padding(.leading, BarMetrics.leading)
+        .padding(.trailing, BarMetrics.trailing)
+        .frame(maxWidth: .infinity)
+        .frame(height: BarMetrics.height)
+        .contentShape(.capsule)
         .onTapGesture(perform: open)
-        // Past this two lines no longer fit the accessory's height; holding the titles
-        // shows them larger instead.
-        .dynamicTypeSize(...AccessoryMetrics.largestText)
+        // Past this two lines no longer fit the bar's height; holding the titles shows
+        // them larger instead.
+        .dynamicTypeSize(...BarMetrics.largestText)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Player")
     }
 }
 
-extension AccessoryMetrics {
-    /// The largest text the accessory follows: `largestTitleScale` and
+extension BarMetrics {
+    /// The largest text the player follows: `largestTitleScale` and
     /// `largestSubtitleScale` are its sizes' scales.
     static let largestText = DynamicTypeSize.xLarge
 }
 
-/// How large the player is drawn: in the tab bar's accessory, compact, or a card's.
-enum PlayerSize { case accessory, compact, regular }
+/// How large the player is drawn: in the compact bar, compact, or a card's.
+enum PlayerSize { case bar, compact, regular }
 
 /// Title and subtitle; on the radio, Live or how far behind it.
 struct PlayerTitles: View {
     let playing: Playing
     var size: PlayerSize = .compact
-    @ScaledMetric(relativeTo: .subheadline) private var accessoryTitle = AccessoryMetrics.title
-    @ScaledMetric(relativeTo: .footnote) private var accessorySubtitle = AccessoryMetrics.subtitle
+    @ScaledMetric(relativeTo: .subheadline) private var barTitle = BarMetrics.title
+    @ScaledMetric(relativeTo: .footnote) private var barSubtitle = BarMetrics.subtitle
 
     private var titleFont: Font {
         switch size {
-        case .accessory: .system(size: accessoryTitle, weight: .semibold)
+        case .bar: .system(size: barTitle, weight: .semibold)
         case .compact: .subheadline.weight(.semibold)
         case .regular: .body.weight(.semibold)
         }
@@ -217,14 +212,14 @@ struct PlayerTitles: View {
 
     private var subtitleFont: Font {
         switch size {
-        case .accessory: .system(size: accessorySubtitle)
+        case .bar: .system(size: barSubtitle)
         case .compact: .caption
         case .regular: .subheadline
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: size == .accessory ? 0 : 1) {
+        VStack(alignment: .leading, spacing: size == .bar ? 0 : 1) {
             Text(playing.title)
                 .font(titleFont)
                 .lineLimit(1)
@@ -305,13 +300,13 @@ struct PlayerButtons: View {
     var showsSecond = true
 
     var body: some View {
-        HStack(spacing: size == .regular ? 10 : size == .accessory ? 0 : 4) {
+        HStack(spacing: size == .regular ? 10 : size == .bar ? 0 : 4) {
             Button(action: actions.toggle) {
                 Image(systemName: actions.toggleSymbol)
                     .font(size == .regular ? .title2 : .title3)
                     .contentTransition(.symbolEffect(.replace))
-                    .frame(width: size == .accessory ? AccessoryMetrics.playWidth : 40,
-                           height: size == .accessory ? 44 : 40)
+                    .frame(width: size == .bar ? BarMetrics.playWidth : 40,
+                           height: size == .bar ? 44 : 40)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(String(localized: actions.toggleLabel))
@@ -323,9 +318,9 @@ struct PlayerButtons: View {
     }
 
     private var second: some View {
-        // In the accessory, a circle with nothing around it, so the titles keep the room.
-        let circle: CGFloat = size == .accessory ? AccessoryMetrics.second : 32
-        let frame: CGFloat = size == .accessory ? AccessoryMetrics.second : 40
+        // In the bar, a circle with nothing around it, so the titles keep the room.
+        let circle: CGFloat = size == .bar ? BarMetrics.second : 32
+        let frame: CGFloat = size == .bar ? BarMetrics.second : 40
         return Button(action: actions.second) {
             Image(systemName: actions.secondSymbol)
                 .font(size == .regular ? .title3 : .body)
@@ -336,7 +331,7 @@ struct PlayerButtons: View {
                 .background {
                     if actions.secondOn { Circle().fill(.primary).frame(width: circle, height: circle) }
                 }
-                .frame(width: frame, height: size == .accessory ? 44 : frame)
+                .frame(width: frame, height: size == .bar ? 44 : frame)
                 .contentShape(Rectangle())
         }
         .disabled(!actions.canSecond)

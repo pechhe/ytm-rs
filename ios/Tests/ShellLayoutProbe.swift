@@ -3,15 +3,13 @@ import CoreGraphics
 import Foundation
 
 /// The shell: which layout a fresh install or an older preference opens on (the shell and
-/// Settings read the same), and that the player in the tab bar's accessory keeps its two
-/// lines inside it, with room for the titles, on the narrowest iPhone at the largest text.
+/// Settings read the same), and that the player in the compact bar keeps its two lines
+/// inside it, with room for the titles, on the narrowest iPhone at the largest text.
 @main
 struct ShellLayoutProbe {
-    /// The accessory's width as the system draws it on iOS 26.1, inline and expanded:
-    /// iPhone SE (3rd generation) and iPhone 17 Pro, measured in the simulator.
-    static let seInline: CGFloat = 195
-    static let seExpanded: CGFloat = 333
-    static let proInline: CGFloat = 222
+    /// iPhone SE (3rd generation) and iPhone 17 Pro.
+    static let se: CGFloat = 375
+    static let pro: CGFloat = 402
 
     static func main() {
         var failures = [String]()
@@ -28,34 +26,28 @@ struct ShellLayoutProbe {
             check(ShellStyle(stored: style.rawValue) == style, "\(style) round-trips")
         }
 
-        let normal = AccessoryMetrics(titleScale: 1, subtitleScale: 1)
-        let largest = AccessoryMetrics(titleScale: AccessoryMetrics.largestTitleScale,
-                                       subtitleScale: AccessoryMetrics.largestSubtitleScale)
+        let normal = BarMetrics(titleScale: 1, subtitleScale: 1)
+        let largest = BarMetrics(titleScale: BarMetrics.largestTitleScale,
+                                 subtitleScale: BarMetrics.largestSubtitleScale)
         check(normal.titleSize == 13 && normal.subtitleSize == 12.5, "13 pt title, 12.5 pt line under it")
         for (name, metrics) in [("default", normal), ("largest", largest)] {
-            for height in [AccessoryMetrics.inlineHeight, AccessoryMetrics.expandedHeight] {
-                check(metrics.titlesHeight <= height - 8,
-                      "\(name) text: two lines (\(metrics.titlesHeight) pt) fit \(height) pt with 4 pt to spare")
-            }
+            check(metrics.titlesHeight <= BarMetrics.height - 8,
+                  "\(name) text: two lines (\(metrics.titlesHeight) pt) fit \(BarMetrics.height) pt with 4 pt to spare")
         }
-        check(AccessoryMetrics.expandedArt <= AccessoryMetrics.expandedHeight - 16
-                && AccessoryMetrics.inlineArt <= AccessoryMetrics.inlineHeight - 16,
-              "the art keeps 8 pt above and below it")
+        check(BarMetrics.art <= BarMetrics.height - 16, "the art keeps 8 pt above and below it")
 
-        // iPhone SE, radio, minimized: play/pause and "What's this song?" beside the titles,
-        // which keep room for about ten characters at the default text and eight at the largest.
-        let seRadio = AccessoryMetrics.titlesRoom(width: seInline, inline: true, second: true)
+        // iPhone SE, radio: play/pause and "What's this song?" beside the titles, which keep
+        // room for about ten characters at the default text and eight at the largest.
+        let seRadio = BarMetrics.titlesRoom(width: BarMetrics.playerWidth(screen: se), second: true)
         check(normal.titleCharacters(room: seRadio) >= 10 && largest.titleCharacters(room: seRadio) >= 8,
-              "SE radio inline: the titles keep \(seRadio) pt")
-        print("SE radio inline: \(seRadio) pt for the titles, about \(normal.titleCharacters(room: seRadio)) characters "
+              "SE radio: the titles keep \(seRadio) pt")
+        print("SE radio: \(seRadio) pt for the titles, about \(normal.titleCharacters(room: seRadio)) characters "
               + "at the default text (\(normal.titleSize) pt), \(largest.titleCharacters(room: seRadio)) at the largest "
               + "(\(largest.titleSize) pt)")
-        let seSong = AccessoryMetrics.titlesRoom(width: seInline, inline: true, second: false)
-        check(seSong >= 100, "SE song inline: the titles keep \(seSong) pt")
-        let seExpandedRadio = AccessoryMetrics.titlesRoom(width: seExpanded, inline: false, second: true)
-        check(seExpandedRadio >= 200, "SE radio expanded: the titles keep \(seExpandedRadio) pt")
-        let proRadio = AccessoryMetrics.titlesRoom(width: proInline, inline: true, second: true)
-        check(proRadio >= 100, "Pro radio inline: the titles keep \(proRadio) pt")
+        let seSong = BarMetrics.titlesRoom(width: BarMetrics.playerWidth(screen: se), second: false)
+        check(seSong >= 100, "SE song: the titles keep \(seSong) pt")
+        let proRadio = BarMetrics.titlesRoom(width: BarMetrics.playerWidth(screen: pro), second: true)
+        check(proRadio >= 100, "Pro radio: the titles keep \(proRadio) pt")
 
         if failures.isEmpty {
             print("ShellLayoutProbe: all checks passed")

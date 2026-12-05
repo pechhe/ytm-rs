@@ -237,6 +237,7 @@ struct NtsEpisodeView: View {
             .padding(.horizontal, 20)
             .padding(.bottom, 24)
         }
+        .areaList()
         .navigationTitle(Text(verbatim: episode?.title ?? card.title))
         .navigationBarTitleDisplayMode(.inline)
         .task { await read() }

@@ -37,30 +37,33 @@ extension EnvironmentValues {
     @Entry var supportsShellStyles = false
     /// Told whether an area's list is scrolled away from its top (the card layout).
     @Entry var reportScrolled: ((Bool) -> Void)?
-    /// The height of the card drawn over an area. A card outside the area's
-    /// NavigationStack doesn't reach its lists' safe area, so they make room for it
-    /// themselves, or their last rows and footers end up under it.
+    /// The height of what's drawn over an area's bottom above its safe area: the card, or
+    /// the compact bar. Drawn outside the area's NavigationStack, it doesn't reach its
+    /// lists' safe area, so they make room for it themselves, or their last rows and
+    /// footers end up under it.
     @Entry var playerClearance: CGFloat = 0
 }
 
 extension View {
-    /// On an area's list: room for the card over it, and scroll reports.
+    /// On an area's list: room for what's over it, and scroll reports.
     func areaList() -> some View { modifier(AreaScrollReport()) }
 }
 
-/// An area's list: room at the end for the player over it, a hard edge under the bottom
-/// bars, so the player stays legible over busy rows (the default soft edge leaves rows'
-/// text showing through the accessory), and scroll reports for the card layout.
+/// An area's list: room at the end for what's over it, with the system's soft edge under
+/// that (no band behind the glass), and scroll reports for the card layout.
 private struct AreaScrollReport: ViewModifier {
     @Environment(\.reportScrolled) private var report
     @Environment(\.playerClearance) private var clearance
 
     func body(content: Content) -> some View {
-        let cleared = content.safeAreaPadding(.bottom, clearance)
         if #available(iOS 26.0, *) {
-            reporting(cleared.scrollEdgeEffectStyle(.hard, for: .bottom))
+            // A clear bar as tall as what's over the list: room at the end, and the system's
+            // soft edge under it.
+            reporting(content.safeAreaBar(edge: .bottom) {
+                if clearance > 0 { Color.clear.frame(height: clearance) }
+            })
         } else {
-            reporting(cleared)
+            reporting(content.safeAreaPadding(.bottom, clearance))
         }
     }
 
@@ -132,7 +135,7 @@ struct RootView: View {
     @available(iOS 26.1, *)
     @ViewBuilder private var modernShell: some View {
         switch ShellStyle(stored: storedStyle) {
-        case .tabs: TabsShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
+        case .tabs: CompactShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
         case .card: CardShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
         }
     }
@@ -154,38 +157,179 @@ struct AreaContent: View {
     }
 }
 
-// MARK: - Tabs, with the player as the tab bar's accessory
+// MARK: - Compact: the tabs' button, the player and Search in one row
 
-/// Radio, Library and Smart Playlists, and Search as the system's search tab. Scrolling
-/// down shrinks the tabs to one button beside the player, and a tap on it brings them back.
+/// The tabs as one circle, the player beside it and Search in a circle at the other end,
+/// always: the system's tab bar minimized, held that way. Its tab bar can't be kept
+/// minimized, so it's hidden and this bar drawn in its place. A tap on the tabs' circle
+/// opens it in place into Radio, Library and Smart Playlists; picking one, scrolling or a
+/// few seconds left alone close it again.
 @available(iOS 26.1, *)
-private struct TabsShell: View {
+private struct CompactShell: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var handoff: HandoffModel
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Binding var area: Area
     @Binding var query: String
     let space: Namespace.ID
     let open: () -> Void
+    @State private var choosing = false
+    /// The area the tabs' circle shows: the one open, or in Search the one before it.
+    @State private var browsed: Area = .radio
+    /// The bottom's safe area: the home indicator's margin, or the keyboard.
+    @State private var screenInset: CGFloat = 0
 
     var body: some View {
         TabView(selection: $area) {
-            ForEach(Area.browsable) { tab in
+            ForEach(Area.allCases) { tab in
                 Tab(String(localized: tab.tabTitle), systemImage: tab.symbol, value: tab) {
                     AreaContent(area: tab, isSelected: area == tab, query: $query)
+                        .toolbarVisibility(.hidden, for: .tabBar)
                 }
             }
-            Tab(value: Area.search, role: .search) {
-                AreaContent(area: .search, query: $query)
+        }
+        // A bar outside a NavigationStack doesn't reach its lists' safe area, so they make
+        // room for it themselves (`areaList`).
+        .environment(\.playerClearance, max(0, BarMetrics.clearance - screenInset))
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { screenInset = $0 }
+        // Scrolling, or any drag, closes the tabs.
+        .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in close() },
+                             including: choosing ? .all : .subviews)
+        // As far from the screen's bottom as from its sides, behind the keyboard.
+        .overlay(alignment: .bottom) {
+            CompactBar(playing: Playing.current(player, radio, handoff), area: $area, browsed: browsed,
+                       choosing: $choosing, space: space, open: open)
+                .padding(.bottom, BarMetrics.edge)
+                .ignoresSafeArea(edges: .bottom)
+        }
+        .onAppear { if area != .search { browsed = area } }
+        .onChange(of: area) { _, now in if now != .search { browsed = now } }
+        // Left alone, the tabs close; not while VoiceOver reads them.
+        .task(id: choosing) {
+            guard choosing, !voiceOver, (try? await Task.sleep(for: idle)) != nil else { return }
+            close()
+        }
+    }
+
+    /// How long the tabs stay open left alone. UI tests that read them at length make it
+    /// longer with `-YtmBarIdle <seconds>`, in Debug builds.
+    private var idle: Duration {
+        #if DEBUG
+        let seconds = UserDefaults.standard.double(forKey: "YtmBarIdle")
+        if seconds > 0 { return .seconds(seconds) }
+        #endif
+        return .seconds(4)
+    }
+
+    private func close() {
+        if choosing { withAnimation(.bouncy(duration: 0.35)) { choosing = false } }
+    }
+}
+
+/// The row along the bottom: the tabs' circle (or, open, the tabs), the player when there
+/// is one, and Search.
+@available(iOS 26.0, *)
+private struct CompactBar: View {
+    let playing: Playing?
+    @Binding var area: Area
+    let browsed: Area
+    @Binding var choosing: Bool
+    let space: Namespace.ID
+    let open: () -> Void
+    @Namespace private var glass
+
+    var body: some View {
+        GlassEffectContainer(spacing: BarMetrics.spacing) {
+            HStack(spacing: BarMetrics.spacing) {
+                if choosing {
+                    tabs
+                } else {
+                    tabsButton
+                    if let playing {
+                        BarPlayer(playing: playing, open: open)
+                            .glassEffect(.regular.interactive(), in: .capsule)
+                            .glassEffectID("player", in: glass)
+                            .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                }
+                circle(Area.search.symbol, selected: area == .search) {
+                    change { choosing = false; area = .search }
+                }
+                .glassEffectID("search", in: glass)
+                .accessibilityLabel(Text(Area.search.title))
+                .accessibilityAddTraits(area == .search ? .isSelected : [])
             }
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
-        .tabViewBottomAccessory(isEnabled: Playing.current(player, radio, handoff) != nil) {
-            if let playing = Playing.current(player, radio, handoff) {
-                AccessoryPlayer(playing: playing, open: open)
-                    .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
+        .padding(.horizontal, BarMetrics.edge)
+    }
+
+    /// The area open (in Search, the one before it), as a circle that opens the tabs.
+    private var tabsButton: some View {
+        circle(browsed.symbol, selected: area != .search) {
+            change { choosing = true }
+        }
+        .glassEffectID("tabs", in: glass)
+        .accessibilityLabel(Text(browsed.tabTitle))
+        .accessibilityHint("Shows the tabs")
+        .accessibilityIdentifier("Tabs")
+    }
+
+    /// Radio, Library and Smart Playlists, the one open marked, as the system's tab bar
+    /// shows them: its fixed sizes at any text size, and held, shown larger.
+    private var tabs: some View {
+        HStack(spacing: 0) {
+            ForEach(Area.browsable) { tab in
+                Button {
+                    change { area = tab; choosing = false }
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: tab.symbol)
+                            .font(.system(size: 19, weight: .medium))
+                            .frame(height: 24)
+                        Text(tab.tabTitle)
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(tab == area ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background {
+                        if tab == area { Capsule().fill(.fill.tertiary) }
+                    }
+                    .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(tab == area ? .isSelected : [])
+                .accessibilityShowsLargeContentViewer()
             }
         }
+        .padding(4)
+        .frame(maxWidth: .infinity)
+        .frame(height: BarMetrics.chooserHeight)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffectID("tabs", in: glass)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("Tab choices")
+    }
+
+    /// A glass circle with a symbol, tinted while what it opens is showing.
+    private func circle(_ symbol: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                .frame(width: BarMetrics.height, height: BarMetrics.height)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .accessibilityShowsLargeContentViewer()
+    }
+
+    private func change(_ body: () -> Void) {
+        withAnimation(.bouncy(duration: 0.35), body)
     }
 }
 

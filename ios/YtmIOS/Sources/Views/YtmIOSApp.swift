@@ -114,7 +114,9 @@ enum Fixtures {
 /// 30 s once 40 s are held; `-YtmDemoScrub YES` instead, from 40 s in, pauses, plays, goes
 /// back 30 s, pauses, plays and goes live, 5 s apart, for the rewind bars' measurements.
 /// `-YtmDemoBroken YES` makes it fail for real: a song that won't load is played, or the
-/// station's stream can't be reached.
+/// station's stream can't be reached. `-YtmDemoAudioBusy YES` plays the song, and the
+/// system refuses the audio session the first time it's asked, as when a call or another
+/// app holds it; play asks again. `-YtmDemoIdle YES` queues nothing, so nothing is playing.
 enum Demo {
     static var isOn: Bool { UserDefaults.standard.bool(forKey: "YtmDemo") }
     static var panel: String? { UserDefaults.standard.string(forKey: "YtmDemoPanel") }
@@ -123,6 +125,8 @@ enum Demo {
     static var rewind: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRewind") }
     static var scrub: Bool { UserDefaults.standard.bool(forKey: "YtmDemoScrub") }
     static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
+    static var audioBusy: Bool { UserDefaults.standard.bool(forKey: "YtmDemoAudioBusy") }
+    static var idle: Bool { UserDefaults.standard.bool(forKey: "YtmDemoIdle") }
     /// `-YtmDemoStation <name>`: the station `-YtmDemoRadio` tunes in, rather than the first.
     static var station: String? { UserDefaults.standard.string(forKey: "YtmDemoStation") }
     /// `-YtmDemoRadioPage stations|tape|nts`: the Radio page shown, rather than On air.
@@ -209,7 +213,10 @@ enum Demo {
         let queue = lateNight.compactMap { entry in
             byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: "PLdemo1", entry: entry)) }
         }
-        player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"), context: "Late Night Drives")
+        if !idle {
+            player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"), context: "Late Night Drives")
+            if audioBusy { player.jump(to: player.currentIndex ?? 0) }
+        }
         if broken, !radio {
             let wontLoad = TrackInputDTO(video_id: "zzzzzzzzzzz", title: "Won't Load", artist: "Sample", album: nil,
                                          duration_secs: 200, art_url: inputs[0].art_url, is_upload: false)
