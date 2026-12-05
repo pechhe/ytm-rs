@@ -18,6 +18,8 @@ use crate::uploader::{TagMetadata, UploadOutcome, UploadRequest, read_file_tags,
 #[derive(Clone)]
 pub struct StagedUpload {
     pub path: PathBuf,
+    /// The file's identity, resolved once when it's added: see [`identity`].
+    pub id: PathBuf,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -36,7 +38,13 @@ pub struct UploaderState {
     pub dest_playlist_name: String,
     pub inbox_dir: Option<PathBuf>,
     pub inbox_enabled: bool,
+    /// The watched folder's paths scanned already.
     pub inbox_seen: HashSet<PathBuf>,
+    /// The identities of the files the watched folder has queued, for this folder.
+    inbox_ids: HashSet<PathBuf>,
+    /// The identities of every file staged by hand: the inbox never sends one of them on
+    /// its own, still staged or removed, in any folder.
+    by_hand: HashSet<PathBuf>,
     pub last_inbox_scan: f64,
     pub status_log: Arc<Mutex<Vec<String>>>,
     pub uploading: Arc<std::sync::atomic::AtomicBool>,
@@ -53,6 +61,8 @@ impl Default for UploaderState {
             inbox_dir: None,
             inbox_enabled: false,
             inbox_seen: HashSet::new(),
+            inbox_ids: HashSet::new(),
+            by_hand: HashSet::new(),
             last_inbox_scan: 0.0,
             status_log: Arc::new(Mutex::new(Vec::new())),
             uploading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -60,30 +70,46 @@ impl Default for UploaderState {
     }
 }
 
-/// Whether two paths are the same file: the same path, or one reached another way (a
-/// link, `/tmp` for `/private/tmp`).
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+#[cfg(test)]
+thread_local! {
+    /// How many paths [`identity`] has resolved on this thread.
+    static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `paths` that are audio and not in `list` (or `skip`) yet, onto it with their tags.
-fn push_new(list: &mut Vec<StagedUpload>, paths: Vec<PathBuf>, skip: &[StagedUpload]) {
-    for path in paths {
-        if !crate::uploader::is_supported_audio(&path) || list.iter().chain(skip).any(|s| same_file(&s.path, &path)) {
-            continue;
-        }
-        let meta = read_file_tags(&path);
-        list.push(StagedUpload { path, title: meta.title, artist: meta.artist, album: meta.album.unwrap_or_default(), cover_url: String::new() });
-    }
+/// A file's identity, the same however it's reached (a link, `/tmp` for `/private/tmp`):
+/// its resolved path, or the path as it is where it can't be resolved. Resolved once per
+/// file added, and kept with it.
+fn identity(path: &std::path::Path) -> PathBuf {
+    #[cfg(test)]
+    RESOLVED.with(|n| n.set(n.get() + 1));
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The file at `path`, `id` its identity, with its tags.
+fn staged_upload(path: PathBuf, id: PathBuf) -> StagedUpload {
+    let meta = read_file_tags(&path);
+    StagedUpload { path, id, title: meta.title, artist: meta.artist, album: meta.album.unwrap_or_default(), cover_url: String::new() }
 }
 
 impl UploaderState {
     /// Stages files by hand: they wait for Upload. One the inbox has queued too comes out
     /// of its queue: staged by hand, it's to be looked over first.
+    /// Marked as staged by hand from now on, so removing it doesn't hand it to the inbox,
+    /// whether or not the inbox has scanned yet.
     pub fn add_paths(&mut self, paths: Vec<PathBuf>) {
-        push_new(&mut self.staged, paths, &[]);
-        let staged = &self.staged;
-        self.inbox_queue.retain(|q| !staged.iter().any(|s| same_file(&s.path, &q.path)));
+        let mut staged: HashSet<PathBuf> = self.staged.iter().map(|s| s.id.clone()).collect();
+        for path in paths {
+            if !crate::uploader::is_supported_audio(&path) {
+                continue;
+            }
+            let id = identity(&path);
+            self.by_hand.insert(id.clone());
+            if staged.insert(id.clone()) {
+                self.staged.push(staged_upload(path, id));
+            }
+        }
+        let by_hand = &self.by_hand;
+        self.inbox_queue.retain(|q| !by_hand.contains(&q.id));
     }
 
     /// Watches `dir` from now on, or none. What the folder watched until now has queued and
@@ -91,6 +117,7 @@ impl UploaderState {
     pub fn set_inbox_dir(&mut self, dir: Option<PathBuf>) {
         self.inbox_dir = dir;
         self.inbox_seen.clear();
+        self.inbox_ids.clear();
         self.inbox_queue.clear();
         self.last_inbox_scan = 0.0;
     }
@@ -119,8 +146,13 @@ impl UploaderState {
             && now - self.last_inbox_scan >= 15.0
         {
             self.last_inbox_scan = now;
-            let found = scan_inbox_dir(&dir, &mut self.inbox_seen);
-            push_new(&mut self.inbox_queue, found, &self.staged);
+            // Only the paths not scanned before are resolved.
+            for path in scan_inbox_dir(&dir, &mut self.inbox_seen) {
+                let id = identity(&path);
+                if !self.by_hand.contains(&id) && self.inbox_ids.insert(id.clone()) {
+                    self.inbox_queue.push(staged_upload(path, id));
+                }
+            }
         }
         (!self.inbox_queue.is_empty() && !self.busy()).then(|| std::mem::take(&mut self.inbox_queue))
     }
@@ -375,6 +407,62 @@ mod tests {
         assert_eq!(state.staged.len(), 1);
         // Upload takes it.
         assert_eq!(state.staged_batch().map(|b| b.len()), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Signed out, a file from the watched folder is staged by hand and removed before the
+    /// inbox has ever scanned: on sign-in the inbox doesn't send it.
+    #[test]
+    fn a_file_staged_and_removed_before_the_first_scan_isnt_sent() {
+        let dir = std::env::temp_dir().join(format!("ytm-uploader-removed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let x = dir.join("Cancelled.wav");
+        std::fs::write(&x, b"").unwrap();
+        let mut state = UploaderState { inbox_dir: Some(dir.clone()), inbox_enabled: true, ..Default::default() };
+        state.add_paths(vec![x.clone()]);
+        assert!(state.inbox_batch(false, 100.0).is_none());
+        // Remove, as the page does.
+        state.staged.remove(0);
+        let sent = state.inbox_batch(true, 100.0).unwrap_or_default();
+        assert!(sent.iter().all(|s| s.path != x), "removed before the first scan, then sent on sign-in");
+        // Through a link to it too, in another folder.
+        #[cfg(unix)]
+        {
+            let link_dir = dir.join("links");
+            std::fs::create_dir_all(&link_dir).unwrap();
+            std::os::unix::fs::symlink(&x, link_dir.join("Link.wav")).unwrap();
+            state.set_inbox_dir(Some(link_dir));
+            assert!(state.inbox_batch(true, 200.0).is_none(), "the same file through a link isn't sent either");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Staging N files resolves each once: no comparing every pair of paths on the UI
+    /// thread. The same file twice (a link to it) is staged once.
+    #[test]
+    fn staging_resolves_each_file_once() {
+        let dir = std::env::temp_dir().join(format!("ytm-uploader-bulk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<_> = (0..200).map(|i| {
+            let p = dir.join(format!("{i:03}.wav"));
+            std::fs::write(&p, b"").unwrap();
+            p
+        }).collect();
+        let mut state = UploaderState::default();
+        let before = super::RESOLVED.with(std::cell::Cell::get);
+        state.add_paths(paths.clone());
+        assert_eq!(super::RESOLVED.with(std::cell::Cell::get) - before, 200);
+        assert_eq!(state.staged.len(), 200);
+        // Again, and through a link: nothing new.
+        state.add_paths(vec![paths[1].clone()]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&paths[0], dir.join("link.wav")).unwrap();
+            state.add_paths(vec![dir.join("link.wav")]);
+        }
+        assert_eq!(state.staged.len(), 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
