@@ -3508,6 +3508,44 @@ mod tests {
         assert_eq!(upload_entity("not_uploaded"), None);
     }
 
+    /// An upload read again as a playlist's row, without its uploads pages' links, is still
+    /// the upload the app knows (by what deletes it): no public artist to go to, still Delete
+    /// Upload, and the library keeps it as an upload the first time it saves it.
+    #[test]
+    fn a_known_upload_read_as_a_playlist_row_is_still_an_upload() {
+        use crate::ui::go_to_artist;
+        let mut row: Value = serde_json::from_str(UPLOAD_ROW).unwrap();
+        row["musicResponsiveListItemRenderer"]["menu"] = json!({"menuRenderer": {"items": [
+            {"menuNavigationItemRenderer": {"icon": {"iconType": "DELETE"}, "navigationEndpoint": {"confirmDialogEndpoint": {"content": {"confirmDialogRenderer": {
+                "confirmButton": {"buttonRenderer": {"command": {"musicDeletePrivatelyOwnedEntityCommand": {"entityId": "t_po_knownupload"}}}}
+            }}}}}},
+        ]}});
+        let video = &mut row["musicResponsiveListItemRenderer"]["flexColumns"][0]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0];
+        video["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!("knownUpld01");
+        let uploaded = upload_row(&row["musicResponsiveListItemRenderer"]).unwrap();
+        assert!(uploaded.upload && upload_entity("knownUpld01").is_some());
+
+        // The same song in a playlist: plain names, no uploads pages, no Delete in its menu.
+        let mut listed = row.clone();
+        listed["musicResponsiveListItemRenderer"]["menu"] = Value::Null;
+        for column in [1, 2] {
+            listed["musicResponsiveListItemRenderer"]["flexColumns"][column]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0]["navigationEndpoint"] = Value::Null;
+        }
+        let (tracks, _, _) = list_page(&[listed]);
+        let [t] = &tracks[..] else { panic!("one row: {tracks:?}") };
+        assert_eq!((t.id.as_str(), t.artist_line().as_str(), t.upload, t.is_upload()), ("knownUpld01", "Coldplay", false, false));
+        assert!(go_to_artist(t).is_none(), "no public search for Coldplay");
+        assert!(upload_entity(&t.id).is_some(), "Delete Upload still offered");
+        assert!(crate::library_db::track_input(t).is_upload, "saved as an upload");
+        let dir = std::env::temp_dir().join(format!("ytm-known-upload-{}-scratch", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        crate::library_db::LibraryDbDesktopExt::upsert_ytm_track(&*db, t, false, None).unwrap();
+        let saved = db.all_tracks().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(saved[0].is_upload && saved[0].source == "upload", "first saved from the playlist, an upload");
+    }
+
     // An uploaded album's page as ytmusicapi reads one (not checked against a live answer):
     // the header albums had before 2024, then the songs in one column.
     fn upload_album_page() -> Value {

@@ -104,10 +104,17 @@ impl Track {
         self.upload || self.artists.iter().chain(&self.album).filter_map(|l| l.id.as_deref()).any(crate::ytm::uploaded)
     }
 
+    /// One of the account's uploads as far as the app knows: by this track (`is_upload`), or
+    /// by its video, read as an upload elsewhere and still deletable as one, though this copy
+    /// of it (a playlist's row) has no uploads pages' links.
+    pub fn known_upload(&self) -> bool {
+        self.is_upload() || crate::ytm::upload_entity(&self.id).is_some()
+    }
+
     /// One of the account's uploads, or a file here: neither has a YouTube Music artist page
     /// to look for by name.
     pub fn uploaded_or_local(&self) -> bool {
-        self.is_upload() || !crate::jam::is_video_id(&self.id)
+        self.known_upload() || !crate::jam::is_video_id(&self.id)
     }
 }
 

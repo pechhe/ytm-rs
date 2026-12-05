@@ -9,7 +9,7 @@ use crate::model::{Link, Thumb, Track};
 
 pub use ytm_core::library_db::*;
 
-/// Convert a desktop track, an upload where [`Track::is_upload`] says so.
+/// Convert a desktop track, an upload where [`Track::known_upload`] says so.
 pub fn track_input(track: &Track) -> TrackInput {
     TrackInput {
         video_id: track.id.clone(),
@@ -18,7 +18,7 @@ pub fn track_input(track: &Track) -> TrackInput {
         album: track.album.as_ref().map(|a| a.name.clone()),
         duration_secs: track.duration,
         art_url: crate::model::pick(&track.thumbs, 226).map(str::to_owned),
-        is_upload: track.is_upload(),
+        is_upload: track.known_upload(),
         album_id: track.album.as_ref().and_then(|a| a.id.clone()),
         artist_id: track.artists.first().and_then(|a| a.id.clone()),
         first_artist: track.first_artist_name().map(str::to_owned).filter(|n| !n.is_empty()),
