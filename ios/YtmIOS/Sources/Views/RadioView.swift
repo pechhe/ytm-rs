@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// Radio: three views of the same station, buffer and songs heard, with a switch at the
-/// top. Switching only changes what's shown; `RadioModel` keeps playing and recording.
+/// Radio: three views of the same station, buffer and songs heard, and NTS's mixtapes and
+/// episodes, with a switch at the top. Switching only changes what's shown; `RadioModel`
+/// keeps playing and recording.
 struct RadioView: View {
     enum Page: Hashable, CaseIterable, Identifiable {
-        case onAir, stations, tape
+        case onAir, stations, tape, nts
         var id: Self { self }
 
         var title: LocalizedStringKey {
@@ -12,6 +13,7 @@ struct RadioView: View {
             case .onAir: "On air"
             case .stations: "Stations"
             case .tape: "Tape"
+            case .nts: "NTS"
             }
         }
     }
@@ -29,6 +31,7 @@ struct RadioView: View {
                 case .onAir: RadioOnAirView()
                 case .stations: RadioStationsView()
                 case .tape: RadioTapeView { page = .stations }
+                case .nts: RadioNtsView()
                 }
             }
             .onChange(of: alerts.opened) { page = .onAir }
@@ -56,10 +59,11 @@ struct RadioView: View {
         }
         #if DEBUG
         .task {
-            // Screenshot runs: `-YtmDemoRadioPage stations|tape` opens on that page.
+            // Screenshot runs: `-YtmDemoRadioPage stations|tape|nts` opens on that page.
             switch Demo.isOn ? Demo.radioPage : nil {
             case "stations": page = .stations
             case "tape": page = .tape
+            case "nts": page = .nts
             default: break
             }
             guard ProcessInfo.processInfo.arguments.contains("--radio-adjustable-check") else { return }

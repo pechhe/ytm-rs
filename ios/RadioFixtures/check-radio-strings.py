@@ -11,7 +11,7 @@ def main():
     strings = json.loads(catalog.read_text())["strings"]
     build = Path(sys.argv[1])
     missing = set()
-    for name in ("RadioStream", "RadioAlerts", "RadioDebugView", "RadioView", "RadioOnAirView", "RadioStationsView", "RadioTapeView",
+    for name in ("RadioStream", "RadioAlerts", "RadioDebugView", "RadioView", "RadioOnAirView", "RadioStationsView", "RadioTapeView", "RadioNtsView", "NtsDiscover",
                  "HandoffModel", "DevicesSettingsView", "DevicePickerSheet", "RemoteNowPlaying",
                  # Artist pages, and where they open from.
                  "ArtistView", "SongActions", "NowPlayingView", "SearchView", "YTMClient",

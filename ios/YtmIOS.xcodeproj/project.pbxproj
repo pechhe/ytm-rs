@@ -38,6 +38,8 @@
 		A10000200000000000000001 /* RadioStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000200000000000000001 /* RadioStream.swift */; };
 		A10000210000000000000001 /* RadioDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000210000000000000001 /* RadioDecoder.swift */; };
 		A10000220000000000000001 /* RadioOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000220000000000000001 /* RadioOutput.swift */; };
+		A10000D10000000000000001 /* NtsDiscover.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000D10000000000000001 /* NtsDiscover.swift */; };
+		A10000D20000000000000001 /* RadioNtsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000D20000000000000001 /* RadioNtsView.swift */; };
 		A10000230000000000000001 /* RadioRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000230000000000000001 /* RadioRecognition.swift */; };
 		A100004B0000000000000001 /* RadioAlerts.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004B0000000000000001 /* RadioAlerts.swift */; };
 		A100004C0000000000000001 /* RadioAlertPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004C0000000000000001 /* RadioAlertPlan.swift */; };
@@ -106,6 +108,8 @@
 		A20000200000000000000001 /* RadioStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioStream.swift; sourceTree = "<group>"; };
 		A20000210000000000000001 /* RadioDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioDecoder.swift; sourceTree = "<group>"; };
 		A20000220000000000000001 /* RadioOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioOutput.swift; sourceTree = "<group>"; };
+		A20000D10000000000000001 /* NtsDiscover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/NtsDiscover.swift; sourceTree = "<group>"; };
+		A20000D20000000000000001 /* RadioNtsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioNtsView.swift; sourceTree = "<group>"; };
 		A20000230000000000000001 /* RadioRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioRecognition.swift; sourceTree = "<group>"; };
 		A200004B0000000000000001 /* RadioAlerts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioAlerts.swift; sourceTree = "<group>"; };
 		A200004C0000000000000001 /* RadioAlertPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioAlertPlan.swift; sourceTree = "<group>"; };
@@ -168,6 +172,8 @@
 				A20000200000000000000001 /* RadioStream.swift */,
 				A20000210000000000000001 /* RadioDecoder.swift */,
 				A20000220000000000000001 /* RadioOutput.swift */,
+				A20000D10000000000000001 /* NtsDiscover.swift */,
+				A20000D20000000000000001 /* RadioNtsView.swift */,
 				A20000230000000000000001 /* RadioRecognition.swift */,
 				A200004B0000000000000001 /* RadioAlerts.swift */,
 				A200004C0000000000000001 /* RadioAlertPlan.swift */,
@@ -305,6 +311,8 @@
 				A10000200000000000000001 /* RadioStream.swift in Sources */,
 				A10000210000000000000001 /* RadioDecoder.swift in Sources */,
 				A10000220000000000000001 /* RadioOutput.swift in Sources */,
+				A10000D10000000000000001 /* NtsDiscover.swift in Sources */,
+				A10000D20000000000000001 /* RadioNtsView.swift in Sources */,
 				A10000230000000000000001 /* RadioRecognition.swift in Sources */,
 				A100004B0000000000000001 /* RadioAlerts.swift in Sources */,
 				A100004C0000000000000001 /* RadioAlertPlan.swift in Sources */,

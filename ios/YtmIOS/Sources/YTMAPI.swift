@@ -428,6 +428,16 @@ public final class YTMAPI: @unchecked Sendable {
         }.first
     }
 
+    /// Makes a private playlist of `videoIds`, as the desktop app's `create_playlist_with`
+    /// does: its id.
+    func createPlaylist(_ title: String, videoIds: [String], generation: UInt64) async throws -> String {
+        // YouTube Music refuses titles with these in.
+        let title = String(title.filter { $0 != "<" && $0 != ">" })
+        let json = try await edit("playlist/create", ["title": title, "description": "", "privacyStatus": "PRIVATE", "videoIds": videoIds], generation: generation)
+        guard let id = json["playlistId"] as? String, !id.isEmpty else { throw YTMError.rejected }
+        return id
+    }
+
     /// Takes one entry out of a playlist, as the desktop app's `remove_videos` does. Only
     /// that entry: the same song elsewhere in the playlist stays.
     func removeFromPlaylist(_ playlistId: String, videoId: String, setVideoId: String, generation: UInt64) async throws {

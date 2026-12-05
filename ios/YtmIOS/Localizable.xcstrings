@@ -8,6 +8,7 @@
     "%@ with %@": {},
     "%@ · %@ s behind": {},
     "%@ · closest YouTube Music match": {},
+    "%@ · couldn't search": {},
     "%@ · not on YouTube Music": {},
     "%@: Advanced %lld ms in %@; %@; stream title: %@": {},
     "%@: Buffer grew while paused: %@; playhead changed by %lld ms": {},
@@ -41,7 +42,30 @@
         }
       }
     },
+    "%lld tracks": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld track"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld tracks"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "6-digit code": {},
+    "A private playlist, named for the episode. Closest matches aren't picked until you tick them.": {},
     "Account and Settings": {},
     "Add": {},
     "Add a stream": {},
@@ -58,16 +82,19 @@
     "Back 30 seconds": {},
     "Beat-matched · %llds phrase": {},
     "Behind live": {},
+    "Can't reach NTS right now.": {},
     "Cancel": {},
     "Capture": {},
     "Capture failed: %@": {},
     "Close": {},
+    "Closest match: %@ · %@": {},
     "Code": {},
     "Code didn't match. Check the code on your Mac and try again.": {},
     "Connecting to radio…": {},
     "Connecting…": {},
     "Couldn't add this stream": {},
     "Couldn't add to %@: %@": {},
+    "Couldn't create %@: %@": {},
     "Couldn't forget this Mac. Try again.": {},
     "Couldn't like %@: %@": {},
     "Couldn't move playback.": {},
@@ -89,6 +116,7 @@
     "Edit": {},
     "Edit Smart Playlist": {},
     "End value (e.g. 2025-08-31, 132)": {},
+    "Episodes": {},
     "Export Sync Snapshot": {},
     "Exported sync snapshot": {},
     "FAIL %@: %@": {},
@@ -110,6 +138,8 @@
     "Filter": {},
     "Find songs in your library and on YouTube Music.": {},
     "Find stations": {},
+    "Finding songs on YouTube Music… %lld of %lld": {},
+    "Finds these songs on YouTube Music to save as a private playlist": {},
     "Fixtures finished": {},
     "Folder name": {},
     "Forget %@?": {},
@@ -166,7 +196,15 @@
         }
       }
     },
+    "Infinite Mixtapes": {},
     "Layout": {},
+    "Listen to the mix": {},
+    "Make playlist": {},
+    "No episodes found.": {},
+    "NTS": {},
+    "NTS has no tracklist for this episode.": {},
+    "NTS sent something this app can't read.": {},
+    "NTS's non-stop themed streams. Rewind them and ask what's playing, as with any station.": {},
     "PASS: A handed-over station drew the logo sent until its own was found, on the same tune.": {},
     "Next: %@ at %@": {},
     "PASS: A schedule was kept at once with the pictures already read, though others were slow, and a forgotten station's old read left the new line-up alone.": {},
@@ -270,6 +308,7 @@
     "Paused": {},
     "Peach Music": {},
     "Pick a station to start listening. You can rewind up to three hours once it's on.": {},
+    "Picked %lld of %lld": {},
     "Play": {},
     "Play here": {},
     "Play next": {},
@@ -294,6 +333,7 @@
     "Radio is connected": {},
     "Radio is idle": {},
     "Ready to identify a song": {},
+    "Recently added": {},
     "Recognition is temporarily rate limited.": {},
     "Reconnecting to radio: %@": {},
     "Remove": {},
@@ -336,18 +376,23 @@
     "Rules": {},
     "Save": {},
     "Save station": {},
+    "Saved %@ to your library": {},
     "Saved: %@ — %@ (matched on YouTube Music)": {},
     "Saved: %@ — %@ (no YouTube Music match)": {},
     "Search": {},
     "Search 50,000 stations": {},
+    "Search NTS episodes": {},
     "See and control what your Mac is playing, and move playback between them.": {},
     "Settings": {},
     "Share": {},
+    "Show more": {},
     "Shown on your Mac in Settings → Devices → Pair iPhone.": {},
     "Shuffle": {},
     "Shuffle off": {},
     "Shuffle on": {},
+    "Sign in to create playlists": {},
     "Sign in to YouTube Music": {},
+    "Sign in to YouTube Music to save playlists.": {},
     "Sign in to YouTube Music, import a Mac sync snapshot, or add audio files.": {},
     "Sign Out": {},
     "Signed in": {},
@@ -433,6 +478,7 @@
     "Today on %@": {},
     "Tomorrow": {},
     "Tomorrow on %@": {},
+    "Tracklist": {},
     "Transition style": {},
     "Unsupported radio stream": {},
     "Unsupported rule": {},

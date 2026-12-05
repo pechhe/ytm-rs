@@ -419,6 +419,32 @@ public final class YTMClient: ObservableObject {
         }
     }
 
+    /// Makes a private playlist of `tracks`, in their order, on the account: listed in the
+    /// library at once, before a sync reads it. Its id, or nil (said why) if it wasn't made.
+    public func createPlaylist(_ title: String, tracks: [TrackInputDTO], store: YtmCoreStore) async -> String? {
+        guard let scope = smartPlaylistAccountScope else {
+            notice = String(localized: "Sign in to create playlists")
+            return nil
+        }
+        let generation = api.currentSignInGeneration
+        do {
+            let id = try await api.createPlaylist(title, videoIds: tracks.map(\.video_id), generation: generation)
+            guard scope == smartPlaylistAccountScope else { return nil }
+            for track in tracks { store.upsertTrack(track) }
+            playlists.removeAll { $0.id == id }
+            playlists.insert(YtmPlaylistSummary(id: id, title: title, subtitle: String(localized: "\(tracks.count) songs"), artURL: tracks.first?.art_url), at: playlists.first?.id == "LM" ? 1 : 0)
+            ownPlaylistIds?.insert(id)
+            playlistEntries[id] = tracks.map { PlaylistEntry(videoId: $0.video_id, setVideoId: nil) }
+            saveCache()
+            notice = String(localized: "Saved \(title) to your library")
+            return id
+        } catch {
+            guard scope == smartPlaylistAccountScope else { return nil }
+            notice = String(localized: "Couldn't create \(title): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
     /// Takes the entry `origin` names out of its playlist. True when YouTube Music did.
     /// Never without the entry's id: YouTube Music would take every copy of the song.
     @discardableResult

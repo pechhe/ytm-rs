@@ -125,8 +125,13 @@ enum Demo {
     static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
     /// `-YtmDemoStation <name>`: the station `-YtmDemoRadio` tunes in, rather than the first.
     static var station: String? { UserDefaults.standard.string(forKey: "YtmDemoStation") }
-    /// `-YtmDemoRadioPage stations|tape`: the Radio page shown, rather than On air.
+    /// `-YtmDemoRadioPage stations|tape|nts`: the Radio page shown, rather than On air.
     static var radioPage: String? { UserDefaults.standard.string(forKey: "YtmDemoRadioPage") }
+    /// On NTS, `-YtmDemoNts episodes` scrolls to the episodes; `-YtmDemoNts <episode path>`
+    /// opens that episode, and `-YtmDemoNtsPlaylist YES` then its playlist, matched for
+    /// real (signed out) and never saved.
+    static var nts: String? { UserDefaults.standard.string(forKey: "YtmDemoNts") }
+    static var ntsPlaylist: Bool { UserDefaults.standard.bool(forKey: "YtmDemoNtsPlaylist") }
 
     /// The station, at an address that can't resolve.
     static func brokenStation(_ station: RadioStation) -> RadioStation {

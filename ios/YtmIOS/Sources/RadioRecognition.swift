@@ -88,13 +88,22 @@ actor RadioRecognition {
     }
 
     func match(_ heard: Heard) async throws -> (String?, Bool) {
-        let hits = try await search.searchSongs("\(heard.title) \(heard.subtitle ?? "")")
-        let sure = hits.prefix(5).first { song in
-            song.title.compare(heard.title, options: [.caseInsensitive, .widthInsensitive]) == .orderedSame
-                && song.artist.compare(heard.subtitle ?? "", options: [.caseInsensitive, .widthInsensitive]) == .orderedSame
-        }
-        guard let hit = sure ?? hits.first else { return (nil, false) }
-        return (try Self.capture(hit), sure != nil)
+        guard let (hit, sure) = try await Self.find(title: heard.title, artist: heard.subtitle ?? "", in: search) else { return (nil, false) }
+        return (try Self.capture(hit), sure)
+    }
+
+    /// The song YouTube Music has for `title` by `artist`, searched signed out (never in an
+    /// account's history), and whether it's surely that song: one of the top five with
+    /// the same title and artist, else the top hit, unsure. An NTS tracklist's playlist
+    /// matches its rows this way too.
+    static func find(title: String, artist: String, in search: YTMAPI) async throws -> (YtmTrack, sure: Bool)? {
+        best(of: try await search.searchSongs("\(title) \(artist)"), title: title, artist: artist)
+    }
+
+    static func best(of hits: [YtmTrack], title: String, artist: String) -> (YtmTrack, sure: Bool)? {
+        let same = { (a: String, b: String) in a.compare(b, options: [.caseInsensitive, .widthInsensitive]) == .orderedSame }
+        if let sure = hits.prefix(5).first(where: { same($0.title, title) && same($0.artist, artist) }) { return (sure, true) }
+        return hits.first.map { ($0, false) }
     }
 
     /// The song a capture keeps, as JSON.
