@@ -60,10 +60,16 @@ impl Default for UploaderState {
     }
 }
 
-/// `paths` that are audio and not in `list` yet, onto it with their tags.
-fn push_new(list: &mut Vec<StagedUpload>, paths: Vec<PathBuf>) {
+/// Whether two paths are the same file: the same path, or one reached another way (a
+/// link, `/tmp` for `/private/tmp`).
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+}
+
+/// `paths` that are audio and not in `list` (or `skip`) yet, onto it with their tags.
+fn push_new(list: &mut Vec<StagedUpload>, paths: Vec<PathBuf>, skip: &[StagedUpload]) {
     for path in paths {
-        if !crate::uploader::is_supported_audio(&path) || list.iter().any(|s| s.path == path) {
+        if !crate::uploader::is_supported_audio(&path) || list.iter().chain(skip).any(|s| same_file(&s.path, &path)) {
             continue;
         }
         let meta = read_file_tags(&path);
@@ -72,9 +78,29 @@ fn push_new(list: &mut Vec<StagedUpload>, paths: Vec<PathBuf>) {
 }
 
 impl UploaderState {
-    /// Stages files by hand: they wait for Upload.
+    /// Stages files by hand: they wait for Upload. One the inbox has queued too comes out
+    /// of its queue: staged by hand, it's to be looked over first.
     pub fn add_paths(&mut self, paths: Vec<PathBuf>) {
-        push_new(&mut self.staged, paths);
+        push_new(&mut self.staged, paths, &[]);
+        let staged = &self.staged;
+        self.inbox_queue.retain(|q| !staged.iter().any(|s| same_file(&s.path, &q.path)));
+    }
+
+    /// Watches `dir` from now on, or none. What the folder watched until now has queued and
+    /// not started goes: an upload under way finishes.
+    pub fn set_inbox_dir(&mut self, dir: Option<PathBuf>) {
+        self.inbox_dir = dir;
+        self.inbox_seen.clear();
+        self.inbox_queue.clear();
+        self.last_inbox_scan = 0.0;
+    }
+
+    /// Switches watching the folder on or off. Off, what it has queued and not started goes.
+    pub fn set_inbox_enabled(&mut self, on: bool) {
+        self.inbox_enabled = on;
+        if !on {
+            self.inbox_queue.clear();
+        }
     }
 
     fn busy(&self) -> bool {
@@ -83,7 +109,8 @@ impl UploaderState {
 
     /// The inbox's turn at `now`: signed in with it on, a scan every 15 s queues what's new
     /// in it, and what it has queued is the batch to upload once nothing else is. Only
-    /// what it found itself: the files staged by hand wait for Upload.
+    /// what it found itself: the files staged by hand (the same file in the folder too)
+    /// wait for Upload.
     fn inbox_batch(&mut self, signed_in: bool, now: f64) -> Option<Vec<StagedUpload>> {
         if !signed_in || !self.inbox_enabled {
             return None;
@@ -93,7 +120,7 @@ impl UploaderState {
         {
             self.last_inbox_scan = now;
             let found = scan_inbox_dir(&dir, &mut self.inbox_seen);
-            push_new(&mut self.inbox_queue, found);
+            push_new(&mut self.inbox_queue, found, &self.staged);
         }
         (!self.inbox_queue.is_empty() && !self.busy()).then(|| std::mem::take(&mut self.inbox_queue))
     }
@@ -267,15 +294,16 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| crate::tr!("uploader-inbox-none").to_owned());
                 setting_row(ui, crate::tr!("uploader-inbox-title"), Some(&folder_desc), |ui| {
-                    ui.checkbox(&mut app.uploader_ui.inbox_enabled, RichText::new(crate::tr!("uploader-inbox-watch")).color(theme::text()));
+                    let mut on = app.uploader_ui.inbox_enabled;
+                    if ui.checkbox(&mut on, RichText::new(crate::tr!("uploader-inbox-watch")).color(theme::text())).changed() {
+                        app.uploader_ui.set_inbox_enabled(on);
+                    }
                     ui.add_space(8.0);
                     if pill(ui, crate::tr!("uploader-inbox-choose"), Some(icon::FOLDER_OPEN), false).clicked()
                         && let Some(dir) = rfd::FileDialog::new().pick_folder()
                     {
-                        app.uploader_ui.inbox_dir = Some(dir);
-                        app.uploader_ui.inbox_seen.clear();
-                        app.uploader_ui.inbox_enabled = true;
-                        app.uploader_ui.last_inbox_scan = 0.0;
+                        app.uploader_ui.set_inbox_dir(Some(dir));
+                        app.uploader_ui.set_inbox_enabled(true);
                     }
                 });
                 ui.add_space(8.0);
@@ -347,6 +375,66 @@ mod tests {
         assert_eq!(state.staged.len(), 1);
         // Upload takes it.
         assert_eq!(state.staged_batch().map(|b| b.len()), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file staged by hand while signed out that's in the watched folder too waits for
+    /// Upload on sign-in, staged once; staging by hand takes one the inbox has queued out
+    /// of its queue.
+    #[test]
+    fn a_file_staged_by_hand_is_never_uploaded_by_the_inbox() {
+        let dir = std::env::temp_dir().join(format!("ytm-uploader-both-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let x = dir.join("X.mp3");
+        std::fs::write(&x, b"").unwrap();
+        let mut state = UploaderState { inbox_dir: Some(dir.clone()), inbox_enabled: true, ..Default::default() };
+        state.add_paths(vec![x.clone()]);
+        assert!(state.inbox_batch(false, 100.0).is_none());
+        assert!(state.inbox_batch(true, 100.0).is_none(), "X isn't dispatched on sign-in");
+        assert!(state.inbox_queue.is_empty());
+        assert_eq!(state.staged.iter().filter(|s| s.path == x).count(), 1, "X stays staged, once");
+
+        // Queued by the inbox first (an upload under way), then staged by hand: the hand wins.
+        let y = dir.join("Y.mp3");
+        std::fs::write(&y, b"").unwrap();
+        state.uploading.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(state.inbox_batch(true, 200.0).is_none());
+        assert_eq!(state.inbox_queue.len(), 1);
+        state.add_paths(vec![y.clone()]);
+        assert!(state.inbox_queue.is_empty());
+        state.uploading.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(state.inbox_batch(true, 201.0).is_none());
+        assert_eq!(state.staged.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While an upload is under way the inbox queues a file from folder A; switching to
+    /// folder B drops it, so it isn't sent when the upload finishes. Switching watching off
+    /// does too.
+    #[test]
+    fn changing_the_watched_folder_drops_what_the_old_one_queued() {
+        let dir = std::env::temp_dir().join(format!("ytm-uploader-switch-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("From A.mp3"), b"").unwrap();
+        let mut state = UploaderState { inbox_dir: Some(a.clone()), inbox_enabled: true, ..Default::default() };
+        state.uploading.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(state.inbox_batch(true, 100.0).is_none());
+        assert_eq!(state.inbox_queue.len(), 1);
+        state.set_inbox_dir(Some(b.clone()));
+        state.uploading.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(state.inbox_batch(true, 101.0).is_none(), "A's file isn't sent after switching to B");
+
+        // Back to A, queued again while busy, then watching switched off and on.
+        state.set_inbox_dir(Some(a.clone()));
+        state.uploading.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(state.inbox_batch(true, 200.0).is_none());
+        assert_eq!(state.inbox_queue.len(), 1);
+        state.set_inbox_enabled(false);
+        state.set_inbox_enabled(true);
+        state.uploading.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(state.inbox_batch(true, 201.0).is_none(), "nothing queued survives watching off");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
