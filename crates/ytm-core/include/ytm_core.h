@@ -135,6 +135,18 @@ size_t ytm_radio_read(const YtmRadioSession *handle, uint64_t sequence, uint8_t 
 char *ytm_radio_fingerprint_json(const float *mono_16k, size_t frames);
 char *ytm_radio_playlist_json(const char *base, const char *body);
 char *ytm_radio_directory_json(const char *body);
+// NTS Discover (crate::nts): an address to fetch (kind: mixtapes, genres, moods, recent,
+// genre/mood with an ID, search with words, episode with its path; NULL for anything
+// else), how long its answer stays good, and its answers read: the Infinite Mixtapes as
+// stations (body NULL: those built in), genres or moods ([{"id","name"}]), a list of
+// episodes ({"cards","total"}), and an episode with its tracklist, `songs` to search for
+// row by row (null where a row names none) and `playlist_name`. NULL if not readable.
+char *ytm_nts_url(const char *kind, const char *value, size_t offset);
+int64_t ytm_nts_fresh_ms(const char *url);
+char *ytm_nts_mixtapes_json(const char *body);
+char *ytm_nts_tags_json(const char *body, bool moods);
+char *ytm_nts_list_json(const char *body);
+char *ytm_nts_episode_json(const char *body);
 // Station logos (radio::logo): the directory questions to ask in turn, what an answer
 // knows ({"favicon","homepage"}, or NULL), the pictures to try best first (any argument
 // may be NULL), whether a picture's size makes a logo, whether an HTTP status (asked of

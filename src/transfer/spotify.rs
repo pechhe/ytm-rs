@@ -84,6 +84,9 @@ pub enum Source {
     Playlist(String),
     /// The signed-in user's Liked Songs.
     Liked,
+    /// An NTS episode's tracklist, by the episode's path on NTS's site
+    /// (`/shows/<show>/episodes/<episode>`; see `ytm_core::nts`).
+    Nts(String),
 }
 
 impl Source {
@@ -111,11 +114,27 @@ impl Source {
         Ok(Self::Playlist(id.to_owned()))
     }
 
-    /// The key saved progress is filed under.
-    pub fn key(&self) -> &str {
+    /// The key saved progress is filed under: a name for a file.
+    pub fn key(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            Self::Playlist(id) => id,
-            Self::Liked => "liked",
+            Self::Playlist(id) => id.into(),
+            Self::Liked => "liked".into(),
+            // A show's and an episode's names are letters, digits, '-' and '_'.
+            Self::Nts(path) => {
+                let mut parts = path.split('/').filter(|p| !p.is_empty() && *p != "shows" && *p != "episodes");
+                format!("nts.{}.{}", parts.next().unwrap_or_default(), parts.next().unwrap_or_default()).into()
+            }
+        }
+    }
+
+    /// The source saved progress was filed under `key` for.
+    pub fn from_key(key: &str) -> Self {
+        if key == "liked" {
+            return Self::Liked;
+        }
+        match key.strip_prefix("nts.").and_then(|k| k.split_once('.')) {
+            Some((show, episode)) => Self::Nts(format!("/shows/{show}/episodes/{episode}")),
+            None => Self::Playlist(key.to_owned()),
         }
     }
 }
@@ -364,7 +383,7 @@ impl Client {
                 } else if let Some(mut entry) = library_entry(&item["item"]) {
                     entry.folder_uri = cur_uri.clone();
                     entry.folder_name = cur_path.clone();
-                    if seen_playlists.insert(entry.source.key().to_owned()) {
+                    if seen_playlists.insert(entry.source.key().into_owned()) {
                         entries.push(entry);
                     }
                 }

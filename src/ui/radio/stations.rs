@@ -41,18 +41,25 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     heard_grid(app, ui, snap);
 }
 
-fn grid_cols(w: f32, min: f32, gap: f32) -> (usize, f32) {
+pub(super) fn grid_cols(w: f32, min: f32, gap: f32) -> (usize, f32) {
     let cols = ((w + gap) / (min + gap)).floor().max(1.0) as usize;
     (cols, (w - gap * (cols as f32 - 1.0)) / cols as f32)
 }
 
 fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
+    let all = all_stations(app);
+    tiles(app, ui, snap, &all, false);
+}
+
+/// Stations as tiles, each to play (or pause, the one on), and the user's own to remove;
+/// `offer_keep`: any not kept yet to keep, as NTS's mixtapes are offered.
+pub(super) fn tiles(app: &mut App, ui: &mut Ui, snap: &Snapshot, all: &[Station], offer_keep: bool) {
     let gap = 18.0;
     let (cols, tw) = grid_cols(ui.available_width(), 128.0, gap);
     let on_url = snap.station.as_ref().map(|s| s.url.clone());
-    let all = all_stations(app);
     let mut pick = None;
     let mut remove = None;
+    let mut keep = None;
     let time = ui.input(|i| i.time);
     for row in all.chunks(cols) {
         ui.horizontal(|ui| {
@@ -83,12 +90,16 @@ fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
                 widgets::text_at(ui, pos2(rect.left() + 2.0, art.bottom() + 8.0), &s.name, theme::semibold(14.5), theme::text(), tw - 4.0);
                 let line = shows::on_now(app, &s.url).unwrap_or_else(|| s.about.clone());
                 widgets::text_at(ui, pos2(rect.left() + 2.0, art.bottom() + 27.0), &line, theme::regular(12.5), theme::text_dim(), tw - 4.0);
-                if s.added && resp.hovered() {
+                if (s.added || offer_keep) && resp.hovered() {
                     let r = Rect::from_center_size(art.right_top() + vec2(-18.0, 18.0), vec2(24.0, 24.0));
                     ui.painter().circle_filled(r.center(), 12.0, theme::shade(0.5));
-                    widgets::icon_at(ui, r.center(), icon::X, 12.0, theme::TEXT);
+                    widgets::icon_at(ui, r.center(), if s.added { icon::X } else { icon::PLUS }, 12.0, theme::TEXT);
                     if ui.input(|i| i.pointer.primary_clicked()) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| r.contains(p)) {
-                        remove = Some(s.url.clone());
+                        if s.added {
+                            remove = Some(s.url.clone());
+                        } else {
+                            keep = Some((s.url.clone(), s.name.clone()));
+                        }
                         continue;
                     }
                 }
@@ -101,6 +112,8 @@ fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     }
     if let Some(url) = remove {
         remove_station(app, &url);
+    } else if let Some((url, name)) = keep {
+        add_station(app, url, name);
     } else if let Some(s) = pick {
         pick_station(app, snap, s);
     }

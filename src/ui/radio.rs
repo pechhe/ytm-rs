@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 mod bar;
 mod follow;
+mod nts;
 pub(super) use follow::when as show_when;
 mod on_air;
 mod shows;
@@ -13,6 +14,7 @@ mod tape;
 mod timeline;
 
 pub(super) use bar::bar;
+pub(super) use nts::show as show_nts;
 
 use std::time::Duration;
 
@@ -66,6 +68,10 @@ pub struct RadioUi {
     /// A new tuning, even to the same URL, supersedes any pending handoff acknowledgment.
     generation: u64,
     view: View,
+    /// The view shown when Radio is next opened, else On air.
+    next_view: Option<View>,
+    /// NTS's mixtapes and episodes.
+    nts: nts::NtsUi,
     /// The search / add-stream panel is open.
     finding: bool,
     sample: Option<Sample>,
@@ -159,6 +165,7 @@ pub(super) enum View {
     OnAir,
     Stations,
     Tape,
+    Nts,
 }
 
 impl RadioUi {
@@ -174,7 +181,7 @@ impl RadioUi {
     }
 
     pub(super) fn enter(&mut self) {
-        self.view = View::default();
+        self.view = self.next_view.take().unwrap_or_default();
         self.scrub = None;
     }
 
@@ -200,6 +207,7 @@ pub(super) fn tabs(app: &mut App, ui: &mut Ui) -> View {
                 (View::OnAir, crate::tr!("radio-view-on-air")),
                 (View::Stations, crate::tr!("radio-view-stations")),
                 (View::Tape, crate::tr!("radio-view-tape")),
+                (View::Nts, crate::tr!("radio-view-nts")),
             ] {
                 if widgets::chip(ui, label, app.radio_ui.view == view).clicked() {
                     app.radio_ui.view = view;
@@ -241,6 +249,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         View::OnAir => on_air::page(app, ui, snap),
         View::Stations => stations::page(app, ui, snap),
         View::Tape => tape::page(app, ui, snap),
+        View::Nts => nts::page(app, ui, snap),
     });
 }
 
@@ -1021,8 +1030,11 @@ pub(super) fn start_handoff(app: &mut App, radio: &ytm_core::handoff::Radio, pla
 /// The station a handoff tunes to: the one here as it's kept here, else as it was sent. Its
 /// logo is the one here, else the one sent, so one kept here without a logo still shows it.
 fn handed_station(here: Vec<Station>, radio: &ytm_core::handoff::Radio) -> Station {
-    let mut station = here.into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| Station {
-        url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false, logo: None,
+    // One not kept here may be an NTS mixtape, known by its address.
+    let mut station = here.into_iter().find(|station| station.url == radio.station_id).unwrap_or_else(|| {
+        let mut station = Station { url: radio.station_id.clone(), name: radio.station_name.clone(), about: String::new(), added: false, logo: None };
+        ytm_core::nts::describe(&mut station);
+        station
     });
     if station.logo.as_deref().is_none_or(str::is_empty) {
         station.logo = radio.logo_url().map(str::to_owned);
@@ -1227,12 +1239,11 @@ pub(super) fn listed_stations(app: &App) -> Vec<Station> {
 /// The presets, then the user's own `added`.
 pub(super) fn stations_with(added: &[RadioStation]) -> Vec<Station> {
     let mut all = crate::radio::stations::presets();
-    all.extend(added.iter().map(|a| Station {
-        name: a.name.clone(),
-        url: a.url.clone(),
-        about: host_of(&a.url),
-        added: true,
-        logo: a.logo.clone().filter(|l| !l.is_empty()),
+    all.extend(added.iter().map(|a| {
+        let mut station = Station { name: a.name.clone(), url: a.url.clone(), about: host_of(&a.url), added: true, logo: a.logo.clone().filter(|l| !l.is_empty()) };
+        // An NTS mixtape kept says what it plays, with its artwork.
+        ytm_core::nts::describe(&mut station);
+        station
     }));
     all
 }
@@ -1871,6 +1882,11 @@ mod tests {
         // One not kept here comes as sent; a logo that isn't a web address isn't taken.
         let other = handed_station(vec![], &ytm_core::handoff::Radio { logo: Some("file:///etc/hosts".into()), ..sent.clone() });
         assert_eq!((other.name.as_str(), other.added, other.logo), ("Kiosk", false, None));
+        // An NTS mixtape not kept here plays as the mixtape, with its artwork and line.
+        let mixtape = ytm_core::handoff::Radio { station_id: "https://stream-mixtape-geo.ntslive.net/mixtape4".into(), station_name: "Poolside".into(), live: true, logo: None };
+        let got = handed_station(vec![], &mixtape);
+        assert!(got.about.starts_with("Balearic"), "{}", got.about);
+        assert!(got.logo.as_deref().is_some_and(|l| l.contains("ntslive")));
     }
 
     #[test]

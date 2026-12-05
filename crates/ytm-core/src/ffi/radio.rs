@@ -227,12 +227,11 @@ pub unsafe extern "C" fn ytm_core_radio_stations_json(handle: *const YtmCoreHand
         let mut stations = radio::presets();
         if let Some(h) = unsafe { handle.as_ref() } {
             let Ok(added) = h.db.radio_stations() else { return null_mut() };
-            stations.extend(added.into_iter().map(|s| radio::Station {
-                name: s.name,
-                url: s.url,
-                about: String::new(),
-                added: true,
-                logo: s.logo.filter(|l| !l.is_empty()),
+            stations.extend(added.into_iter().map(|s| {
+                let mut station = radio::Station { name: s.name, url: s.url, about: String::new(), added: true, logo: s.logo.filter(|l| !l.is_empty()) };
+                // A mixtape kept says what it plays.
+                crate::nts::describe(&mut station);
+                station
             }));
         }
         json_c_string(&stations)
@@ -572,6 +571,84 @@ pub unsafe extern "C" fn ytm_radio_alert_plan_json(request: *const c_char) -> *m
     })
 }
 
+// ---- NTS Discover (crate::nts): the addresses to fetch, and their answers read ----------
+
+/// An NTS address, as a C string: `kind` one of `mixtapes`, `genres`, `moods`, `recent`,
+/// `genre` and `mood` (`value` its ID), `search` (`value` the words) and `episode`
+/// (`value` its path); `offset` for lists. NULL for anything else.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_nts_url(kind: *const c_char, value: *const c_char, offset: usize) -> *mut c_char {
+    use crate::nts::{self, Browse};
+    ffi_or(null_mut(), || {
+        let value = cstr_to_str(value).unwrap_or_default().to_owned();
+        let url = match cstr_to_str(kind) {
+            Some("mixtapes") => Some(nts::mixtapes_url()),
+            Some("genres") => Some(nts::genres_url()),
+            Some("moods") => Some(nts::moods_url()),
+            Some("recent") => Some(Browse::Recent.url(offset)),
+            Some("genre") if !value.is_empty() => Some(Browse::Genre(value).url(offset)),
+            Some("mood") if !value.is_empty() => Some(Browse::Mood(value).url(offset)),
+            Some("search") if !value.trim().is_empty() => Some(Browse::Search(value).url(offset)),
+            Some("episode") => nts::episode_url(&value),
+            _ => None,
+        };
+        url.map_or(null_mut(), into_c_string)
+    })
+}
+
+/// How long what's read from `url` stays good, in ms.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_nts_fresh_ms(url: *const c_char) -> i64 {
+    ffi_or(0, || cstr_to_str(url).map_or(0, crate::nts::fresh_for_ms))
+}
+
+/// The Infinite Mixtapes in a `/mixtapes` answer as stations (`[Station]`), or those built
+/// in when `body` is NULL. NULL when `body` isn't one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_nts_mixtapes_json(body: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let mixtapes = match cstr_to_str(body) {
+            None if body.is_null() => crate::nts::bundled_mixtapes().to_vec(),
+            Some(b) => match crate::nts::parse_mixtapes(b) {
+                Ok(m) if !m.is_empty() => m,
+                _ => return null_mut(),
+            },
+            None => return null_mut(),
+        };
+        json_c_string(&mixtapes.iter().map(crate::nts::Mixtape::station).collect::<Vec<_>>())
+    })
+}
+
+/// The genres (or, `moods`, the moods) in an answer, as `[{"id","name"}]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_nts_tags_json(body: *const c_char, moods: bool) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let Some(body) = cstr_to_str(body) else { return null_mut() };
+        let read = if moods { crate::nts::parse_moods(body) } else { crate::nts::parse_genres(body) };
+        read.map_or(null_mut(), |t| json_c_string(&t))
+    })
+}
+
+/// A list of episodes, as `{"cards": [Card], "total"}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_nts_list_json(body: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || cstr_to_str(body).and_then(|b| crate::nts::parse_list(b).ok()).map_or(null_mut(), |l| json_c_string(&l)))
+}
+
+/// An episode, as `Episode` with `playlist_name` and, row by row of its tracklist, the
+/// song to search for (`songs`, null for a row that names none).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_nts_episode_json(body: *const c_char) -> *mut c_char {
+    ffi_or(null_mut(), || {
+        let Some(ep) = cstr_to_str(body).and_then(|b| crate::nts::parse_episode(b).ok()) else { return null_mut() };
+        let songs: Vec<Option<crate::nts::Song>> = ep.tracklist.iter().map(crate::nts::song_of).collect();
+        let mut v = serde_json::to_value(&ep).unwrap_or_default();
+        v["playlist_name"] = ep.playlist_name().into();
+        v["songs"] = serde_json::to_value(songs).unwrap_or_default();
+        json_c_string(&v)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,5 +827,59 @@ mod tests {
             assert!(ytm_radio_title(&session).is_null());
             assert!(!ytm_radio_start_body(&session, c"audio/mpeg".as_ptr(), 0));
         }
+    }
+
+    #[test]
+    fn nts_ffi_reads_mixtapes_lists_and_an_episode() {
+        let take = |p: *mut c_char| {
+            assert!(!p.is_null());
+            let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+            unsafe { crate::ffi::ytm_core_free_string(p) };
+            s
+        };
+        let json = |p: *mut c_char| serde_json::from_str::<serde_json::Value>(&take(p)).unwrap();
+        unsafe {
+            assert_eq!(take(ytm_nts_url(c"genre".as_ptr(), c"jazz".as_ptr(), 24)), "https://www.nts.live/api/v2/search/episodes?offset=24&limit=24&genres%5B%5D=jazz");
+            assert_eq!(take(ytm_nts_url(c"episode".as_ptr(), c"/shows/a/episodes/b".as_ptr(), 0)), "https://www.nts.live/api/v2/shows/a/episodes/b");
+            assert!(ytm_nts_url(c"episode".as_ptr(), c"/elsewhere".as_ptr(), 0).is_null());
+            assert!(ytm_nts_url(c"search".as_ptr(), c"  ".as_ptr(), 0).is_null());
+            assert_eq!(ytm_nts_fresh_ms(c"https://www.nts.live/api/v2/mixtapes".as_ptr()), 24 * 3_600_000);
+            // Built in, offline: the stations as the Mac has them.
+            let built_in = json(ytm_nts_mixtapes_json(ptr::null()));
+            assert_eq!(built_in.as_array().unwrap().len(), 16);
+            assert_eq!(built_in[0]["name"], "Poolside");
+            assert_eq!(built_in[0]["url"], "https://stream-mixtape-geo.ntslive.net/mixtape4");
+            assert!(ytm_nts_mixtapes_json(c"<html>".as_ptr()).is_null());
+            let moods = std::ffi::CString::new(include_str!("../nts/testdata/moods.json")).unwrap();
+            assert_eq!(json(ytm_nts_tags_json(moods.as_ptr(), true))[0]["id"], "sedative");
+            let list = std::ffi::CString::new(include_str!("../nts/testdata/recently-added.json")).unwrap();
+            assert_eq!(json(ytm_nts_list_json(list.as_ptr()))["cards"].as_array().unwrap().len(), 3);
+            let ep = std::ffi::CString::new(include_str!("../nts/testdata/episode-soup-to-nuts.json")).unwrap();
+            let ep = json(ytm_nts_episode_json(ep.as_ptr()));
+            assert_eq!(ep["playlist_name"], "Soup To Nuts w/ Maï-Linh · Dec 4, 2026");
+            assert_eq!(ep["tracklist"].as_array().unwrap().len(), ep["songs"].as_array().unwrap().len());
+            assert_eq!(ep["songs"][0], serde_json::json!({"title": "Bike Shed (Feat Yadava)", "artists": ["Contours"]}));
+            assert_eq!(ep["listen"][0]["source"], "soundcloud");
+        }
+    }
+
+    #[test]
+    fn a_kept_mixtape_says_what_it_plays_on_the_iphone_too() {
+        let dir = std::env::temp_dir().join(format!("ytm-nts-kept-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        unsafe {
+            let handle = crate::ffi::ytm_core_open(path.as_ptr());
+            assert!(!handle.is_null());
+            (*handle).db.add_radio_station("https://stream-mixtape-geo.ntslive.net/mixtape3", "Expansions").unwrap();
+            let p = ytm_core_radio_stations_json(handle);
+            let all: serde_json::Value = serde_json::from_str(std::ffi::CStr::from_ptr(p).to_str().unwrap()).unwrap();
+            crate::ffi::ytm_core_free_string(p);
+            let kept = all.as_array().unwrap().iter().find(|s| s["added"] == true).unwrap();
+            assert_eq!(kept["about"], "Jazz and its many mind-expanding variations.");
+            assert!(kept["logo"].is_string());
+            crate::ffi::ytm_core_close(handle);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

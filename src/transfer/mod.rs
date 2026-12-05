@@ -334,7 +334,7 @@ impl Transfer {
     fn find_resumable(&self) -> Option<Resumable> {
         let newest = std::fs::read_dir(self.dir()).ok()?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?;
         let s: Saved = serde_json::from_slice(&std::fs::read(newest.path()).ok()?).ok()?;
-        let source = if s.key == "liked" { Source::Liked } else { Source::Playlist(s.key.clone()) };
+        let source = Source::from_key(&s.key);
         Some(Resumable {
             source,
             name: s.name,
@@ -696,7 +696,7 @@ impl Transfer {
             }
             Saved {
                 version: SAVED_VERSION,
-                key: j.source.key().to_owned(),
+                key: j.source.key().into_owned(),
                 name: j.name.clone(),
                 dest: j.dest.clone(),
                 tracks: j.tracks.clone(),
@@ -708,7 +708,7 @@ impl Transfer {
                 reviewed: j.reviewed,
             }
         };
-        let path = self.path(&Source::parse_key(&saved.key));
+        let path = self.path(&Source::from_key(&saved.key));
         let write = || -> Result<()> {
             std::fs::create_dir_all(self.dir())?;
             let tmp = path.with_extension("json.tmp");
@@ -749,6 +749,22 @@ impl Transfer {
         Ok(())
     }
 
+    /// The Spotify playlist, or Liked Songs, to copy.
+    async fn read_spotify(&self, source: &Source) -> Result<spotify::Playlist> {
+        let cookie = self.cookie();
+        anyhow::ensure!(cookie.is_some() || *source != Source::Liked, crate::tr!("transfer-error-liked-signed-out"));
+        let client = spotify::Client::connect(cookie.as_deref(), &self.data_dir).await?;
+        let progress = |done: usize, total: usize| {
+            self.with_job(|j| j.read = (done, total));
+            self.wake();
+        };
+        match source {
+            Source::Playlist(id) => client.playlist(id, progress).await,
+            Source::Liked => client.liked(progress).await,
+            Source::Nts(_) => unreachable!("an NTS tracklist isn't read from Spotify"),
+        }
+    }
+
     async fn run(&self, api: &Arc<Api>, http: &reqwest::Client, ratings: &crate::backend::TransferRatings) -> Result<()> {
         anyhow::ensure!(api.account().is_some(), crate::tr!("transfer-youtube-sign-in"));
         let source = self.with_job(|j| j.source.clone());
@@ -769,18 +785,10 @@ impl Transfer {
             }),
             None => {
                 let t = Instant::now();
-                let cookie = self.cookie();
-                anyhow::ensure!(cookie.is_some() || source != Source::Liked, crate::tr!("transfer-error-liked-signed-out"));
-                let client = spotify::Client::connect(cookie.as_deref(), &self.data_dir).await?;
-                let progress = |done: usize, total: usize| {
-                    self.with_job(|j| j.read = (done, total));
-                    self.wake();
+                let mut playlist = match &source {
+                    Source::Nts(path) => from_tracklist(&crate::radio::nts::read_episode(http, &self.data_dir, path).await?)?,
+                    _ => self.read_spotify(&source).await?,
                 };
-                let playlist = match &source {
-                    Source::Playlist(id) => client.playlist(id, progress).await?,
-                    Source::Liked => client.liked(progress).await?,
-                };
-                let mut playlist = playlist;
                 // Dev hook: YTM_TRANSFER_LIMIT=<n> keeps the first n songs.
                 if let Some(n) = std::env::var("YTM_TRANSFER_LIMIT").ok().and_then(|n| n.parse().ok()) {
                     playlist.tracks.truncate(n);
@@ -884,7 +892,10 @@ impl Transfer {
         self.wake();
         let (ids, picked, dest) = self.with_job(|j| {
             if j.dest == Dest::Playlist(String::new()) {
-                j.dest = Dest::Playlist(crate::tr!("transfer-from-spotify", name = j.name.as_str()));
+                j.dest = Dest::Playlist(match j.source {
+                    Source::Nts(_) => j.name.clone(),
+                    _ => crate::tr!("transfer-from-spotify", name = j.name.as_str()),
+                });
             }
             let mut seen = HashSet::new();
             let ids: Vec<String> = j.results.iter().filter_map(Search::track).filter(|t| seen.insert(t.id.clone())).map(|t| t.id.clone()).collect();
@@ -923,13 +934,20 @@ impl Transfer {
                 .collect();
             (j.name.clone(), pairs)
         });
-        self.persist_spotify_metadata(
-            &pairs, ratings, &skipped_ratings,
-            #[cfg(test)]
-            |_| {},
-        );
+        // An NTS tracklist has none of Spotify's (when liked or added, album, release year)
+        // to keep; its songs came from a radio show, as the songs "What's this song?" names.
+        let origin = if matches!(source, Source::Nts(_)) {
+            crate::smart_playlist::Source::Radio
+        } else {
+            self.persist_spotify_metadata(
+                &pairs, ratings, &skipped_ratings,
+                #[cfg(test)]
+                |_| {},
+            );
+            crate::smart_playlist::Source::Spotify
+        };
         for (_, yt) in &pairs {
-            let _ = self.db.record_origin(&yt.id, crate::smart_playlist::Source::Spotify, &from);
+            let _ = self.db.record_origin(&yt.id, origin, &from);
         }
 
         // ---- Persist imported Spotify folder hierarchy and assign created YTM playlists
@@ -1295,10 +1313,18 @@ impl Transfer {
     }
 }
 
-impl Source {
-    fn parse_key(key: &str) -> Self {
-        if key == "liked" { Source::Liked } else { Source::Playlist(key.to_owned()) }
-    }
+/// An NTS episode's tracklist as a playlist to copy: each row that names a song, as a song
+/// search looks for it (see `ytm_core::nts::song_of`); the rest (unreleased "ID"s) left
+/// out, as Spotify's removed songs are. Named as the playlist made of it will be.
+fn from_tracklist(ep: &ytm_core::nts::Episode) -> Result<spotify::Playlist> {
+    let tracks: Vec<Track> = ep
+        .tracklist
+        .iter()
+        .filter_map(ytm_core::nts::song_of)
+        .map(|song| Track { name: song.title, artists: song.artists, ..Track::default() })
+        .collect();
+    anyhow::ensure!(!tracks.is_empty(), crate::tr!("transfer-error-no-tracklist"));
+    Ok(spotify::Playlist { name: ep.playlist_name(), skipped: ep.tracklist.len() - tracks.len(), tracks })
 }
 
 /// A signed-in request, tried up to three times: YouTube Music now and then refuses one
@@ -1652,6 +1678,93 @@ mod tests {
             }}]}}}}],
             "secondaryContents": {"sectionListRenderer": {"contents": [{"musicPlaylistShelfRenderer": {"contents": rows}}]}}
         }}})
+    }
+
+    /// A song row of a search answer, as YouTube Music sends it.
+    fn song_row(id: &str, title: &str, artist: &str) -> Value {
+        let run = |t: &str| json!({"text": t});
+        json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": id},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [run(title)]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [run(artist), run(" • "), run("3:58")]}}}
+            ]
+        }})
+    }
+
+    #[tokio::test]
+    async fn an_nts_tracklist_is_matched_and_saved_as_a_private_playlist_named_for_the_episode() {
+        let dir = std::env::temp_dir().join(format!("ytm-transfer-nts-{}", uuid::Uuid::new_v4()));
+        let path = "/shows/soup-to-nuts/episodes/soup-to-nuts-mai-lihn-4th-december-2026";
+        // The episode as its page read it: the transfer reads it from there, not from NTS.
+        let episode = json!({
+            "name": "Soup To Nuts w/ Maï-Linh", "show_alias": "soup-to-nuts", "episode_alias": "soup-to-nuts-mai-lihn-4th-december-2026",
+            "broadcast": "2026-12-04T11:00:00+00:00",
+            "embeds": {"tracklist": {"results": [
+                {"artist": "Vince Watson", "title": "Renaissance", "offset": 380},
+                {"artist": "ID", "title": "ID", "offset": 600},
+                {"artist": "Basement Jaxx", "title": "Urban Haze", "offset": 940},
+                {"artist": "Nobody Known", "title": "Never Released", "offset": 1200}
+            ]}}
+        });
+        crate::radio::nts::keep_for_test(&dir, &ytm_core::nts::episode_url(path).unwrap(), &episode.to_string());
+        let transfer = Transfer::new(&dir, Arc::new(|| {}), crate::library_db::LibraryDb::open(&dir).unwrap());
+        *transfer.job.lock().unwrap() = Some(Job::new(Source::Nts(path.into()), Dest::Playlist(String::new())));
+        // The stub: nothing reaches YouTube Music, and only one playlist may be made.
+        let created = Arc::new(Mutex::new(Vec::new()));
+        let api = Arc::new(Api::mocked({
+            let created = created.clone();
+            move |endpoint, body, _| match endpoint {
+                "search" => {
+                    let q = body["query"].as_str().unwrap_or_default();
+                    let rows: Vec<Value> = [("v-renaissance", "Renaissance", "Vince Watson"), ("v-urban-haze", "Urban Haze", "Basement Jaxx")]
+                        .into_iter()
+                        .filter(|(_, title, _)| q.contains(title))
+                        .map(|(id, title, artist)| song_row(id, title, artist))
+                        .collect();
+                    Ok(json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {"contents": rows}}]}}}}]}}}))
+                }
+                "playlist/create" => {
+                    created.lock().unwrap().push(body.clone());
+                    Ok(json!({"status": "STATUS_SUCCEEDED", "playlistId": "PL-made"}))
+                }
+                _ => Ok(json!({})),
+            }
+        }));
+        api.switch_mock_account("A");
+        let ratings = crate::backend::TransferRatings::mocked(api.epoch());
+        // The one song not found waits for a look, as a Spotify one would: left out.
+        let http = reqwest::Client::new();
+        let run = transfer.run(&api, &http, &ratings);
+        let review = async {
+            while transfer.with_job(|j| j.phase != Phase::Review) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(transfer.with_job(|j| j.doubts.iter().map(|d| j.tracks[d.index].name.clone()).collect::<Vec<_>>()), ["Never Released"]);
+            transfer.decide(0, Decision::Skip);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(run, review) }).await.expect("the transfer must finish");
+        result.unwrap();
+        let made = created.lock().unwrap().clone();
+        assert_eq!(made, [json!({"title": "Soup To Nuts w/ Maï-Linh · Dec 4, 2026", "description": "", "privacyStatus": "PRIVATE", "videoIds": ["v-renaissance", "v-urban-haze"]})]);
+        transfer.with_job(|j| {
+            assert_eq!(j.phase, Phase::Done);
+            // The "ID" row names no song: left out, not searched for.
+            assert_eq!((j.tracks.len(), j.not_songs), (3, 1));
+            assert_eq!(j.summary.as_ref().unwrap().playlists, ["PL-made"]);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_nts_episode_is_filed_and_picked_up_by_its_own_key() {
+        let source = Source::Nts("/shows/soup-to-nuts/episodes/soup-to-nuts-mai-lihn-4th-december-2026".into());
+        assert_eq!(source.key(), "nts.soup-to-nuts.soup-to-nuts-mai-lihn-4th-december-2026");
+        assert_eq!(Source::from_key(&source.key()), source);
+        assert_eq!(Source::from_key("liked"), Source::Liked);
+        assert_eq!(Source::from_key("37i9dQZF1DXcBWIGoYBM5M"), Source::Playlist("37i9dQZF1DXcBWIGoYBM5M".into()));
+        let none = ytm_core::nts::Episode { tracklist: vec![ytm_core::nts::TrackRow { artist: "ID".into(), title: "ID".into(), offset_s: None }], ..Default::default() };
+        assert!(from_tracklist(&none).is_err());
     }
 
     fn test_transfer() -> Arc<Transfer> {

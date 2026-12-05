@@ -389,6 +389,10 @@ fn utc_date(ms: i64) -> Option<NaiveDate> {
 }
 
 /// Readable text: entities decoded, tags dropped, on one line.
+pub(crate) fn clean_text(text: &str) -> String {
+    clean(text)
+}
+
 fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

@@ -1556,6 +1556,9 @@ impl App {
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
             Ok("radio") => app.go(Page::Radio),
+            // Radio's NTS view, or an episode in it by its path ("nts:/shows/…/episodes/…").
+            Ok("nts") => radio::show_nts(&mut app, None),
+            Ok(p) if p.starts_with("nts:") => radio::show_nts(&mut app, Some(p[4..].to_owned())),
             Ok(p) if p.starts_with("album:") => app.go(Page::Album(p[6..].to_owned())),
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),

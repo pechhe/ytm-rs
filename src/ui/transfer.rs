@@ -75,6 +75,18 @@ fn spotify_thumbs(art: &Option<String>) -> Vec<Thumb> {
 }
 
 /// The Spotify logo: a green rounded square with its three arcs.
+/// The badge for a job's source: an NTS tracklist's is the radio, in the app's own
+/// colors (NTS's mark isn't ours to draw); anything else came from Spotify.
+fn source_badge(ui: &Ui, rect: Rect, from_nts: bool) {
+    if from_nts {
+        ui.painter().rect_filled(rect, rect.width() * 0.27, theme::text());
+        let glyph = theme::icon::RADIO.to_string();
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, theme::icon_font(rect.width() * 0.66), theme::bg());
+    } else {
+        badge(ui, rect);
+    }
+}
+
 fn badge(ui: &Ui, rect: Rect) {
     ui.painter().rect_filled(rect, rect.width() * 0.27, SPOTIFY);
     let s = rect.width() / 24.0;
@@ -133,16 +145,35 @@ fn big_button(ui: &mut Ui, label: &str, accent: Color32, enabled: bool, width: f
     enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-fn breadcrumb(app: &mut App, ui: &mut Ui) {
-    let g = widgets::galley(ui, &[crate::tr!("settings-title"), crate::tr!("settings-connections"), crate::tr!("transfer-title")].join(" › "), theme::regular(13.0), theme::text_dim(), 400.0);
+/// Where the transfer was started from, to go back to: Settings, or the NTS episode.
+fn breadcrumb(app: &mut App, ui: &mut Ui, from: Option<&Source>) {
+    let nts = match from {
+        Some(Source::Nts(path)) => Some(path.clone()),
+        _ => None,
+    };
+    let (trail, back) = match &nts {
+        Some(_) => (vec![crate::tr!("radio-title"), crate::tr!("radio-view-nts")], crate::tr!("transfer-back-nts")),
+        None => (vec![crate::tr!("settings-title"), crate::tr!("settings-connections"), crate::tr!("transfer-title")], crate::tr!("transfer-back-settings")),
+    };
+    let g = widgets::galley(ui, &trail.join(" › "), theme::regular(13.0), theme::text_dim(), 400.0);
     let (rect, resp) = ui.allocate_exact_size(g.size(), Sense::click());
-    let resp = named(resp, crate::tr!("transfer-back-settings")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = named(resp, back).on_hover_cursor(egui::CursorIcon::PointingHand);
     let c = if resp.hovered() { theme::text() } else { theme::text_dim() };
     ui.painter().galley(rect.min, g, c);
-    if resp.clicked() {
+    if resp.clicked() && nts.is_some() {
+        super::radio::show_nts(app, nts);
+    } else if resp.clicked() {
         app.settings_tab = super::pages::SettingsTab::Connections;
         app.settings_page = true;
         app.actions.push(Action::Go(Page::Settings));
+    }
+}
+
+/// The first step, as the progress names it: reading the Spotify playlist, or the tracklist.
+fn read_from(source: &Source) -> &'static str {
+    match source {
+        Source::Nts(_) => crate::tr!("transfer-read-from-nts"),
+        _ => crate::tr!("transfer-read-from-spotify"),
     }
 }
 
@@ -205,7 +236,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
     let xfer = app.transfer.clone();
     let accent = app.accent_color();
     ui.add_space(6.0);
-    breadcrumb(app, ui);
+    breadcrumb(app, ui, None);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
@@ -321,7 +352,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                                 if pill(ui, &label, None, false).clicked() {
                                     let items: Vec<BatchItem> = library
                                         .iter()
-                                        .filter(|e| app.xfer.selected.contains(e.source.key()))
+                                        .filter(|e| app.xfer.selected.contains(e.source.key().as_ref()))
                                         .map(to_batch_item)
                                         .collect();
                                     if !items.is_empty() {
@@ -532,7 +563,7 @@ fn source_row(app: &mut App, ui: &mut Ui, e: &Entry, selected: bool, accent: Col
         meta.push_str(&crate::tr!("transfer-folder-badge", name = folder.as_str()));
     }
     text_at(ui, pos2(x, rect.center().y + 2.0), &meta, theme::regular(13.0), theme::text_dim(), tw - 28.0);
-    let key = e.source.key().to_owned();
+    let key = e.source.key().into_owned();
     let mut checked = app.xfer.selected.contains(&key);
     let cb_rect = Rect::from_center_size(pos2(rect.right() - 50.0, rect.center().y), vec2(20.0, 20.0));
     if ui.put(cb_rect, egui::Checkbox::without_text(&mut checked)).changed() {
@@ -658,8 +689,10 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     let Some(job) = guard.as_ref() else { return };
 
     ui.add_space(6.0);
-    breadcrumb(app, ui);
+    breadcrumb(app, ui, Some(&job.source));
+    let from_nts = matches!(job.source, Source::Nts(_));
     let title = match job.phase {
+        Phase::Reading if job.name.is_empty() && from_nts => crate::tr!("transfer-reading-nts").to_owned(),
         Phase::Reading if job.name.is_empty() => crate::tr!("transfer-reading-spotify").to_owned(),
         Phase::Reading => crate::tr!("transfer-reading-name", name = job.name.as_str()),
         Phase::Saving => match &job.dest {
@@ -712,7 +745,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     let total = job.tracks.len();
     let searched = job.searched();
     let (big, of, frac, eta) = match job.phase {
-        Phase::Reading => (fmt_n(job.read.0), progress_of(job.read.1, crate::tr!("transfer-read-from-spotify")), job.read.0 as f32 / job.read.1.max(1) as f32, None),
+        Phase::Reading => (fmt_n(job.read.0), progress_of(job.read.1, read_from(&job.source)), job.read.0 as f32 / job.read.1.max(1) as f32, None),
         Phase::Saving if job.waiting => ("…".to_owned(), crate::tr!("transfer-waiting-for-likes").to_owned(), 0.0, None),
         Phase::Saving if let Some((done, of)) = job.redo => (
             fmt_n(done),
@@ -764,8 +797,8 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
         // Steps
         let steps = [
             (Phase::Reading, match job.read_secs {
-                Some(s) => format!("{} · {}", crate::tr!("transfer-read-from-spotify"), crate::tr!("transfer-seconds", count = format!("{s:.1}"))),
-                None => crate::tr!("transfer-read-from-spotify").to_owned(),
+                Some(s) => format!("{} · {}", read_from(&job.source), crate::tr!("transfer-seconds", count = format!("{s:.1}"))),
+                None => read_from(&job.source).to_owned(),
             }),
             (Phase::Searching, crate::tr!("transfer-search-youtube").to_owned()),
             (Phase::Checking, crate::tr!("transfer-check-doubtful").to_owned()),
@@ -850,7 +883,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     let mut acts = Vec::new();
     egui::Frame::new().fill(theme::glass_panel(0.04)).corner_radius(theme::panel_radius()).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        list_header(ui);
+        list_header(ui, from_nts);
         if rows.is_empty() {
             ui.add_space(10.0);
             dim(ui, crate::tr!("nav-empty"));
@@ -911,12 +944,12 @@ fn columns(rect: Rect) -> (f32, f32, f32, f32, f32) {
     (num, sp, arrow, yt, status.max(yt + 40.0))
 }
 
-fn list_header(ui: &mut Ui) {
+fn list_header(ui: &mut Ui, from_nts: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     let (num, sp, _, yt, status) = columns(rect);
     let c = theme::text_faint();
     let f = theme::bold(11.0);
-    for (x, t) in [(num, "#"), (sp, "SPOTIFY"), (yt, "YOUTUBE MUSIC"), (status, &crate::tr!("settings-status").to_uppercase())] {
+    for (x, t) in [(num, "#"), (sp, if from_nts { "NTS" } else { "SPOTIFY" }), (yt, "YOUTUBE MUSIC"), (status, &crate::tr!("settings-status").to_uppercase())] {
         ui.painter().text(pos2(x, rect.center().y), Align2::LEFT_CENTER, t, f.clone(), c);
     }
 }
@@ -1001,7 +1034,7 @@ fn review(app: &mut App, ui: &mut Ui) {
     let mut search = false;
 
     ui.add_space(6.0);
-    breadcrumb(app, ui);
+    breadcrumb(app, ui, Some(&job.source));
     let mut finish = false;
     let mut list = false;
     ui.horizontal(|ui| {
@@ -1122,7 +1155,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                     Decision::Pick(_) => crate::tr!("transfer-review-picked"),
                     Decision::Upload => crate::tr!("transfer-review-uploaded"),
                 }).map_or_else(String::new, |label| format!(" · {label}"));
-                ui.painter().text(pos2(x, head.top() + 1.0), Align2::LEFT_TOP, format!("{}{state}", crate::tr!("transfer-on-spotify-index", current = fmt_n(at + 1), total = fmt_n(total))).to_uppercase(), theme::bold(11.5), theme::text_faint());
+                ui.painter().text(pos2(x, head.top() + 1.0), Align2::LEFT_TOP, format!("{}{state}", if matches!(job.source, Source::Nts(_)) { crate::tr!("transfer-on-nts-index", current = fmt_n(at + 1), total = fmt_n(total)) } else { crate::tr!("transfer-on-spotify-index", current = fmt_n(at + 1), total = fmt_n(total)) }).to_uppercase(), theme::bold(11.5), theme::text_faint());
                 text_at(ui, pos2(x, head.top() + 17.0), &sp.name, theme::bold(21.0), theme::text(), tw);
                 let r = text_at(ui, pos2(x, head.top() + 45.0), &sp.artist_line(), theme::regular(14.0), theme::text_dim(), tw - 100.0);
                 if sp.local {
@@ -1389,9 +1422,13 @@ fn done(app: &mut App, ui: &mut Ui) {
     let Some(sum) = &job.summary else { return };
 
     ui.add_space(6.0);
-    breadcrumb(app, ui);
+    breadcrumb(app, ui, Some(&job.source));
     ui.add_space(16.0);
     let (mut open, mut another) = (false, false);
+    let nts = match &job.source {
+        Source::Nts(path) => Some(path.clone()),
+        _ => None,
+    };
     let cover: Vec<Thumb> = job.results.iter().find_map(|r| r.track().map(|t| t.thumbs.clone())).unwrap_or_default();
     let title = match &job.dest {
         Dest::Liked => crate::tr!("nav-liked-songs").to_owned(),
@@ -1416,14 +1453,15 @@ fn done(app: &mut App, ui: &mut Ui) {
         ui.vertical(|ui| {
             ui.set_width((ui.available_width() - 330.0).max(200.0));
             ui.add_space(22.0);
-            ui.label(RichText::new(crate::tr!("transfer-complete").to_uppercase()).font(theme::bold(13.0)).color(accent));
+            let complete = if nts.is_some() { crate::tr!("transfer-playlist-made") } else { crate::tr!("transfer-complete") };
+            ui.label(RichText::new(complete.to_uppercase()).font(theme::bold(13.0)).color(accent));
             ui.add_space(2.0);
             ui.label(RichText::new(&title).font(theme::bold(32.0)).color(theme::text()));
             ui.add_space(2.0);
             ui.label(RichText::new(&line).font(theme::regular(14.0)).color(theme::text_dim()));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            another = pill(ui, crate::tr!("transfer-another"), None, false).clicked();
+            another = pill(ui, if nts.is_some() { crate::tr!("transfer-back-nts") } else { crate::tr!("transfer-another") }, None, false).clicked();
             ui.add_space(8.0);
             open = pill(ui, if job.dest == Dest::Liked { crate::tr!("transfer-open-liked") } else { crate::tr!("transfer-open-playlist") }, Some(icon::PLAY), true).clicked();
         });
@@ -1502,17 +1540,20 @@ fn done(app: &mut App, ui: &mut Ui) {
         app.xfer.picked = None;
         app.xfer.link.clear();
         app.xfer.name_for = None;
+        if nts.is_some() {
+            super::radio::show_nts(app, nts);
+        }
     }
 }
 
 fn failed(app: &mut App, ui: &mut Ui, e: &str) {
     let xfer = app.transfer.clone();
-    ui.add_space(6.0);
-    breadcrumb(app, ui);
-    page_title(ui, crate::tr!("transfer-stopped"));
-    ui.add_space(10.0);
     // Only this transfer's own progress (one that failed before saving any has none).
     let source = xfer.job.lock().unwrap().as_ref().map(|j| j.source.clone());
+    ui.add_space(6.0);
+    breadcrumb(app, ui, source.as_ref());
+    page_title(ui, crate::tr!("transfer-stopped"));
+    ui.add_space(10.0);
     let resumable = xfer.resumable.lock().unwrap().clone().filter(|r| Some(&r.source) == source.as_ref());
     let (mut retry, mut close) = (false, false);
     settings_card(ui, |ui| {
@@ -1580,7 +1621,7 @@ const DONE_LINGER: f64 = 6.0;
 
 /// The card above Settings in the sidebar while a transfer runs, waits or just finished.
 pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon_x: f32) {
-    let (frac, status, needs_review) = {
+    let (frac, status, needs_review, from_nts) = {
         let guard = app.transfer.job.lock().unwrap();
         let Some(job) = guard.as_ref() else { return };
         let (frac, status) = match &job.phase {
@@ -1598,13 +1639,16 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
             Phase::Done => (1.0, crate::tr!("ui-done").to_owned()),
             Phase::Failed(_) => (0.0, crate::tr!("transfer-stopped-status").to_owned()),
         };
-        (frac, status, matches!(job.phase, Phase::Review))
+        (frac, status, matches!(job.phase, Phase::Review), matches!(job.source, Source::Nts(_)))
     };
+    let short_title = if from_nts { crate::tr!("transfer-short-title-nts") } else { crate::tr!("transfer-short-title") };
     let accent = app.accent_color();
     ui.add_space(6.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
-    let mut resp = named(resp, crate::tr!("transfer-short-title")).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if collapsed {
+    let mut resp = named(resp, short_title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if collapsed && from_nts {
+        resp = resp.on_hover_text(crate::tr!("transfer-sidebar-status-nts", status = status.as_str()));
+    } else if collapsed {
         resp = resp.on_hover_text(crate::tr!("transfer-sidebar-status", status = status.as_str()));
     } else if needs_review {
         resp = resp.on_hover_text(crate::tr!("transfer-sidebar-review-tip"));
@@ -1613,11 +1657,11 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
     ui.painter().rect_filled(rect, 12.0, theme::glass(0.06 + 0.04 * h));
     ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0, theme::glass(0.10)), egui::StrokeKind::Inside);
     let b = Rect::from_center_size(pos2(rect.left() + icon_x, rect.top() + 22.0), vec2(20.0, 20.0));
-    badge(ui, b);
+    source_badge(ui, b, from_nts);
     if fade > 0.0 {
         let c = theme::with_alpha(theme::text(), fade);
         let st = ui.painter().text(pos2(rect.right() - 12.0, rect.top() + 22.0), Align2::RIGHT_CENTER, &status, theme::regular(12.0), theme::with_alpha(if needs_review { accent } else { theme::text_dim() }, fade));
-        text_at(ui, pos2(rect.left() + 48.0, rect.top() + 14.0), crate::tr!("transfer-short-title"), theme::semibold(13.0), c, st.left() - rect.left() - 56.0);
+        text_at(ui, pos2(rect.left() + 48.0, rect.top() + 14.0), short_title, theme::semibold(13.0), c, st.left() - rect.left() - 56.0);
     }
     let bar = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 14.0), pos2(rect.right() - 12.0, rect.bottom() - 10.0));
     ui.painter().rect_filled(bar, 2.0, theme::glass(0.14));
@@ -1636,11 +1680,11 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     {
         app.xfer.link = l.to_owned();
     }
-    let (phase, name, doubts) = {
+    let (phase, name, doubts, from_nts) = {
         let guard = app.transfer.job.lock().unwrap();
         match guard.as_ref() {
-            Some(j) => (Some(j.phase.clone()), j.name.clone(), j.doubts.len()),
-            None => (None, String::new(), 0),
+            Some(j) => (Some(j.phase.clone()), j.name.clone(), j.doubts.len(), matches!(j.source, Source::Nts(_))),
+            None => (None, String::new(), 0, false),
         }
     };
     if let Some(t) = app.xfer.done_at.filter(|_| phase == Some(Phase::Done)) {
@@ -1658,15 +1702,19 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     }
     let on_page = app.page == Page::Transfer;
     match &phase {
+        Some(Phase::Review) if !on_page && from_nts => app.toast(crate::tr!("transfer-review-notice-nts", count = fmt_n(doubts))),
         Some(Phase::Review) if !on_page => app.toast(crate::tr!("transfer-review-notice", count = fmt_n(doubts))),
         Some(Phase::Done) => {
             // Liked Music and the sidebar's playlists changed.
             app.request_library();
             app.request_liked(true);
-            if !on_page {
+            if !on_page && from_nts {
+                app.toast(crate::tr!("transfer-complete-notice-nts", name = name.as_str()));
+            } else if !on_page {
                 app.toast(crate::tr!("transfer-complete-notice", name = name.as_str()));
             }
         }
+        Some(Phase::Failed(_)) if !on_page && from_nts => app.toast(crate::tr!("transfer-failed-notice-nts")),
         Some(Phase::Failed(_)) if !on_page => app.toast(crate::tr!("transfer-failed-notice")),
         _ => {}
     }

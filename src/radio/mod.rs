@@ -9,6 +9,7 @@ pub mod alerts;
 mod decode;
 mod ingest;
 pub mod logos;
+pub mod nts;
 mod output;
 pub mod shows;
 pub mod stations;

@@ -270,6 +270,7 @@ radio-add = Add
 radio-view-on-air = On air
 radio-view-stations = Stations
 radio-view-tape = Tape
+radio-view-nts = NTS
 radio-add-url-hint = https://…/stream
 radio-tape-empty = No songs on the tape yet. Turn on What's this song?
 radio-whats-this = What's this song?
@@ -294,6 +295,34 @@ radio-hours = { $h } h { $m } min
 radio-minutes = { $m } min
 radio-seconds = { $s } s
 radio-pick = Pick a station to start listening. You can rewind up to three hours once it's on.
+
+## NTS, under Radio
+
+nts-mixtapes = Infinite Mixtapes
+nts-mixtapes-about = NTS's non-stop themed streams. Rewind them and ask what's playing, as with any station.
+nts-episodes = Episodes
+nts-search-hint = Search NTS episodes
+nts-recent = Recently added
+# The words searched for, as the chip showing that search.
+nts-searched = “{ $query }”
+nts-genres = Genres
+nts-moods = Moods
+nts-none = No episodes found.
+nts-offline = Can't reach NTS right now.
+nts-more = Show more
+# Back from an episode to NTS's mixtapes and episodes.
+nts-back = NTS
+nts-make-playlist = Make playlist
+nts-make-playlist-tip = Find these songs on YouTube Music and save them as a private playlist
+nts-listen = Listen to the mix
+# { $place } is SoundCloud, Mixcloud or NTS.
+nts-listen-on = Opens the mix on { $place } in your browser
+nts-tracklist = Tracklist
+nts-tracks = { $count ->
+    [one] { $count } track
+   *[other] { $count } tracks
+}
+nts-no-tracklist = NTS has no tracklist for this episode.
 
 ## Radio shows
 
