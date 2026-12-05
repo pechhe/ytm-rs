@@ -15,6 +15,8 @@ const BUTTON_STEP: f32 = 40.0;
 const LABEL_GAP: f32 = 12.0;
 /// The Devices button's step, on macOS only, as on the song player.
 const DEVICES: f32 = if cfg!(target_os = "macos") { BUTTON_STEP } else { 0.0 };
+/// Listen together's step, as on the song player.
+const JAM: f32 = BUTTON_STEP;
 /// Between the middle and what's either side of it.
 const CLEAR: f32 = 16.0;
 /// The least room the station's name and the line under it keep before Live or how far
@@ -151,6 +153,9 @@ pub(in crate::ui) fn bar(app: &mut App, ui: &mut Ui, snap: &Snapshot, now: f64) 
         handoff::devices_menu(app, &devices);
         rx -= BUTTON_STEP;
     }
+    // Listen together, as on the song player.
+    shell::jam_button(app, ui, pos2(plan.jam_x, cy), dot_floor);
+    rx -= JAM;
     let vol = shell::volume_control(app, ui, full, rx, cy, plan.compact_vol);
     rx = vol.left() - GAP;
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(plan.right_start, cy - 20.0), pos2(rx, cy + 20.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -218,6 +223,8 @@ struct Plan {
     ask_icon: bool,
     /// Where the right-hand controls start.
     right_start: f32,
+    /// Listen together's middle, among them: after Stop and Devices.
+    jam_x: f32,
     art_x: f32,
     text_x: f32,
     text_w: f32,
@@ -244,7 +251,7 @@ impl Plan {
     /// leave the song player's place to keep Live.
     #[allow(clippy::too_many_arguments)]
     fn at(span: egui::Rangef, song_middle: bool, transport_x: f32, s: &Sizes, want: f32, room: f32, compact_vol: bool, ask_icon: bool, give: bool) -> Self {
-        let cluster = BUTTON_STEP + DEVICES + if compact_vol { 36.0 } else { 136.0 } + GAP + if ask_icon { 34.0 } else { s.ask };
+        let cluster = BUTTON_STEP + DEVICES + JAM + if compact_vol { 36.0 } else { 136.0 } + GAP + if ask_icon { 34.0 } else { s.ask };
         let right_start = span.max - cluster;
         let th = s.transport_half;
         let need_held = th + LABEL_GAP + s.held;
@@ -272,7 +279,8 @@ impl Plan {
         };
         let text_x = art_x + half_art + 14.0;
         let text_w = if song_middle { right_start - CLEAR - text_x } else { left - 20.0 - text_x }.max(24.0);
-        Self { cx, left, right, held: cx - left >= need_held, state: right - cx >= need_state, compact_vol, ask_icon, right_start, art_x, text_x, text_w }
+        let jam_x = span.max - BUTTON_STEP - DEVICES - 18.0;
+        Self { cx, left, right, held: cx - left >= need_held, state: right - cx >= need_state, compact_vol, ask_icon, right_start, jam_x, art_x, text_x, text_w }
     }
 }
 
@@ -412,6 +420,8 @@ mod tests {
             for window in [760.0, 900.0, 1200.0] {
                 let w = match c.player_bar {
                     crate::preset::PlayerBar::Floating => (window - 2.0 * c.bar_margin[0]).min(c.bar_max_px.unwrap_or(f32::INFINITY)),
+                    // On its own surface, inset from the window's sides.
+                    _ if theme.app.page_card => window - 2.0 * shell::CARD_GAP,
                     _ => window,
                 };
                 let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, c.bar_height));
@@ -421,6 +431,11 @@ mod tests {
                 assert!(p.state, "{at}: Live or how far behind shows ({p:?})");
                 assert!(p.text_w >= TEXT_MIN.min(70.0), "{at}: the station's name has room ({p:?})");
                 assert!(p.right <= p.right_start - CLEAR + 0.5, "{at}: the rewind clears the right-hand controls ({p:?})");
+                // Listen together among them, at the narrowest too: clear of the rewind (and
+                // of "What's this song?" and the volume, which start further left).
+                let jam_left = p.jam_x - 17.0;
+                let vol_and_ask = (if p.compact_vol { 36.0 } else { 136.0 }) + GAP + if p.ask_icon { 34.0 } else { s.ask * k };
+                assert!(jam_left >= p.right_start + vol_and_ask - 0.5 && p.jam_x + 17.0 <= grid.row.max.x - BUTTON_STEP - DEVICES + 3.0, "{at}: Listen together has its slot ({p:?})");
                 if grid.song_middle {
                     assert!(p.right <= p.art_x - grid.art_side / 2.0 - CLEAR + 0.5, "{at}: the rewind clears the station ({p:?})");
                 } else {

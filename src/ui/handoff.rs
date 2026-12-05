@@ -739,6 +739,32 @@ pub(super) fn devices_menu(app: &mut App, button: &egui::Response) {
     });
 }
 
+/// Where the remote bar's parts go across it.
+#[derive(Debug)]
+struct RemotePlace {
+    /// Play's middle, Previous and Next 55 points either side.
+    center: egui::Pos2,
+    cover_x: f32,
+    /// Where the lines beside the cover end.
+    text_end: f32,
+    /// Devices in the corner, Listen together beside it: their middles.
+    devices_x: f32,
+    jam_x: f32,
+}
+
+fn remote_place(grid: &shell::BarGrid) -> RemotePlace {
+    let center = if grid.song_middle { grid.transport } else { pos2(grid.row.center().x, grid.cy) };
+    let devices_x = grid.row.right() - 18.0;
+    let jam_x = devices_x - 40.0;
+    RemotePlace {
+        center,
+        cover_x: if grid.song_middle { (center.x + 96.0).max(grid.row.left()) } else { grid.row.left() },
+        text_end: if grid.song_middle { jam_x - 36.0 } else { center.x - 92.0 },
+        devices_x,
+        jam_x,
+    }
+}
+
 pub(super) fn remote_bar(app: &mut App, ui: &mut Ui, state: &State, now: f64) {
     use egui::{Sense, Vec2};
     let full = ui.max_rect();
@@ -746,9 +772,9 @@ pub(super) fn remote_bar(app: &mut App, ui: &mut Ui, state: &State, now: f64) {
     let grid = shell::bar_grid(chrome, full);
     let accent = app.accent_color();
     let song = state.track.as_ref().map(display_track);
-    let center = if grid.song_middle { grid.transport } else { pos2(grid.row.center().x, grid.cy) };
-    let cover_x = if grid.song_middle { (center.x + 96.0).max(grid.row.left()) } else { grid.row.left() };
-    let art = Rect::from_min_size(pos2(cover_x, grid.cy - grid.art_side / 2.0), Vec2::splat(grid.art_side));
+    let place = remote_place(&grid);
+    let center = place.center;
+    let art = Rect::from_min_size(pos2(place.cover_x, grid.cy - grid.art_side / 2.0), Vec2::splat(grid.art_side));
     let thumbs = song.as_ref().map_or(&[][..], |track| track.thumbs.as_slice());
     let radius = chrome.thumb_radius.unwrap_or_else(theme::thumb_radius);
     if thumbs.is_empty() {
@@ -758,7 +784,7 @@ pub(super) fn remote_bar(app: &mut App, ui: &mut Ui, state: &State, now: f64) {
         widgets::paint_cover(ui, art, thumbs, radius, 1.0);
     }
     let x = art.right() + 12.0;
-    let w = (if grid.song_middle { grid.row.right() - 54.0 } else { center.x - 92.0 }) - x;
+    let w = place.text_end - x;
     if w > 0.0 {
         let label = if state.playing {
             tr!("handoff-playing-on", device = state.device.name.as_str())
@@ -816,11 +842,44 @@ pub(super) fn remote_bar(app: &mut App, ui: &mut Ui, state: &State, now: f64) {
     if shell::play_button(app, ui, center, state.playing, false, now, 48.0).clicked() {
         next_event = Some(play_command(state.playing));
     }
-    let anchor = Rect::from_center_size(pos2(grid.row.right() - 18.0, grid.cy), Vec2::splat(34.0));
+    shell::jam_button(app, ui, pos2(place.jam_x, grid.cy), full.bottom());
+    let anchor = Rect::from_center_size(pos2(place.devices_x, grid.cy), Vec2::splat(34.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(anchor));
     let button = widgets::icon_button(&mut child, icon::MONITOR_SPEAKER, 18.0, tr!("handoff-devices"), true);
     devices_menu(app, &button);
     if let Some(command) = next_event {
         send(app, Event::SendCommand(command));
+    }
+}
+
+#[cfg(test)]
+mod remote_bar_tests {
+    use super::{remote_place, shell};
+    use egui::{Pos2, Rect, vec2};
+
+    /// In every theme, down to the narrowest window, Listen together has its place on the
+    /// remote bar beside Devices, clear of Next and of the song's lines.
+    #[test]
+    fn listen_together_keeps_its_place_on_the_remote_bar() {
+        for theme in crate::preset::all() {
+            let c = &theme.chrome;
+            for window in [760.0, 900.0, 1200.0] {
+                let w = match c.player_bar {
+                    crate::preset::PlayerBar::Floating => (window - 2.0 * c.bar_margin[0]).min(c.bar_max_px.unwrap_or(f32::INFINITY)),
+                    _ if theme.app.page_card => window - 2.0 * shell::CARD_GAP,
+                    _ => window,
+                };
+                let grid = shell::bar_grid(c, Rect::from_min_size(Pos2::ZERO, vec2(w, c.bar_height)));
+                let p = remote_place(&grid);
+                let at = format!("{} at {window} px", theme.id);
+                let jam_left = p.jam_x - 17.0;
+                assert!(p.jam_x + 17.0 <= p.devices_x - 17.0, "{at}: clear of Devices ({p:?})");
+                assert!(p.center.x + 55.0 + 20.0 <= jam_left, "{at}: clear of Next ({p:?})");
+                assert!(p.text_end <= jam_left, "{at}: clear of the song's lines ({p:?})");
+                if grid.song_middle {
+                    assert!(p.text_end - (p.cover_x + grid.art_side + 12.0) >= 70.0, "{at}: the song's lines have room ({p:?})");
+                }
+            }
+        }
     }
 }

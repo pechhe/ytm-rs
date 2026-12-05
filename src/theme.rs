@@ -133,6 +133,90 @@ pub fn surface_fill() -> Color32 {
     filed(F_SURFACE).unwrap_or(if light() { Color32::from_rgb(252, 251, 253) } else { Color32::from_rgb(28, 24, 32) })
 }
 
+/// The quiet layer under a page card (`app.page_card`): top and bottom of its gradient, a
+/// peach-tinted grey in light mode, a deeper plum-black in dark.
+pub fn chrome() -> [Color32; 2] {
+    chrome_in(light())
+}
+
+fn chrome_in(light: bool) -> [Color32; 2] {
+    if light { [Color32::from_rgb(238, 232, 230), Color32::from_rgb(226, 218, 216)] } else { [Color32::from_rgb(25, 21, 27), Color32::from_rgb(14, 11, 16)] }
+}
+
+/// The page card: near-white in light mode, raised above the chrome in dark.
+pub fn card() -> Color32 {
+    card_in(light())
+}
+
+fn card_in(light: bool) -> Color32 {
+    if light { Color32::from_rgb(253, 252, 251) } else { Color32::from_rgb(32, 28, 35) }
+}
+
+/// What's raised out of a tray on the chrome: the selected area in the sidebar.
+pub fn raised() -> Color32 {
+    raised_in(light())
+}
+
+fn raised_in(light: bool) -> Color32 {
+    if light { Color32::WHITE } else { Color32::from_rgb(60, 54, 64) }
+}
+
+/// The surfaces a focus ring can sit on, in light or dark mode: the chrome from top to
+/// bottom, the page card, what's raised in a tray, and the pages' background.
+fn ring_surfaces(light: bool, bg: Color32) -> [Color32; 5] {
+    let [top, bottom] = chrome_in(light);
+    [top, bottom, card_in(light), raised_in(light), bg]
+}
+
+/// The ring on what has keyboard focus, in `c` (a theme's, or the accent): darkened on
+/// light pages or lightened on dark ones as far as it takes to reach 3:1 on every surface
+/// it can sit on, or else the text's colour.
+pub fn focus_ring_color(c: Color32) -> Color32 {
+    legible_on(c, &ring_surfaces(light(), bg()), light(), text())
+}
+
+/// `c`, mixed with black (`light`) or white only as far as it takes to reach 3:1 against
+/// each of `surfaces`; `fallback` where even that doesn't.
+fn legible_on(c: Color32, surfaces: &[Color32], light: bool, fallback: Color32) -> Color32 {
+    const RATIO: f32 = 3.0;
+    let reads = |c: Color32| surfaces.iter().all(|&s| contrast(c, s) >= RATIO);
+    if reads(c) {
+        return c;
+    }
+    let toward = if light { Color32::BLACK } else { Color32::WHITE };
+    if !reads(toward) {
+        return fallback;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..10 {
+        let mid = (lo + hi) / 2.0;
+        if reads(lerp_color(c, toward, mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp_color(c, toward, hi)
+}
+
+/// The page card's hairline edge.
+pub fn card_edge() -> Color32 {
+    if light() { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(14) }
+}
+
+/// The shadow of a surface on the chrome (the page card, the player bar): faint, straight
+/// down and close in, so it reads as a sheet resting there rather than glowing over it.
+pub fn card_shadow() -> egui::epaint::Shadow {
+    let a = if light() { 14 } else { 70 };
+    egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(a) }
+}
+
+/// The player bar's own surface on the chrome: apart from both the sidebar's chrome and
+/// the page card.
+pub fn bar_surface() -> Color32 {
+    if light() { Color32::from_rgb(249, 246, 244) } else { Color32::from_rgb(39, 34, 43) }
+}
+
 fn luma(c: Color32) -> f32 {
     0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
 }
@@ -1774,6 +1858,30 @@ fn visuals() -> egui::Visuals {
 
 #[cfg(test)]
 mod tests {
+    /// A custom accent of black or white still makes a focus ring at least 3:1 on every
+    /// surface it can sit on, in light mode and dark; one that reads already is kept.
+    #[test]
+    fn focus_ring_reaches_three_to_one_in_both_modes() {
+        use super::{BG, BG_LIGHT, Color32, TEXT, TEXT_LIGHT, contrast, legible_on, ring_surfaces};
+        for light in [false, true] {
+            let surfaces = ring_surfaces(light, if light { BG_LIGHT } else { BG });
+            let text = if light { TEXT_LIGHT } else { TEXT };
+            for accent in [Color32::BLACK, Color32::WHITE, Color32::from_rgb(0xfb, 0x5b, 0x70), Color32::from_rgb(0xf5, 0xe6, 0x9a)] {
+                let ring = legible_on(accent, &surfaces, light, text);
+                for s in surfaces {
+                    assert!(contrast(ring, s) >= 3.0, "light: {light}, accent {accent:?}: ring {ring:?} is {:.2}:1 on {s:?}", contrast(ring, s));
+                }
+            }
+            // Already 3:1 everywhere: unchanged.
+            let strong = if light { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(240, 240, 240) };
+            assert_eq!(legible_on(strong, &surfaces, light, text), strong);
+        }
+        // Surfaces nothing lighter reaches 3:1 on (a near-white theme file over a dark
+        // chrome): the text's colour.
+        let grey = [Color32::from_gray(118), Color32::from_gray(250)];
+        assert_eq!(legible_on(Color32::from_gray(120), &grey, false, TEXT), TEXT);
+    }
+
     use super::*;
 
     #[test]

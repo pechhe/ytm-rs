@@ -66,6 +66,27 @@ nav-library-sign-in = Sign in to see your playlists, liked songs and history.
 nav-upload-music = Upload music
 nav-upload-drop = Or drop audio files anywhere on the window. MP3, M4A, FLAC, OGG and WMA.
 nav-no-uploads = No uploads yet
+nav-drop-upload = { $count ->
+    [one] Drop to upload this song to your library
+   *[other] Drop to upload { $count } songs to your library
+}
+nav-drop-stage = { $count ->
+    [one] Drop to add this song to the Uploader
+   *[other] Drop to add { $count } songs to the Uploader
+}
+nav-drop-none = { $count ->
+    [one] This file can't be uploaded
+   *[other] These files can't be uploaded
+}
+nav-drop-formats = MP3, M4A, FLAC, OGG and WMA
+nav-drop-stage-formats = MP3, M4A, FLAC, OGG, WMA, WAV, AIFF, Opus and ALAC
+nav-drop-only-audio = Only audio files can be uploaded: { $formats }
+nav-drop-staged-until-sign-in = They wait in the Uploader until you sign in.
+nav-drop-skipped = { $count ->
+    [one] 1 file that isn't audio will be skipped
+   *[other] { $count } files that aren't audio will be skipped
+}
+nav-open-uploader = Open Uploader
 nav-open-folder = Open folder
 nav-kept-playlists = Kept playlists
 nav-all-downloads = All downloads

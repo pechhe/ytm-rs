@@ -53,6 +53,30 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     }
 }
 
+/// A station's chip: its logo (or its tile, where it has none) before its name, the one
+/// on filled like a selected chip.
+fn logo_chip(ui: &mut Ui, station: &Station, on: bool) -> egui::Response {
+    const LOGO: f32 = 20.0;
+    const PAD: f32 = 7.0;
+    let chips = &crate::preset::active().app.chip_look;
+    let weight = if on { chips.selected_weight.unwrap_or(chips.weight) } else { chips.weight };
+    let text = widgets::galley(ui, &station.name, theme::weighted(weight, 13.5), Color32::PLACEHOLDER, f32::INFINITY);
+    let (rect, resp) = ui.allocate_exact_size(vec2(PAD + LOGO + PAD + text.size().x + 14.0, chips.height), Sense::click());
+    let resp = widgets::named(resp, &station.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), on, 0.2);
+    let look = crate::preset::active();
+    let radius = look.app.chip_radius.unwrap_or((look.chrome.radius * 0.55).clamp(4.0, 17.0));
+    let off = theme::glass(chips.fill.unwrap_or(0.09) + chips.hover.unwrap_or(0.06) * h);
+    ui.painter().rect_filled(rect, radius, theme::lerp_color(off, theme::text(), s));
+    widgets::focus_ring(ui, &resp, rect, radius);
+    let logo = Rect::from_min_size(pos2(rect.left() + PAD, rect.center().y - LOGO / 2.0), vec2(LOGO, LOGO));
+    station_art(ui, logo, &station.name, Art::of(station, on));
+    let fg = theme::lerp_color(theme::text(), theme::on_text(), s);
+    ui.painter().galley(pos2(logo.right() + PAD, rect.center().y - text.size().y / 2.0), text, fg);
+    resp
+}
+
 fn station_chips(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let on_url = snap.station.as_ref().map(|s| s.url.clone());
     let mut pick = None;
@@ -61,7 +85,8 @@ fn station_chips(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for s in all_stations(app) {
             let on = on_url.as_deref() == Some(&s.url);
-            let response = widgets::chip(ui, &s.name, on);
+            // Its logo before its name, or its tile where it has none.
+            let response = logo_chip(ui, &s, on);
             if s.added {
                 widgets::right_click_menu(&response).show(|ui| {
                     widgets::menu_body(ui, 180.0);

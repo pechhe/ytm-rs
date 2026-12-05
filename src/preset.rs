@@ -1417,6 +1417,9 @@ pub struct AppStyle {
     pub accent_controls: bool,
     /// Pages sit on a layered sheet over the background: its white alpha and top-left radius.
     pub sheet: Option<[f32; 2]>,
+    /// The pages sit on one rounded card, inset from the window's edges, over a quiet
+    /// chrome that the sidebar and a docked player bar sit on directly.
+    pub page_card: bool,
     /// Every weight of interface text in bold.
     pub all_bold: bool,
     pub controls: Controls,
@@ -1927,6 +1930,7 @@ impl Default for AppStyle {
             hide_scrollbars: false,
             accent_controls: false,
             sheet: None,
+            page_card: false,
             all_bold: false,
             controls: Controls::default(),
             nav_item: NavItem::default(),
