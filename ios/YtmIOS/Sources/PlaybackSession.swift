@@ -85,7 +85,9 @@ final class PlaybackSession: ObservableObject {
     }
 
     func activate(_ next: Owner) throws {
-        try session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
+        // Playback already routes to AirPlay and Bluetooth speakers. Those options are only
+        // valid for playAndRecord: on a phone, asking for them here fails with OSStatus -50.
+        try session.setCategory(.playback, mode: .default)
         try session.setActive(true)
         if owner != next {
             let previous = current
