@@ -19,6 +19,38 @@ struct HandoffTrack: Codable, Equatable {
     let album: String?
     let artwork_url: String?
     let duration_ms: UInt64
+    /// The first credited artist's page (`UC…`), if the sender knows it. Optional on the
+    /// wire: an older peer neither sends nor reads it, and the core drops one that isn't an id.
+    var artist_id: String? = nil
+    /// The first credited artist's name, if the sender knows it: `artists` is the credit as
+    /// shown, which can name several in one ("Diplo & DJ Fresh"). Optional on the wire, as
+    /// `artist_id`.
+    var first_artist: String? = nil
+
+    /// `artist_id`, if it's an id: as the core's, 1–64 letters, digits, `_` and `-`.
+    var artistID: String? {
+        artist_id.flatMap { id in (1...64).contains(id.utf8.count) && id.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F || b == 0x2D } ? id : nil }
+    }
+}
+
+extension HandoffTrack {
+    private enum CodingKeys: String, CodingKey {
+        case video_id, title, artists, album, artwork_url, duration_ms, artist_id, first_artist
+    }
+
+    /// As synthesized, but an `artist_id` or `first_artist` that isn't a string (a number,
+    /// say) reads as none rather than losing the State, as the core reads it, as does an
+    /// empty name.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(video_id: try c.decode(String.self, forKey: .video_id), title: try c.decode(String.self, forKey: .title),
+                  artists: try c.decode([String].self, forKey: .artists), album: try c.decodeIfPresent(String.self, forKey: .album),
+                  artwork_url: try c.decodeIfPresent(String.self, forKey: .artwork_url), duration_ms: try c.decode(UInt64.self, forKey: .duration_ms),
+                  artist_id: (try? c.decodeIfPresent(String.self, forKey: .artist_id)) ?? nil,
+                  first_artist: ((try? c.decodeIfPresent(String.self, forKey: .first_artist)) ?? nil)
+                      .flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 })
+    }
 }
 
 struct HandoffRadio: Codable, Equatable {
@@ -92,7 +124,7 @@ extension HandoffState {
         if out.coreJSONSize > budget, var track = out.track {
             track = HandoffTrack(video_id: track.video_id, title: Self.clip(track.title), artists: track.artists.prefix(3).map { Self.clip($0) },
                                  album: track.album.map { Self.clip($0) }, artwork_url: track.artwork_url.flatMap { $0.utf8.count <= 1_024 ? $0 : nil },
-                                 duration_ms: track.duration_ms)
+                                 duration_ms: track.duration_ms, artist_id: track.artistID)
             out.track = track
             out.context_name = out.context_name.map { Self.clip($0) }
         }

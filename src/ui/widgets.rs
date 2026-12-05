@@ -8,6 +8,19 @@ use crate::model::{Card, CoverKind, Link, Target, Thumb, Track, pick_thumb, size
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
 
+/// Where Go to Artist goes: the first credited artist's page (an upload's, its uploads
+/// page), or, without their link (only a later one of them linked, as "DJ Fresh & Diplo"
+/// with Diplo's alone, or none, as a song kept from before links were), a search for their
+/// name, never another artist's page. An upload or a file without a link has nowhere to go.
+pub fn go_to_artist(t: &Track) -> Option<Action> {
+    let first = t.artists.first()?;
+    if let Some(id) = &first.id {
+        return Some(Action::Open(Target::Artist(id.clone())));
+    }
+    let name = t.first_artist_name().unwrap_or(&first.name).trim();
+    (!t.uploaded_or_local() && !name.is_empty()).then(|| Action::Go(super::Page::Search(name.to_owned())))
+}
+
 /// The pointer is over `resp` with no other layer on top there. egui's own `contains_pointer`
 /// looks past the edge of a thin target on a higher layer (the progress line's, just above
 /// the player bar), so whatever's under it would light up as if pointed at.
@@ -1019,7 +1032,12 @@ pub(super) fn card_with(ui: &mut Ui, c: CardView<'_>, width: f32, liked: bool, p
         download_mark(ui, rect.left(), sub_y + 8.0, 1.0);
     }
     let secondary = theme::with_alpha(theme::text_dim(), cl.subtitle_alpha);
-    linked_text(ui, pos2(rect.left() + mark_w, sub_y), c.subtitle, c.links, theme::regular(13.0), secondary, width - 36.0 - mark_w, acts);
+    // A release's year before its artists, so a long name never hides it.
+    let subtitle = match c.target {
+        Some(Target::Album(_)) => std::borrow::Cow::Owned(crate::model::release_subtitle(c.subtitle, c.links, None, None)),
+        _ => std::borrow::Cow::Borrowed(c.subtitle),
+    };
+    linked_text(ui, pos2(rect.left() + mark_w, sub_y), &subtitle, c.links, theme::regular(13.0), secondary, width - 36.0 - mark_w, acts);
     if let Some(caption) = extras.caption {
         text_at(ui, pos2(rect.left(), sub_y + 18.0), caption, theme::regular(12.0), secondary, width);
     }
@@ -1466,7 +1484,8 @@ pub fn song_actions_rest(ui: &mut Ui, t: &Track, album: Option<&str>, acts: &mut
         acts.push(Action::Radio(t.clone()));
     }
     let album = go_to_album(t, album);
-    if album.is_some() || t.first_artist_id().is_some() {
+    let artist = go_to_artist(t);
+    if album.is_some() || artist.is_some() {
         menu_divider(ui);
     }
     if let Some(id) = album
@@ -1474,10 +1493,11 @@ pub fn song_actions_rest(ui: &mut Ui, t: &Track, album: Option<&str>, acts: &mut
     {
         acts.push(Action::Open(Target::Album(id)));
     }
-    if let Some(id) = t.first_artist_id()
-        && menu_action(ui, Some(icon::USER), crate::tr!("player-go-to-artist")) {
-            acts.push(Action::Open(Target::Artist(id.to_owned())));
-        }
+    if let Some(go) = artist
+        && menu_action(ui, Some(icon::USER), crate::tr!("player-go-to-artist"))
+    {
+        acts.push(go);
+    }
     if crate::jam::is_video_id(&t.id) && menu_action(ui, Some(icon::MUSIC), crate::tr!("ui-song-info")) {
         acts.push(Action::SongInfo(t.clone()));
     }
@@ -2930,5 +2950,48 @@ mod go_to_album_tests {
     fn without_an_album_there_is_no_go_to_album() {
         let t = Track { id: "F9apex1lPEw".into(), video: true, ..Default::default() };
         assert_eq!(go_to_album(&t, None), None);
+    }
+}
+
+#[cfg(test)]
+mod go_to_artist_tests {
+    use super::go_to_artist;
+    use crate::model::{Link, Target, Track};
+    use crate::ui::{Action, Page};
+
+    fn credit(artists: &[(&str, Option<&str>)]) -> Track {
+        Track { id: "dQw4w9WgXcQ".into(), artists: artists.iter().map(|(n, id)| Link { name: (*n).into(), id: id.map(Into::into) }).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn go_to_artist_is_the_first_credited_artist_never_a_later_one() {
+        let linked = credit(&[("DJ Fresh", Some("UCfresh")), ("Diplo", Some("UCdiplo"))]);
+        assert!(matches!(go_to_artist(&linked), Some(Action::Open(Target::Artist(id))) if id == "UCfresh"));
+        // Only Diplo linked: DJ Fresh by name, not Diplo's page.
+        let partly = credit(&[("DJ Fresh", None), ("Diplo", Some("UCdiplo"))]);
+        assert!(matches!(go_to_artist(&partly), Some(Action::Go(Page::Search(q))) if q == "DJ Fresh"));
+        assert_eq!(partly.first_artist_id(), None);
+        // None linked, as a song kept from before links were: the first one, by name.
+        let unlinked = credit(&[("Diplo", None), ("DJ Fresh", None)]);
+        assert!(matches!(go_to_artist(&unlinked), Some(Action::Go(Page::Search(q))) if q == "Diplo"));
+        // A file has no artist page to look for.
+        assert!(go_to_artist(&Track { id: "file:///Music/a.mp3".into(), ..credit(&[("A local file", None)]) }).is_none());
+        assert!(go_to_artist(&credit(&[])).is_none());
+    }
+
+    /// A credit kept whole ("Diplo & DJ Fresh", kept or handed over) looks up the first
+    /// artist kept beside it, while the credit starts with it; once an older build has
+    /// changed the credit, the credit's own first name.
+    #[test]
+    fn go_to_artist_looks_up_the_first_artist_kept_beside_a_whole_credit() {
+        let whole = Track { first_artist: Some("Diplo".into()), ..credit(&[("Diplo & DJ Fresh", None)]) };
+        assert!(matches!(go_to_artist(&whole), Some(Action::Go(Page::Search(q))) if q == "Diplo"));
+        let changed = Track { first_artist: Some("Diplo".into()), ..credit(&[("Someone Else", None)]) };
+        assert!(matches!(go_to_artist(&changed), Some(Action::Go(Page::Search(q))) if q == "Someone Else"));
+        let longer = Track { first_artist: Some("Diplo".into()), ..credit(&[("Diplomat", None)]) };
+        assert!(matches!(go_to_artist(&longer), Some(Action::Go(Page::Search(q))) if q == "Diplomat"), "Diplo isn't Diplomat");
+        // Case and Unicode form aside: "BEYONCÉ" decomposed still starts "Beyoncé & Jay-Z".
+        let folded = Track { first_artist: Some("BEYONCE\u{301}".into()), ..credit(&[("Beyonc\u{e9} & Jay-Z", None)]) };
+        assert!(matches!(go_to_artist(&folded), Some(Action::Go(Page::Search(q))) if q == "BEYONCE\u{301}"));
     }
 }

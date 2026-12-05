@@ -58,6 +58,9 @@ nav-show-all = Show all
 nav-albums-singles = Albums & singles
 nav-from-library = From your library
 nav-featured-on = Featured on
+# Over the newest release on an artist's page.
+nav-featured-album = Featured album
+nav-featured-single = Featured single
 nav-similar-artists = Fans might also like
 nav-library-sign-in = Sign in to see your playlists, liked songs and history.
 nav-upload-music = Upload music

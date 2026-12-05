@@ -54,6 +54,15 @@ pub struct TrackRecord {
     /// The album's browse id, to find its rating by (recorded from this version on).
     #[serde(default)]
     pub album_id: Option<String>,
+    /// The first credited artist's browse id (`UC…`), to open their page by: names can be
+    /// shared, and can hold commas (recorded from this version on).
+    #[serde(default)]
+    pub artist_id: Option<String>,
+    /// The first credited artist's name, to find their page by where `artist_id` isn't
+    /// known: the credit ("Diplo & DJ Fresh") can name several, and only the first
+    /// linked (recorded from this version on).
+    #[serde(default)]
+    pub first_artist: Option<String>,
 }
 
 /// Platform-independent track input for upserting/recording plays, skips, and likes.
@@ -68,6 +77,43 @@ pub struct TrackInput {
     pub is_upload: bool,
     #[serde(default)]
     pub album_id: Option<String>,
+    #[serde(default)]
+    pub artist_id: Option<String>,
+    #[serde(default)]
+    pub first_artist: Option<String>,
+}
+
+/// Whether `credit` names `first` first: all of it, or it then a break ("Diplo, …", "Diplo &
+/// …", "Diplo feat. …"), not a longer name ("Diplomat", "İ" for "I", which goes on with a
+/// mark), case and Unicode form aside (`folded`). A song's kept first artist counts only
+/// while its credit does this: an older build that changes the credit leaves the name
+/// beside it as it was. The iPhone's `ArtistName.starts` is the same rule, and both run
+/// `testdata/artist_names.json`.
+pub fn credit_starts_with(credit: &str, first: &str) -> bool {
+    let (credit, first) = (folded(credit), folded(first));
+    let goes_on = |c: char| c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c);
+    !first.is_empty() && credit.starts_with(&first) && !credit[first.len()..].chars().next().is_some_and(goes_on)
+}
+
+/// Whether two artists' names are the same one, case and Unicode form aside (`folded`).
+pub fn same_name(a: &str, b: &str) -> bool {
+    folded(a) == folded(b)
+}
+
+/// A name with case and Unicode form set aside: trimmed, decomposed, each character lower-,
+/// upper- then lower-cased by its own full mapping, without context ("ß", "ẞ" and "SS" are
+/// all "ss", final "ς" is "σ"), then composed. Every step is a Unicode table both Rust and Swift
+/// carry, so the iPhone folds a name to the same characters.
+fn folded(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.trim().nfd().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase).nfc().collect()
+}
+
+impl TrackRecord {
+    /// The first credited artist's name, while the credit still starts with it.
+    pub fn trusted_first_artist(&self) -> Option<&str> {
+        self.first_artist.as_deref().filter(|f| credit_starts_with(&self.artist, f))
+    }
 }
 
 /// Cross-device sync snapshot (Mac <-> iOS via iCloud Drive or JSON file).
@@ -436,6 +482,12 @@ impl LibraryDb {
         if !has_column("tracks", "album_id")? {
             tx.execute_batch("ALTER TABLE tracks ADD COLUMN album_id TEXT;")?;
         }
+        if !has_column("tracks", "artist_id")? {
+            tx.execute_batch("ALTER TABLE tracks ADD COLUMN artist_id TEXT;")?;
+        }
+        if !has_column("tracks", "first_artist")? {
+            tx.execute_batch("ALTER TABLE tracks ADD COLUMN first_artist TEXT;")?;
+        }
         if !has_column("smart_playlists", "output_json")? {
             tx.execute_batch("ALTER TABLE smart_playlists ADD COLUMN output_json TEXT;")?;
         }
@@ -464,6 +516,13 @@ impl LibraryDb {
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('capture_origins_v1')", [])? != 0 {
             for c in Self::read_radio_captures(&tx, i64::MAX)? {
                 Self::index_capture(&tx, &c, true)?;
+            }
+        }
+        // Songs kept before artists' ids were, whose captures have one: theirs, while the
+        // credit is still the one it was for. Once; it's idempotent besides.
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('capture_artist_ids_v1')", [])? != 0 {
+            for input in Self::read_radio_captures(&tx, i64::MAX)?.iter().filter_map(|c| c.track_json.as_deref().and_then(capture_input)) {
+                Self::fill_artist_id(&tx, &input)?;
             }
         }
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('spotify_match_flags_v1')", [])? != 0 {
@@ -520,6 +579,23 @@ impl LibraryDb {
         Self::write_track(&self.conn.lock().unwrap(), track, liked)
     }
 
+    /// The first artist a song keeps once `artist` (empty: the credit it has) and
+    /// `incoming` are written: either, only while the credit starts with it, and the one
+    /// kept over a broader one ("Diplo" over "Diplo & DJ Fresh", a capture's whole credit).
+    fn first_artist_after(conn: &Connection, video_id: &str, artist: &str, incoming: Option<&str>) -> Result<Option<String>> {
+        let kept: Option<(String, Option<String>)> =
+            conn.query_row("SELECT artist, first_artist FROM tracks WHERE video_id = ?1", [video_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let credit = if artist.is_empty() { kept.as_ref().map_or("", |(a, _)| a.as_str()) } else { artist };
+        let trusted = |f: &&str| credit_starts_with(credit, f);
+        let incoming = incoming.filter(trusted);
+        let kept = kept.as_ref().and_then(|(_, f)| f.as_deref()).filter(trusted);
+        Ok(match (incoming, kept) {
+            (Some(new), Some(old)) if !same_name(new, old) && credit_starts_with(new, old) => Some(old),
+            (new, old) => new.or(old),
+        }
+        .map(str::to_owned))
+    }
+
     fn write_track(conn: &Connection, track: &TrackInput, liked: Option<bool>) -> Result<()> {
         let now = now_unix();
         let liked_at = match liked {
@@ -529,13 +605,20 @@ impl LibraryDb {
         conn.execute(
             "INSERT INTO tracks (
                 video_id, title, artist, album, duration_secs, art_url,
-                is_upload, liked_at, first_seen_at, source, album_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12)
+                is_upload, liked_at, first_seen_at, source, album_id, artist_id, first_artist
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12, ?13, ?14)
             ON CONFLICT(video_id) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                 artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
                 album = COALESCE(excluded.album, tracks.album),
                 album_id = COALESCE(excluded.album_id, tracks.album_id),
+                -- A new credit without an id leaves none: the old id was for the old name.
+                artist_id = CASE
+                    WHEN excluded.artist_id IS NOT NULL THEN excluded.artist_id
+                    WHEN excluded.artist != '' AND excluded.artist != tracks.artist THEN NULL
+                    ELSE tracks.artist_id
+                END,
+                first_artist = ?14,
                 duration_secs = COALESCE(excluded.duration_secs, tracks.duration_secs),
                 art_url = COALESCE(excluded.art_url, tracks.art_url),
                 is_upload = MAX(tracks.is_upload, excluded.is_upload),
@@ -563,6 +646,8 @@ impl LibraryDb {
                     None => -1i32,
                 },
                 track.album_id,
+                track.artist_id,
+                Self::first_artist_after(conn, &track.video_id, &track.artist, track.first_artist.as_deref())?,
             ],
         )?;
         Ok(())
@@ -795,7 +880,7 @@ impl LibraryDb {
             "SELECT video_id, title, artist, album, duration_secs, art_url, is_upload,
                     liked_at, first_seen_at, play_count, skip_count, last_played_at,
                     release_year, bpm, musical_key, beat_offset_ms, outro_cue_ms,
-                    intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id
+                    intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id, first_artist
              FROM tracks",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -823,6 +908,15 @@ impl LibraryDb {
                 loved_at: r.get(20)?,
                 first_played_at: r.get(21)?,
                 album_id: r.get(22)?,
+                artist_id: r.get(23)?,
+                first_artist: r.get(24)?,
+            })
+            .map(|mut t| {
+                // An older build may have changed the credit since.
+                if t.trusted_first_artist().is_none() {
+                    t.first_artist = None;
+                }
+                t
             })
         })?;
         let mut out = Vec::new();
@@ -1077,6 +1171,15 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Gives a song kept without its artist's id the one `input` has, while the song's credit
+    /// is the one that id was for; any other song, or one with an id, stays as it is.
+    fn fill_artist_id(conn: &Connection, input: &TrackInput) -> Result<()> {
+        if let Some(id) = input.artist_id.as_deref().filter(|_| !input.artist.trim().is_empty()) {
+            conn.execute("UPDATE tracks SET artist_id = ?2 WHERE video_id = ?1 AND artist_id IS NULL AND artist = ?3", params![input.video_id, id, input.artist])?;
+        }
+        Ok(())
+    }
+
     /// A sure capture's song, indexed as from its station.
     fn index_capture(conn: &Connection, c: &RadioCapture, backfill: bool) -> Result<()> {
         let Some(input) = c.track_json.as_deref().filter(|_| c.sure).and_then(capture_input) else { return Ok(()) };
@@ -1084,6 +1187,8 @@ impl LibraryDb {
         // when the origin index does not know about its station yet.
         if !backfill || !conn.prepare("SELECT 1 FROM tracks WHERE video_id = ?1")?.exists([&input.video_id])? {
             Self::write_track(conn, &input, None)?;
+        } else {
+            Self::fill_artist_id(conn, &input)?;
         }
         conn.execute("INSERT OR IGNORE INTO track_origins (video_id, source, name, at) VALUES (?1, 'radio', ?2, ?3)", params![input.video_id, c.station.trim(), c.heard_at_ms / 1000])?;
         Ok(())
@@ -1914,8 +2019,8 @@ impl LibraryDb {
                         video_id, title, artist, album, duration_secs, art_url,
                         is_upload, liked_at, first_seen_at, play_count, skip_count,
                         last_played_at, release_year, bpm, musical_key, beat_offset_ms,
-                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id
-                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id, first_artist
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
                     ON CONFLICT(video_id) DO UPDATE SET
                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                         artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
@@ -1953,7 +2058,10 @@ impl LibraryDb {
                                 THEN MIN(tracks.first_played_at, excluded.first_played_at)
                             ELSE COALESCE(tracks.first_played_at, excluded.first_played_at)
                         END,
-                        album_id = COALESCE(tracks.album_id, excluded.album_id)",
+                        album_id = COALESCE(tracks.album_id, excluded.album_id),
+                        artist_id = CASE WHEN excluded.artist != '' AND excluded.artist != tracks.artist
+                            THEN excluded.artist_id ELSE COALESCE(tracks.artist_id, excluded.artist_id) END,
+                        first_artist = ?25",
                     params![
                         t.video_id,
                         t.title,
@@ -1978,6 +2086,8 @@ impl LibraryDb {
                         t.loved_at,
                         t.first_played_at,
                         t.album_id,
+                        t.artist_id,
+                        Self::first_artist_after(&tx, &t.video_id, &t.artist, t.first_artist.as_deref())?,
                     ],
                 )?;
                 merged += 1;
@@ -2191,6 +2301,10 @@ fn capture_input(json: &str) -> Option<TrackInput> {
         art_url: art,
         is_upload: false,
         album_id: text(&v["album"]["id"]),
+        artist_id: text(&v["artists"][0]["id"]),
+        // Named beside a credit kept whole (an iPhone's match); else the first of a credit
+        // read link by link. One name alone may be a whole credit ("Diplo & DJ Fresh").
+        first_artist: text(&v["first_artist"]).or_else(|| (artists.len() > 1).then(|| artists[0].to_owned())),
     })
 }
 
@@ -2890,6 +3004,96 @@ mod tests {
         assert!(smart_playlist::evaluate(&a, &lib, 0).is_empty());
     }
 
+    /// A song keeps its artist's id while its credit stays, an upsert without one leaves it,
+    /// and a new credit without an id drops the old one (it named someone else).
+    #[test]
+    fn a_songs_artist_id_follows_its_credit() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let id = |db: &LibraryDb| db.all_tracks().unwrap()[0].artist_id.clone();
+        let song = |artist: &str, artist_id: Option<&str>| TrackInput {
+            video_id: "v1".into(), title: "EARFQUAKE".into(), artist: artist.into(), artist_id: artist_id.map(str::to_owned), ..Default::default()
+        };
+        db.upsert_track(&song("Tyler, The Creator", Some("UCsQBsZJltmLzlsJNG7HevBg")), None).unwrap();
+        assert_eq!(id(&db).as_deref(), Some("UCsQBsZJltmLzlsJNG7HevBg"));
+        db.upsert_track(&song("Tyler, The Creator", None), None).unwrap();
+        assert_eq!(id(&db).as_deref(), Some("UCsQBsZJltmLzlsJNG7HevBg"));
+        db.upsert_track(&song("Someone Else", None), None).unwrap();
+        assert_eq!(id(&db), None);
+        // A sync snapshot brings it too.
+        let other = LibraryDb::open_in_memory().unwrap();
+        other.upsert_track(&song("Someone Else", Some("UCother")), None).unwrap();
+        db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(id(&db).as_deref(), Some("UCother"));
+    }
+
+    /// Names match by the table the iPhone's probe runs too, so both agree on which first
+    /// artist a credit keeps.
+    #[test]
+    fn artist_names_match_as_the_shared_table_says() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../testdata/artist_names.json")).unwrap();
+        let rows = |k: &str| table[k].as_array().unwrap().iter().map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap(), r[2].as_bool().unwrap())).collect::<Vec<_>>();
+        for (credit, first, want) in rows("starts") {
+            assert_eq!(credit_starts_with(credit, first), want, "{credit:?} starts with {first:?}");
+        }
+        for (a, b, want) in rows("same") {
+            assert_eq!((same_name(a, b), same_name(b, a)), (want, want), "{a:?} is {b:?}");
+        }
+        assert!(rows("starts").len() >= 20 && rows("same").len() >= 5);
+    }
+
+    /// A partly linked credit's first artist's name is kept beside it, follows the credit as
+    /// its id does, and goes across in a sync snapshot.
+    #[test]
+    fn a_songs_first_artist_follows_its_credit() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let first = |db: &LibraryDb| db.all_tracks().unwrap()[0].first_artist.clone();
+        let song = |artist: &str, first_artist: Option<&str>| TrackInput {
+            video_id: "v1".into(), title: "Earthquake".into(), artist: artist.into(), first_artist: first_artist.map(str::to_owned), ..Default::default()
+        };
+        let stored = |db: &LibraryDb| db.conn.lock().unwrap().query_row("SELECT first_artist FROM tracks", [], |r| r.get::<_, Option<String>>(0)).unwrap();
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"));
+        db.upsert_track(&song("Diplo & DJ Fresh", None), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"), "kept while the credit is");
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo & DJ Fresh")), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"), "not replaced by a broader one (a capture's whole credit)");
+        db.upsert_track(&song("", Some("Diplomat")), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"), "nor by one the credit doesn't start with");
+        db.upsert_track(&song("Someone Else", None), None).unwrap();
+        assert_eq!(first(&db), None, "a new credit's first artist isn't the old one's");
+        // A broad one gives way to a narrower one.
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo & DJ Fresh")), None).unwrap();
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("diplo")), None).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("diplo"));
+        // An older build changes the credit and leaves the column as it was: the name no
+        // longer counts, read or written over.
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE tracks SET artist = 'Someone Else'", []).unwrap();
+        assert_eq!((stored(&db).as_deref(), first(&db)), (Some("Diplo"), None));
+        assert_eq!(db.all_tracks().unwrap()[0].trusted_first_artist(), None);
+        db.upsert_track(&song("Someone Else", None), None).unwrap();
+        assert_eq!(stored(&db), None, "dropped once written again");
+        db.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
+        let other = LibraryDb::open_in_memory().unwrap();
+        other.upsert_track(&song("Diplo & DJ Fresh", Some("Diplo")), None).unwrap();
+        db.merge_sync_snapshot(&other.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"));
+        // A capture's match names its first artist: link by link, or beside a whole credit.
+        let input = capture_input(r#"{"id":"v2","title":"T","artists":[{"name":"Diplo"},{"name":"DJ Fresh","id":"UCfresh"}]}"#).unwrap();
+        assert_eq!((input.first_artist.as_deref(), input.artist_id), (Some("Diplo"), None));
+        let input = capture_input(r#"{"id":"v1","title":"T","artists":[{"name":"Diplo & DJ Fresh"}],"first_artist":"Diplo"}"#).unwrap();
+        assert_eq!((input.artist.as_str(), input.first_artist.as_deref()), ("Diplo & DJ Fresh", Some("Diplo")));
+        // An older iPhone's, its credit whole as one name: none, and the song's kept.
+        let old = r#"{"id":"v1","title":"T","artists":[{"name":"Diplo & DJ Fresh","id":"UCdiplo"}]}"#;
+        assert_eq!(capture_input(old).unwrap().first_artist, None);
+        let capture = |json: &str| RadioCapture {
+            id: uuid::Uuid::new_v4().to_string(), station: "S".into(), heard_at_ms: 1, title: "T".into(), artist: "A".into(), track_json: Some(json.into()), sure: true,
+        };
+        db.add_radio_capture(&capture(old)).unwrap();
+        db.add_radio_capture(&capture(r#"{"id":"v1","title":"T","artists":[{"name":"Diplo & DJ Fresh"}],"first_artist":"Diplo & DJ Fresh"}"#)).unwrap();
+        assert_eq!(first(&db).as_deref(), Some("Diplo"), "a capture never widens it");
+    }
+
     #[test]
     fn plays_first_plays_and_origins_are_recorded() {
         let db = LibraryDb::open_in_memory().unwrap();
@@ -3070,6 +3274,39 @@ mod tests {
         assert_eq!((existing.title.as_str(), existing.artist.as_str()), ("Current title", "Current artist"));
         assert_eq!(lib.tracks.iter().find(|t| t.video_id == "missing").unwrap().title, "Capture title");
         for id in ["existing", "missing"] { assert_eq!(lib.origins[id][0].name, "Radio"); }
+    }
+
+    /// A song kept before artists' ids were gets its id from a capture of it on the next
+    /// open, while its credit is the one the capture names; a credit since changed, or an
+    /// id already there, stays. Opening again changes nothing.
+    #[test]
+    fn songs_without_artist_ids_get_their_captures_ids_once() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let capture = |id: &str, video: &str, artist: &str, artist_id: Option<&str>| RadioCapture {
+            id: id.into(), station: "NTS 1".into(), heard_at_ms: 1000, title: "Song".into(), artist: artist.into(), sure: true,
+            track_json: Some(serde_json::json!({ "id": video, "title": "Song", "artists": [{ "name": artist, "id": artist_id }] }).to_string()),
+        };
+        db.add_radio_capture(&capture("c1", "same", "Tyler, The Creator", Some("UCtyler"))).unwrap();
+        db.add_radio_capture(&capture("c2", "renamed", "Old Name", Some("UCold"))).unwrap();
+        db.add_radio_capture(&capture("c3", "kept", "Phoenix", Some("UCwrong"))).unwrap();
+        db.add_radio_capture(&capture("c4", "unlinked", "DJ Fresh", None)).unwrap();
+        // As stored before ids: none, and one credit changed since.
+        db.conn.lock().unwrap().execute_batch("UPDATE tracks SET artist_id = NULL WHERE video_id != 'kept';
+            UPDATE tracks SET artist_id = 'UCphoenix' WHERE video_id = 'kept';
+            UPDATE tracks SET artist = 'New Name' WHERE video_id = 'renamed';
+            DELETE FROM library_migrations WHERE name = 'capture_artist_ids_v1';").unwrap();
+        let ids = |db: &LibraryDb| {
+            let mut ids: Vec<_> = db.all_tracks().unwrap().into_iter().map(|t| (t.video_id, t.artist_id)).collect();
+            ids.sort();
+            ids
+        };
+        let want = [("kept".into(), Some("UCphoenix".into())), ("renamed".into(), None), ("same".into(), Some("UCtyler".into())), ("unlinked".into(), None)];
+        let reopen = |db: Arc<LibraryDb>| LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
+        let db = reopen(db);
+        assert_eq!(ids(&db), want);
+        // Again, even with the migration's mark gone: the same.
+        db.conn.lock().unwrap().execute_batch("DELETE FROM library_migrations WHERE name = 'capture_artist_ids_v1';").unwrap();
+        assert_eq!(ids(&reopen(db)), want);
     }
 
     #[test]

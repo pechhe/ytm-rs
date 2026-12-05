@@ -995,7 +995,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 let takes = matches!(&c.target, Target::Playlist(id) if id.starts_with("PL") || id == "LM");
                 let over = if takes { row_drag::target(ui, &mut app.row_drag, rect) } else { None };
                 if let (Some(row_drag::Over::Dropped(t)), Target::Playlist(id)) = (&over, &c.target) {
-                    dropped = Some((id.clone(), t.clone()));
+                    dropped = Some((id.clone(), (**t).clone()));
                 }
                 let mut resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
                 if collapsed {

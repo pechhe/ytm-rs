@@ -25,6 +25,12 @@ public struct TrackRecordDTO: Codable, Identifiable, Hashable {
     public let intro_cue_ms: Float?
     public let source: String
     public let spotify_uri: String?
+    /// The first credited artist's page (`UC…`), where it's known: names can be shared,
+    /// and can hold commas.
+    public var artist_id: String? = nil
+    /// The first credited artist's name, to find them by without `artist_id`: the credit
+    /// ("Diplo & DJ Fresh") can name several, and only a later one be linked.
+    public var first_artist: String? = nil
 
     public func toInput() -> TrackInputDTO {
         TrackInputDTO(
@@ -34,7 +40,9 @@ public struct TrackRecordDTO: Codable, Identifiable, Hashable {
             album: album,
             duration_secs: duration_secs,
             art_url: art_url,
-            is_upload: is_upload
+            is_upload: is_upload,
+            artist_id: artist_id,
+            first_artist: first_artist
         )
     }
 }
@@ -47,6 +55,10 @@ public struct TrackInputDTO: Codable, Hashable {
     public let duration_secs: UInt32?
     public let art_url: String?
     public let is_upload: Bool
+    /// The first credited artist's page (`UC…`), where it's known.
+    public var artist_id: String? = nil
+    /// The first credited artist's name, where the credit's runs told it.
+    public var first_artist: String? = nil
 }
 
 public struct PlaylistFolderDTO: Codable, Identifiable, Hashable {

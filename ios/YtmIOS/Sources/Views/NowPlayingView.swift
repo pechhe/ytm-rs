@@ -19,6 +19,10 @@ struct NowPlayingView: View {
     /// The show's picture on the radio, once it's there to see.
     @State private var pictured: String?
     @State private var showQueue = false
+    /// The artist page open over Now Playing, and one picked from the song menu or the
+    /// queue's, opened once that sheet has gone (one sheet at a time).
+    @State private var artistRoute: ArtistRoute?
+    @State private var pendingArtist: ArtistRoute?
 
     var body: some View {
         Group {
@@ -39,19 +43,29 @@ struct NowPlayingView: View {
             guard !Task.isCancelled, player.currentTrack?.art_url == art else { return }
             backdrop = color ?? Self.defaultBackdrop
         }
-        .sheet(isPresented: $showMenu) {
+        .sheet(isPresented: $showMenu, onDismiss: openPendingArtist) {
             if let item = player.currentItem {
                 // The same menu as the song's row: from its playlist, it can come out of it.
                 SongActionSheet(track: item.track.toInput(), origin: item.origin)
-                    .presentationDetents([.height(440), .large])
+                    .presentationDetents([.height(500), .large])
+                    .environment(\.openArtist) { route in
+                        pendingArtist = route
+                        showMenu = false
+                    }
             }
         }
         .sheet(isPresented: $showDj) {
             DjSheet().presentationDetents([.height(400), .large])
+                .environment(\.openArtist, nil)
         }
-        .sheet(isPresented: $showQueue) {
+        .sheet(isPresented: $showQueue, onDismiss: openPendingArtist) {
             QueueSheet().presentationDetents([.medium, .large])
+                .environment(\.openArtist) { route in
+                    pendingArtist = route
+                    showQueue = false
+                }
         }
+        .artistPages($artistRoute)
         .songNotices()
         #if DEBUG
         .onAppear {
@@ -232,6 +246,13 @@ struct NowPlayingView: View {
             .layoutPriority(1)
     }
 
+    private func openPendingArtist() {
+        if let route = pendingArtist {
+            pendingArtist = nil
+            artistRoute = route
+        }
+    }
+
     private func titleRow(_ track: TrackRecordDTO) -> some View {
         let liked = store.tracks.first { $0.video_id == track.video_id }?.liked_at != nil
         return HStack(spacing: 12) {
@@ -240,10 +261,18 @@ struct NowPlayingView: View {
                     .font(.title2.bold())
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                Text(track.artist)
-                    .font(.body)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .lineLimit(1)
+                // The artist opens their page, as in Apple Music.
+                Button {
+                    artistRoute = ArtistRoute.of(track.toInput())
+                } label: {
+                    Text(track.artist)
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.7))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .disabled(ArtistRoute.of(track.toInput()) == nil)
+                .accessibilityHint("Opens the artist's page")
                 if let problem = player.playbackError {
                     ProblemText(text: problem)
                         .font(.subheadline)

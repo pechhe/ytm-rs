@@ -52,11 +52,14 @@ mod smart_playlists;
 mod suggest;
 mod transfer;
 mod uploader_ui;
+mod welcome;
 mod recognize;
 mod undo;
 mod vector;
 mod wheel;
 mod widgets;
+#[cfg(test)]
+pub(crate) use widgets::go_to_artist;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -370,7 +373,7 @@ impl Action {
 
 enum Unlike {
     Track(Track),
-    Versions(Track, Track),
+    Versions(Box<(Track, Track)>),
     Selection(Vec<Track>),
     Rating(Track),
 }
@@ -491,6 +494,9 @@ type PickedCover = (String, anyhow::Result<Vec<u8>>);
 /// Where a media-controls cover download says it's done: (video id, `file://` path, or
 /// None when it failed).
 type MediaCoverSlot = Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
+/// The page's margin on its left, from the sidebar; a full-bleed picture reaches across it.
+pub(super) const PAGE_LEFT: i8 = 28;
 
 pub struct App {
     backend: Backend,
@@ -950,6 +956,8 @@ pub struct App {
     /// Live radio: the station playing, its buffer and song capture.
     pub(super) radio: Arc<crate::radio::Radio>,
     pub(super) radio_ui: radio::RadioUi,
+    /// The splash, and the welcome's steps the first time.
+    welcome: welcome::Welcome,
     pub(super) uploader_ui: uploader_ui::UploaderState,
     /// DJ mixing: its switches, songs' analyses and the Edit transition panel.
     dj: dj::Dj,
@@ -1478,7 +1486,8 @@ impl App {
             suggest,
             library_db,
             radio,
-            radio_ui: radio::RadioUi::new(get("radio_heads_up").is_some_and(|v| v == "1")),
+            radio_ui: radio::RadioUi::new(get("radio_heads_up").is_some_and(|v| v == "1"), get("radio_picks").as_deref()),
+            welcome: welcome::Welcome::new(get("welcome").as_deref(), || transfer_handle.saved()),
             uploader_ui,
             dj: Default::default(),
             folders_cache,
@@ -2136,6 +2145,8 @@ impl eframe::App for App {
         }
         // A followed show's notification, pressed: its station, live.
         if radio::notification_opened(self) {
+            // Its station, not the welcome over it: that's back at the next launch.
+            self.welcome.notification_opened();
             self.start_hidden = None;
             self.bring_back(ctx, wayland);
             self.actions.push(Action::Go(Page::Radio));
@@ -2271,7 +2282,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         radio::pass_begins(&mut self.radio_ui);
         self.shortcuts(&ctx);
@@ -2380,6 +2391,10 @@ impl eframe::App for App {
             dev_screenshot(&ctx, now);
             // The mini player's middle clicks too.
             self.autoscroll.after_frame(&ctx);
+            return;
+        }
+        // The splash over what's drawn, or the welcome in place of it.
+        if welcome::gate(self, ui, frame, now) {
             return;
         }
         // Now playing all the way up paints over all of it, under the player bar too.
@@ -2551,10 +2566,19 @@ impl eframe::App for App {
                     shell::queue_resize_handle(self, &ctx, panel.response.rect, room);
                 }
             }
+            // A page with colours of its own (an artist's) is that colour edge to edge,
+            // fading in and out as it's opened and left: how much shows now, and its colour.
+            let tint = pages::page_tint(self).map(|t| t.bg);
+            let tint_id = egui::Id::unique("page-tint");
+            if let Some(c) = tint {
+                ctx.data_mut(|d| d.insert_temp(tint_id, c));
+            }
+            let shown = theme::anim_bool(&ctx, "page-tint", tint.is_some(), 0.3);
+            let tint = tint.or_else(|| ctx.data(|d| d.get_temp::<Color32>(tint_id))).filter(|_| shown > 0.0).map(|c| theme::with_alpha(c, shown));
             if card {
                 let gap = shell::CARD_GAP as i8;
                 // Its inner margin: the page's own, and the top bar's row inside the card's top.
-                let inner = egui::Margin { left: 28, right: 0, top: 8, bottom: 0 };
+                let inner = egui::Margin { left: PAGE_LEFT, right: 0, top: 8, bottom: 0 };
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(theme::card()).corner_radius(shell::CARD_RADIUS).outer_margin(egui::Margin { left: 0, right: gap, top: gap, bottom: gap }).inner_margin(inner))
                     .show(ui, |ui| {
@@ -2564,6 +2588,10 @@ impl eframe::App for App {
                         }
                         // What the page draws stays on the card.
                         ui.set_clip_rect(card);
+                        // The tint fills the card, under its top bar too, in its corners.
+                        if let Some(c) = tint {
+                            ui.painter().rect_filled(card, shell::CARD_RADIUS, c);
+                        }
                         self.page_insets = [0.0, 0.0];
                         shell::top_bar(self, ui);
                         ui.add_space(6.0);
@@ -2573,8 +2601,14 @@ impl eframe::App for App {
             } else {
                 let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 28, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
+                    .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: PAGE_LEFT, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
                     .show(ui, |ui| {
+                        // Under the top bar too.
+                        if let Some(c) = tint {
+                            let r = ui.max_rect();
+                            let full = egui::Rect::from_min_max(egui::pos2(r.left() - f32::from(PAGE_LEFT), screen.top()), egui::pos2(screen.right(), r.bottom()));
+                            ui.painter().with_clip_rect(full).rect_filled(full, egui::CornerRadius { nw: sheet.1, ..Default::default() }, c);
+                        }
                         let glass = crate::shader::glass_ready() && !light;
                         let under_top = glass && app_style.glass.top_bar.is_some();
                         let under_bar = glass && app_style.glass.bar.is_some() && floating_slot.is_some();
@@ -2794,6 +2828,8 @@ impl eframe::App for App {
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("radio_heads_up", b(self.radio_ui.heads_up));
+        storage.set_string("radio_picks", self.radio_ui.picked_saved());
+        self.welcome.save(storage);
         let start = START_PAGES.iter().find(|(.., p)| *p == self.start_page).map_or("home", |(k, ..)| k);
         storage.set_string("start_page", start.to_owned());
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));

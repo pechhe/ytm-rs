@@ -95,6 +95,8 @@ fn wire_track(track: &model::Track) -> Track {
         album: track.album.as_ref().map(|link| bounded(&link.name, 128)),
         artwork_url: crate::backend::art_url(track).filter(|url| url.len() <= 512),
         duration_ms: u64::from(track.duration.unwrap_or(0)) * 1000,
+        artist_id: track.first_artist_id().map(str::to_owned),
+        first_artist: track.first_artist_name().map(|name| bounded(name, 128)).filter(|name| !name.trim().is_empty()),
     }
 }
 
@@ -269,7 +271,13 @@ fn display_track(track: &Track) -> model::Track {
     model::Track {
         id: track.video_id.clone(),
         title: track.title.clone(),
-        artists: track.artists.iter().map(|name| model::Link { id: None, name: name.clone() }).collect(),
+        // The id is the first artist's: the others' names stand alone.
+        artists: track
+            .artists
+            .iter()
+            .enumerate()
+            .map(|(i, name)| model::Link { id: track.artist_id.clone().filter(|_| i == 0), name: name.clone() })
+            .collect(),
         album: track.album.as_ref().map(|name| model::Link { id: None, name: name.clone() }),
         duration: u32::try_from(track.duration_ms / 1000).ok().filter(|s| *s > 0),
         thumbs: track
@@ -283,6 +291,7 @@ fn display_track(track: &Track) -> model::Track {
             })
             .into_iter()
             .collect(),
+        first_artist: track.first_artist.clone(),
         ..Default::default()
     }
 }
@@ -423,7 +432,7 @@ fn paused_remote_track_is_eligible_with_play_available() {
     };
     assert!(!remote_media(&state));
     state.track = Some(Track {
-        video_id: "dQw4w9WgXcQ".into(), title: "Paused fixture".into(), artists: Vec::new(), album: None, artwork_url: None, duration_ms: 0,
+        video_id: "dQw4w9WgXcQ".into(), title: "Paused fixture".into(), artists: Vec::new(), album: None, artwork_url: None, duration_ms: 0, artist_id: None, first_artist: None,
     });
     state.idle = false;
     assert!(show_remote(&state, false, true));
@@ -498,6 +507,59 @@ pub(super) fn remote_toggle(app: &mut App) -> bool {
     } else {
         false
     }
+}
+
+/// A song handed over keeps its first artist's page, and only theirs: a later artist's id
+/// never stands in for the first's ("DJ Fresh & Diplo" with only Diplo linked).
+#[test]
+fn a_handed_over_song_keeps_its_first_artists_id() {
+    let song = |links: [Option<&str>; 2]| model::Track {
+        id: "dQw4w9WgXcQ".into(),
+        title: "Earthquake".into(),
+        artists: ["DJ Fresh", "Diplo"].into_iter().zip(links).map(|(name, id)| model::Link { name: name.into(), id: id.map(Into::into) }).collect(),
+        ..Default::default()
+    };
+    let there = |t: &model::Track| {
+        let json = serde_json::to_string(&wire_track(t)).unwrap();
+        playable(&serde_json::from_str(&json).unwrap()).unwrap().artists.into_iter().map(|l| (l.name, l.id)).collect::<Vec<_>>()
+    };
+    assert_eq!(there(&song([Some("UCfresh"), Some("UCdiplo")])), [("DJ Fresh".into(), Some("UCfresh".into())), ("Diplo".into(), None)]);
+    assert_eq!(there(&song([None, Some("UCdiplo")])), [("DJ Fresh".into(), None), ("Diplo".into(), None)]);
+}
+
+/// A song's credit goes across as shown, and its first artist's name beside it: the Mac
+/// sends the first link's, and reads the iPhone's credit whole ("Diplo & DJ Fresh", not
+/// "Diplo, DJ Fresh") and looks up the name sent with it. An older peer's song, without
+/// it, reads as before.
+#[test]
+fn a_handed_over_song_keeps_its_credit_and_its_first_artists_name() {
+    use crate::ui::{Action, Page};
+    let mac = model::Track {
+        id: "dQw4w9WgXcQ".into(),
+        title: "Earthquake".into(),
+        artists: vec![model::Link { name: "DJ Fresh".into(), id: None }, model::Link { name: "Diplo".into(), id: Some("UCdiplo".into()) }],
+        ..Default::default()
+    };
+    let sent = wire_track(&mac);
+    assert_eq!((sent.first_artist.as_deref(), sent.artist_id.as_deref()), (Some("DJ Fresh"), None));
+    // A kept credit split at its commas doesn't say who's first: nothing sent.
+    let kept = model::Track { artists: vec![model::Link { name: "Tyler".into(), id: None }, model::Link { name: "The Creator".into(), id: None }], ..mac.clone() };
+    assert_eq!(wire_track(&kept).first_artist, None);
+    for credit in ["Diplo & DJ Fresh", "Simon & Garfunkel feat. Straße", "STRASSE x Diplo"] {
+        let json = format!(r#"{{"video_id":"dQw4w9WgXcQ","title":"T","artists":["{credit}"],"album":null,"artwork_url":null,"duration_ms":0,"first_artist":"Diplo"}}"#);
+        let here = playable(&serde_json::from_str(&json).unwrap()).unwrap();
+        assert_eq!(here.artist_line(), credit, "the credit as shown");
+        assert_eq!(wire_track(&here).artists, [credit], "and sent on as shown");
+    }
+    let json = r#"{"video_id":"dQw4w9WgXcQ","title":"T","artists":["Diplo & DJ Fresh"],"album":null,"artwork_url":null,"duration_ms":0,"first_artist":"Diplo"}"#;
+    let here = playable(&serde_json::from_str(json).unwrap()).unwrap();
+    assert!(matches!(widgets::go_to_artist(&here), Some(Action::Go(Page::Search(q))) if q == "Diplo"));
+    assert_eq!(wire_track(&here).first_artist.as_deref(), Some("Diplo"), "and sent on");
+    // From an older peer: no name, the credit's.
+    let old = r#"{"video_id":"dQw4w9WgXcQ","title":"T","artists":["Diplo & DJ Fresh"],"album":null,"artwork_url":null,"duration_ms":0}"#;
+    let here = playable(&serde_json::from_str(old).unwrap()).unwrap();
+    assert!(matches!(widgets::go_to_artist(&here), Some(Action::Go(Page::Search(q))) if q == "Diplo & DJ Fresh"));
+    assert_eq!(wire_track(&here).first_artist, None);
 }
 
 fn play_command(playing: bool) -> Command {

@@ -40,7 +40,7 @@ const PLAYLIST_MAX: usize = 5000;
 /// How often progress is written while searching or liking.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// The credential the Spotify sign-in (`sp_dc` cookie) is saved under.
-const VAULT: &str = "spotify sp_dc";
+pub(crate) const VAULT: &str = "spotify sp_dc";
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -413,6 +413,12 @@ impl Transfer {
             drop(account);
             this.wake();
         });
+    }
+
+    /// Whether a Spotify sign-in is saved: only read, so one Spotify would turn down is
+    /// kept (reading the account, `load_account`, drops it).
+    pub fn saved(&self) -> bool {
+        self.cookie().is_some()
     }
 
     /// Read the account the first time something shows it.

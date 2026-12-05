@@ -11,7 +11,7 @@ pub use pairing::{
 };
 pub use session::{Effect, Event, Session, TransferFailure, Transport, Update};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -83,6 +83,49 @@ pub struct Track {
     pub album: Option<String>,
     pub artwork_url: Option<String>,
     pub duration_ms: u64,
+    /// The first credited artist's page (`UC…`), if the sender knows it: names can be
+    /// shared. Added after the first release: an older peer neither sends nor reads it, and
+    /// one sent without it, or with something that isn't an id (a number, say), reads as
+    /// none rather than losing the State.
+    #[serde(default, skip_serializing_if = "unsendable_id", deserialize_with = "artist_id")]
+    pub artist_id: Option<String>,
+    /// The first credited artist's name, if the sender knows it: `artists` is the credit as
+    /// shown, which can name several in one ("Diplo & DJ Fresh"), and the receiver looks
+    /// the first one up by this without `artist_id`. Added with it, and read the same way:
+    /// an older peer neither sends nor reads it, and one that isn't a string reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "name")]
+    pub first_artist: Option<String>,
+}
+
+fn unsendable_id(id: &Option<String>) -> bool {
+    !id.as_deref().is_some_and(valid_id)
+}
+
+fn artist_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Sent {
+        Id(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Sent>::deserialize(d)? {
+        Some(Sent::Id(id)) if valid_id(&id) => Some(id),
+        _ => None,
+    })
+}
+
+/// A name, if it's a string with something in it: anything else reads as none.
+fn name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Sent {
+        Name(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Sent>::deserialize(d)? {
+        Some(Sent::Name(name)) if !name.trim().is_empty() => Some(name),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +289,77 @@ mod wire {
         assert!(serde_json::from_str::<Old>(&sent).is_ok());
         for odd in ["file:///etc/hosts", "javascript:alert(1)", ""] {
             assert_eq!(Radio { logo: Some(odd.into()), ..got.clone() }.logo_url(), None, "{odd}");
+        }
+    }
+
+    /// The current song's and the queue's artist ids go across and come back; one that
+    /// isn't an id is left out rather than read.
+    #[test]
+    fn artist_ids_go_across_with_the_song_and_the_queue() {
+        let mut state = tests::state();
+        state.track.as_mut().unwrap().artist_id = Some("UCwgX_dLqGYna_7Fm8ecf4Ng".into());
+        state.upcoming = vec![Track { video_id: "next".into(), artist_id: Some("UCdiplo".into()), ..state.track.clone().unwrap() }];
+        let got: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(got, state);
+        assert_eq!(got.upcoming[0].artist_id.as_deref(), Some("UCdiplo"));
+        let mut json = serde_json::to_value(&state).unwrap();
+        state.track.as_mut().unwrap().artist_id = Some("not an id/../".into());
+        assert!(serde_json::to_value(&state).unwrap()["track"].get("artist_id").is_none(), "not sent");
+        json["upcoming"][0]["artist_id"] = "../../".into();
+        assert_eq!(serde_json::from_value::<State>(json.clone()).unwrap().upcoming[0].artist_id, None, "not read");
+        // Not a string at all: ignored, the State read.
+        for odd in [serde_json::json!(42), serde_json::json!({"id": "UCx"}), serde_json::json!(["UCx"]), serde_json::json!(true)] {
+            json["track"]["artist_id"] = odd.clone();
+            let got = serde_json::from_value::<State>(json.clone()).unwrap_or_else(|e| panic!("{odd}: {e}"));
+            assert_eq!((got.track.unwrap().artist_id, got.upcoming[0].artist_id.is_none()), (None, true), "{odd}");
+        }
+        // And through the core's own parse of a whole message.
+        let mut message = serde_json::to_value(Message::State(tests::state())).unwrap();
+        message["data"]["track"]["artist_id"] = 42.into();
+        assert!(matches!(serde_json::from_value::<Message>(message).unwrap(), Message::State(s) if s.track.as_ref().unwrap().artist_id.is_none()));
+    }
+
+    /// A State from a peer from before artist ids, without the field, still reads; and an
+    /// older peer's Track ignores the field.
+    #[test]
+    fn a_song_from_before_artist_ids_still_reads() {
+        let mut old = serde_json::to_value(tests::state()).unwrap();
+        old["track"].as_object_mut().unwrap().remove("artist_id");
+        old["upcoming"] = serde_json::json!([{"video_id": "next", "title": "Next", "artists": ["A"], "album": null, "artwork_url": null, "duration_ms": 0}]);
+        let state: State = serde_json::from_value(old).unwrap();
+        assert_eq!(state.track.unwrap().artist_id, None);
+        assert_eq!(state.upcoming[0].artist_id, None);
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Old {
+            video_id: String,
+            title: String,
+            artists: Vec<String>,
+            album: Option<String>,
+            artwork_url: Option<String>,
+            duration_ms: u64,
+        }
+        let sent = serde_json::to_string(&Track { artist_id: Some("UCdiplo".into()), first_artist: Some("Diplo".into()), ..tests::state().track.unwrap() }).unwrap();
+        assert!(sent.contains("UCdiplo") && sent.contains("\"first_artist\":\"Diplo\"") && serde_json::from_str::<Old>(&sent).is_ok());
+        assert!(!serde_json::to_string(&tests::state().track.unwrap()).unwrap().contains("first_artist"), "none, not sent");
+    }
+
+    /// A song's first artist's name goes across beside its credit, which goes as shown; one
+    /// that isn't a string, or is empty, is left out, the State read.
+    #[test]
+    fn a_songs_first_artist_goes_across_beside_its_credit() {
+        let mut state = tests::state();
+        let credit = Track { artists: vec!["Diplo & DJ Fresh".into()], first_artist: Some("Diplo".into()), ..state.track.clone().unwrap() };
+        state.track = Some(credit.clone());
+        state.upcoming = vec![Track { video_id: "next".into(), artists: vec!["Simon & Garfunkel feat. Straße".into()], first_artist: None, ..credit }];
+        let got: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(got, state);
+        assert_eq!(got.track.as_ref().unwrap().artists, ["Diplo & DJ Fresh"], "the credit as shown");
+        let mut json = serde_json::to_value(&state).unwrap();
+        for odd in [serde_json::json!(42), serde_json::json!({"name": "Diplo"}), serde_json::json!(["Diplo"]), serde_json::json!(""), serde_json::json!(null)] {
+            json["track"]["first_artist"] = odd.clone();
+            let got = serde_json::from_value::<State>(json.clone()).unwrap_or_else(|e| panic!("{odd}: {e}"));
+            assert_eq!(got.track.unwrap().first_artist, None, "{odd}");
         }
     }
 

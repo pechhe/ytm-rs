@@ -4,6 +4,7 @@ struct SearchView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
+    @Environment(\.openArtist) private var openArtist
     @Binding var query: String
 
     private var localMatches: [TrackRecordDTO] {
@@ -25,6 +26,23 @@ struct SearchView: View {
                         ForEach(Array(local.enumerated()), id: \.element.id) { idx, track in
                             SongRow(track: track)
                                 .songRowActions(track.toInput()) { player.playList(local, startAt: idx) }
+                        }
+                    }
+                }
+
+                if !query.isEmpty, !client.artistResults.isEmpty, let openArtist {
+                    Section("Artists") {
+                        ForEach(client.artistResults) { artist in
+                            Button { openArtist(ArtistRoute(browseId: artist.id, name: artist.name)) } label: {
+                                HStack(spacing: 12) {
+                                    ArtworkView(url: artist.artURL, placeholder: "music.mic", size: 48, corner: 24)
+                                    Text(artist.name).font(.body).lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -51,7 +69,7 @@ struct SearchView: View {
                 }
             }
             .navigationTitle("Search")
-            .areaRoot()
+            .areaList()
         }
         // Under the title, always: the tab bar's own search field doesn't show beside the player.
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Songs, artists, uploads")

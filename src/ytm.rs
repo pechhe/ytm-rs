@@ -1137,6 +1137,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
         library: Vec::new(),
         playlists: Vec::new(),
         similar: Vec::new(),
+        tint: None,
         name,
     };
     for s in sections {
@@ -1852,7 +1853,7 @@ fn upload_rows(shelf: &Value) -> Vec<Track> {
 /// An uploaded song's row. Some may name the song only in their menu (Play next, Add to
 /// queue), which is where ytmusicapi reads it from.
 fn upload_row(r: &Value) -> Option<Track> {
-    let t = list_item(r).or_else(|| {
+    let mut t = list_item(r).or_else(|| {
         let id = arr(&r["menu"]["menuRenderer"]["items"]).iter().find_map(|i| {
             let queued = &i["menuServiceItemRenderer"]["serviceEndpoint"]["queueAddEndpoint"]["queueTarget"]["videoId"];
             queued.as_str().or_else(|| i["menuNavigationItemRenderer"]["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())
@@ -1869,6 +1870,7 @@ fn upload_row(r: &Value) -> Option<Track> {
     if let Some(e) = entity {
         UPLOAD_ENTITIES.lock().unwrap().insert(t.id.clone(), e.to_owned());
     }
+    t.upload = true;
     Some(t)
 }
 
@@ -1954,6 +1956,7 @@ fn parse_upload_artist(v: &Value, id: &str) -> Option<(ArtistPage, Option<String
         library: Vec::new(),
         playlists: Vec::new(),
         similar: Vec::new(),
+        tint: None,
     };
     Some((page, shelf.and_then(continuation)))
 }
@@ -2572,7 +2575,7 @@ fn two_row(r: &Value) -> Option<Card> {
         Target::Song(Track {
             id: video_id.to_owned(),
             title: title.clone(),
-            artists: artist_links(&r["subtitle"]),
+            artists: credit_links(&r["subtitle"]),
             album: None,
             duration: None,
             thumbs: thumbs.clone(),
@@ -2582,6 +2585,8 @@ fn two_row(r: &Value) -> Option<Card> {
             video: has_video(&[nav]),
             explicit: explicit(&r["subtitleBadges"]),
             stands_for: None,
+            first_artist: None,
+            upload: false,
         })
     } else if let Some(playlist) = nav["watchPlaylistEndpoint"]["playlistId"].as_str() {
         Target::Playlist(playlist.to_owned())
@@ -2781,7 +2786,7 @@ fn list_item(r: &Value) -> Option<Track> {
     }
     let track_nr = text(&r["index"]).and_then(|n| n.parse().ok());
     let stands_for = like_target(&r["menu"]).filter(|v| *v != id);
-    Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]), stands_for })
+    Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]), stands_for, first_artist: None, upload: false })
 }
 
 /// The video a row's menu likes or unlikes. In Liked Music, a video liked on YouTube is
@@ -2802,7 +2807,7 @@ fn panel_item(r: &Value) -> Option<Track> {
     let id = r["videoId"].as_str()?.to_owned();
     let title = text(&r["title"])?;
     let byline = &r["longBylineText"];
-    let mut artists = artist_links(byline);
+    let mut artists = credit_links(byline);
     if artists.is_empty()
         && let Some(name) = runs(byline).next().and_then(|r| r["text"].as_str())
     {
@@ -2824,6 +2829,8 @@ fn panel_item(r: &Value) -> Option<Track> {
         video: has_video(&[&r["navigationEndpoint"]]),
         explicit: explicit(&r["badges"]),
         stands_for: None,
+        first_artist: None,
+        upload: false,
     })
 }
 
@@ -2831,6 +2838,22 @@ fn artist_links(v: &Value) -> Vec<Link> {
     runs(v)
         .filter(|run| matches!(upload_page(run).or_else(|| page_type(run)), Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL")))
         .map(|run| Link { name: run["text"].as_str().unwrap_or_default().to_owned(), id: browse_id(run) })
+        .collect()
+}
+
+/// The artists a song's byline credits, in order, linked or not: the part of it between
+/// "•"s with an artist's link in it. A first name without a link stays first, without an
+/// id ("DJ Fresh & Diplo" with only Diplo linked), so its artist is never taken for the next.
+fn credit_links(v: &Value) -> Vec<Link> {
+    let all = arr(&v["runs"]);
+    let artist = |run: &Value| matches!(upload_page(run).or_else(|| page_type(run)), Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL"));
+    let Some(part) = all.split(|run| run["text"].as_str().is_some_and(|t| t.trim() == "•")).find(|part| part.iter().any(artist)) else { return Vec::new() };
+    (0..part.len())
+        .filter(|&i| !joins_names(part, i))
+        .filter_map(|i| {
+            let name = part[i]["text"].as_str()?.trim();
+            (!name.is_empty()).then(|| Link { name: name.to_owned(), id: browse_id(&part[i]).filter(|_| artist(&part[i])) })
+        })
         .collect()
 }
 
@@ -3441,6 +3464,32 @@ mod tests {
         assert!(!uploaded("FEmusic_library_privately_owned_tracks") && !uploaded("MPREb_54uxDZG0XOp"));
     }
 
+    /// An upload without its artist's link has no artist page to look for by name, read
+    /// from the uploads page or a list, or kept in the library; with it, its uploads page.
+    #[test]
+    fn an_unlinked_upload_has_no_artist_to_go_to() {
+        use crate::ui::{Action, go_to_artist};
+        let unlinked = UPLOAD_ROW.replacen(r#","navigationEndpoint":{"browseEndpoint":{"browseId":"FEmusic_library_privately_owned_artist_detaila_po_CICr2crg7OWpchIIY29sZHBsYXk","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_UNKNOWN"}}}}"#, "", 1);
+        assert_ne!(unlinked, UPLOAD_ROW);
+        let listed = upload_row(&row(&unlinked)).unwrap();
+        assert_eq!((listed.artists[0].name.as_str(), listed.artists[0].id.as_deref()), ("Coldplay", None));
+        assert!(go_to_artist(&listed).is_none(), "from the uploads page");
+        assert!(go_to_artist(&list_item(&row(&unlinked)).unwrap()).is_none(), "from a list, by its album's uploads page");
+        // The library keeps both as uploads by the same rule.
+        let from_list = list_item(&row(&unlinked)).unwrap();
+        assert!(!from_list.upload && from_list.is_upload() && crate::library_db::track_input(&from_list).is_upload, "by its album's uploads page");
+        assert!(listed.upload && crate::library_db::track_input(&listed).is_upload, "marked where it was read");
+        let kept: ytm_core::library_db::TrackRecord = serde_json::from_value(json!({
+            "video_id": listed.id, "title": "A Sky Full Of Stars", "artist": "Coldplay", "album": null, "duration_secs": null, "art_url": null,
+            "is_upload": true, "liked_at": null, "first_seen_at": 0, "play_count": 0, "skip_count": 0, "last_played_at": null, "release_year": null,
+            "bpm": null, "musical_key": null, "beat_offset_ms": null, "outro_cue_ms": null, "intro_cue_ms": null, "source": "upload", "spotify_uri": null,
+        }))
+        .unwrap();
+        assert!(go_to_artist(&crate::library_db::TrackRecordExt::to_track(&kept)).is_none(), "kept in the library");
+        let linked = list_item(&row(UPLOAD_ROW)).unwrap();
+        assert!(matches!(go_to_artist(&linked), Some(Action::Open(crate::model::Target::Artist(id))) if uploaded(&id)));
+    }
+
     #[test]
     fn an_uploaded_song_knows_what_deletes_it() {
         // Its menu's Delete, as the uploads page has it (checked against a live answer).
@@ -3457,6 +3506,44 @@ mod tests {
         assert_eq!(upload_entity("delete_test").as_deref(), Some("t_po_CL-T5LKR7Zrq4QEQ2fetwwY"));
         // Without one, nothing to delete it by.
         assert_eq!(upload_entity("not_uploaded"), None);
+    }
+
+    /// An upload read again as a playlist's row, without its uploads pages' links, is still
+    /// the upload the app knows (by what deletes it): no public artist to go to, still Delete
+    /// Upload, and the library keeps it as an upload the first time it saves it.
+    #[test]
+    fn a_known_upload_read_as_a_playlist_row_is_still_an_upload() {
+        use crate::ui::go_to_artist;
+        let mut row: Value = serde_json::from_str(UPLOAD_ROW).unwrap();
+        row["musicResponsiveListItemRenderer"]["menu"] = json!({"menuRenderer": {"items": [
+            {"menuNavigationItemRenderer": {"icon": {"iconType": "DELETE"}, "navigationEndpoint": {"confirmDialogEndpoint": {"content": {"confirmDialogRenderer": {
+                "confirmButton": {"buttonRenderer": {"command": {"musicDeletePrivatelyOwnedEntityCommand": {"entityId": "t_po_knownupload"}}}}
+            }}}}}},
+        ]}});
+        let video = &mut row["musicResponsiveListItemRenderer"]["flexColumns"][0]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0];
+        video["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!("knownUpld01");
+        let uploaded = upload_row(&row["musicResponsiveListItemRenderer"]).unwrap();
+        assert!(uploaded.upload && upload_entity("knownUpld01").is_some());
+
+        // The same song in a playlist: plain names, no uploads pages, no Delete in its menu.
+        let mut listed = row.clone();
+        listed["musicResponsiveListItemRenderer"]["menu"] = Value::Null;
+        for column in [1, 2] {
+            listed["musicResponsiveListItemRenderer"]["flexColumns"][column]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0]["navigationEndpoint"] = Value::Null;
+        }
+        let (tracks, _, _) = list_page(&[listed]);
+        let [t] = &tracks[..] else { panic!("one row: {tracks:?}") };
+        assert_eq!((t.id.as_str(), t.artist_line().as_str(), t.upload, t.is_upload()), ("knownUpld01", "Coldplay", false, false));
+        assert!(go_to_artist(t).is_none(), "no public search for Coldplay");
+        assert!(upload_entity(&t.id).is_some(), "Delete Upload still offered");
+        assert!(crate::library_db::track_input(t).is_upload, "saved as an upload");
+        let dir = std::env::temp_dir().join(format!("ytm-known-upload-{}-scratch", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        crate::library_db::LibraryDbDesktopExt::upsert_ytm_track(&*db, t, false, None).unwrap();
+        let saved = db.all_tracks().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(saved[0].is_upload && saved[0].source == "upload", "first saved from the playlist, an upload");
     }
 
     // An uploaded album's page as ytmusicapi reads one (not checked against a live answer):
@@ -3599,6 +3686,35 @@ mod tests {
         let t = panel_item(&v["playlistPanelVideoRenderer"]).unwrap();
         assert!(!t.id.is_empty() && !t.title.is_empty());
         assert!(!t.artists.is_empty() && t.album.is_some() && t.duration.is_some());
+    }
+
+    /// "DJ Fresh & Diplo" with only Diplo linked: DJ Fresh stays first, without an id, in a
+    /// row, a radio panel and a card, so their artist is looked up by name rather than
+    /// taken for Diplo; the store keeps no id for the song.
+    #[test]
+    fn a_partly_linked_credit_keeps_its_first_artist_first() {
+        let artist = |name: &str, id: &str| json!({"text": name, "navigationEndpoint": {"browseEndpoint": {"browseId": id,
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}});
+        let album = json!({"text": "Earthquake", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_x",
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}});
+        let credit = json!([{"text": "DJ Fresh"}, {"text": " & "}, artist("Diplo", "UCdiplo"), {"text": " • "}, album, {"text": " • "}, {"text": "3:10"}]);
+        let want = [("DJ Fresh".to_owned(), None), ("Diplo".to_owned(), Some("UCdiplo".to_owned()))];
+        let pairs = |t: &Track| t.artists.iter().map(|a| (a.name.clone(), a.id.clone())).collect::<Vec<_>>();
+        let row = json!({"playlistItemData": {"videoId": "v"}, "flexColumns": [
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Earthquake"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": credit}}}]});
+        let t = list_item(&row).unwrap();
+        assert_eq!(pairs(&t), want);
+        assert_eq!(crate::library_db::track_input(&t).artist_id, None);
+        let panel = json!({"videoId": "v", "title": {"runs": [{"text": "Earthquake"}]}, "longBylineText": {"runs": credit}});
+        assert_eq!(pairs(&panel_item(&panel).unwrap()), want);
+        let card = json!({"title": {"runs": [{"text": "Earthquake"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "v"}},
+            "subtitle": {"runs": [{"text": "Song"}, {"text": " • "}, {"text": "DJ Fresh"}, {"text": " & "}, artist("Diplo", "UCdiplo")]}});
+        assert!(matches!(two_row(&card).unwrap().target, Target::Song(t) if pairs(&t) == want));
+        // Linked first, its id is the song's.
+        let linked = json!([artist("DJ Fresh", "UCfresh"), {"text": " & "}, artist("Diplo", "UCdiplo")]);
+        let panel = json!({"videoId": "v", "title": {"runs": [{"text": "Earthquake"}]}, "longBylineText": {"runs": linked}});
+        assert_eq!(crate::library_db::track_input(&panel_item(&panel).unwrap()).artist_id.as_deref(), Some("UCfresh"));
     }
 
     #[test]
