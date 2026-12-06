@@ -183,6 +183,7 @@ folder-delete = Delete folder
 folder-move-to = Move to folder
 folder-remove-from = Remove from folder
 
+dj-mixing = DJ mixing
 dj-tip-on = Turn on DJ mixing for this session
 dj-tip-on-playlist = Turn DJ mixing back on (off for this session)
 dj-tip-off = Turn off DJ mixing (on for this session)
