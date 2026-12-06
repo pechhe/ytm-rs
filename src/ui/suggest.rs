@@ -501,7 +501,7 @@ impl App {
     }
 
     /// How many songs wait to be sorted, for Library's tab; None with no playlists to sort into.
-    pub(super) fn to_sort_count(&mut self, now: f64) -> Option<usize> {
+    pub(super) fn waiting_to_sort(&mut self, now: f64) -> Option<usize> {
         (!self.suggest.targets.is_empty()).then(|| self.rows_to_sort(now).len())
     }
 }

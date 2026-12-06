@@ -1934,7 +1934,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
             // How many liked songs still wait for a playlist: what To sort is for.
-            let waiting = app.to_sort_count(now);
+            let waiting = app.waiting_to_sort(now);
             for (t, name) in LibTab::SONG_VIEWS.into_iter().zip([tr!("nav-songs-saved"), tr!("nav-songs-liked"), tr!("suggest-to-sort")]) {
                 let count = waiting.filter(|n| *n > 0 && t == LibTab::ToSort);
                 if widgets::text_tab(ui, name, count, tab == t).clicked() {

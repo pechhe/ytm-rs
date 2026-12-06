@@ -3386,6 +3386,21 @@ mod start_page_tests {
         assert_eq!(start_page(&lib(LibTab::Podcasts), true, false), Page::Home);
         assert_eq!(start_page(&lib(LibTab::Podcasts), true, true), lib(LibTab::Podcasts));
     }
+
+    #[test]
+    fn every_library_tab_has_a_place_among_its_tabs() {
+        use LibTab::*;
+        for tab in [Playlists, Saved, Songs, Albums, Artists, Podcasts, History, Uploads, ToSort, Downloads] {
+            // A tab added to the library has to be added to the list above too.
+            match tab {
+                Playlists | Saved | Songs | Albums | Artists | Podcasts | History | Uploads | ToSort | Downloads => {}
+            }
+            let places = [LibTab::KINDS.contains(&tab), LibTab::SONG_VIEWS.contains(&tab) && tab != Saved, LibTab::PLACES.contains(&tab)];
+            assert_eq!(places.iter().filter(|p| **p).count(), 1, "{tab:?}");
+        }
+        // Songs' chip stands for its views: it is the first of them.
+        assert_eq!(LibTab::SONG_VIEWS[0], Saved);
+    }
 }
 
 /// The player bar's own layer, over now playing, takes the pointer over `rect` from the
