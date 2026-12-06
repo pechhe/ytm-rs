@@ -2,29 +2,24 @@ import SwiftUI
 
 /// The app's areas, in tab order. Search comes last, as the system's search tab.
 enum Area: String, CaseIterable, Identifiable, Hashable {
-    case radio, library, smart, search
+    case home, radio, library, search
 
     var id: Self { self }
 
     var title: LocalizedStringResource {
         switch self {
+        case .home: "Home"
         case .radio: "Radio"
         case .library: "Library"
-        case .smart: "Smart Playlists"
         case .search: "Search"
         }
     }
 
-    /// The tab bar's shorter name.
-    var tabTitle: LocalizedStringResource {
-        self == .smart ? "Smart" : title
-    }
-
     var symbol: String {
         switch self {
+        case .home: "house.fill"
         case .radio: "dot.radiowaves.left.and.right"
         case .library: "music.note.list"
-        case .smart: "sparkles"
         case .search: "magnifyingglass"
         }
     }
@@ -88,7 +83,7 @@ struct RootView: View {
     #endif
     @EnvironmentObject private var alerts: RadioAlerts
     @AppStorage(ShellStyle.key) private var storedStyle: String?
-    @State private var area: Area = .radio
+    @State private var area: Area = .home
     @State private var query = ""
     @State private var showNowPlaying = false
     @State private var artistRoute: ArtistRoute?
@@ -163,9 +158,9 @@ struct AreaContent: View {
 
     var body: some View {
         switch area {
+        case .home: HomeView()
         case .radio: RadioView(isActive: isSelected)
         case .library: LibraryView()
-        case .smart: SmartPlaylistsView()
         case .search: SearchView(query: $query)
         }
     }
@@ -176,7 +171,7 @@ struct AreaContent: View {
 /// While something plays, the tabs as one circle, the player beside it and Search in a
 /// circle at the other end: the system's tab bar minimized, held that way. Its tab bar
 /// can't be kept minimized, so it's hidden and this bar drawn in its place. A tap on the
-/// tabs' circle opens it in place into Radio, Library and Smart Playlists; picking one,
+/// tabs' circle opens it in place into Home, Radio and Library; picking one,
 /// scrolling or a few seconds left alone close it again. With nothing playing, the tabs
 /// stay open beside Search, as the system's tab bar.
 @available(iOS 26.1, *)
@@ -191,7 +186,7 @@ private struct CompactShell: View {
     let open: () -> Void
     @State private var choosing = false
     /// The area the tabs' circle shows: the one open, or in Search the one before it.
-    @State private var browsed: Area = .radio
+    @State private var browsed: Area = .home
     /// The bottom's safe area: the home indicator's margin, or the keyboard.
     @State private var screenInset: CGFloat = 0
 
@@ -199,7 +194,7 @@ private struct CompactShell: View {
         let playing = Playing.current(player, radio, handoff)
         TabView(selection: $area) {
             ForEach(Area.allCases) { tab in
-                Tab(String(localized: tab.tabTitle), systemImage: tab.symbol, value: tab) {
+                Tab(String(localized: tab.title), systemImage: tab.symbol, value: tab) {
                     AreaContent(area: tab, isSelected: area == tab, query: $query)
                         .toolbarVisibility(.hidden, for: .tabBar)
                 }
@@ -295,12 +290,12 @@ private struct CompactBar: View {
             change { choosing = true }
         }
         .glassEffectID("tabs", in: glass)
-        .accessibilityLabel(Text(browsed.tabTitle))
+        .accessibilityLabel(Text(browsed.title))
         .accessibilityHint("Shows the tabs")
         .accessibilityIdentifier("Tabs")
     }
 
-    /// Radio, Library and Smart Playlists, the one open marked, as the system's tab bar
+    /// Home, Radio and Library, the one open marked, as the system's tab bar
     /// shows them: its fixed sizes at any text size, and held, shown larger.
     private var tabs: some View {
         HStack(spacing: 0) {
@@ -312,7 +307,7 @@ private struct CompactBar: View {
                         Image(systemName: tab.symbol)
                             .font(.system(size: 19, weight: .medium))
                             .frame(height: 24)
-                        Text(tab.tabTitle)
+                        Text(tab.title)
                             .font(.system(size: 10, weight: .semibold))
                             .lineLimit(1)
                     }
@@ -373,7 +368,7 @@ private struct CardShell: View {
     var body: some View {
         TabView(selection: $area) {
             ForEach(Area.browsable) { tab in
-                Tab(String(localized: tab.tabTitle), systemImage: tab.symbol, value: tab) {
+                Tab(String(localized: tab.title), systemImage: tab.symbol, value: tab) {
                     withCard(AreaContent(area: tab, isSelected: area == tab, query: $query))
                 }
             }
@@ -428,7 +423,7 @@ private struct ClassicShell: View {
                                 .padding(.bottom, 6)
                         }
                     }
-                    .tabItem { Label(String(localized: tab.tabTitle), systemImage: tab.symbol) }
+                    .tabItem { Label(String(localized: tab.title), systemImage: tab.symbol) }
                     .tag(tab)
             }
         }

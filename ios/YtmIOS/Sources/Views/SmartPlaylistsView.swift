@@ -1,140 +1,83 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
-struct JsonSyncDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.json] }
-    var text: String
+/// A smart playlist Library opens, by its id: what it is when it opens, edits and all.
+struct SmartPlaylistRoute: Hashable {
+    let id: String
+}
 
-    init(text: String) { self.text = text }
-    init(configuration: ReadConfiguration) throws {
-        if let data = configuration.file.regularFileContents,
-           let str = String(data: data, encoding: .utf8) {
-            text = str
-        } else {
-            text = "{}"
+/// Library's Smart Playlists: each one, with its first songs' covers and how many match,
+/// opening its songs; a swipe edits it or deletes it.
+struct SmartPlaylistsSection: View {
+    @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var store: YtmCoreStore
+    let edit: (SmartPlaylistDTO) -> Void
+
+    var body: some View {
+        Section {
+            if store.smartPlaylists.isEmpty {
+                Button {
+                    edit(.new())
+                } label: {
+                    PlaylistRow(title: String(localized: "New Smart Playlist"), subtitle: String(localized: "Fills itself by rules")) {
+                        Image(systemName: "sparkles")
+                            .font(.title3)
+                            .foregroundStyle(.tint)
+                            .frame(width: 48, height: 48)
+                            .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            ForEach(store.smartPlaylists) { sp in
+                let matches = store.evaluateSmartPlaylist(sp, djOrder: false, accountScope: client.smartPlaylistAccountScope)
+                NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
+                    PlaylistRow(title: sp.name, subtitle: String(localized: "\(matches.count) songs")) {
+                        MosaicArtwork(urls: MosaicArtwork.covers(matches))
+                    }
+                }
+                .swipeActions {
+                    Button(role: .destructive) {
+                        store.deleteSmartPlaylist(id: sp.id)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                    Button {
+                        edit(sp)
+                    } label: {
+                        Label("Edit", systemImage: "slider.horizontal.3")
+                    }
+                    .tint(.blue)
+                }
+            }
+        } header: {
+            HStack {
+                Text("Smart Playlists")
+                Spacer()
+                Button { edit(.new()) } label: {
+                    Image(systemName: "plus.circle").font(.title3)
+                }
+                .accessibilityLabel("New Smart Playlist")
+            }
         }
-    }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: Data(text.utf8))
     }
 }
 
-struct SmartPlaylistsView: View {
-    @EnvironmentObject private var client: YTMClient
-    @EnvironmentObject private var store: YtmCoreStore
-    @EnvironmentObject private var player: DjAudioEngine
-
-    @State private var editingPlaylist: SmartPlaylistDTO?
-    @State private var showingSyncImporter = false
-    @State private var showingSyncExporter = false
-    @State private var exportDoc: JsonSyncDocument?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    ForEach(store.smartPlaylists) { sp in
-                        let matches = store.evaluateSmartPlaylist(sp, djOrder: false, accountScope: client.smartPlaylistAccountScope)
-                        NavigationLink {
-                            SmartPlaylistDetailView(playlist: sp)
-                        } label: {
-                            PlaylistRow(title: sp.name, subtitle: String(localized: "\(matches.count) songs")) {
-                                MosaicArtwork(urls: MosaicArtwork.covers(matches))
-                            }
-                        }
-                        .swipeActions {
-                            Button(role: .destructive) {
-                                store.deleteSmartPlaylist(id: sp.id)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                            Button {
-                                editingPlaylist = sp
-                            } label: {
-                                Label("Edit", systemImage: "slider.horizontal.3")
-                            }
-                            .tint(.blue)
-                        }
-                    }
-                }
-            }
-            .listStyle(.plain)
-            .overlay {
-                if store.smartPlaylists.isEmpty {
-                    ContentUnavailableView("No Smart Playlists", systemImage: "sparkles", description: Text("Tap + to make a playlist that fills itself by rules."))
-                }
-            }
-            .navigationTitle("Smart Playlists")
-            .areaList()
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            if let json = store.exportSyncSnapshotJSON() {
-                                exportDoc = JsonSyncDocument(text: json)
-                                showingSyncExporter = true
-                            }
-                        } label: {
-                            Label("Export Sync Snapshot", systemImage: "square.and.arrow.up")
-                        }
-                        Button {
-                            showingSyncImporter = true
-                        } label: {
-                            Label("Import Mac Sync Snapshot", systemImage: "square.and.arrow.down")
-                        }
-                    } label: {
-                        Label("Sync with Mac", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        let now = Int64(Date().timeIntervalSince1970)
-                        editingPlaylist = SmartPlaylistDTO(
-                            id: "smart-\(UUID().uuidString)",
-                            name: "New Smart Playlist",
-                            match_all: true,
-                            rules: [SmartRuleNodeDTO(SmartRuleDTO(field: "LikedDate", op: "InLastDays", value: "30"))],
-                            sort_by: "LikedDate",
-                            sort_desc: true,
-                            limit: 100,
-                            ytm_mirror_playlist_id: nil,
-                            created_at: now,
-                            updated_at: now
-                        )
-                    } label: {
-                        Label("New Smart Playlist", systemImage: "plus")
-                    }
-                }
-            }
-            .sheet(item: $editingPlaylist) { sp in
-                SmartPlaylistEditorSheet(playlist: sp) { saved in
-                    store.upsertSmartPlaylist(saved)
-                }
-            }
-            .fileExporter(
-                isPresented: $showingSyncExporter,
-                document: exportDoc,
-                contentType: .json,
-                defaultFilename: "ytm-rs-sync.json"
-            ) { result in
-                if case .success = result {
-                    client.notice = String(localized: "Exported sync snapshot")
-                }
-            }
-            .fileImporter(
-                isPresented: $showingSyncImporter,
-                allowedContentTypes: [.json],
-                allowsMultipleSelection: false
-            ) { result in
-                guard case let .success(urls) = result, let url = urls.first else { return }
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                if let json = try? String(contentsOf: url, encoding: .utf8) {
-                    let count = store.mergeSyncSnapshotJSON(json)
-                    client.notice = count >= 0 ? String(localized: "Merged \(count) songs from the Mac snapshot") : String(localized: "That file isn’t a sync snapshot")
-                }
-            }
-        }
+extension SmartPlaylistDTO {
+    /// A new smart playlist, as the editor opens it: the songs liked in the last 30 days.
+    static func new() -> SmartPlaylistDTO {
+        let now = Int64(Date().timeIntervalSince1970)
+        return SmartPlaylistDTO(
+            id: "smart-\(UUID().uuidString)",
+            name: String(localized: "New Smart Playlist"),
+            match_all: true,
+            rules: [SmartRuleNodeDTO(SmartRuleDTO(field: "LikedDate", op: "InLastDays", value: "30"))],
+            sort_by: "LikedDate",
+            sort_desc: true,
+            limit: 100,
+            ytm_mirror_playlist_id: nil,
+            created_at: now,
+            updated_at: now
+        )
     }
 }
 

@@ -25,6 +25,7 @@
 		A10000050000000000000001 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* LibraryView.swift */; };
 		A10000060000000000000001 /* SmartPlaylistsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000060000000000000001 /* SmartPlaylistsView.swift */; };
 		A10000070000000000000001 /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000070000000000000001 /* SearchView.swift */; };
+		A10000500000000000000001 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000500000000000000001 /* HomeView.swift */; };
 		A10000080000000000000001 /* NowPlayingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* NowPlayingView.swift */; };
 		A10000090000000000000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000090000000000000001 /* SettingsView.swift */; };
 		A10000100000000000000001 /* YtmCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000100000000000000001 /* YtmCore.xcframework */; };
@@ -68,6 +69,7 @@
 		A10000C10000000000000002 /* NtsMixtapeMenuUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */; };
 		A10000C10000000000000003 /* PlaybackProblemUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000003 /* PlaybackProblemUITests.swift */; };
 		A10000C10000000000000004 /* QueueUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000004 /* QueueUITests.swift */; };
+		A10000C10000000000000005 /* HomeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000005 /* HomeUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -100,6 +102,7 @@
 		A20000050000000000000001 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/LibraryView.swift; sourceTree = "<group>"; };
 		A20000060000000000000001 /* SmartPlaylistsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SmartPlaylistsView.swift; sourceTree = "<group>"; };
 		A20000070000000000000001 /* SearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SearchView.swift; sourceTree = "<group>"; };
+		A20000500000000000000001 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/HomeView.swift; sourceTree = "<group>"; };
 		A20000080000000000000001 /* NowPlayingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/NowPlayingView.swift; sourceTree = "<group>"; };
 		A20000090000000000000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SettingsView.swift; sourceTree = "<group>"; };
 		A20000100000000000000001 /* YtmCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/YtmCore.xcframework; sourceTree = "<group>"; };
@@ -144,6 +147,7 @@
 		A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/NtsMixtapeMenuUITests.swift; sourceTree = "<group>"; };
 		A20000C10000000000000003 /* PlaybackProblemUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/PlaybackProblemUITests.swift; sourceTree = "<group>"; };
 		A20000C10000000000000004 /* QueueUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/QueueUITests.swift; sourceTree = "<group>"; };
+		A20000C10000000000000005 /* HomeUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/HomeUITests.swift; sourceTree = "<group>"; };
 		A20000C20000000000000001 /* YtmUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = YtmUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -204,6 +208,7 @@
 				A20000E20000000000000001 /* AlbumListsView.swift */,
 				A20000060000000000000001 /* SmartPlaylistsView.swift */,
 				A20000070000000000000001 /* SearchView.swift */,
+				A20000500000000000000001 /* HomeView.swift */,
 				A20000080000000000000001 /* NowPlayingView.swift */,
 				A20000090000000000000001 /* SettingsView.swift */,
 				A200000C0000000000000001 /* SongActions.swift */,
@@ -237,6 +242,7 @@
 				A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */,
 				A20000C10000000000000003 /* PlaybackProblemUITests.swift */,
 				A20000C10000000000000004 /* QueueUITests.swift */,
+				A20000C10000000000000005 /* HomeUITests.swift */,
 				A40000020000000000000001 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -349,6 +355,7 @@
 				A10000E20000000000000001 /* AlbumListsView.swift in Sources */,
 				A10000060000000000000001 /* SmartPlaylistsView.swift in Sources */,
 				A10000070000000000000001 /* SearchView.swift in Sources */,
+				A10000500000000000000001 /* HomeView.swift in Sources */,
 				A10000080000000000000001 /* NowPlayingView.swift in Sources */,
 				A10000090000000000000001 /* SettingsView.swift in Sources */,
 				A100000C0000000000000001 /* SongActions.swift in Sources */,
@@ -384,6 +391,7 @@
 				A10000C10000000000000002 /* NtsMixtapeMenuUITests.swift in Sources */,
 				A10000C10000000000000003 /* PlaybackProblemUITests.swift in Sources */,
 				A10000C10000000000000004 /* QueueUITests.swift in Sources */,
+				A10000C10000000000000005 /* HomeUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

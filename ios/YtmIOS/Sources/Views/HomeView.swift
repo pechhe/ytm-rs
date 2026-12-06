@@ -1,0 +1,326 @@
+import SwiftUI
+
+/// Home: what YouTube Music picks for the account, as the Mac's Home shows it. Mood chips
+/// that filter it, then shelves: cards that play a song or open a release, a playlist or an
+/// artist, and songs in columns (Quick picks). More shelves load as the end comes into view.
+struct HomeView: View {
+    @EnvironmentObject private var client: YTMClient
+    @State private var path = NavigationPath()
+    @State private var showingSettings = false
+    @State private var showingSignIn = false
+    /// A chip was tapped and its shelves haven't come yet: those showing are dimmed.
+    @State private var filtering = false
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            content
+                .navigationTitle("Home")
+                .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
+                .navigationDestination(for: PlaylistRoute.self) { PlaylistDetailView(playlistId: $0.id, title: $0.title) }
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        AccountButton { showingSettings = true }
+                    }
+                }
+                .sheet(isPresented: $showingSettings) { SettingsView() }
+                .sheet(isPresented: $showingSignIn) { YouTubeSignInSheet { showingSignIn = false } }
+        }
+        // Signed in, the first time Home shows (or after a sign-in): load it.
+        .task(id: client.isSignedIn) {
+            if client.isSignedIn, client.homeShelves.isEmpty { await client.loadHome() }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if !client.isSignedIn {
+            ContentUnavailableView {
+                Label("Your Home on YouTube Music", systemImage: "house")
+            } description: {
+                Text("Sign in to see your mixes, what you played lately, and picks for you.")
+            } actions: {
+                Button("Sign In") { showingSignIn = true }
+                    .buttonStyle(.borderedProminent)
+            }
+        } else if client.homeShelves.isEmpty, !client.homeLoading, let error = client.homeError {
+            ContentUnavailableView {
+                Label("Couldn't Load Home", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(error)
+            } actions: {
+                Button("Try Again") { Task { await client.refreshHome() } }
+                    .buttonStyle(.bordered)
+            }
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 28) {
+                    if !client.homeChips.isEmpty {
+                        HomeChips(chips: client.homeChips) { chip in
+                            filtering = true
+                            await client.loadHome(chipParams: chip.params)
+                            filtering = false
+                        }
+                    }
+                    if client.homeShelves.isEmpty {
+                        HomePlaceholder()
+                    } else {
+                        ForEach(client.homeShelves) { shelf in
+                            HomeShelfView(shelf: shelf)
+                        }
+                        .opacity(filtering ? 0.4 : 1)
+                        .allowsHitTesting(!filtering)
+                        .animation(.easeInOut(duration: 0.2), value: filtering)
+                        more
+                    }
+                }
+                .padding(.top, 4)
+                .padding(.bottom, 20)
+            }
+            .refreshable { await client.refreshHome() }
+            .areaList()
+        }
+    }
+
+    /// The end of the shelves: the next ones loading as it comes into view, or why they didn't.
+    @ViewBuilder private var more: some View {
+        if let token = client.homeContinuation {
+            Group {
+                if let error = client.homeError {
+                    VStack(spacing: 8) {
+                        Text(error).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("Load More") { Task { await client.loadMoreHome() } }
+                            .buttonStyle(.bordered)
+                    }
+                } else {
+                    ProgressView()
+                        // Each page's token once: a new one, still in view, asks again.
+                        .task(id: token) { await client.loadMoreHome() }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 20)
+        }
+    }
+}
+
+/// Home's mood chips, in a row that scrolls. Tapping one filters Home; tapping the one
+/// selected clears it (its params are the ones that do), as on the Mac.
+private struct HomeChips: View {
+    let chips: [YtmHomeChip]
+    let pick: (YtmHomeChip) async -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(chips) { chip in
+                    Button {
+                        Task { await pick(chip) }
+                    } label: {
+                        Text(chip.title)
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 4)
+                    }
+                    .buttonBorderShape(.capsule)
+                    .modify { button in
+                        if chip.selected { button.buttonStyle(.borderedProminent) } else { button.buttonStyle(.bordered).tint(.primary) }
+                    }
+                    .accessibilityAddTraits(chip.selected ? .isSelected : [])
+                }
+            }
+        }
+        .contentMargins(.horizontal, 20, for: .scrollContent)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("Home chips")
+    }
+}
+
+private extension View {
+    func modify(@ViewBuilder _ body: (Self) -> some View) -> some View { body(self) }
+}
+
+/// One of Home's shelves: its title, then its cards, or its songs in columns.
+private struct HomeShelfView: View {
+    let shelf: YtmHomeShelf
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                if let strapline = shelf.strapline {
+                    Text(strapline)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(shelf.title)
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.horizontal, 20)
+            switch shelf.kind {
+            case let .cards(cards):
+                HomeCards(cards: cards, context: shelf.title)
+            case let .songs(tracks, rows):
+                HomeSongColumns(songs: tracks.map { YTMClient.input($0) }, rows: rows, context: shelf.title)
+            }
+        }
+    }
+}
+
+/// A shelf's songs (Quick picks), `rows` to a column, a column a page with the next one's
+/// edge showing. A tap plays them from that song, as a list's songs do.
+private struct HomeSongColumns: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var player: DjAudioEngine
+    let songs: [TrackInputDTO]
+    let rows: Int
+    let context: String
+
+    var body: some View {
+        let columns = stride(from: 0, to: songs.count, by: rows).map { Array($0..<min($0 + rows, songs.count)) }
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 16) {
+                ForEach(columns, id: \.first) { column in
+                    VStack(spacing: 0) {
+                        ForEach(column, id: \.self) { i in
+                            SongRow(song: songs[i])
+                                .padding(.vertical, 6)
+                                .songRowActions(songs[i]) {
+                                    ArtistPage.play(songs, at: i, context: context, pick: true, store: store, player: player)
+                                }
+                            if i != column.last { Divider().padding(.leading, 60) }
+                        }
+                    }
+                    .containerRelativeFrame(.horizontal) { width, _ in width * 0.86 }
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .contentMargins(.horizontal, 20, for: .scrollContent)
+        .scrollTargetBehavior(.viewAligned)
+    }
+}
+
+/// A shelf's cards, in a row that scrolls a card at a time.
+private struct HomeCards: View {
+    let cards: [YtmHomeCard]
+    let context: String
+
+    var body: some View {
+        // The shelf's songs, played together from the one tapped.
+        let songs = cards.compactMap { card -> TrackInputDTO? in
+            if case let .song(track) = card.target { return YTMClient.input(track) }
+            return nil
+        }
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 14) {
+                ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
+                    HomeCard(card: card, songs: songs, context: context)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .contentMargins(.horizontal, 20, for: .scrollContent)
+        .scrollTargetBehavior(.viewAligned)
+    }
+}
+
+/// A card: its cover (round for an artist), title and line. A song plays; a release or a
+/// playlist opens its songs (a playlist in the library, as the library shows it); an
+/// artist opens their page.
+private struct HomeCard: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var player: DjAudioEngine
+    @Environment(\.openArtist) private var openArtist
+    let card: YtmHomeCard
+    let songs: [TrackInputDTO]
+    let context: String
+
+    static let side: CGFloat = 150
+
+    /// Its line, with the separator the app's lines have.
+    private var line: String { card.subtitle.replacingOccurrences(of: " • ", with: " · ") }
+
+    var body: some View {
+        switch card.target {
+        case let .song(track):
+            let song = YTMClient.input(track)
+            label.songRowActions(song) {
+                let index = songs.firstIndex { $0.video_id == song.video_id } ?? 0
+                return ArtistPage.play(songs, at: index, context: context, pick: true, store: store, player: player)
+            }
+        case let .playlist(id):
+            if client.playlists.contains(where: { $0.id == id }) {
+                NavigationLink(value: PlaylistRoute(id: id, title: card.title)) { label }.buttonStyle(.plain)
+            } else {
+                NavigationLink(value: SongListRoute(title: card.title, source: .playlist(id), artURL: card.artURL, subtitle: line)) { label }
+                    .buttonStyle(.plain)
+            }
+        case let .album(browseId, playlistId):
+            let release = YtmRelease(id: browseId, title: card.title, kind: "Album", year: nil, artURL: card.artURL,
+                                     playlistId: playlistId, explicit: false)
+            NavigationLink(value: SongListRoute(title: card.title, source: .release(release, artist: card.artist ?? "", artistId: card.artistId ?? ""),
+                                                artURL: card.artURL, subtitle: line)) { label }
+                .buttonStyle(.plain)
+        case let .artist(id):
+            Button { openArtist?(ArtistRoute(browseId: id, name: card.title)) } label: { label }
+                .buttonStyle(.plain)
+        }
+    }
+
+    private var label: some View {
+        VStack(alignment: card.round ? .center : .leading, spacing: 6) {
+            ArtworkView(url: card.artURL, placeholder: placeholder, size: Self.side, corner: card.round ? Self.side / 2 : 10)
+            VStack(alignment: card.round ? .center : .leading, spacing: 1) {
+                Text(card.title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                if !line.isEmpty {
+                    Text(line)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .multilineTextAlignment(card.round ? .center : .leading)
+        }
+        .frame(width: Self.side, alignment: card.round ? .center : .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private var placeholder: String {
+        switch card.target {
+        case .song: "music.note"
+        case .album: "square.stack"
+        case .playlist: "music.note.list"
+        case .artist: "music.mic"
+        }
+    }
+}
+
+/// Home's shelves before they come: their shapes, quietly.
+private struct HomePlaceholder: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            ForEach(0..<3, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 12) {
+                    RoundedRectangle(cornerRadius: 5).frame(width: 150, height: 22)
+                    HStack(alignment: .top, spacing: 14) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 10).frame(width: HomeCard.side, height: HomeCard.side)
+                                RoundedRectangle(cornerRadius: 3).frame(width: 110, height: 12)
+                                RoundedRectangle(cornerRadius: 3).frame(width: 80, height: 10)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .foregroundStyle(.fill.tertiary)
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .accessibilityElement()
+        .accessibilityLabel("Loading Home")
+    }
+}

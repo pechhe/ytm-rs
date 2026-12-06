@@ -45,18 +45,18 @@ final class CompactBarUITests: XCTestCase {
         XCTAssert(window.contains(shown.frame), "the tabs spill off the screen")
         XCTAssertLessThan(shown.frame.maxX, search.frame.minX, "the tabs overlap Search")
         let buttons = Dictionary(buttons(in: shown).map { ($0.label, $0.frame) }, uniquingKeysWith: { a, _ in a })
-        XCTAssertEqual(Set(buttons.keys), ["Radio", "Library", "Smart"])
+        XCTAssertEqual(Set(buttons.keys), ["Home", "Radio", "Library"])
         for (name, frame) in buttons {
             XCTAssert(shown.frame.contains(frame), "\(name) spills out of the tabs")
             XCTAssertGreaterThanOrEqual(frame.width, 44, "\(name) is squeezed")
         }
 
         // Picking one shows it and closes the tabs, the player back beside them.
-        choices.buttons["Smart"].tap()
+        choices.buttons["Library"].tap()
         XCTAssert(choices.waitForNonExistence(timeout: 3), "the tabs stay open after a pick")
-        XCTAssertEqual(tabs.label, "Smart")
-        XCTAssert(app.navigationBars["Smart Playlists"].waitForExistence(timeout: 3), "Smart Playlists isn't showing")
-        check(player, live, "on Smart Playlists")
+        XCTAssertEqual(tabs.label, "Library")
+        XCTAssert(app.navigationBars["Library"].waitForExistence(timeout: 3), "Library isn't showing")
+        check(player, live, "on Library")
     }
 
     /// With nothing playing, the tabs stay open beside Search, as the system's tab bar,
@@ -89,10 +89,18 @@ final class CompactBarUITests: XCTestCase {
         XCTAssertEqual(pill.midY, search.frame.midY, accuracy: 0.5, "the tabs aren't in line with Search")
         XCTAssertGreaterThanOrEqual(pill.minY, window.maxY - 83 - 0.5, "the tabs reach above the lists' clearance")
         let buttons = Dictionary(buttons(in: shown).map { ($0.label, $0.frame) }, uniquingKeysWith: { a, _ in a })
-        XCTAssertEqual(Set(buttons.keys), ["Radio", "Library", "Smart"])
+        XCTAssertEqual(Set(buttons.keys), ["Home", "Radio", "Library"])
         for (name, frame) in buttons {
             XCTAssert(shown.frame.contains(frame), "\(name) spills out of the tabs")
         }
+
+        // Home picked, and Library again: the tabs stay open, the one showing marked.
+        choices.buttons["Home"].tap()
+        XCTAssert(app.navigationBars["Home"].waitForExistence(timeout: 3), "Home isn't showing")
+        XCTAssert(choices.buttons["Home"].isSelected, "Home isn't marked")
+        XCTAssert(choices.exists, "the tabs close on a pick with nothing playing")
+        choices.buttons["Library"].tap()
+        XCTAssert(choices.buttons["Library"].waitForSelection(), "Library isn't marked")
 
         // Left alone past the idle time, still open.
         let song = app.staticTexts["Latch (feat. Sam Smith)"].firstMatch
@@ -134,14 +142,15 @@ final class CompactBarUITests: XCTestCase {
         tabs.tap()
         XCTAssert(choices.waitForExistence(timeout: 3), "the tabs don't open")
         XCTAssertFalse(player.exists, "the player shows beside the open tabs")
-        choices.buttons["Smart"].tap()
+        choices.buttons["Home"].tap()
         XCTAssert(choices.waitForNonExistence(timeout: 3), "the tabs stay open after a pick")
         XCTAssert(player.waitForExistence(timeout: 3), "the player isn't back after a pick")
-        XCTAssertEqual(tabs.label, "Smart")
+        XCTAssertEqual(tabs.label, "Home")
+        XCTAssert(app.navigationBars["Home"].waitForExistence(timeout: 3), "Home isn't showing")
 
         tabs.tap()
         XCTAssert(choices.waitForExistence(timeout: 3), "the tabs don't open again")
-        app.navigationBars["Smart Playlists"].swipeUp()
+        app.navigationBars["Home"].swipeUp()
         XCTAssert(choices.waitForNonExistence(timeout: 3), "the tabs stay open after a scroll")
         XCTAssert(player.waitForExistence(timeout: 3), "the player isn't back after a scroll")
     }
@@ -199,5 +208,13 @@ final class CompactBarUITests: XCTestCase {
         XCTAssertLessThanOrEqual(live.frame.height, 24, "Live is \(live.frame.height) pt tall \(placement)")
         XCTAssertGreaterThanOrEqual(live.frame.width, 20, "Live is squeezed \(placement)")
         XCTAssert(player.frame.contains(live.frame), "Live spills out of the player \(placement)")
+    }
+}
+
+extension XCUIElement {
+    /// Whether it's marked selected within `timeout` seconds.
+    func waitForSelection(timeout: TimeInterval = 3) -> Bool {
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: self)
+        return XCTWaiter.wait(for: [selected], timeout: timeout) == .completed
     }
 }

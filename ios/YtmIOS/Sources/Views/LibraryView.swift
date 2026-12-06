@@ -13,6 +13,8 @@ struct LibraryView: View {
     @State private var path = NavigationPath()
     @State private var showingSettings = false
     @State private var newSmartAlbumList: AlbumListDTO?
+    /// The smart playlist the rule editor has open: a new one, or one swiped to edit.
+    @State private var editingSmartPlaylist: SmartPlaylistDTO?
 
     enum FilterMode: String, CaseIterable, Identifiable {
         case all, liked, uploads
@@ -91,6 +93,9 @@ struct LibraryView: View {
                     }
                 }
 
+                // Playlists that fill themselves by rules, kept here and synced with the Mac
+                SmartPlaylistsSection { editingSmartPlaylist = $0 }
+
                 // Saved albums, and album lists: hand-picked, or filled by rules
                 AlbumListsSection(newList: newAlbumList)
 
@@ -135,6 +140,13 @@ struct LibraryView: View {
                 case .list(let id): AlbumListDetailView(listId: id)
                 }
             }
+            .navigationDestination(for: SmartPlaylistRoute.self) { route in
+                if let playlist = store.smartPlaylists.first(where: { $0.id == route.id }) {
+                    SmartPlaylistDetailView(playlist: playlist)
+                } else {
+                    ContentUnavailableView("Smart Playlist Deleted", systemImage: "sparkles")
+                }
+            }
             .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
             .refreshable { await client.syncLibrary(into: store) }
             .areaList()
@@ -153,6 +165,11 @@ struct LibraryView: View {
                             showingNewFolder = true
                         } label: {
                             Label("New Folder", systemImage: "folder.badge.plus")
+                        }
+                        Button {
+                            editingSmartPlaylist = .new()
+                        } label: {
+                            Label("New Smart Playlist", systemImage: "sparkles.rectangle.stack")
                         }
                         Button {
                             newAlbumList(smart: false)
@@ -174,6 +191,9 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showingSettings) { SettingsView() }
             .sheet(item: $newSmartAlbumList) { AlbumListEditorSheet(draft: $0, isNew: true) }
+            .sheet(item: $editingSmartPlaylist) { sp in
+                SmartPlaylistEditorSheet(playlist: sp) { store.upsertSmartPlaylist($0) }
+            }
             #if DEBUG
             .onAppear {
                 if Demo.panel == "settings" { showingSettings = true }
@@ -182,6 +202,7 @@ struct LibraryView: View {
                     path.append(AlbumsRoute.list(list.id))
                 }
                 if Demo.panel == "albums", path.isEmpty { path.append(AlbumsRoute.saved) }
+                if Demo.panel == "smart", path.isEmpty, let sp = store.smartPlaylists.first { path.append(SmartPlaylistRoute(id: sp.id)) }
                 if Demo.panel == "playlist", path.isEmpty, let pl = client.playlists.first(where: { $0.id == "PLdemo1" }) {
                     path.append(PlaylistRoute(id: pl.id, title: pl.title))
                 }

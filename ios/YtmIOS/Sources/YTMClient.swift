@@ -73,6 +73,24 @@ public final class YTMClient: ObservableObject {
     /// What a song menu's action did, shown for a moment.
     @Published public var notice: String?
 
+    /// Home (`FEmusic_home`), as YouTube Music picks it for the account: its mood chips and
+    /// the one selected (by title), its shelves, and the token for more of them.
+    @Published public private(set) var homeChips: [YtmHomeChip] = []
+    @Published public private(set) var homeShelves: [YtmHomeShelf] = []
+    @Published public private(set) var homeSelectedChip: String?
+    @Published public private(set) var homeContinuation: String?
+    @Published public private(set) var homeLoading = false
+    /// Why Home, or its next shelves, didn't load.
+    @Published public private(set) var homeError: String?
+    /// The latest Home load asked for: an answer to an earlier one, come late, is dropped.
+    private var homeRequest: UInt64 = 0
+    /// The chip params the shelves showing were loaded with.
+    private var homeParams: String?
+    #if DEBUG
+    /// Screenshot runs' Home, which a chip filters here rather than on YouTube Music.
+    private var homeIsDemo = false
+    #endif
+
     private let api: YTMAPI
     private let cacheURL: URL?
     private let persistSignIn: (String?, String?) -> Void
@@ -170,6 +188,14 @@ public final class YTMClient: ObservableObject {
         searchedQuery = ""
         lastStatus = nil
         notice = nil
+        homeRequest &+= 1
+        homeChips = []
+        homeShelves = []
+        homeSelectedChip = nil
+        homeContinuation = nil
+        homeLoading = false
+        homeError = nil
+        homeParams = nil
         if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
     }
 
@@ -301,6 +327,64 @@ public final class YTMClient: ObservableObject {
         let found = (try? await api.searchArtists(q)) ?? []
         guard isCurrent(q, scope) else { return }
         artistResults = Array(found.prefix(3))
+    }
+
+    // MARK: - Home (the Mac's `home`, `home_more`)
+
+    /// Loads Home, filtered by a chip's `params` (nil: unfiltered). Shelves already showing
+    /// for the same chip stay, unless `force` (a pull to refresh).
+    public func loadHome(chipParams: String? = nil, force: Bool = false) async {
+        guard isSignedIn else { return }
+        #if DEBUG
+        if homeIsDemo { selectDemoChip(chipParams); return }
+        #endif
+        if !force, !homeShelves.isEmpty, chipParams == homeParams { return }
+        homeRequest &+= 1
+        let request = homeRequest, scope = smartPlaylistAccountScope
+        homeLoading = true
+        homeError = nil
+        defer { if request == homeRequest { homeLoading = false } }
+        do {
+            let page = try await api.home(params: chipParams)
+            guard request == homeRequest, scope == smartPlaylistAccountScope else { return }
+            homeChips = page.chips
+            homeSelectedChip = page.chips.first(where: \.selected)?.title
+            homeShelves = page.shelves
+            homeContinuation = page.continuation
+            homeParams = chipParams
+        } catch {
+            guard request == homeRequest, scope == smartPlaylistAccountScope, !Self.isCancellation(error) else { return }
+            homeError = error.localizedDescription
+        }
+    }
+
+    /// Home again from YouTube Music, with the chip it showing was loaded with (a pull to refresh).
+    public func refreshHome() async {
+        await loadHome(chipParams: homeParams, force: true)
+    }
+
+    /// A load given up on (its view went away), not one that failed.
+    private static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    /// Home's next shelves, after those showing. A shelf already showing isn't repeated.
+    public func loadMoreHome() async {
+        guard let token = homeContinuation, !homeLoading else { return }
+        let request = homeRequest, scope = smartPlaylistAccountScope
+        homeLoading = true
+        homeError = nil
+        defer { if request == homeRequest { homeLoading = false } }
+        do {
+            let page = try await api.home(continuation: token)
+            guard request == homeRequest, scope == smartPlaylistAccountScope else { return }
+            let showing = Set(homeShelves.map(\.id))
+            homeShelves += page.shelves.filter { !showing.contains($0.id) }
+            homeContinuation = page.continuation
+        } catch {
+            guard request == homeRequest, scope == smartPlaylistAccountScope, !Self.isCancellation(error) else { return }
+            homeError = error.localizedDescription
+        }
     }
 
     // MARK: - Artists
@@ -483,6 +567,22 @@ public final class YTMClient: ObservableObject {
     /// Screenshot runs: search results to show without searching.
     public func showDemoSearch(_ results: [TrackInputDTO]) {
         searchResults = results
+    }
+
+    /// Screenshot runs: Home without asking YouTube Music.
+    public func showDemoHome(chips: [YtmHomeChip], shelves: [YtmHomeShelf]) {
+        homeIsDemo = true
+        homeChips = chips
+        homeShelves = shelves
+        homeSelectedChip = chips.first(where: \.selected)?.title
+        homeContinuation = nil
+    }
+
+    /// A demo chip tapped: it's selected, or, selected already, cleared.
+    private func selectDemoChip(_ params: String?) {
+        let clears = homeChips.contains { $0.params == params && $0.selected }
+        homeChips = homeChips.map { YtmHomeChip(title: $0.title, params: $0.params, selected: !clears && params != nil && $0.params == params) }
+        homeSelectedChip = homeChips.first(where: \.selected)?.title
     }
     #endif
 
