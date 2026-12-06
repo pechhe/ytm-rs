@@ -377,7 +377,7 @@ struct SongListRoute: Hashable {
             return try await client.songs(ofPlaylist: id)
         case .release(let r, let artist, let artistId):
             if let id = r.playlistId, let songs = try? await client.songs(ofPlaylist: id), !songs.isEmpty { return songs }
-            return try await client.songs(ofRelease: r.id, title: r.title, artist: artist, artistId: artistId, artURL: r.artURL)
+            return try await client.songs(ofRelease: r.id, title: r.title, artist: artist, artistId: artistId.isEmpty ? nil : artistId, artURL: r.artURL)
         case .none:
             return []
         }

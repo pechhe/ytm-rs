@@ -108,7 +108,7 @@ enum Fixtures {
 
 /// Screenshot runs, without signing in or playing audio: `-YtmDemo YES` fills the fixtures
 /// library with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
-/// `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue` what's open,
+/// `-YtmDemoPanel library|playlist|albums|albumlist|albumeditor|smart|search|settings|radio|menu|dj|queue` what's open,
 /// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song;
 /// `-YtmDemoCapture YES` switches "What's this song?" on, and `-YtmDemoRewind YES` goes back
 /// 30 s once 40 s are held; `-YtmDemoScrub YES` instead, from 40 s in, pauses, plays, goes
@@ -231,6 +231,59 @@ enum Demo {
             rules: [SmartRuleNodeDTO(SmartRuleDTO(field: "PlayCount", op: "GreaterOrEqual", value: "0"))],
             sort_by: "Title", sort_desc: false, limit: 100, ytm_mirror_playlist_id: nil, created_at: 0, updated_at: 0
         ))
+        seedAlbums(store: store)
+    }
+
+    /// The songs' albums saved over the last year, with stars and genres as a Mac sync
+    /// brings them, a hand-picked list and a smart one a season (`-YtmDemoPanel albums`,
+    /// `albumlist`, `albumeditor`).
+    @MainActor private static func seedAlbums(store: YtmCoreStore) {
+        let now = Int64(Date().timeIntervalSince1970)
+        let day: Int64 = 86_400
+        let genres = [["psychedelic rock", "neo-psychedelia"], ["pop", "alternative pop"], ["house", "french house"], ["house", "electronic"],
+                      ["electronic", "r&b"], ["uk garage", "house"], ["electronic", "breakbeat"], ["synth-pop", "r&b"]]
+        let years = [2015, 2021, 2000, 2022, 2019, 2012, 2017, 2019]
+        let stars = [5, 4, 5, 3, 4, 0, 5, 3]
+        var albums: [[String: Any]] = []
+        var ratings: [[String: Any]] = []
+        for (i, song) in songs.enumerated() {
+            let id = "MPREb_demo\(i)"
+            albums.append([
+                "browse_id": id, "title": song.3, "artist": song.2, "year": years[i],
+                "art_url": "https://yt3.googleusercontent.com/\(song.5)=w544-h544-l90-rj",
+                "saved_at": now - Int64(i) * 45 * day, "genres": ["musicbrainz": genres[i]], "genres_fetched_at": now,
+            ])
+            if stars[i] > 0 {
+                ratings.append(["browse_id": id, "title": song.3, "artist": song.2, "stars": stars[i], "rated_at": now])
+            }
+        }
+        func list(_ id: String, _ name: String, kind: String, rules: [[String: Any]] = [], series: [String: Any]? = nil, items: [Int] = [], made: Int64) -> [String: Any] {
+            var l: [String: Any] = [
+                "id": id, "name": name, "kind": kind, "match_all": true, "rules": rules, "sort_by": "Stars", "sort_desc": true,
+                "items": items.map { ["album_id": "MPREb_demo\($0)", "added_at": now] }, "created_at": made, "updated_at": now,
+            ]
+            if let series { l["series"] = series }
+            return l
+        }
+        let december = Calendar.current.component(.month, from: Date()) == 12
+        let anchorYear = Calendar.current.component(.year, from: Date()) - (december ? 0 : 1)
+        let snapshot: [String: Any] = [
+            "version": 1, "exported_at": now, "tracks": [], "smart_playlists": [], "folders": [],
+            "saved_albums": albums, "album_ratings": ratings,
+            "album_lists": [
+                list("al-demo-desert", "Desert Island", kind: "manual", items: [2, 0, 6, 4], made: 1),
+                list("al-demo-seasons", "Dance Floor by Season", kind: "smart", rules: [
+                    ["field": "Stars", "op": "GreaterOrEqual", "value": "3", "value2": ""],
+                    ["field": "Genre", "op": "IsAnyOf", "value": "house, electronic, uk garage", "value2": ""],
+                    ["field": "SavedDate", "op": "InLastDays", "value": "1 year", "value2": ""],
+                ], series: [
+                    "field": "SavedDate", "length": 3, "unit": "months", "anchor": "\(anchorYear)-12-01",
+                    "labels": ["Winter", "Spring", "Summer", "Fall"], "name_template": "{label} {year}", "year_rule": "midpoint",
+                ], made: 2),
+            ],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: snapshot) else { return }
+        _ = store.mergeSyncSnapshotJSON(String(decoding: data, as: UTF8.self))
     }
 }
 #endif

@@ -1171,7 +1171,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
                 Target::Playlist(_) => page.playlists.push(card),
                 Target::Artist(_) => page.similar.push(card),
                 Target::Song(_) => page.videos.push(card),
-                Target::SmartSeries(_) => {},
+                Target::SmartSeries(_) | Target::AlbumList(_) => {},
             }
         }
         if !releases.is_empty() {

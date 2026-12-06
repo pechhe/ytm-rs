@@ -69,7 +69,7 @@ impl App {
                 let from_song = || current?.artists.iter().find(|a| a.id.as_deref() == Some(id.as_str())).map(|a| a.name.clone());
                 (crate::tr!("player-playing-artist"), self.artist.as_ref().filter(|a| &a.id == id).map(|a| a.name.clone()).or_else(played).or_else(from_song)?)
             }
-            Target::Song(_) | Target::SmartSeries(_) => return None,
+            Target::Song(_) | Target::SmartSeries(_) | Target::AlbumList(_) => return None,
         };
         (!name.trim().is_empty()).then(|| (label, name, source.clone()))
     }

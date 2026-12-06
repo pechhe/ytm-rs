@@ -246,6 +246,11 @@ public final class YTMClient: ObservableObject {
             store.upsertTracks(uploads.map { Self.input($0, upload: true) })
             songs.formUnion(saved.map(\.videoId))
             songs.formUnion(uploads.map(\.videoId))
+            // The saved albums, kept with when each was first seen saved, for album lists.
+            lastStatus = "Reading your library's albums…"
+            let albums = try await api.libraryAlbums()
+            guard scope == smartPlaylistAccountScope else { return }
+            store.syncSavedAlbums(albums)
 
             // Edits from long enough before this sync began are in what it read.
             recentEdits.removeAll { $0.made + Self.editLag <= started }

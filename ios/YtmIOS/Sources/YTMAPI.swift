@@ -567,6 +567,41 @@ public final class YTMAPI: @unchecked Sendable {
         return out
     }
 
+    /// The albums saved in the library (Library › Albums), newest saved first.
+    public func libraryAlbums() async throws -> [AlbumInputDTO] {
+        Self.albums(in: try await browseList("FEmusic_liked_albums"))
+    }
+
+    /// The albums in a response, each once: a card's page (`MPREb_…`), title, artist and
+    /// year from its line ("Album • Artist • 2019", or "Artist • 2019").
+    public static func albums(in node: Any) -> [AlbumInputDTO] {
+        var out: [AlbumInputDTO] = []
+        var seen = Set<String>()
+        func walk(_ obj: Any) {
+            if let dict = obj as? [String: Any] {
+                if let r = dict["musicTwoRowItemRenderer"] as? [String: Any],
+                   let bid = (((r["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["browseId"] as? String),
+                   bid.hasPrefix("MPREb"), seen.insert(bid).inserted {
+                    let title = runsText(r["title"])
+                    let thumbs = ((((r["thumbnailRenderer"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]) ?? []
+                    let parts = runsText(r["subtitle"]).components(separatedBy: "•").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    let year = parts.reversed().compactMap { Int32($0) }.first { (1000...2999).contains($0) }
+                    let words = parts.filter { Int32($0) == nil }
+                    let artist = words.count > 1 ? words[1] : (words.first ?? "")
+                    if !title.isEmpty {
+                        out.append(AlbumInputDTO(browse_id: bid, title: title, artist: artist, art_url: thumbs.last?["url"] as? String, year: year))
+                    }
+                    return
+                }
+                for v in dict.values { walk(v) }
+            } else if let arr = obj as? [Any] {
+                for v in arr { walk(v) }
+            }
+        }
+        walk(node)
+        return out
+    }
+
     // MARK: - Audio
 
     /// Where `videoId`'s audio plays from: AAC as HLS (itag 234), from the visionOS

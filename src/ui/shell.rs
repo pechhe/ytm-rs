@@ -790,7 +790,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let list_h = (ui.available_height() - bottom_h).max(0.0);
     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
-        if !app.logged_in && app.smart_ui.playlists.is_empty() {
+        if !app.logged_in && app.smart_ui.playlists.is_empty() && app.album_ui.lists.is_empty() {
             // In a low window it scrolls, as the playlists do, rather than run under Settings: no
             // taller than the room left (a scroll area is 64 pt at least, unless told otherwise).
             // The note and the rail's icon scroll apart: the note's offset would clip the icon.
@@ -868,7 +868,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).min_scrolled_height(0.0).scroll_bar_visibility(bars).show(ui, |ui| {
             // Last launch's list until the library arrives.
             let remote_cards = app.logged_in.then(|| app.library.as_ref().map(|l| l.playlists.as_slice()).or(app.sidebar_cache.as_deref())).flatten();
-            if remote_cards.is_none() && app.smart_ui.playlists.is_empty() {
+            if remote_cards.is_none() && app.smart_ui.playlists.is_empty() && app.album_ui.lists.is_empty() {
                 // The spinner animates every frame: give up on a request that never answered.
                 if app.library_requested.elapsed() < std::time::Duration::from_secs(20) {
                     ui.horizontal(|ui| {
@@ -885,8 +885,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
                 return;
             }
-            // Smart playlists with the others, standing for their copies on YouTube Music.
-            let merged = app.smart_ui.with_smart(remote_cards.unwrap_or_default());
+            // Smart playlists with the others, standing for their copies on YouTube Music;
+            // then album lists, under their own heading (from `first_album_list`).
+            let mut merged = app.smart_ui.with_smart(remote_cards.unwrap_or_default());
+            let first_album_list = merged.len();
+            merged.extend(app.album_ui.cards().iter().cloned());
             let playlists = &merged;
             // Native Playlist Folders (imported from Spotify or user-created).
             let folders = if app.logged_in { app.folders_cache.clone() } else { Vec::new() };
@@ -899,7 +902,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     assigned_ids.insert(pid.as_str());
                 }
             }
-            let ordered_indices: Vec<usize> = super::collections::pinned_first(&app.pinned, playlists, 0..playlists.len());
+            let ordered_indices: Vec<usize> = super::collections::pinned_first(&app.pinned, playlists, 0..first_album_list);
             // Build display list: (playlist_index, indent_px). Folders render collapsible headers with their playlists inside.
             let mut display_rows: Vec<(Option<usize>, Option<usize>, f32)> = Vec::new();
             for (fi, f) in folders.iter().enumerate() {
@@ -941,6 +944,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
             }
             let mut toggle_series: Option<String> = None;
+            // Album lists' heading, past the folders' and series' (a row no heading index reaches).
+            let album_lists_head = usize::MAX;
+            if first_album_list < playlists.len() {
+                display_rows.push((Some(album_lists_head), None, 0.0));
+                display_rows.extend((first_album_list..playlists.len()).map(|pi| (None, Some(pi), 0.0)));
+            }
 
             // A song dragged out of a list goes into the playlist it's let go on: your own
             // playlists (the ones "Add to playlist" offers) and Liked Music.
@@ -964,6 +973,15 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 Some(resp)
             };
             for (folder_idx, playlist_idx, indent) in display_rows {
+                if folder_idx == Some(album_lists_head) {
+                    // As the playlists' heading, folding away with the labels.
+                    ui.add_space(10.0 * (1.0 - t));
+                    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0 * (1.0 - t)), Sense::hover());
+                    if a > 0.0 {
+                        ui.painter().text(head.left_top(), Align2::LEFT_TOP, crate::tr!("album-lists-heading").to_uppercase(), theme::semibold(11.5), theme::with_alpha(theme::text_faint(), a));
+                    }
+                    continue;
+                }
                 if let Some((sid, name, count)) = folder_idx.and_then(|fi| fi.checked_sub(folders.len())).and_then(|si| series_heads.get(si)) {
                     let Some(resp) = heading(ui, name, *count, app.smart_ui.open_series.contains(sid), icon::SPARKLES) else { continue };
                     if resp.clicked() {
@@ -1002,7 +1020,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     resp = resp.on_hover_text(&c.title);
                 }
                 let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-                let selected = matches!(&c.target, Target::Playlist(id) if app.page == Page::Playlist(id.clone()) || app.page == Page::Smart(id.clone()));
+                let selected = match &c.target {
+                    Target::Playlist(id) => app.page == Page::Playlist(id.clone()) || app.page == Page::Smart(id.clone()),
+                    Target::AlbumList(id) => app.page == Page::AlbumList(id.clone()),
+                    _ => false,
+                };
                 let pinned = matches!(&c.target, Target::Playlist(id) if app.pinned.contains(id));
                 ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h + if selected { 0.08 } else { 0.0 }));
                 if matches!(over, Some(row_drag::Over::Held)) {
@@ -1772,7 +1794,7 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
             let (glyph, label) = match &link {
                 Link::Song { .. } | Link::Page(Target::Song(_)) => (icon::MUSIC, crate::tr!("link-play-song")),
                 Link::Page(Target::Album(_)) => (icon::DISC_3, crate::tr!("link-open-album")),
-                Link::Page(Target::Playlist(_) | Target::SmartSeries(_)) => (icon::LIST_MUSIC, crate::tr!("link-open-playlist")),
+                Link::Page(Target::Playlist(_) | Target::SmartSeries(_) | Target::AlbumList(_)) => (icon::LIST_MUSIC, crate::tr!("link-open-playlist")),
                 Link::Page(Target::Artist(_)) => (icon::USER, crate::tr!("link-open-artist")),
                 Link::Resolve(_) => (icon::LINK, crate::tr!("link-open")),
                 Link::Jam(_) => (icon::USERS, crate::tr!("nav-listen-together")),

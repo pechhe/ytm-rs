@@ -16,7 +16,7 @@ use crate::model::{Card, ShelfKind, Target, Track};
 use crate::theme::{self, icon};
 use crate::ytm::Scope;
 
-const CARD: f32 = 180.0;
+pub(super) const CARD: f32 = 180.0;
 
 pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     arrive::page(ui.ctx(), app.page_changed);
@@ -71,6 +71,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Smart(id) => super::smart_playlists::page(app, ui, id, now),
             Page::SmartSeries(id) => smart_series(app, ui, id),
+            Page::AlbumList(id) => super::album_lists::page(app, ui, id),
             Page::Uploader => super::uploader_ui::page(app, ui),
             Page::Radio => super::radio::page(app, ui, radio_snap.as_ref().expect("radio snapshot")),
             Page::Jam => super::jam::page(app, ui),
@@ -1218,6 +1219,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let sorting = app.sorting.contains_key(id);
     let busy = sorting || app.lists.loading(id) || app.lists.moving(id);
     let acts = &mut app.actions;
+    let album_ui = &app.album_ui;
     let tracks = &c.tracks;
     let is_album = c.is_album;
     let look = &crate::preset::active();
@@ -1379,6 +1381,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                             && widgets::menu_action(ui, Some(if kept { icon::CHECK } else { icon::DOWNLOAD }), crate::tr!("ui-keep-downloaded"))
                         {
                             acts.push(Action::KeepDownloaded(id.to_owned(), !kept));
+                        }
+                        // An album goes in album lists, kept here.
+                        if is_album {
+                            let card = Card { title: c.title.clone(), subtitle: c.subtitle.clone(), thumbs: c.thumbs.clone(), cover_kind: Default::default(), target: target.clone(), round: false, links: c.artists.clone(), album: None };
+                            super::album_lists::add_to_menu(album_ui, ui, &card, acts);
                         }
                         if own {
                             if widgets::menu_action(ui, Some(icon::SETTINGS), crate::tr!("ui-edit")) { acts.push(Action::EditPlaylist); }
@@ -1834,7 +1841,7 @@ fn heading_link(ui: &mut Ui, title: &str, more: bool) -> egui::Response {
 
 /// The library's fixed-size cards still wrap at the same widths, but only the rows
 /// intersecting the clip need widgets. Reserve the full grid for scrolling.
-fn library_grid(ui: &mut Ui, len: usize, mut card: impl FnMut(&mut Ui, usize)) {
+pub(super) fn library_grid(ui: &mut Ui, len: usize, mut card: impl FnMut(&mut Ui, usize)) {
     if len == 0 {
         ui.horizontal_wrapped(|_| {});
         return;
@@ -1864,7 +1871,7 @@ fn library_grid(ui: &mut Ui, len: usize, mut card: impl FnMut(&mut Ui, usize)) {
 
 /// Library cards in `order`, laid out by `library_grid`. `pinned`: on Library › Playlists,
 /// where playlists are pinned.
-fn library_cards(ui: &mut Ui, cards: &[Card], order: &[usize], pinned: Option<&[String]>, acts: &mut Vec<Action>) {
+pub(super) fn library_cards(ui: &mut Ui, cards: &[Card], order: &[usize], pinned: Option<&[String]>, acts: &mut Vec<Action>) {
     let g = arrive::group(ui, "library-grid");
     library_grid(ui, order.len(), |ui, k| {
         let i = order[k];
@@ -1938,7 +1945,12 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     ui.add_space(12.0);
     let (mut picked, beside) = library_tabs(app, ui, tab);
     // The grid's buttons go beside the tabs where the row has room for them, else under it.
-    let tools_w = SORT_W + if tab == LibTab::Playlists { widgets::pill_width(ui, crate::tr!("ui-new-playlist"), None) + 10.0 } else { 0.0 };
+    let tools_w = SORT_W
+        + match tab {
+            LibTab::Playlists => widgets::pill_width(ui, crate::tr!("ui-new-playlist"), None) + 10.0,
+            LibTab::Albums => widgets::pill_width(ui, crate::tr!("album-list-new"), Some(icon::PLUS)) + widgets::pill_width(ui, crate::tr!("album-list-new-smart"), Some(icon::SPARKLES)) + 20.0,
+            _ => 0.0,
+        };
     let beside = beside.filter(|r| r.width() >= tools_w + 24.0);
     if LibTab::SONG_VIEWS.contains(&tab) {
         ui.ctx().data_mut(|d| d.insert_temp(song_view_id(), tab));
@@ -1967,6 +1979,9 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     ui.add_space(12.0);
     // Downloads and smart playlists are on this computer.
     let local_playlists = !app.logged_in && tab == LibTab::Playlists && !app.smart_ui.playlists.is_empty();
+    // Album lists are on this computer too.
+    let local_albums = !app.logged_in && tab == LibTab::Albums && !app.album_ui.lists.is_empty();
+    let local_playlists = local_playlists || local_albums;
     if !app.logged_in && tab != LibTab::Downloads && !local_playlists {
         ui.add_space(10.0);
         widgets::note(ui, crate::tr!("nav-library-sign-in"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
@@ -2137,6 +2152,16 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 if tab == LibTab::Playlists && pill(ui, crate::tr!("ui-new-playlist"), None, false).clicked() {
                     acts.push(Action::NewPlaylist(Vec::new()));
                 }
+                // Laid out right to left beside the tabs: the smart one goes last.
+                if tab == LibTab::Albums {
+                    let (first, second) = if ui.layout().prefer_right_to_left() { (true, false) } else { (false, true) };
+                    for smart in [first, second] {
+                        let (label, glyph) = if smart { (crate::tr!("album-list-new-smart"), icon::SPARKLES) } else { (crate::tr!("album-list-new"), icon::PLUS) };
+                        if pill(ui, label, Some(glyph), false).clicked() {
+                            acts.push(Action::NewAlbumList { smart, albums: Vec::new() });
+                        }
+                    }
+                }
             };
             if let Some(row) = beside {
                 // Pills are a little taller than the tabs they share the row with.
@@ -2158,6 +2183,14 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
             let pinned = (tab == LibTab::Playlists).then_some(app.pinned.as_slice());
             let order = super::collections::pinned_first(pinned.unwrap_or_default(), cards, app.find.cards(page, cards));
+            if tab == LibTab::Albums {
+                super::album_lists::library_section(&app.album_ui, ui, &mut app.actions);
+                if !app.logged_in {
+                    widgets::note(ui, crate::tr!("nav-library-sign-in"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
+                }
+                super::album_lists::album_cards(&app.album_ui, ui, cards, &order, &mut app.actions);
+                return;
+            }
             library_cards(ui, cards, &order, pinned, &mut app.actions);
         }
     }

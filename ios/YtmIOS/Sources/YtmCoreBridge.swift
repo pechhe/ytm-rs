@@ -186,6 +186,9 @@ public final class YtmCoreStore: ObservableObject {
     @Published public private(set) var tracks: [TrackRecordDTO] = []
     @Published public private(set) var smartPlaylists: [SmartPlaylistDTO] = []
     @Published public private(set) var folders: [PlaylistFolderDTO] = []
+    /// The albums known, the library's saved ones first.
+    @Published public private(set) var savedAlbums: [SavedAlbumDTO] = []
+    @Published public private(set) var albumLists: [AlbumListDTO] = []
     @Published private(set) var radioImportRevision = 0
 
     public init(directory: URL? = nil) {
@@ -319,6 +322,67 @@ public final class YtmCoreStore: ObservableObject {
         tracks = fetchAllTracks()
         smartPlaylists = fetchSmartPlaylists()
         folders = fetchFolders()
+        refreshAlbums()
+    }
+
+    // MARK: - Album lists
+
+    private func decodeJSON<T: Decodable>(_ type: T.Type, _ ptr: UnsafeMutablePointer<CChar>?) -> T? {
+        guard let json = takeString(ptr), let data = json.data(using: .utf8) else { return nil }
+        return try? decoder.decode(type, from: data)
+    }
+
+    private func encodeJSON<T: Encodable>(_ value: T) -> String? {
+        (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private func refreshAlbums() {
+        guard let handle else { return }
+        savedAlbums = decodeJSON([SavedAlbumDTO].self, ytm_core_saved_albums_json(handle)) ?? []
+        albumLists = decodeJSON([AlbumListDTO].self, ytm_core_album_lists_json(handle)) ?? []
+    }
+
+    /// The library's saved albums as just read, newest saved first: those no longer among
+    /// them stop being saved.
+    public func syncSavedAlbums(_ albums: [AlbumInputDTO]) {
+        guard let handle, let json = encodeJSON(albums) else { return }
+        if json.withCString({ ytm_core_remember_albums_json(handle, $0, true) }) { refreshAlbums() }
+    }
+
+    /// Saves a list as it is; false if it can't be (no name).
+    @discardableResult
+    public func saveAlbumList(_ list: AlbumListDTO) -> Bool {
+        guard let handle, let json = encodeJSON(list) else { return false }
+        let saved = json.withCString { ytm_core_save_album_list_json(handle, $0) }
+        if saved { refreshAlbums() }
+        return saved
+    }
+
+    public func deleteAlbumList(id: String) {
+        guard let handle else { return }
+        if id.withCString({ ytm_core_delete_album_list(handle, $0) }) { refreshAlbums() }
+    }
+
+    /// Puts albums at the end of a manual list; true if any went in (not already there).
+    @discardableResult
+    public func addToAlbumList(id: String, albums: [AlbumInputDTO]) -> Bool {
+        guard let handle, let json = encodeJSON(albums) else { return false }
+        let added = id.withCString { i in json.withCString { ytm_core_add_to_album_list_json(handle, i, $0) } }
+        if added { refreshAlbums() }
+        return added
+    }
+
+    /// A list's albums now, saved or a draft: a section a window for a repeating one; nil if
+    /// its window can't be worked out.
+    public func albumListSections(_ list: AlbumListDTO) -> [AlbumSectionDTO]? {
+        guard let handle, let json = encodeJSON(list) else { return nil }
+        return json.withCString { decodeJSON([AlbumSectionDTO].self, ytm_core_album_list_sections_json(handle, $0)) }
+    }
+
+    /// The genres among the saved albums, most common first.
+    public func albumGenres() -> [String] {
+        guard let handle else { return [] }
+        return decodeJSON([String].self, ytm_core_album_genres_json(handle)) ?? []
     }
 
     private func fetchAllTracks() -> [TrackRecordDTO] {

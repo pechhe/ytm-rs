@@ -112,6 +112,7 @@ pub struct SmartPlaylistsState {
     account_scope: Option<(String, String)>,
     rotating_mirrors: HashSet<String>,
     mirroring: bool,
+    generation: u64,
 }
 
 /// What the editor holds: a smart playlist's name, rules and order, and for a series its
@@ -235,7 +236,13 @@ impl SmartPlaylistsState {
         self.series_named(id).map(|s| s.name.as_str())
     }
 
+    /// How many times the library has been read: album lists follow it.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn reload(&mut self, db: &crate::library_db::LibraryDb, now: i64) {
+        self.generation += 1;
         self.series = db.list_smart_series().unwrap_or_default();
         self.tracks_ready = match db.library_scoped(now, self.account_scope.as_ref()) {
             Ok(library) => { self.library = library; true }
@@ -262,7 +269,7 @@ fn card_series(card: &Card) -> Option<&str> {
     }
 }
 
-fn mosaic<'a>(urls: impl IntoIterator<Item = &'a str>) -> CoverKind {
+pub(super) fn mosaic<'a>(urls: impl IntoIterator<Item = &'a str>) -> CoverKind {
     let mut seen = HashSet::new();
     let arts = urls.into_iter().filter(|url| !url.is_empty())
         .filter(|url| seen.insert(crate::model::sized(url, 544))).take(4)
@@ -853,7 +860,7 @@ fn op_label(field: RuleField, value: RuleOp) -> &'static str {
     }
 }
 
-fn op_word(value: RuleOp) -> &'static str {
+pub(super) fn op_word(value: RuleOp) -> &'static str {
     match value {
         RuleOp::InLastDays => crate::tr!("smart-op-in-last-days"),
         RuleOp::NotInLastDays => crate::tr!("smart-op-not-in-last-days"),
@@ -900,7 +907,7 @@ fn sort_label(value: SortBy) -> &'static str {
     }
 }
 
-fn unit_label(u: WindowUnit) -> &'static str {
+pub(super) fn unit_label(u: WindowUnit) -> &'static str {
     match u {
         WindowUnit::Days => crate::tr!("smart-unit-days"),
         WindowUnit::Weeks => crate::tr!("smart-unit-weeks"),
@@ -909,7 +916,7 @@ fn unit_label(u: WindowUnit) -> &'static str {
     }
 }
 
-fn year_label(r: YearRule) -> &'static str {
+pub(super) fn year_label(r: YearRule) -> &'static str {
     match r {
         YearRule::Midpoint => crate::tr!("smart-year-midpoint"),
         YearRule::Start => crate::tr!("smart-year-start"),
@@ -1088,7 +1095,7 @@ fn rule_row(ui: &mut Ui, rule: &mut Rule, choices: &Choices) {
 }
 
 /// A stretch of time back from now: a count and its unit, written into `value`.
-fn span(ui: &mut Ui, value: &mut String, salt: &str) {
+pub(super) fn span(ui: &mut Ui, value: &mut String, salt: &str) {
     let mut s = Span::parse(value).unwrap_or(Span { count: 30, unit: WindowUnit::Days });
     let mut changed = ui.add(egui::DragValue::new(&mut s.count).range(1..=9999)).changed();
     egui::ComboBox::from_id_salt(salt).selected_text(unit_label(s.unit)).show_ui(ui, |ui| {
@@ -1195,7 +1202,7 @@ fn source_label(s: Source) -> &'static str {
     }
 }
 
-fn period_label(u: WindowUnit) -> &'static str {
+pub(super) fn period_label(u: WindowUnit) -> &'static str {
     match u {
         WindowUnit::Days => crate::tr!("smart-period-day"),
         WindowUnit::Weeks => crate::tr!("smart-period-week"),

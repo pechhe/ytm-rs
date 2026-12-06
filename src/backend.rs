@@ -998,7 +998,7 @@ fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> Sea
             Target::Album(_) => r.albums.push(c),
             Target::Playlist(id) if ytm::list_id(id) != id => r.podcasts.push(c),
             Target::Playlist(_) => r.playlists.push(c),
-            Target::Song(_) | Target::SmartSeries(_) => {}
+            Target::Song(_) | Target::SmartSeries(_) | Target::AlbumList(_) => {}
         }
     }
     r
@@ -1827,6 +1827,7 @@ impl Backend {
             Target::Artist(id) => ytm::artist(api, id, false).await.map(|a| (a.name, a.top))?,
             Target::Song(t) => (t.title.clone(), vec![t.clone()]),
             Target::SmartSeries(_) => anyhow::bail!("a smart series is not a playlist"),
+            Target::AlbumList(_) => anyhow::bail!("an album list is not a playlist"),
         })
     }
 

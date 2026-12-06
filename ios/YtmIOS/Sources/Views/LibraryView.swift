@@ -10,8 +10,9 @@ struct LibraryView: View {
     @State private var newFolderName = ""
     @State private var showingAudioPicker = false
     @State private var filterMode: FilterMode = .all
-    @State private var path: [PlaylistRoute] = []
+    @State private var path = NavigationPath()
     @State private var showingSettings = false
+    @State private var newSmartAlbumList: AlbumListDTO?
 
     enum FilterMode: String, CaseIterable, Identifiable {
         case all, liked, uploads
@@ -90,6 +91,9 @@ struct LibraryView: View {
                     }
                 }
 
+                // Saved albums, and album lists: hand-picked, or filled by rules
+                AlbumListsSection(newList: newAlbumList)
+
                 Section {
                     Picker("Filter", selection: $filterMode) {
                         ForEach(FilterMode.allCases) { mode in
@@ -125,6 +129,13 @@ struct LibraryView: View {
             .navigationDestination(for: PlaylistRoute.self) { route in
                 PlaylistDetailView(playlistId: route.id, title: route.title)
             }
+            .navigationDestination(for: AlbumsRoute.self) { route in
+                switch route {
+                case .saved: SavedAlbumsView()
+                case .list(let id): AlbumListDetailView(listId: id)
+                }
+            }
+            .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
             .refreshable { await client.syncLibrary(into: store) }
             .areaList()
             .toolbar {
@@ -143,6 +154,16 @@ struct LibraryView: View {
                         } label: {
                             Label("New Folder", systemImage: "folder.badge.plus")
                         }
+                        Button {
+                            newAlbumList(smart: false)
+                        } label: {
+                            Label("New Album List", systemImage: "square.stack.badge.plus")
+                        }
+                        Button {
+                            newAlbumList(smart: true)
+                        } label: {
+                            Label("New Smart Album List", systemImage: "sparkles")
+                        }
                     } label: {
                         Label("Add", systemImage: "plus")
                     }
@@ -152,9 +173,15 @@ struct LibraryView: View {
                 }
             }
             .sheet(isPresented: $showingSettings) { SettingsView() }
+            .sheet(item: $newSmartAlbumList) { AlbumListEditorSheet(draft: $0, isNew: true) }
             #if DEBUG
             .onAppear {
                 if Demo.panel == "settings" { showingSettings = true }
+                if ["albumlist", "albumeditor"].contains(Demo.panel), path.isEmpty,
+                   let list = store.albumLists.first(where: { $0.isSmart == (Demo.panel == "albumeditor") }) {
+                    path.append(AlbumsRoute.list(list.id))
+                }
+                if Demo.panel == "albums", path.isEmpty { path.append(AlbumsRoute.saved) }
                 if Demo.panel == "playlist", path.isEmpty, let pl = client.playlists.first(where: { $0.id == "PLdemo1" }) {
                     path.append(PlaylistRoute(id: pl.id, title: pl.title))
                 }
@@ -202,6 +229,19 @@ struct LibraryView: View {
                 }
             }
         }
+    }
+}
+
+extension LibraryView {
+    /// A manual list, named and saved, opened to add albums to; a smart one to set its rules.
+    private func newAlbumList(smart: Bool) {
+        if smart {
+            newSmartAlbumList = .new(name: String(localized: "Smart Album List"), smart: true)
+            return
+        }
+        let n = store.albumLists.filter { !$0.isSmart }.count + 1
+        let list = AlbumListDTO.new(name: String(localized: "Album List \(n)"), smart: false)
+        if store.saveAlbumList(list) { path.append(AlbumsRoute.list(list.id)) }
     }
 }
 
