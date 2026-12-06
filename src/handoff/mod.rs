@@ -27,6 +27,25 @@ use store::{Store, Worker, WriteRequest};
 use transport::{Frame, Inbox, NetEvent, PairReply, Shutdown, Stop};
 pub use wire::now_ms;
 
+/// Whether `state` differs from the `previous` one sent, as it stands at `now`: apart from
+/// where a song is and how far behind live a station is, which move on (or keep their
+/// distance) by themselves, unless they've jumped (a seek, a rewind, a skip back to live).
+fn moved(previous: &State, state: &State, now: u64) -> bool {
+    let mut same = state.clone();
+    same.position_ms = previous.position_ms;
+    same.sent_at_ms = previous.sent_at_ms;
+    if let (Some(radio), Some(was)) = (&mut same.radio, &previous.radio) {
+        radio.behind_ms = was.behind_ms;
+    }
+    let behind = state.radio.as_ref().and_then(ytm_core::handoff::Radio::behind_live);
+    // A station's distance from live wobbles a little as its audio comes in.
+    let behind_moved = match (previous.behind_at(now), behind) {
+        (Some(was), Some(is)) => was.abs_diff(is) > 2_000,
+        (was, is) => was.is_some() != is.is_some(),
+    };
+    same != *previous || previous.position_at(now).abs_diff(state.position_ms) > 1_000 || behind_moved
+}
+
 pub struct Mac {
     pub local: Device,
     store: Worker,
@@ -454,15 +473,13 @@ impl Mac {
         let now = now_ms();
         let forced = std::mem::take(&mut self.force_state);
         let heartbeat = if state.playing { 5_000 } else { 10_000 };
-        if !forced && let Some((previous, old_generation)) = &self.last_state {
-            let position = state.position_ms;
-            state.position_ms = previous.position_ms;
-            state.sent_at_ms = previous.sent_at_ms;
-            let changed = state != *previous || generation != *old_generation || previous.position_at(now).abs_diff(position) > 1_000;
-            state.position_ms = position;
-            if !changed && now.saturating_sub(previous.sent_at_ms) < heartbeat {
-                return vec![];
-            }
+        if !forced
+            && let Some((previous, old_generation)) = &self.last_state
+            && generation == *old_generation
+            && !moved(previous, &state, now)
+            && now.saturating_sub(previous.sent_at_ms) < heartbeat
+        {
+            return vec![];
         }
         state.sent_at_ms = now;
         self.last_state = Some((state.clone(), generation));

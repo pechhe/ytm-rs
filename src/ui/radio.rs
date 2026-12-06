@@ -708,7 +708,7 @@ fn clock(ms: i64) -> String {
     if t.date_naive() == today { t.format("%H:%M").to_string() } else { t.format("%a %-d %b, %H:%M").to_string() }
 }
 
-fn mmss(ms: i64) -> String {
+pub(super) fn mmss(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
@@ -1872,7 +1872,7 @@ mod tests {
         };
         let sent = ytm_core::handoff::Radio {
             station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true,
-            logo: Some("https://kiosk.example/logo.png".into()),
+            logo: Some("https://kiosk.example/logo.png".into()), behind_ms: None,
         };
         let got = handed_station(vec![kept(None)], &sent);
         assert_eq!((got.name.as_str(), got.added, got.logo.as_deref()), ("Kiosk (mine)", true, Some("https://kiosk.example/logo.png")));
@@ -1883,7 +1883,7 @@ mod tests {
         let other = handed_station(vec![], &ytm_core::handoff::Radio { logo: Some("file:///etc/hosts".into()), ..sent.clone() });
         assert_eq!((other.name.as_str(), other.added, other.logo), ("Kiosk", false, None));
         // An NTS mixtape not kept here plays as the mixtape, with its artwork and line.
-        let mixtape = ytm_core::handoff::Radio { station_id: "https://stream-mixtape-geo.ntslive.net/mixtape4".into(), station_name: "Poolside".into(), live: true, logo: None };
+        let mixtape = ytm_core::handoff::Radio { station_id: "https://stream-mixtape-geo.ntslive.net/mixtape4".into(), station_name: "Poolside".into(), live: true, logo: None, behind_ms: None };
         let got = handed_station(vec![], &mixtape);
         assert!(got.about.starts_with("Balearic"), "{}", got.about);
         assert!(got.logo.as_deref().is_some_and(|l| l.contains("ntslive")));

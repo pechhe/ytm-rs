@@ -62,7 +62,7 @@ struct RemoteNowPlaying: View {
                 RemoteScrubber(state: state)
             } else {
                 Text(verbatim: state.radioMark ?? "")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(state.playing ? 1 : 0.7))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

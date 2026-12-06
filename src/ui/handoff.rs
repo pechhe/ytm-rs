@@ -100,6 +100,19 @@ fn wire_track(track: &model::Track) -> Track {
     }
 }
 
+/// The station on the bar as sent: live as its own bar says it (`Snapshot::at_live`), else
+/// how far behind live it plays.
+fn wire_radio(station: &crate::radio::Station, snap: &crate::radio::Snapshot) -> Radio {
+    Radio {
+        station_id: station.url.clone(),
+        station_name: bounded(&station.name, 256),
+        live: snap.at_live,
+        // Its logo, for the other device to draw: one it can fetch, or none.
+        logo: ytm_core::handoff::logo_url(station.logo.as_deref()).map(str::to_owned),
+        behind_ms: (!snap.at_live).then(|| snap.behind().as_millis() as u64),
+    }
+}
+
 fn wire_repeat(repeat: Repeat) -> ytm_core::handoff::Repeat {
     use ytm_core::handoff::Repeat as R;
     match repeat {
@@ -134,13 +147,7 @@ fn local_state(app: &mut App, device: ytm_core::handoff::Device) -> (State, u64)
     {
         state.idle = false;
         state.playing = !snap.paused && snap.position_ms.is_some();
-        state.radio = Some(Radio {
-            station_id: station.url.clone(),
-            station_name: bounded(&station.name, 256),
-            live: true,
-            // Its logo, for the other device to draw: one it can fetch, or none.
-            logo: ytm_core::handoff::logo_url(station.logo.as_deref()).map(str::to_owned),
-        });
+        state.radio = Some(wire_radio(station, &snap));
         return (state, radio::generation(app));
     }
     if let Some(track) = app.playing_track().or(app.current()) {
@@ -739,6 +746,19 @@ pub(super) fn devices_menu(app: &mut App, button: &egui::Response) {
     });
 }
 
+/// The paired device's station as its own bar says it: Live, how far behind live, or just
+/// Radio when the sender didn't say (an older one).
+fn radio_mark(state: &State, now_ms: u64) -> Option<String> {
+    let radio = state.radio.as_ref()?;
+    Some(if radio.live {
+        tr!("radio-live").to_owned()
+    } else if let Some(ms) = state.behind_at(now_ms) {
+        tr!("radio-behind-short", time = radio::mmss(i64::try_from(ms).unwrap_or(i64::MAX)))
+    } else {
+        tr!("ui-radio").to_owned()
+    })
+}
+
 /// Where the remote bar's parts go across it.
 #[derive(Debug)]
 struct RemotePlace {
@@ -791,7 +811,10 @@ pub(super) fn remote_bar(app: &mut App, ui: &mut Ui, state: &State, now: f64) {
         } else {
             tr!("handoff-paused-on", device = state.device.name.as_str())
         };
-        let byline = song.as_ref().map(model::Track::artist_line).unwrap_or_default();
+        let byline = match &song {
+            Some(song) => song.artist_line(),
+            None => radio_mark(state, now_ms()).unwrap_or_default(),
+        };
         let top = grid.cy - if byline.is_empty() { 17.0 } else { 25.0 };
         widgets::text_at(ui, pos2(x, top), &label, theme::regular(11.0), theme::text_dim(), w);
         widgets::text_at(ui, pos2(x, top + 15.0), &state_line(Some(state)), theme::semibold(14.0), theme::text(), w);
@@ -850,6 +873,45 @@ pub(super) fn remote_bar(app: &mut App, ui: &mut Ui, state: &State, now: f64) {
     if let Some(command) = next_event {
         send(app, Event::SendCommand(command));
     }
+}
+
+/// A station rewound behind live goes across as behind, by how far; at live, as live.
+#[test]
+fn a_station_goes_across_live_or_how_far_behind_it() {
+    let station = crate::radio::Station { name: "Kiosk".into(), url: "https://stream.example/live".into(), about: String::new(), added: false, logo: None };
+    let at = |position: i64, at_live| crate::radio::Snapshot { position_ms: Some(position), span: Some((0, 600_000)), at_live, ..Default::default() };
+    let behind = wire_radio(&station, &at(505_000, false));
+    assert_eq!((behind.live, behind.behind_ms), (false, Some(95_000)));
+    let live = wire_radio(&station, &at(597_000, true));
+    assert_eq!((live.live, live.behind_ms), (true, None));
+}
+
+/// The paired device's station shows Live, how far behind live, or Radio when it didn't
+/// say; a paused one's distance grows.
+#[test]
+fn the_remote_station_shows_live_or_how_far_behind_it() {
+    let state = |live, behind_ms, playing| State {
+        device: ytm_core::handoff::Device { id: "iphone".into(), name: "iPhone".into(), kind: ytm_core::handoff::DeviceKind::Iphone },
+        playing,
+        position_ms: 0,
+        sent_at_ms: 1_000,
+        duration_ms: 0,
+        track: None,
+        upcoming: Vec::new(),
+        current_index: None,
+        context_name: None,
+        repeat: Default::default(),
+        shuffle: false,
+        dj_mode: false,
+        radio: Some(Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live, logo: None, behind_ms }),
+        idle: false,
+    };
+    assert_eq!(radio_mark(&state(true, None, true), 1_000).as_deref(), Some(tr!("radio-live")));
+    assert_eq!(radio_mark(&state(false, Some(95_000), true), 61_000), Some(tr!("radio-behind-short", time = "1:35")));
+    assert_eq!(radio_mark(&state(false, Some(3_605_000), true), 1_000), Some(tr!("radio-behind-short", time = "1:00:05")));
+    assert_eq!(radio_mark(&state(false, Some(95_000), false), 61_000), Some(tr!("radio-behind-short", time = "2:35")));
+    assert_eq!(radio_mark(&state(false, None, true), 1_000).as_deref(), Some(tr!("ui-radio")));
+    assert_eq!(radio_mark(&State { radio: None, ..state(true, None, true) }, 1_000), None);
 }
 
 #[cfg(test)]

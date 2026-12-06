@@ -253,11 +253,12 @@ extension HandoffState {
         return radio?.live == true && playing ? String(localized: "Live radio") : String(localized: "Radio")
     }
 
-    /// On the radio, as the station's own bar says it: Paused while it's paused (the State
-    /// doesn't say how far behind live that leaves it), Live at the live edge.
+    /// On the radio, as the station's own bar says it: Paused while it's paused, Live at the
+    /// live edge, else how far behind it, or just Radio from a sender that doesn't say.
     var radioMark: String? {
         guard let radio else { return nil }
         if !playing { return String(localized: "Paused") }
-        return radio.live ? String(localized: "Live") : String(localized: "Radio")
+        if radio.live { return String(localized: "Live") }
+        return radio.behindLive.map { "−" + PlayerProgress.time(Double($0) / 1_000) } ?? String(localized: "Radio")
     }
 }

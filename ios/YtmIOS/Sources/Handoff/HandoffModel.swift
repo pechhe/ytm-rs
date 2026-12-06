@@ -643,7 +643,14 @@ final class HandoffModel: ObservableObject {
         if let last = published, last.generation == generation, Self.sameApartFromPosition(last.state, state) {
             let expected = last.state.position(at: nowMs)
             let drift = expected > state.position_ms ? expected - state.position_ms : state.position_ms - expected
-            if state.radio != nil || drift < 1_500 { return nil }
+            // A station's distance from live wobbles as its audio comes in, and grows while
+            // it's paused: only a jump (a rewind, a skip toward live) is news.
+            let behindJumped = switch (last.state.behind(at: nowMs), state.radio?.behindLive) {
+            case let (sent?, read?): (sent > read ? sent - read : read - sent) > 2_000
+            case (nil, nil): false
+            default: true
+            }
+            if !behindJumped && (state.radio != nil || drift < 1_500) { return nil }
         }
         state.sent_at_ms = nowMs
         published = (state, generation)
@@ -662,6 +669,7 @@ final class HandoffModel: ObservableObject {
         var a = a, b = b
         a.position_ms = 0; b.position_ms = 0
         a.sent_at_ms = 0; b.sent_at_ms = 0
+        a.radio?.behind_ms = nil; b.radio?.behind_ms = nil
         return a == b
     }
 

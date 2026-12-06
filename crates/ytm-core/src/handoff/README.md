@@ -143,6 +143,16 @@ elsewhere.
   other out of the frame rather than lose the State as too large. The target tunes its
   own station with that URL (as it keeps it), or an ad-hoc one built from the URL, name
   and logo, and draws the logo it has for the station, else the one sent.
+  `live` is whether the sender plays at the station's live edge (playing, and near it,
+  with hysteresis: `radio::still_live`); paused is never live. While it isn't,
+  `behind_ms`, when the sender knows it, is how far behind live it plays as of
+  `sent_at_ms` (an optional field, read and sent like `logo`: a peer that doesn't know it
+  ignores it, and one sent without it reads as none). Read it through
+  `Radio::behind_live` or `State::behind_at(now_ms)`, which keeps it while playing and
+  grows it while paused, as live moves on. The core sends it only while not live and
+  re-stamps it with each State it sends, so a frame never says live and behind at once.
+  Without it, a station that isn't live shows as plain radio. The target still tunes in
+  at live: what the source held behind it isn't there.
 - **Device IDs** are random UUID strings, created once and kept per install.
 
 ## Session and playback
@@ -165,7 +175,7 @@ schema. `Device.kind` is `mac` or `iphone`.
   which can name several in one, "Diplo & DJ Fresh", and is never split to carry it),
   upcoming tracks, source queue
   index, context name, repeat (`off`, `one`, `all`), shuffle, DJ flag, optional
-  radio station (`station_id`, `station_name`, `live`, optional `logo`). `upcoming` excludes the
+  radio station (`station_id`, `station_name`, `live`, optional `logo`, optional `behind_ms`). `upcoming` excludes the
   current track and is in effective play order; `current_index` is the current
   track's index in the source's queue, not an offset into `upcoming`. For idle, `track` and
   `radio` are absent and `playing` is false. Provide `LocalState { state,
@@ -174,7 +184,7 @@ schema. `Device.kind` is `mac` or `iphone`.
   the same track/station. Don't advance it for position/metadata refreshes or
   seek/pause/resume of the same instance. Publish the change before processing
   more inbound frames. `peer_position_now` extrapolates a playing track and
-  clamps known-duration media; it does not advance live radio or paused media.
+  clamps known-duration media; it does not advance radio (which has no position) or paused media.
   Cap `upcoming` at 200 and trim/degrade metadata as needed to fit 64 KiB even
   with the `Handoff` wrapper, measuring the core's JSON (`state_size_json` on
   iPhone). `FrameTooLarge` means no sequence was used.
