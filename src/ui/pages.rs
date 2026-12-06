@@ -1265,18 +1265,14 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 ui.label(RichText::new(kind.to_uppercase()).font(theme::semibold(12.0)).color(theme::text_dim()));
                 ui.label(RichText::new(&c.title).font(theme::weighted(look.app.header_title_weight, look.app.header_title_px)).color(theme::text()));
                 ui.add_space(2.0);
-                // How many songs is said once: with how long they run once that's known,
-                // and until then with whose it is.
                 let total: u32 = tracks.iter().filter_map(|t| t.duration).sum();
-                let by = if total > 0 { c.subtitle.clone() } else { c.byline() };
+                let by = if count_said_below(c.count, tracks.len(), total > 0) { c.subtitle.clone() } else { c.byline() };
                 if !by.is_empty() {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
                     widgets::linked_text(ui, r.min, &by, &c.artists, theme::regular(15.0), theme::text_dim(), r.width(), acts);
                 }
                 if total > 0 {
-                    // All of a list still arriving, as YouTube Music counts it.
-                    let count = c.count.filter(|_| !o.complete).map_or(tracks.len() as u64, |n| n.max(tracks.len() as u64));
-                    ui.label(RichText::new(format!("{} • {}", c.item_count(count), tr!("transfer-minutes", count = total / 60))).font(theme::regular(13.5)).color(theme::text_faint()));
+                    ui.label(RichText::new(format!("{} • {}", c.item_count(tracks.len() as u64), tr!("transfer-minutes", count = total / 60))).font(theme::regular(13.5)).color(theme::text_faint()));
                 }
                 if let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty()) {
                     ui.add_space(6.0);
@@ -1431,6 +1427,13 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if more {
         widgets::skeleton_rows(ui, now, 3);
     }
+}
+
+/// Whether a list's own count goes unsaid beside whose it is: the line under that one says
+/// how many songs are listed (once they're `timed`), and the same number isn't said twice.
+/// A count that says something else stays: songs still arriving, or ones that can't play.
+fn count_said_below(reported: Option<u64>, listed: usize, timed: bool) -> bool {
+    timed && reported.is_none_or(|n| n == listed as u64)
 }
 
 /// Whether every song of a fully loaded album or playlist is downloaded; worked out once
@@ -1889,6 +1892,15 @@ fn song_view_id() -> egui::Id {
     egui::Id::unique("library-song-view")
 }
 
+/// One of Songs' views on its tab: under Songs, "Liked" says what "Liked songs" does.
+fn song_view_label(view: LibTab) -> &'static str {
+    match view {
+        LibTab::Songs => tr!("nav-songs-liked"),
+        LibTab::ToSort => tr!("suggest-to-sort"),
+        _ => tr!("nav-songs-saved"),
+    }
+}
+
 /// Library's tabs: the kinds of music it keeps as chips, then where songs have been, by
 /// name alone. The tab picked, and the row they took (None where they wrapped onto more).
 fn library_tabs(app: &App, ui: &mut Ui, tab: LibTab) -> (Option<LibTab>, Option<Rect>) {
@@ -1935,9 +1947,9 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             ui.spacing_mut().item_spacing.x = 18.0;
             // How many liked songs still wait for a playlist: what To sort is for.
             let waiting = app.waiting_to_sort(now);
-            for (t, name) in LibTab::SONG_VIEWS.into_iter().zip([tr!("nav-songs-saved"), tr!("nav-songs-liked"), tr!("suggest-to-sort")]) {
+            for t in LibTab::SONG_VIEWS {
                 let count = waiting.filter(|n| *n > 0 && t == LibTab::ToSort);
-                if widgets::text_tab(ui, name, count, tab == t).clicked() {
+                if widgets::text_tab(ui, song_view_label(t), count, tab == t).clicked() {
                     picked = Some(t);
                 }
             }
@@ -5453,6 +5465,13 @@ mod library_grid_tests {
     use super::*;
 
     #[test]
+    fn songs_views_are_named_for_what_they_show() {
+        assert_eq!(song_view_label(LibTab::Saved), tr!("nav-songs-saved"));
+        assert_eq!(song_view_label(LibTab::Songs), tr!("nav-songs-liked"));
+        assert_eq!(song_view_label(LibTab::ToSort), tr!("suggest-to-sort"));
+    }
+
+    #[test]
     fn only_visible_cards_are_built_without_changing_wrapping_or_end_position() {
         for width in [150.0, 379.5, 380.0, 610.0] {
             for len in [0, 1, 30] {
@@ -5492,6 +5511,24 @@ mod library_grid_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod list_header_tests {
+    use super::count_said_below as below;
+
+    #[test]
+    fn a_lists_count_is_said_once_unless_it_says_more() {
+        // Not yet timed, the count stays beside whose list it is.
+        assert!(!below(Some(12), 12, false));
+        assert!(!below(None, 12, false));
+        // The line below says "12 songs": not twice.
+        assert!(below(Some(12), 12, true));
+        assert!(below(None, 12, true));
+        // More arriving, or songs that can't play: YouTube Music's count stays.
+        assert!(!below(Some(300), 100, true));
+        assert!(!below(Some(3), 2, true));
     }
 }
 
