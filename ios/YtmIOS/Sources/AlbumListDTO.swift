@@ -56,6 +56,58 @@ public struct AlbumRuleDTO: Codable, Hashable {
         self.value = value
         self.value2 = value2
     }
+
+    /// A date as rules keep it: YYYY-MM-DD.
+    public static let day: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    public static func isDay(_ s: String) -> Bool { day.date(from: s) != nil }
+
+    /// Its operator was just changed: a value the new one can't read starts afresh, as
+    /// what the editor shows for it (`today` for a date it can't read), so it can be saved.
+    public mutating func opChanged(isDate: Bool, today: String) {
+        let dated = ["Between", "After", "Before"].contains(op)
+        if op == "InThis" {
+            value = "season"
+        } else if dated, isDate {
+            if !Self.isDay(value) { value = today }
+            if op == "Between", !Self.isDay(value2) { value2 = today }
+        } else if op == "Between", value2.trimmingCharacters(in: .whitespaces).isEmpty {
+            value2 = value
+        } else if ["InLastDays", "NotInLastDays"].contains(op), Int(value) == nil, !value.contains(" ") {
+            value = "90"
+        }
+    }
+}
+
+/// A smart list's top-level rule or group in the editor, by an id of its own: a row
+/// deleted takes that row, whichever it is, and none is read past the end.
+public struct AlbumNodeRow: Identifiable, Hashable {
+    public let id: UUID
+    public var node: AlbumNodeDTO
+
+    public init(_ node: AlbumNodeDTO) {
+        id = UUID()
+        self.node = node
+    }
+
+    /// A group (made on the Mac): kept as it is, not edited or deleted here.
+    public var isGroup: Bool { node.rule == nil }
+}
+
+extension Array where Element == AlbumNodeRow {
+    /// Delete the rules at `offsets` (groups stay); left with none, a list gets `fallback`.
+    public mutating func removeRules(atOffsets offsets: IndexSet, fallback: AlbumRuleDTO) {
+        for i in offsets.sorted(by: >) where indices.contains(i) && !self[i].isGroup {
+            remove(at: i)
+        }
+        if isEmpty { append(AlbumNodeRow(.rule(fallback))) }
+    }
 }
 
 public struct AlbumGroupDTO: Codable, Hashable {

@@ -397,6 +397,14 @@ impl AlbumList {
     }
 }
 
+/// A list deleted, and when (UTC seconds): what sync carries so an older copy of it from
+/// another device doesn't bring it back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumListDeletion {
+    pub id: String,
+    pub deleted_at: i64,
+}
+
 /// An album with what a rule needs to know of it besides its own record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AlbumMatch {
@@ -566,9 +574,9 @@ pub fn matches_rule(rule: &AlbumRule, m: &AlbumMatch, now: i64) -> bool {
         AlbumField::Stars => match rule.op {
             RuleOp::IsSet => m.stars.is_some(),
             RuleOp::IsNotSet => m.stars.is_none(),
-            _ => smart_playlist::matches_number(m.stars.map(f64::from), &rule.as_song_rule()),
+            _ => matches_whole(m.stars.map(i64::from), rule),
         },
-        AlbumField::LikedSongs => smart_playlist::matches_number(Some(f64::from(m.liked_songs)), &rule.as_song_rule()),
+        AlbumField::LikedSongs => matches_whole(Some(i64::from(m.liked_songs)), rule),
         AlbumField::SavedDate | AlbumField::FirstLiked => {
             let ts = m.timestamp(rule.field);
             if rule.op == RuleOp::InThis && rule.value.trim().eq_ignore_ascii_case(SEASON) {
@@ -577,17 +585,7 @@ pub fn matches_rule(rule: &AlbumRule, m: &AlbumMatch, now: i64) -> bool {
             smart_playlist::matches_timestamp(ts, &rule.as_song_rule(), now, true)
         }
         AlbumField::Artist => smart_playlist::matches_text(&m.album.artist, &rule.as_song_rule()),
-        AlbumField::Year => {
-            let Some(year) = m.album.year else { return false };
-            let num = |s: &str| s.trim().parse::<i32>().ok();
-            match (rule.op, num(&rule.value)) {
-                (RuleOp::Equals, Some(v)) => year == v,
-                (RuleOp::Before, Some(v)) => year < v,
-                (RuleOp::After, Some(v)) => year > v,
-                (RuleOp::Between, Some(v)) => num(&rule.value2).is_some_and(|hi| year >= v && year <= hi),
-                _ => false,
-            }
-        }
+        AlbumField::Year => matches_whole(m.album.year.map(i64::from), rule),
         AlbumField::Genre => {
             let genres: Vec<String> = m.album.genres.all().iter().map(|g| genre_key(g)).collect();
             match rule.op {
@@ -608,6 +606,27 @@ pub fn matches_rule(rule: &AlbumRule, m: &AlbumMatch, now: i64) -> bool {
     }
 }
 
+/// A whole number as a rule's value has it (stars, liked songs and years are all whole):
+/// "2020.5", "NaN" and "inf" aren't.
+fn whole(s: &str) -> Option<i64> {
+    s.trim().parse().ok()
+}
+
+/// A stars, liked-songs or year rule against an album's: `None` (no stars, no year) never
+/// matches.
+fn matches_whole(v: Option<i64>, rule: &AlbumRule) -> bool {
+    let (Some(v), Some(x)) = (v, whole(&rule.value)) else { return false };
+    match rule.op {
+        RuleOp::GreaterOrEqual => v >= x,
+        RuleOp::LessOrEqual => v <= x,
+        RuleOp::Equals => v == x,
+        RuleOp::Before => v < x,
+        RuleOp::After => v > x,
+        RuleOp::Between => whole(&rule.value2).is_some_and(|hi| v >= x && v <= hi),
+        _ => false,
+    }
+}
+
 /// The first moment of the current season, local time: from the first of December, March,
 /// June or September.
 pub fn season_start(now: i64) -> Option<i64> {
@@ -622,12 +641,12 @@ pub fn season_start(now: i64) -> Option<i64> {
 }
 
 /// Whether a rule's value makes sense for its operator (the editor can only save one whose
-/// rules all do).
+/// rules all do): what [`matches_rule`] can read.
 pub fn rule_valid(rule: &AlbumRule) -> bool {
     if !rule.field.allowed_ops().contains(&rule.op) {
         return false;
     }
-    let number = |s: &str| s.trim().parse::<f64>().is_ok();
+    let number = |s: &str| whole(s).is_some();
     match (rule.field, rule.op) {
         (_, RuleOp::IsSet | RuleOp::IsNotSet) => true,
         (_, RuleOp::InLastDays | RuleOp::NotInLastDays) => Span::parse(&rule.value).is_some(),
@@ -896,6 +915,29 @@ mod tests {
         assert!(!list_valid(&bad(rule(AlbumField::SavedDate, RuleOp::InLastDays, "soon", "")), now));
         assert!(list_valid(&bad(rule(AlbumField::SavedDate, RuleOp::InThis, "Season", "")), now));
         assert!(list_valid(&bad(rule(AlbumField::Genre, RuleOp::IsAnyOf, "jazz, soul", "")), now));
+    }
+
+    #[test]
+    fn a_number_rule_saves_only_when_it_matches_as_a_whole_number() {
+        let now = at("2025-08-01");
+        let m = library().matches();
+        for field in [AlbumField::Stars, AlbumField::LikedSongs, AlbumField::Year] {
+            for op in field.allowed_ops().iter().copied().filter(|op| !matches!(op, RuleOp::IsSet | RuleOp::IsNotSet)) {
+                for value in ["2020.5", "NaN", "nan", "inf", "-inf", "1e3", "", "four"] {
+                    let AlbumNode::Rule(r) = rule(field, op, value, "2030") else { unreachable!() };
+                    assert!(!rule_valid(&r), "{field:?} {op:?} {value:?}");
+                    assert!(m.iter().all(|m| !matches_rule(&r, m, now)), "{field:?} {op:?} {value:?} matches nothing either");
+                    let AlbumNode::Rule(r) = rule(field, op, "0", value) else { unreachable!() };
+                    assert_eq!(rule_valid(&r), op != RuleOp::Between, "{field:?} {op:?} to {value:?}");
+                }
+                // Whole numbers save, and those that do read when matching.
+                let AlbumNode::Rule(r) = rule(field, op, " 0 ", "3000") else { unreachable!() };
+                assert!(rule_valid(&r), "{field:?} {op:?}");
+            }
+        }
+        // 2 stars or more, not 2.5: BRAT's 5 stars match either way, but Settle's none.
+        assert_eq!(titles(&smart(vec![rule(AlbumField::Stars, RuleOp::GreaterOrEqual, "2", "")]), now), ["BRAT"]);
+        assert_eq!(titles(&smart(vec![rule(AlbumField::LikedSongs, RuleOp::Between, "1", "2")]), now), ["BRAT", "Currents"]);
     }
 
     #[test]

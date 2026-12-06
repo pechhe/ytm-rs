@@ -62,6 +62,19 @@ pub unsafe extern "C" fn ytm_core_album_list_sections_json(handle: *const YtmCor
     album_list::evaluate(&list, &library, now_unix()).map_or(null_mut(), |s| json_c_string(&s))
 }
 
+/// Every saved list's albums now, from one read of the library: {"<list id>": [sections]}
+/// (as `ytm_core_album_list_sections_json`), without a list whose window can't expand.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_album_lists_sections_json(handle: *const YtmCoreHandle) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else { return null_mut() };
+    let (Ok(lists), Ok(library)) = (h.db.album_lists(), h.db.album_library()) else { return null_mut() };
+    let matches = library.matches();
+    let now = now_unix();
+    let sections: std::collections::HashMap<String, Vec<album_list::AlbumSection>> =
+        lists.iter().filter_map(|l| Some((l.id.clone(), album_list::evaluate_matches(l, &matches, now).ok()?))).collect();
+    json_c_string(&sections)
+}
+
 /// The genres among the saved albums, most common first ([String]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_album_genres_json(handle: *const YtmCoreHandle) -> *mut c_char {
@@ -105,6 +118,10 @@ mod tests {
             assert_eq!(sections[0]["albums"].as_array().unwrap().len(), 1);
             assert!(ytm_core_album_list_sections_json(h, c("{").as_ptr()).is_null());
             assert_eq!(take(ytm_core_album_genres_json(h)), serde_json::json!([]));
+            // Every saved list at once, by id.
+            let all = take(ytm_core_album_lists_sections_json(h));
+            assert_eq!(all.as_object().unwrap().len(), 1);
+            assert_eq!(all["al-1"][0]["albums"][0]["album"]["title"], "B");
             assert!(ytm_core_delete_album_list(h, c("al-1").as_ptr()));
             assert_eq!(take(ytm_core_album_lists_json(h)), serde_json::json!([]));
             ytm_core_close(h);

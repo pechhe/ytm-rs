@@ -6,6 +6,51 @@ struct AlbumListDTOProbe {
     static func main() throws {
         try listsRoundTrip()
         try savedAlbumsRead()
+        operatorChanges()
+        editorRows()
+    }
+
+    /// A rule switched to another operator keeps values it can save: an After date rule
+    /// made Between gets a To date (today, as the editor shows it), a number one a To number.
+    private static func operatorChanges() {
+        let today = "2026-03-04"
+        var rule = AlbumRuleDTO(field: "SavedDate", op: "After", value: "2025-01-01")
+        rule.op = "Between"
+        rule.opChanged(isDate: true, today: today)
+        precondition(rule.value == "2025-01-01" && rule.value2 == today, "\(rule)")
+        precondition(AlbumRuleDTO.isDay(rule.value2))
+        var span = AlbumRuleDTO(field: "FirstLiked", op: "InLastDays", value: "90")
+        span.op = "Before"
+        span.opChanged(isDate: true, today: today)
+        precondition(span.value == today)
+        var year = AlbumRuleDTO(field: "Year", op: "After", value: "2015")
+        year.op = "Between"
+        year.opChanged(isDate: false, today: today)
+        precondition(year.value == "2015" && year.value2 == "2015")
+        var this = AlbumRuleDTO(field: "SavedDate", op: "InLastDays", value: "90")
+        this.op = "InThis"
+        this.opChanged(isDate: true, today: today)
+        precondition(this.value == "season")
+        print("A rule's values follow its operator, so Between saves.")
+    }
+
+    /// Rows deleted by position take that rule (none read past the end); a Mac-made group stays.
+    private static func editorRows() {
+        let group = AlbumNodeDTO.group(AlbumGroupDTO(match_all: false, negate: nil, rules: [.rule(AlbumRuleDTO(field: "Genre", op: "Contains", value: "house"))]))
+        let rule = { (v: String) in AlbumNodeDTO.rule(AlbumRuleDTO(field: "Stars", op: "GreaterOrEqual", value: v)) }
+        let fallback = AlbumRuleDTO(field: "Stars", op: "GreaterOrEqual", value: "4")
+        var rows = [rule("1"), group, rule("2"), rule("3")].map(AlbumNodeRow.init)
+        let ids = rows.map(\.id)
+        rows.removeRules(atOffsets: IndexSet([0]), fallback: fallback)
+        precondition(rows.map(\.id) == Array(ids[1...]), "the first, not the last")
+        rows.removeRules(atOffsets: IndexSet([0, 9]), fallback: fallback)
+        precondition(rows.count == 3 && rows[0].isGroup, "the group stays; a row past the end is no row")
+        rows.removeRules(atOffsets: IndexSet([1, 2]), fallback: fallback)
+        precondition(rows.map(\.node) == [group])
+        var last = [rule("5")].map(AlbumNodeRow.init)
+        last.removeRules(atOffsets: IndexSet([0]), fallback: fallback)
+        precondition(last.map(\.node) == [.rule(fallback)], "never left without a rule")
+        print("Editor rows delete by identity; Mac-made groups stay.")
     }
 
     /// Lists as ytm-core writes them (a Mac-made group, a series) come back unchanged, and a

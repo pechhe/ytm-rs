@@ -21,6 +21,9 @@ pub const MAX_ATTEMPTS: u32 = 4;
 pub const FOUND_TTL_SECS: i64 = 180 * 86_400;
 /// …or after none were.
 pub const MISSING_TTL_SECS: i64 = 30 * 86_400;
+/// Asked again this long after an answer about it that couldn't be read (a server error,
+/// say), so the albums after it aren't held up by it meanwhile.
+pub const FAILED_RETRY_SECS: i64 = 86_400;
 /// The most genres kept for an album, most voted first.
 pub const MAX_GENRES: usize = 6;
 /// The lowest search score taken as the album (MusicBrainz scores 0-100).
@@ -40,6 +43,13 @@ pub fn needs_lookup(album: &SavedAlbum, now: i64) -> bool {
             now - at >= ttl
         }
     }
+}
+
+/// When an album whose lookup failed counts as asked about: so that it's due again
+/// [`FAILED_RETRY_SECS`] from `now`, and the genres it has are kept meanwhile.
+pub fn failed_stamp(album: &SavedAlbum, now: i64) -> i64 {
+    let ttl = if album.genres.musicbrainz.is_empty() { MISSING_TTL_SECS } else { FOUND_TTL_SECS };
+    now - ttl + FAILED_RETRY_SECS
 }
 
 /// Whether a status means "busy, ask again later" rather than an answer.
@@ -90,11 +100,16 @@ enum State {
     ReleaseGroup { id: String, artist_id: Option<String> },
     Artist { id: String },
     Done(Vec<String>),
+    /// An answer that didn't read: this album is asked about again later.
+    Failed,
 }
 
 impl Lookup {
+    /// Without a title or an artist to search by, nothing is asked: no genres (another
+    /// artist's album of the same name isn't this one).
     pub fn new(title: &str, artist: &str) -> Self {
-        Lookup { title: title.to_owned(), artist: artist.to_owned(), state: State::Search }
+        let state = if key(title).is_empty() || key(artist).is_empty() { State::Done(Vec::new()) } else { State::Search };
+        Lookup { title: title.to_owned(), artist: artist.to_owned(), state }
     }
 
     /// What to ask next; none once it's done.
@@ -103,15 +118,25 @@ impl Lookup {
             State::Search => Some(search_url(&self.title, &self.artist)),
             State::ReleaseGroup { id, .. } => Some(format!("{BASE}/release-group/{id}?inc=genres&fmt=json")),
             State::Artist { id } => Some(format!("{BASE}/artist/{id}?inc=genres&fmt=json")),
-            State::Done(_) => None,
+            State::Done(_) | State::Failed => None,
         }
     }
 
-    /// Read the answer to [`Lookup::url`]. One that doesn't read, or finds nothing, ends
-    /// the lookup with no genres.
+    /// [`Lookup::url`] isn't there (404): no genres.
+    pub fn not_found(&mut self) {
+        self.state = State::Done(Vec::new());
+    }
+
+    /// Asking failed (an error status, an answer too big): see [`Lookup::failed`].
+    pub fn fail(&mut self) {
+        self.state = State::Failed;
+    }
+
+    /// Read the answer to [`Lookup::url`]. One that finds nothing ends the lookup with no
+    /// genres; one that doesn't read, [`Lookup::failed`].
     pub fn read(&mut self, body: &str) {
         let json: Option<Value> = serde_json::from_str(body).ok();
-        self.state = match (std::mem::replace(&mut self.state, State::Done(Vec::new())), json) {
+        self.state = match (std::mem::replace(&mut self.state, State::Failed), json) {
             (State::Search, Some(v)) => match pick_release_group(&v, &self.title, &self.artist) {
                 Some((id, artist_id)) => State::ReleaseGroup { id, artist_id },
                 None => State::Done(Vec::new()),
@@ -124,8 +149,8 @@ impl Lookup {
                 }
             }
             (State::Artist { .. }, Some(v)) => State::Done(genres(&v)),
-            (done @ State::Done(_), _) => done,
-            (_, None) => State::Done(Vec::new()),
+            (done @ (State::Done(_) | State::Failed), _) => done,
+            (_, None) => State::Failed,
         };
     }
 
@@ -135,6 +160,11 @@ impl Lookup {
             State::Done(g) => Some(g),
             _ => None,
         }
+    }
+
+    /// It ended without an answer that read: neither genres nor their absence is known.
+    pub fn failed(&self) -> bool {
+        self.state == State::Failed
     }
 }
 
@@ -181,6 +211,10 @@ fn key(s: &str) -> String {
 /// "Currents", but "Currents" doesn't take "Currents (Live)").
 pub fn pick_release_group(v: &Value, title: &str, artist: &str) -> Option<(String, Option<String>)> {
     let artist = key(artist);
+    // Every name starts with no name: without one, no album is this one.
+    if artist.is_empty() {
+        return None;
+    }
     let groups = v["release-groups"].as_array()?;
     let pick = |title: String| {
         groups.iter().find_map(|g| {
@@ -272,7 +306,36 @@ mod tests {
         assert_eq!((missing.url(), missing.genres()), (None, Some(&[][..])));
         let mut broken = Lookup::new("Currents", "Tame Impala");
         broken.read("<html>busy</html>");
-        assert_eq!(broken.genres(), Some(&[][..]));
+        assert_eq!((broken.url(), broken.genres(), broken.failed()), (None, None, true), "an answer that doesn't read isn't an answer");
+        let mut gone = Lookup::new("Currents", "Tame Impala");
+        gone.read(SEARCH);
+        gone.not_found();
+        assert_eq!((gone.genres(), gone.failed()), (Some(&[][..]), false));
+    }
+
+    #[test]
+    fn an_album_without_an_artist_isnt_looked_up_or_taken_for_anothers() {
+        for artist in ["", "   ", "!?"] {
+            let l = Lookup::new("Currents", artist);
+            assert_eq!((l.url(), l.genres()), (None, Some(&[][..])), "{artist:?}: nothing asked, no genres");
+        }
+        assert_eq!(Lookup::new("  ", "Tame Impala").url(), None);
+        let v: Value = serde_json::from_str(SEARCH).unwrap();
+        assert_eq!(pick_release_group(&v, "Currents", ""), None, "not Tame Impala's");
+        assert_eq!(pick_release_group(&v, "Currents", " "), None);
+    }
+
+    #[test]
+    fn a_failed_lookup_is_due_again_in_a_day_keeping_its_genres() {
+        let now = 1_000_000_000;
+        let mut album = SavedAlbum { browse_id: "MPREb_1".into(), title: "T".into(), artist: "A".into(), ..Default::default() };
+        for genres in [vec![], vec!["house".to_owned()]] {
+            album.genres.musicbrainz = genres;
+            album.genres_fetched_at = Some(failed_stamp(&album, now));
+            assert!(!needs_lookup(&album, now), "not again at once");
+            assert!(!needs_lookup(&album, now + FAILED_RETRY_SECS - 1));
+            assert!(needs_lookup(&album, now + FAILED_RETRY_SECS), "a day later");
+        }
     }
 
     #[test]

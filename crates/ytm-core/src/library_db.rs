@@ -15,7 +15,7 @@ use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::album_list::{AlbumInput, AlbumLibrary, AlbumList, AlbumListItem, AlbumListKind, SavedAlbum};
+use crate::album_list::{AlbumInput, AlbumLibrary, AlbumList, AlbumListDeletion, AlbumListItem, AlbumListKind, SavedAlbum};
 use crate::series::{self, SmartSeries};
 use crate::smart_playlist::{self, Frozen, Library, Origin, Refresh, SeenPlaylist, SmartPlaylist, Source};
 
@@ -148,6 +148,9 @@ pub struct SyncSnapshot {
     pub saved_albums: Vec<SavedAlbum>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub album_lists: Vec<AlbumList>,
+    /// Album lists deleted, and when: an older copy from another device doesn't bring one back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub album_list_deletions: Vec<AlbumListDeletion>,
 }
 
 /// An album's star rating (1-5), by its browse id, with its title and artist for showing
@@ -2031,6 +2034,7 @@ impl LibraryDb {
             radio_follows: self.radio_follows()?,
             saved_albums: self.saved_albums()?,
             album_lists: self.album_lists()?,
+            album_list_deletions: self.album_list_deletions()?,
         })
     }
 
@@ -2159,8 +2163,8 @@ impl LibraryDb {
                 )?;
             }
         }
-        if !snap.saved_albums.is_empty() || !snap.album_lists.is_empty() {
-            self.merge_albums(&snap.saved_albums, &snap.album_lists)?;
+        if !snap.saved_albums.is_empty() || !snap.album_lists.is_empty() || !snap.album_list_deletions.is_empty() {
+            self.merge_albums(&snap.saved_albums, &snap.album_lists, &snap.album_list_deletions)?;
         }
         if !snap.radio_follows.is_empty() {
             let mut conn = self.conn.lock().unwrap();
@@ -2364,6 +2368,12 @@ impl LibraryDb {
                 added_at INTEGER NOT NULL,
                 PRIMARY KEY (list_id, album_id)
             );
+            -- Lists deleted, and when (UTC seconds): a copy of one changed before then,
+            -- from another device, stays deleted.
+            CREATE TABLE IF NOT EXISTS album_list_deletions (
+                id TEXT PRIMARY KEY,
+                deleted_at INTEGER NOT NULL
+            );
             ",
         )?;
         // Rated albums are known ones: lists can show them without loading them.
@@ -2459,6 +2469,20 @@ impl LibraryDb {
         if let Some(mut a) = found {
             a.genres.musicbrainz = crate::album_list::merge_genres(genres);
             a.genres_fetched_at = Some(at);
+            Self::write_album(&tx, &a)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// MusicBrainz's answer about an album couldn't be read: it's asked about again in a
+    /// day (`musicbrainz::failed_stamp`), the genres it has kept, and those after it go first.
+    pub fn set_musicbrainz_failed(&self, browse_id: &str, now: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let found = tx.query_row(&format!("SELECT {ALBUM_COLUMNS} FROM saved_albums WHERE browse_id = ?1"), params![browse_id], Self::album_row).optional()?;
+        if let Some(mut a) = found {
+            a.genres_fetched_at = Some(crate::musicbrainz::failed_stamp(&a, now));
             Self::write_album(&tx, &a)?;
         }
         tx.commit()?;
@@ -2561,6 +2585,8 @@ impl LibraryDb {
                 list.updated_at,
             ],
         )?;
+        // Made again, or changed on another device since it was deleted here.
+        conn.execute("DELETE FROM album_list_deletions WHERE id = ?1", params![list.id])?;
         conn.execute("DELETE FROM album_list_items WHERE list_id = ?1", params![list.id])?;
         let mut seen = HashSet::new();
         for (position, item) in list.items.iter().filter(|i| seen.insert(i.album_id.as_str())).enumerate() {
@@ -2588,17 +2614,50 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Delete a list (its albums go with it), remembering when: later than it was last
+    /// changed, so no copy of it from another device brings it back.
     pub fn delete_album_list(&self, id: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute("DELETE FROM album_lists WHERE id = ?1", params![id])?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed: Option<i64> = tx.query_row("SELECT updated_at FROM album_lists WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        tx.execute("DELETE FROM album_lists WHERE id = ?1", params![id])?;
+        Self::keep_album_list_deletion(&tx, id, now_unix().max(changed.unwrap_or(0)))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The lists deleted, and when.
+    pub fn album_list_deletions(&self) -> Result<Vec<AlbumListDeletion>> {
+        Self::read_album_list_deletions(&self.conn.lock().unwrap())
+    }
+
+    fn read_album_list_deletions(conn: &Connection) -> Result<Vec<AlbumListDeletion>> {
+        let mut stmt = conn.prepare("SELECT id, deleted_at FROM album_list_deletions ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok(AlbumListDeletion { id: r.get(0)?, deleted_at: r.get(1)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// A deletion, kept as the later of this and one kept already.
+    fn keep_album_list_deletion(conn: &Connection, id: &str, at: i64) -> Result<()> {
+        conn.execute(
+            "INSERT INTO album_list_deletions (id, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+            params![id, at],
+        )?;
         Ok(())
     }
 
     /// Put albums at the end of a manual list, keeping what's known of them so the list
     /// can show them. Whether any went in (none do if it's gone, or smart).
     pub fn add_to_album_list(&self, list_id: &str, albums: &[AlbumInput], now: i64) -> Result<bool> {
+        // An album without an id is no album.
+        let albums: Vec<AlbumInput> = albums.iter().filter(|a| !a.browse_id.trim().is_empty()).cloned().collect();
+        if albums.is_empty() {
+            return Ok(false);
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        Self::remember_albums_in(&tx, albums)?;
+        Self::remember_albums_in(&tx, &albums)?;
         let Some(mut list) = Self::read_album_lists(&tx)?.into_iter().find(|l| l.id == list_id && !l.is_smart()) else { return Ok(false) };
         let ids: Vec<String> = albums.iter().map(|a| a.browse_id.clone()).collect();
         let added = list.add(&ids, now);
@@ -2610,8 +2669,9 @@ impl LibraryDb {
     }
 
     /// Albums and lists from another device: an album's details where this one has none,
-    /// saved since the earlier of the two, genres from both; a list as last changed.
-    fn merge_albums(&self, albums: &[SavedAlbum], lists: &[AlbumList]) -> Result<()> {
+    /// saved since the earlier of the two, genres from both; a list as last changed, or
+    /// deleted if that was later.
+    fn merge_albums(&self, albums: &[SavedAlbum], lists: &[AlbumList], deletions: &[AlbumListDeletion]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let here: HashMap<String, SavedAlbum> = Self::read_albums(&tx)?.into_iter().map(|a| (a.browse_id.clone(), a)).collect();
@@ -2635,8 +2695,22 @@ impl LibraryDb {
             Self::write_album(&tx, &merged)?;
         }
         let existing = Self::read_album_lists(&tx)?;
+        // A deletion there of a list changed here since stays there.
+        for d in deletions {
+            match existing.iter().find(|e| e.id == d.id) {
+                Some(e) if e.updated_at > d.deleted_at => {}
+                _ => {
+                    tx.execute("DELETE FROM album_lists WHERE id = ?1", params![d.id])?;
+                    Self::keep_album_list_deletion(&tx, &d.id, d.deleted_at)?;
+                }
+            }
+        }
+        let deleted: HashMap<String, i64> = Self::read_album_list_deletions(&tx)?.into_iter().map(|d| (d.id, d.deleted_at)).collect();
+        let existing = Self::read_album_lists(&tx)?;
         for list in lists {
-            if existing.iter().find(|e| e.id == list.id).is_none_or(|e| list.updated_at > e.updated_at) && list.id.starts_with(crate::album_list::ID_PREFIX) {
+            let newer = existing.iter().find(|e| e.id == list.id).is_none_or(|e| list.updated_at > e.updated_at);
+            let deleted_since = deleted.get(&list.id).is_some_and(|&at| at >= list.updated_at);
+            if newer && !deleted_since && list.id.starts_with(crate::album_list::ID_PREFIX) {
                 Self::write_album_list(&tx, list)?;
             }
         }
@@ -4050,12 +4124,65 @@ mod tests {
         assert_eq!(one.saved_at, Some(500), "saved since the earlier");
         assert_eq!(one.genres.all(), ["house", "garage"]);
         assert_eq!(phone.album_lists().unwrap(), lists, "the newer lists win, albums and all");
-        // Merging it again changes nothing; a list deleted here isn't undone by an older copy.
+        // Merging it again changes nothing.
         phone.merge_sync_snapshot(&snap).unwrap();
         assert_eq!(phone.album_lists().unwrap(), lists);
-        phone.delete_album_list("al-house").unwrap();
-        assert_eq!(phone.album_lists().unwrap().len(), 1);
-        assert!(phone.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM album_list_items WHERE list_id = 'al-house'", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
+    }
+
+    fn list_items(db: &LibraryDb, id: &str) -> i64 {
+        db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM album_list_items WHERE list_id = ?1", params![id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_deleted_album_list_stays_deleted_when_an_older_copy_comes_back() {
+        let mac = LibraryDb::open_in_memory().unwrap();
+        mac.save_album_list(&AlbumList::manual("al-trip", "Road trip", 10)).unwrap();
+        assert!(mac.add_to_album_list("al-trip", &[album("MPREb_1", "One"), album("MPREb_2", "Two")], 11).unwrap());
+        mac.save_album_list(&AlbumList::smart("al-new", "New", 12)).unwrap();
+        let older = mac.export_sync_snapshot().unwrap();
+        // The phone has both, then deletes the manual one, albums and all.
+        let phone = LibraryDb::open_in_memory().unwrap();
+        phone.merge_sync_snapshot(&older).unwrap();
+        assert_eq!(list_items(&phone, "al-trip"), 2);
+        phone.delete_album_list("al-trip").unwrap();
+        assert_eq!(list_items(&phone, "al-trip"), 0, "its albums go with it");
+        let ids = |db: &LibraryDb| db.album_lists().unwrap().into_iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(ids(&phone), ["al-new"]);
+        // The Mac's older copy doesn't bring it back...
+        phone.merge_sync_snapshot(&older).unwrap();
+        assert_eq!(ids(&phone), ["al-new"]);
+        assert_eq!(list_items(&phone, "al-trip"), 0);
+        // ...and the deletion goes to the Mac.
+        mac.merge_sync_snapshot(&phone.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(ids(&mac), ["al-new"]);
+        assert_eq!(list_items(&mac, "al-trip"), 0);
+        assert_eq!(mac.album_list_deletions().unwrap().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["al-trip"]);
+        // A list changed after it was deleted elsewhere wins, here and there.
+        let deleted_at = phone.album_list_deletions().unwrap()[0].deleted_at;
+        let mut again = AlbumList::manual("al-trip", "Road trip again", deleted_at + 60);
+        again.add(&["MPREb_2".to_owned()], deleted_at + 60);
+        let tablet = LibraryDb::open_in_memory().unwrap();
+        tablet.save_album_list(&again).unwrap();
+        phone.merge_sync_snapshot(&tablet.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(ids(&phone), ["al-new", "al-trip"]);
+        assert_eq!(list_items(&phone, "al-trip"), 1);
+        assert!(phone.album_list_deletions().unwrap().is_empty());
+        mac.merge_sync_snapshot(&phone.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(ids(&mac), ["al-new", "al-trip"]);
+        // A deletion older than a list's last change here leaves it be.
+        let stale = SyncSnapshot { album_list_deletions: vec![AlbumListDeletion { id: "al-trip".into(), deleted_at: deleted_at + 1 }], ..Default::default() };
+        mac.merge_sync_snapshot(&stale).unwrap();
+        assert_eq!(ids(&mac), ["al-new", "al-trip"]);
+    }
+
+    #[test]
+    fn an_album_without_an_id_isnt_put_in_a_list() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.save_album_list(&AlbumList::manual("al-trip", "Road trip", 10)).unwrap();
+        assert!(!db.add_to_album_list("al-trip", &[album("", "Nothing"), album("  ", "Blank")], 11).unwrap());
+        assert!(db.add_to_album_list("al-trip", &[album(" ", "Blank"), album("MPREb_1", "One")], 12).unwrap());
+        assert_eq!(db.album_lists().unwrap()[0].items.iter().map(|i| i.album_id.as_str()).collect::<Vec<_>>(), ["MPREb_1"]);
+        assert!(db.saved_albums().unwrap().iter().all(|a| !a.browse_id.trim().is_empty()));
     }
 
     #[test]

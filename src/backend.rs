@@ -358,6 +358,10 @@ pub enum Req {
     CommentAction { endpoint: String, body: serde_json::Value, tag: String },
     /// Fetch an album/playlist and play it from the start.
     PlayCollection { target: Target },
+    /// An album list's albums (`target`, called `title`), fetched together and answered
+    /// as one `Resp::PlayQueue` with their songs in the albums' order: played or queued
+    /// as one, so no album's answer overtakes another's.
+    PlayAlbums { target: Target, title: String, albums: Vec<String> },
     /// `at`: start position (non-zero when resuming last session's song). `report`: tell
     /// YouTube about the play (not when picking up a song already counted). `song_of`:
     /// the track, when it's a music video to play as its song version if one is found.
@@ -457,7 +461,7 @@ impl Req {
             Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } => crate::tr!("player-comments"),
             Req::Related { .. } => crate::tr!("player-related"),
             Req::Link { .. } => crate::tr!("link-open"),
-            Req::PlayCollection { .. } => crate::tr!("settings-playback"),
+            Req::PlayCollection { .. } | Req::PlayAlbums { .. } => crate::tr!("settings-playback"),
             Req::Play { .. } => crate::tr!("settings-playback"),
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::DjAnalyze { .. } | Req::DjPreview { .. } => crate::tr!("settings-playback"),
             Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
@@ -836,7 +840,7 @@ pub enum Resp {
     Related { generation: u64, epoch: u64, shelves: Option<Vec<crate::model::Shelf>> },
     /// Or why it can't be opened.
     Link { link: Link, to: LinkUse, found: Result<LinkTo, String> },
-    /// What was asked to play (a `Req::PlayCollection`), its name, and its songs.
+    /// What was asked to play (a `Req::PlayCollection` or `PlayAlbums`), its name, and its songs.
     PlayQueue { target: Target, title: String, tracks: Vec<Track> },
     /// `other`: its other version, whose like went with this one.
     Liked { video_ids: Vec<String>, like: bool, others: Vec<String> },
@@ -2137,6 +2141,15 @@ impl Backend {
                 }
                 Req::PlayCollection { target } => {
                     let (title, tracks) = self.tracks_of(&target, me).await?;
+                    Resp::PlayQueue { target, title, tracks }
+                }
+                Req::PlayAlbums { target, title, albums } => {
+                    let api = self.api.clone();
+                    let fetch = move |id: String| {
+                        let api = api.clone();
+                        async move { ytm::album(&api, &id).await.map(|c| c.tracks) }
+                    };
+                    let tracks = albums_in_order(albums, fetch).await?;
                     Resp::PlayQueue { target, title, tracks }
                 }
                 Req::Download { track: t, for_video } => {
@@ -4688,6 +4701,72 @@ mod compact_tests {
         assert_eq!(compact(999_960_000), "1B");
         assert_eq!(compact(3_600_000_000), "3.6B");
         assert_eq!(compact(1_234_000_000_000), "1234B");
+    }
+}
+
+/// Albums' songs, one album after another in the order given. A few are fetched at once,
+/// but their answers are put back in order; an album that can't be fetched is left out
+/// (an error only if none could be).
+async fn albums_in_order<F, Fut>(albums: Vec<String>, fetch: F) -> anyhow::Result<Vec<Track>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Vec<Track>>>,
+{
+    use futures_util::StreamExt;
+    let answers: Vec<_> = futures_util::stream::iter(albums.into_iter().map(|id| {
+        let fetched = fetch(id.clone());
+        async move { (id, fetched.await) }
+    }))
+    .buffered(4)
+    .collect()
+    .await;
+    let mut tracks = Vec::new();
+    let mut failed = None;
+    for (id, answer) in answers {
+        match answer {
+            Ok(songs) => tracks.extend(songs),
+            Err(e) => {
+                log::warn!("album {id} of an album list: {e:#}");
+                failed = Some(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) if tracks.is_empty() => Err(e),
+        _ => Ok(tracks),
+    }
+}
+
+#[cfg(test)]
+mod album_list_play_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn song(id: &str) -> Track {
+        Track { id: id.to_owned(), ..Default::default() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_album_lists_songs_keep_the_albums_order_however_their_answers_arrive() {
+        let albums: Vec<String> = ["A", "B", "C", "D", "E"].map(String::from).to_vec();
+        // The first albums answer last.
+        let fetch = |id: String| async move {
+            let wait = match id.as_str() { "A" => 50, "B" => 40, "C" => 30, "D" => 20, _ => 10 };
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            Ok(vec![song(&format!("{id}1")), song(&format!("{id}2"))])
+        };
+        let ids: Vec<String> = albums_in_order(albums, fetch).await.unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["A1", "A2", "B1", "B2", "C1", "C2", "D1", "D2", "E1", "E2"]);
+    }
+
+    #[tokio::test]
+    async fn an_album_that_cant_be_fetched_is_left_out_and_none_is_an_error() {
+        let albums: Vec<String> = ["A", "gone", "C"].map(String::from).to_vec();
+        let fetch = |id: String| async move { if id == "gone" { anyhow::bail!("404") } else { Ok(vec![song(&id)]) } };
+        let ids: Vec<String> = albums_in_order(albums, fetch).await.unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["A", "C"]);
+        let none = albums_in_order(vec!["gone".to_owned()], |_| async { anyhow::bail!("404") }).await;
+        assert!(none.is_err());
     }
 }
 

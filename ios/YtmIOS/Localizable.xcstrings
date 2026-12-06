@@ -541,6 +541,7 @@
     "On now": {},
     "Pick the Stations You Like": {},
     "Reading the schedules…": {},
+    "Reading your library's albums…": {},
     "Show Welcome Again": {},
     "Sign In to YouTube Music": {},
     "Sign in, pick stations and follow shows, as when the app first opened.": {},
@@ -576,9 +577,72 @@
     "Couldn't subscribe to %@: %@": {},
     "Couldn't unsubscribe from %@: %@": {},
     "%@ · %lld": {},
-    "%lld albums": {},
-    "%lld liked songs": {},
-    "%lld periods: %@": {},
+    "%lld albums": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld album"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld liked songs": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld liked song"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld liked songs"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld periods: %@": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld period: %@"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld periods: %@"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "%lld stars": {},
     "2020": { "shouldTranslate": false },
     "3": { "shouldTranslate": false },
@@ -590,7 +654,28 @@
     "Album": {},
     "Album List %lld": {},
     "Album List Deleted": {},
-    "Album list · %lld albums": {},
+    "Album list · %lld albums": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Album list · %lld album"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Album list · %lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "Album Stars": {},
     "Albums": {},
     "All Rules": {},
@@ -633,7 +718,28 @@
     "Liked Songs on It": {},
     "Limit": {},
     "Match": {},
-    "Matches %lld albums": {},
+    "Matches %lld albums": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Matches %lld album"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Matches %lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "Month": {},
     "Months": {},
     "Names": {},
@@ -657,11 +763,54 @@
     "Rename": {},
     "Rename Album List": {},
     "Repeat": {},
-    "Rule group (%lld rules)": {},
+    "Rule group (%lld rules)": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rule group (%lld rule)"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rule group (%lld rules)"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Made on the Mac. Edit it there; it’s kept as it is.": {},
     "Saved Albums": {},
     "Season": {},
     "Smart Album List": {},
-    "Smart album list · %lld albums": {},
+    "Smart album list · %lld albums": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Smart album list · %lld album"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Smart album list · %lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "Sort By": {},
     "Stars": {},
     "Starting": {},

@@ -37,6 +37,9 @@ bool ytm_core_delete_album_list(const YtmCoreHandle *handle, const char *id);
 bool ytm_core_add_to_album_list_json(const YtmCoreHandle *handle, const char *list_id, const char *albums_json);
 // A list's albums now (a draft too): [{"name","start"?,"end"?,"albums":[{"album","stars","liked_songs","first_liked"}]}].
 char *ytm_core_album_list_sections_json(const YtmCoreHandle *handle, const char *list_json);
+// Every saved list's albums now, read together: {"<list id>": [sections], ...}; a list
+// whose window can't expand isn't there.
+char *ytm_core_album_lists_sections_json(const YtmCoreHandle *handle);
 char *ytm_core_album_genres_json(const YtmCoreHandle *handle);
 
 char *ytm_core_list_folders_json(const YtmCoreHandle *handle);

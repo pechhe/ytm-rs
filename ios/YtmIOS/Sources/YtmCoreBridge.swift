@@ -189,6 +189,11 @@ public final class YtmCoreStore: ObservableObject {
     /// The albums known, the library's saved ones first.
     @Published public private(set) var savedAlbums: [SavedAlbumDTO] = []
     @Published public private(set) var albumLists: [AlbumListDTO] = []
+    /// Each saved album list's albums now, by its id: worked out off the main thread when
+    /// albums, lists or songs change, so a row or a page only reads them.
+    @Published public private(set) var albumSections: [String: [AlbumSectionDTO]] = [:]
+    /// The latest working-out of `albumSections`: an earlier one that ends later is dropped.
+    private var albumSectionsRound = 0
     @Published private(set) var radioImportRevision = 0
 
     public init(directory: URL? = nil) {
@@ -340,6 +345,29 @@ public final class YtmCoreStore: ObservableObject {
         guard let handle else { return }
         savedAlbums = decodeJSON([SavedAlbumDTO].self, ytm_core_saved_albums_json(handle)) ?? []
         albumLists = decodeJSON([AlbumListDTO].self, ytm_core_album_lists_json(handle)) ?? []
+        albumSectionsRound += 1
+        let round = albumSectionsRound
+        Task {
+            let sections = await offMain { Self.decodeCore([String: [AlbumSectionDTO]].self, ytm_core_album_lists_sections_json($0)) }
+            if round == albumSectionsRound, let sections { albumSections = sections }
+        }
+    }
+
+    /// `work` with the core, off the main thread. The store, and so the core, stays open
+    /// while this waits for it.
+    private func offMain<T>(_ work: @escaping @Sendable (OpaquePointer) -> T?) async -> T? {
+        guard let handle else { return nil }
+        let address = Int(bitPattern: handle)
+        return await Task.detached(priority: .userInitiated) {
+            OpaquePointer(bitPattern: address).flatMap(work)
+        }.value
+    }
+
+    /// A string from the core as JSON, read on any thread, and freed.
+    private nonisolated static func decodeCore<T: Decodable>(_ type: T.Type, _ ptr: UnsafeMutablePointer<CChar>?) -> T? {
+        guard let ptr else { return nil }
+        defer { ytm_core_free_string(ptr) }
+        return try? JSONDecoder().decode(type, from: Data(String(cString: ptr).utf8))
     }
 
     /// The library's saved albums as just read, newest saved first: those no longer among
@@ -372,11 +400,11 @@ public final class YtmCoreStore: ObservableObject {
         return added
     }
 
-    /// A list's albums now, saved or a draft: a section a window for a repeating one; nil if
-    /// its window can't be worked out.
-    public func albumListSections(_ list: AlbumListDTO) -> [AlbumSectionDTO]? {
-        guard let handle, let json = encodeJSON(list) else { return nil }
-        return json.withCString { decodeJSON([AlbumSectionDTO].self, ytm_core_album_list_sections_json(handle, $0)) }
+    /// A list's albums now, saved or a draft, worked out off the main thread: a section a
+    /// window for a repeating one; nil if its window can't be worked out.
+    public func albumListSections(_ list: AlbumListDTO) async -> [AlbumSectionDTO]? {
+        guard let json = encodeJSON(list) else { return nil }
+        return await offMain { core in json.withCString { Self.decodeCore([AlbumSectionDTO].self, ytm_core_album_list_sections_json(core, $0)) } }
     }
 
     /// The genres among the saved albums, most common first.

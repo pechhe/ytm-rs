@@ -14,7 +14,7 @@ func albumSongsRoute(_ album: SavedAlbumDTO) -> SongListRoute {
     return SongListRoute(title: album.title, source: .release(release, artist: album.artist, artistId: ""), artURL: album.art_url, subtitle: line)
 }
 
-/// Library's Albums: the saved albums, then each album list.
+/// Library's Albums: each album list, then the saved albums.
 struct AlbumListsSection: View {
     @EnvironmentObject private var store: YtmCoreStore
     let newList: (Bool) -> Void
@@ -22,11 +22,6 @@ struct AlbumListsSection: View {
     var body: some View {
         let saved = store.savedAlbums.filter { $0.saved_at != nil }
         Section {
-            NavigationLink(value: AlbumsRoute.saved) {
-                PlaylistRow(title: String(localized: "Saved Albums"), subtitle: String(localized: "\(saved.count) albums")) {
-                    AlbumMosaic(urls: saved.prefix(4).map(\.art_url), symbol: "square.stack", size: 48)
-                }
-            }
             ForEach(store.albumLists) { list in
                 NavigationLink(value: AlbumsRoute.list(list.id)) {
                     AlbumListRow(list: list)
@@ -37,6 +32,11 @@ struct AlbumListsSection: View {
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
+                }
+            }
+            NavigationLink(value: AlbumsRoute.saved) {
+                PlaylistRow(title: String(localized: "Saved Albums"), subtitle: String(localized: "\(saved.count) albums")) {
+                    AlbumMosaic(urls: saved.prefix(4).map(\.art_url), symbol: "square.stack", size: 48)
                 }
             }
         } header: {
@@ -61,7 +61,7 @@ struct AlbumListRow: View {
     let list: AlbumListDTO
 
     var body: some View {
-        let albums = (store.albumListSections(list) ?? []).flatMap(\.albums)
+        let albums = (store.albumSections[list.id] ?? []).flatMap(\.albums)
         PlaylistRow(title: list.name, subtitle: list.isSmart
             ? String(localized: "Smart album list · \(albums.count) albums")
             : String(localized: "Album list · \(albums.count) albums")) {
@@ -230,7 +230,7 @@ struct AlbumListDetailView: View {
 
     @ViewBuilder
     private func content(_ list: AlbumListDTO) -> some View {
-        let sections = store.albumListSections(list) ?? []
+        let sections = store.albumSections[list.id] ?? []
         let total = sections.reduce(0) { $0 + $1.albums.count }
         List {
             if total == 0 {
@@ -335,7 +335,7 @@ struct AlbumListDetailView: View {
     }
 
     private func remove(_ list: AlbumListDTO, at offsets: IndexSet) {
-        let shown = store.albumListSections(list)?.first?.albums.map(\.album.browse_id) ?? []
+        let shown = store.albumSections[list.id]?.first?.albums.map(\.album.browse_id) ?? []
         let gone = Set(offsets.compactMap { shown.indices.contains($0) ? shown[$0] : nil })
         var changed = list
         changed.items.removeAll { gone.contains($0.album_id) }
@@ -473,9 +473,26 @@ private let windowUnits: [(String, LocalizedStringResource)] = [("days", "Days")
 struct AlbumListEditorSheet: View {
     @EnvironmentObject private var store: YtmCoreStore
     @Environment(\.dismiss) private var dismiss
-    @State var draft: AlbumListDTO
+    /// The list as it stands, but for its top-level rules: `rows`.
+    @State private var draft: AlbumListDTO
+    @State private var rows: [AlbumNodeRow]
     let isNew: Bool
     @State private var problem: String?
+    /// What the rules match, worked out a moment after the last change; nil until then.
+    @State private var preview: String?
+
+    init(draft: AlbumListDTO, isNew: Bool) {
+        _draft = State(initialValue: draft)
+        _rows = State(initialValue: draft.rules.map(AlbumNodeRow.init))
+        self.isNew = isNew
+    }
+
+    /// The list as edited.
+    private var edited: AlbumListDTO {
+        var list = draft
+        list.rules = rows.map(\.node)
+        return list
+    }
 
     var body: some View {
         let genres = store.albumGenres()
@@ -490,20 +507,22 @@ struct AlbumListEditorSheet: View {
                         Text("Any Rule").tag(false)
                     }
                     .pickerStyle(.segmented)
-                    ForEach(draft.rules.indices, id: \.self) { idx in
-                        if let rule = Binding($draft.rules[idx].rule) {
+                    ForEach($rows) { $row in
+                        if let rule = Binding($row.node.rule) {
                             AlbumRuleEditor(rule: rule, genres: genres)
-                        } else if case .group(let group) = draft.rules[idx] {
-                            Label("Rule group (\(group.rules.count) rules)", systemImage: "folder")
-                                .foregroundStyle(.secondary)
+                        } else if case .group(let group) = row.node {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label("Rule group (\(group.rules.count) rules)", systemImage: "folder")
+                                Text("Made on the Mac. Edit it there; it’s kept as it is.")
+                                    .font(.caption)
+                            }
+                            .foregroundStyle(.secondary)
+                            .deleteDisabled(true)
                         }
                     }
-                    .onDelete { offsets in
-                        draft.rules.remove(atOffsets: offsets)
-                        if draft.rules.isEmpty { draft.rules = [.rule(AlbumRuleField.Stars.defaultRule)] }
-                    }
+                    .onDelete { rows.removeRules(atOffsets: $0, fallback: AlbumRuleField.Stars.defaultRule) }
                     Button {
-                        draft.rules.append(.rule(AlbumRuleField.Stars.defaultRule))
+                        rows.append(AlbumNodeRow(.rule(AlbumRuleField.Stars.defaultRule)))
                     } label: {
                         Label("Add Rule", systemImage: "plus.circle")
                     }
@@ -531,8 +550,11 @@ struct AlbumListEditorSheet: View {
                         get: { draft.series != nil },
                         set: { draft.series = $0 ? .seasons() : nil }
                     ))
-                    if draft.series != nil {
-                        SeriesEditor(series: Binding(get: { draft.series! }, set: { draft.series = $0 }))
+                    if let series = draft.series {
+                        // Read as it was drawn: switched off, the editor going away reads none.
+                        SeriesEditor(series: Binding(get: { draft.series ?? series }, set: { new in
+                            if draft.series != nil { draft.series = new }
+                        }))
                     }
                 } header: {
                     Text("Repeat")
@@ -541,8 +563,21 @@ struct AlbumListEditorSheet: View {
                 }
 
                 Section {
-                    Text(preview).foregroundStyle(.secondary)
+                    if let preview {
+                        Text(preview).foregroundStyle(.secondary)
+                    } else {
+                        ProgressView()
+                    }
                 }
+            }
+            .task(id: edited) {
+                // A moment after the last change, worked out off the main thread.
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
+                let list = edited
+                let sections = await store.albumListSections(list)
+                guard !Task.isCancelled else { return }
+                preview = Self.describe(sections, repeating: list.series != nil)
             }
             .navigationTitle(isNew ? "New Smart Album List" : "Edit Smart Album List")
             .navigationBarTitleDisplayMode(.inline)
@@ -552,9 +587,10 @@ struct AlbumListEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        draft.updated_at = Int64(Date().timeIntervalSince1970)
-                        if store.saveAlbumList(draft) {
+                        var list = edited
+                        list.name = list.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        list.updated_at = Int64(Date().timeIntervalSince1970)
+                        if store.saveAlbumList(list) {
                             dismiss()
                         } else {
                             problem = String(localized: "Couldn’t save this album list.")
@@ -570,11 +606,11 @@ struct AlbumListEditorSheet: View {
     }
 
     /// How many albums the rules match now, or, repeating, how many periods and the first.
-    private var preview: String {
-        guard let sections = store.albumListSections(draft) else {
+    private static func describe(_ sections: [AlbumSectionDTO]?, repeating: Bool) -> String {
+        guard let sections else {
             return String(localized: "Choose a start date for the periods.")
         }
-        if draft.series != nil {
+        if repeating {
             let shown = sections.filter { !$0.albums.isEmpty }.prefix(3).map { "\($0.name) (\($0.albums.count))" }
             return String(localized: "\(sections.count) periods: \(shown.joined(separator: ", "))")
         }
@@ -608,13 +644,8 @@ struct AlbumRuleEditor: View {
             Picker("Condition", selection: $rule.op) {
                 ForEach(field.ops, id: \.self) { Text(field.opTitle($0)).tag($0) }
             }
-            .onChange(of: rule.op) { _, op in
-                if op == "InThis" { rule.value = "season" }
-                if (op == "Between" || op == "After" || op == "Before"), field.isDate, !isDate(rule.value) {
-                    rule.value = today
-                    rule.value2 = today
-                }
-                if ["InLastDays", "NotInLastDays"].contains(op), Int(rule.value) == nil, !rule.value.contains(" ") { rule.value = "90" }
+            .onChange(of: rule.op) {
+                rule.opChanged(isDate: field.isDate, today: AlbumRuleDTO.day.string(from: Date()))
             }
             values
         }
@@ -680,22 +711,10 @@ struct AlbumRuleEditor: View {
         }
     }
 
-    private var today: String { Self.day.string(from: Date()) }
-
-    private func isDate(_ s: String) -> Bool { Self.day.date(from: s) != nil }
-
     /// A YYYY-MM-DD value as a date to pick, today while it isn't one.
     private func date(_ value: Binding<String>) -> Binding<Date> {
-        Binding(get: { Self.day.date(from: value.wrappedValue) ?? Date() }, set: { value.wrappedValue = Self.day.string(from: $0) })
+        Binding(get: { AlbumRuleDTO.day.date(from: value.wrappedValue) ?? Date() }, set: { value.wrappedValue = AlbumRuleDTO.day.string(from: $0) })
     }
-
-    static let day: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = Calendar(identifier: .gregorian)
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
 }
 
 /// A repeating window: which date, how long, from when, and how each period is named.
@@ -726,8 +745,8 @@ struct SeriesEditor: View {
             }
         }
         DatePicker("Starting", selection: Binding(
-            get: { AlbumRuleEditor.day.date(from: series.anchor) ?? Date() },
-            set: { series.anchor = AlbumRuleEditor.day.string(from: $0) }
+            get: { AlbumRuleDTO.day.date(from: series.anchor) ?? Date() },
+            set: { series.anchor = AlbumRuleDTO.day.string(from: $0) }
         ), displayedComponents: .date)
     }
 

@@ -44,6 +44,15 @@ struct Editing {
     list: AlbumList,
     /// Not saved yet: Cancel forgets it.
     new: bool,
+    /// A repeating list's names for its windows, as typed (commas, spaces and all).
+    labels: String,
+}
+
+impl Editing {
+    fn new(list: AlbumList, new: bool) -> Self {
+        let labels = list.series.as_ref().map(|s| s.labels.join(", ")).unwrap_or_default();
+        Self { list, new, labels }
+    }
 }
 
 struct Picker {
@@ -65,6 +74,19 @@ impl AlbumListsState {
 
     fn list(&self, id: &str) -> Option<&AlbumList> {
         self.lists.iter().find(|l| l.id == id)
+    }
+
+    /// A list's name and its albums' ids, in its order, each once: the draft's, while it's
+    /// being edited (an unsaved one too), else the saved list's. `None`: it has none.
+    fn to_play(&self, id: &str, now: i64) -> Option<(String, Vec<String>)> {
+        let draft = self.editing.as_ref().map(|e| &e.list).filter(|l| l.id == id);
+        let (name, sections) = match draft {
+            Some(list) => (list.name.clone(), album_list::evaluate_matches(list, &self.matches, now).ok()?),
+            None => (self.list(id)?.name.clone(), self.sections.get(id)?.clone()),
+        };
+        let mut seen = HashSet::new();
+        let albums: Vec<String> = sections.iter().flat_map(|s| &s.albums).map(|m| m.album.browse_id.clone()).filter(|a| seen.insert(a.clone())).collect();
+        (!albums.is_empty()).then_some((name, albums))
     }
 
     /// The manual lists, which albums can be put in.
@@ -193,7 +215,7 @@ pub fn create(app: &mut App, smart: bool, albums: &[AlbumInput]) {
     let now = now_unix();
     if smart {
         let list = AlbumList::smart(id.clone(), crate::tr!("album-list-smart-default-name"), now);
-        app.album_ui.editing = Some(Editing { list, new: true });
+        app.album_ui.editing = Some(Editing::new(list, true));
     } else {
         let n = app.album_ui.manual().count() + 1;
         let list = AlbumList::manual(id.clone(), crate::tr!("album-list-default-name", count = n), now);
@@ -223,28 +245,25 @@ pub fn add(app: &mut App, list: &str, albums: &[AlbumInput]) {
     }
 }
 
-/// Play a list's albums one after another (shuffled: in any order), or queue them.
+/// Play a list's albums one after another (shuffled: in any order), or queue them: asked
+/// for together, so they play in the list's order whichever's songs come first.
 pub fn play(app: &mut App, id: &str, shuffle: bool, queue: Option<bool>) {
-    let mut ids: Vec<String> = Vec::new();
-    for m in app.album_ui.sections.get(id).into_iter().flatten().flat_map(|s| &s.albums) {
-        if !ids.contains(&m.album.browse_id) {
-            ids.push(m.album.browse_id.clone());
-        }
-    }
+    let Some((title, mut albums)) = app.album_ui.to_play(id, now_unix()) else { return };
     if shuffle {
-        ids.sort_by_key(|_| uuid::Uuid::new_v4());
+        albums.sort_by_key(|_| uuid::Uuid::new_v4());
     }
+    let target = Target::AlbumList(id.to_owned());
+    // One answer each: an ask whose answer never came (it failed) gives way.
+    app.queue_pending.retain(|(p, _)| *p != target);
     match queue {
-        // Each put next goes before the one put next before it: last first keeps their order.
-        Some(true) => ids.into_iter().rev().for_each(|a| app.actions.push(Action::QueueCollection(Target::Album(a), true))),
-        Some(false) => ids.into_iter().for_each(|a| app.actions.push(Action::QueueCollection(Target::Album(a), false))),
+        Some(next) => app.queue_pending.push((target.clone(), next)),
         None => {
-            let mut ids = ids.into_iter();
-            let Some(first) = ids.next() else { return };
-            app.actions.push(Action::PlayCollection(Target::Album(first), false));
-            ids.for_each(|a| app.actions.push(Action::QueueCollection(Target::Album(a), false)));
+            app.toast(crate::tr!("status-starting-playback"));
+            app.drop_pending_play();
+            app.play_pending = Some((target.clone(), false));
         }
     }
+    app.backend.request(crate::backend::Req::PlayAlbums { target, title, albums });
 }
 
 fn save(app: &mut App, list: &AlbumList) -> bool {
@@ -374,10 +393,12 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                 let target = Target::AlbumList(list.id.clone());
-                if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() && count > 0 {
+                // What's shown plays (a draft's albums too, not saved yet); nothing shown, nothing to play.
+                let playable = count > 0;
+                if ui.add_enabled_ui(playable, |ui| pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true)).inner.clicked() && playable {
                     app.actions.push(Action::PlayCollection(target.clone(), false));
                 }
-                if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && count > 0 {
+                if ui.add_enabled_ui(playable, |ui| pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false)).inner.clicked() && playable {
                     app.actions.push(Action::PlayCollection(target.clone(), true));
                 }
                 if !editing && list.is_smart() && pill(ui, crate::tr!("smart-edit-rules"), Some(icon::SPARKLES), false).clicked() {
@@ -416,7 +437,7 @@ pub fn page(app: &mut App, ui: &mut Ui, id: &str) {
         return;
     }
     if edit {
-        app.album_ui.editing = Some(Editing { list: list.clone(), new: false });
+        app.album_ui.editing = Some(Editing::new(list.clone(), false));
     }
     if pick {
         app.album_ui.picker = Some(Picker { list: list.id.clone(), query: String::new(), picked: Vec::new() });
@@ -633,10 +654,11 @@ fn editor(app: &mut App, ui: &mut Ui) {
             setting_row(ui, crate::tr!("album-list-series"), Some(crate::tr!("album-list-series-desc")), |ui| {
                 if toggle(ui, &mut on, crate::tr!("album-list-series")).changed() {
                     e.list.series = on.then(|| AlbumSeries::seasons(now));
+                    e.labels = e.list.series.as_ref().map(|s| s.labels.join(", ")).unwrap_or_default();
                 }
             });
             if let Some(series) = e.list.series.as_mut() {
-                series_fields(ui, series);
+                series_fields(ui, series, &mut e.labels);
             }
             ui.add_space(6.0);
             let preview = match album_list::evaluate_matches(&e.list, matches, now) {
@@ -839,7 +861,7 @@ fn stars(ui: &mut Ui, value: &mut String) {
 }
 
 /// A repeating list's window: the date it goes by, how long, from when, and its names.
-fn series_fields(ui: &mut Ui, s: &mut AlbumSeries) {
+fn series_fields(ui: &mut Ui, s: &mut AlbumSeries, labels: &mut String) {
     let label = |ui: &mut Ui, text: &str| {
         ui.label(RichText::new(text).font(theme::regular(13.0)).color(theme::text_dim()));
     };
@@ -865,10 +887,7 @@ fn series_fields(ui: &mut Ui, s: &mut AlbumSeries) {
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         label(ui, crate::tr!("smart-series-labels"));
-        let mut labels = s.labels.join(", ");
-        if ui.add(egui::TextEdit::singleline(&mut labels).desired_width(250.0).hint_text(crate::tr!("smart-series-labels-hint"))).changed() {
-            s.labels = labels.split(',').map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
-        }
+        edit_labels(labels, &mut s.labels, |text| ui.add(egui::TextEdit::singleline(text).desired_width(250.0).hint_text(crate::tr!("smart-series-labels-hint"))).changed());
         ui.add_space(8.0);
         label(ui, crate::tr!("smart-series-names"));
         ui.add(egui::TextEdit::singleline(&mut s.name_template).desired_width(170.0).hint_text("{label} {year}"));
@@ -880,6 +899,14 @@ fn series_fields(ui: &mut Ui, s: &mut AlbumSeries) {
             }
         });
     });
+}
+
+/// A frame of the names' text box: `edit` changes the text as typed, which stays as typed;
+/// the names are read from it.
+fn edit_labels(text: &mut String, labels: &mut Vec<String>, edit: impl FnOnce(&mut String) -> bool) {
+    if edit(text) {
+        *labels = text.split(',').map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+    }
 }
 
 fn field_label(f: AlbumField) -> &'static str {
@@ -933,6 +960,58 @@ mod tests {
             links: links.iter().map(|n| Link { name: (*n).into(), id: None }).collect(),
             album: None,
         }
+    }
+
+    fn saved(id: &str, year: i32) -> AlbumMatch {
+        let album = ytm_core::album_list::SavedAlbum { browse_id: id.into(), title: id.into(), artist: "A".into(), year: Some(year), saved_at: Some(1_000), ..Default::default() };
+        AlbumMatch { album, stars: None, liked_songs: 0, first_liked: None }
+    }
+
+    #[test]
+    fn a_list_plays_its_albums_in_order_once_each_and_a_draft_plays_what_it_shows() {
+        let now = now_unix();
+        let mut s = AlbumListsState { matches: vec![saved("MPREb_a", 2001), saved("MPREb_b", 2010), saved("MPREb_c", 2020)], ..Default::default() };
+        let mut manual = AlbumList::manual("al-m", "Mine", 1);
+        manual.add(&["MPREb_c".into(), "MPREb_a".into(), "MPREb_gone".into()], 1);
+        s.lists = vec![manual.clone()];
+        s.sections = HashMap::from([("al-m".to_owned(), album_list::evaluate_matches(&manual, &s.matches, now).unwrap())]);
+        assert_eq!(s.to_play("al-m", now), Some(("Mine".to_owned(), vec!["MPREb_c".to_owned(), "MPREb_a".to_owned()])));
+        assert_eq!(s.to_play("al-nothing", now), None);
+        // A new smart list not saved yet plays what its rules match now, oldest first.
+        let mut draft = AlbumList::smart("al-new", "New", 1);
+        draft.rules = vec![AlbumNode::Rule(album_list::AlbumRule::new(AlbumField::Year, RuleOp::After, "2005", ""))];
+        draft.sort_by = AlbumSort::Year;
+        draft.sort_desc = false;
+        s.editing = Some(Editing::new(draft, true));
+        assert_eq!(s.to_play("al-new", now), Some(("New".to_owned(), vec!["MPREb_b".to_owned(), "MPREb_c".to_owned()])));
+        // A repeating list's album in two windows plays once.
+        let mut repeating = s.editing.take().unwrap().list;
+        repeating.rules.clear();
+        repeating.series = Some(AlbumSeries { field: AlbumField::SavedDate, ..AlbumSeries::seasons(now) });
+        let sections = vec![AlbumSection { albums: vec![saved("MPREb_a", 1)], ..Default::default() }, AlbumSection { albums: vec![saved("MPREb_a", 1), saved("MPREb_b", 1)], ..Default::default() }];
+        s.lists.push(repeating.clone());
+        s.sections.insert(repeating.id.clone(), sections);
+        assert_eq!(s.to_play("al-new", now).unwrap().1, ["MPREb_a", "MPREb_b"]);
+    }
+
+    #[test]
+    fn window_names_can_be_typed_a_letter_at_a_time() {
+        let mut text = String::new();
+        let mut labels = vec!["Winter".to_owned()];
+        let typed = "Late Winter, Early Spring";
+        for c in typed.chars() {
+            edit_labels(&mut text, &mut labels, |t| {
+                t.push(c);
+                true
+            });
+        }
+        // The space and the comma typed stay.
+        assert_eq!(text, typed);
+        assert_eq!(labels, ["Late Winter", "Early Spring"]);
+        // A frame without typing leaves the text alone, trailing comma and all.
+        text.push_str(", ");
+        edit_labels(&mut text, &mut labels, |_| false);
+        assert_eq!(text, "Late Winter, Early Spring, ");
     }
 
     #[test]

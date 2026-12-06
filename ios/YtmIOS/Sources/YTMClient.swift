@@ -247,7 +247,7 @@ public final class YTMClient: ObservableObject {
             songs.formUnion(saved.map(\.videoId))
             songs.formUnion(uploads.map(\.videoId))
             // The saved albums, kept with when each was first seen saved, for album lists.
-            lastStatus = "Reading your library's albums…"
+            lastStatus = String(localized: "Reading your library's albums…")
             let albums = try await api.libraryAlbums()
             guard scope == smartPlaylistAccountScope else { return }
             store.syncSavedAlbums(albums)

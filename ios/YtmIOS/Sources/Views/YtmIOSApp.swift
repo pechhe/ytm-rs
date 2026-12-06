@@ -276,6 +276,8 @@ enum Demo {
                     ["field": "Stars", "op": "GreaterOrEqual", "value": "3", "value2": ""],
                     ["field": "Genre", "op": "IsAnyOf", "value": "house, electronic, uk garage", "value2": ""],
                     ["field": "SavedDate", "op": "InLastDays", "value": "1 year", "value2": ""],
+                    // Made on the Mac: a group, kept as it is on the phone.
+                    ["match_all": false, "negate": true, "rules": [["field": "Genre", "op": "Contains", "value": "ambient", "value2": ""]]],
                 ], series: [
                     "field": "SavedDate", "length": 3, "unit": "months", "anchor": "\(anchorYear)-12-01",
                     "labels": ["Winter", "Spring", "Summer", "Fall"], "name_template": "{label} {year}", "year_rule": "midpoint",
