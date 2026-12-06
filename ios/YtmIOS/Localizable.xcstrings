@@ -89,6 +89,7 @@
     "Capture": {},
     "Capture failed: %@": {},
     "Clear": {},
+    "Clear Filter": {},
     "Close": {},
     "Closest match: %@ · %@": {},
     "Code": {},
@@ -248,6 +249,7 @@
     "Live": {},
     "Live checks finished": {},
     "Load More": {},
+    "Loading": {},
     "Loading Home": {},
     "Looking for a match on YouTube Music…": {},
     "Match ALL rules (AND)": {},
@@ -298,6 +300,7 @@
     "Not recorded yet": {},
     "Nothing after this song": {},
     "Nothing heard yet. Play a station and turn on What's this song?": {},
+    "Nothing Here Yet": {},
     "Nothing playing": {},
     "Nothing to move.": {},
     "Now Playing": {},
@@ -839,6 +842,8 @@
     "Weeks": {},
     "Year": {},
     "Years": {},
+    "YouTube Music has nothing for this filter.": {},
+    "YouTube Music has nothing on Home for now.": {},
     "{label} {year}": { "shouldTranslate": false }
   },
   "version": "1.0"

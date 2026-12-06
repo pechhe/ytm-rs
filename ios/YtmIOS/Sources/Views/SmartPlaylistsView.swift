@@ -5,10 +5,10 @@ struct SmartPlaylistRoute: Hashable {
     let id: String
 }
 
-/// Library's Smart Playlists: each one, with its first songs' covers and how many match,
-/// opening its songs; a swipe edits it or deletes it.
+/// Library's Smart Playlists: each one, with its first songs' covers and how many match
+/// (the store's previews, worked out off the main thread), opening its songs; a swipe
+/// edits it or deletes it.
 struct SmartPlaylistsSection: View {
-    @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var store: YtmCoreStore
     let edit: (SmartPlaylistDTO) -> Void
 
@@ -29,10 +29,11 @@ struct SmartPlaylistsSection: View {
                 .buttonStyle(.plain)
             }
             ForEach(store.smartPlaylists) { sp in
-                let matches = store.evaluateSmartPlaylist(sp, djOrder: false, accountScope: client.smartPlaylistAccountScope)
+                // Worked out off the main thread; until then, the name alone.
+                let preview = store.smartPlaylistPreviews[sp.id]
                 NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
-                    PlaylistRow(title: sp.name, subtitle: String(localized: "\(matches.count) songs")) {
-                        MosaicArtwork(urls: MosaicArtwork.covers(matches))
+                    PlaylistRow(title: sp.name, subtitle: preview.map { String(localized: "\($0.count) songs") }) {
+                        MosaicArtwork(urls: preview?.covers ?? [])
                     }
                 }
                 .swipeActions {

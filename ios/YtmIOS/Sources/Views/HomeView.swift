@@ -8,8 +8,6 @@ struct HomeView: View {
     @State private var path = NavigationPath()
     @State private var showingSettings = false
     @State private var showingSignIn = false
-    /// A chip was tapped and its shelves haven't come yet: those showing are dimmed.
-    @State private var filtering = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -27,12 +25,27 @@ struct HomeView: View {
         }
         // Signed in, the first time Home shows (or after a sign-in): load it.
         .task(id: client.isSignedIn) {
-            if client.isSignedIn, client.homeShelves.isEmpty { await client.loadHome() }
+            if client.isSignedIn, !client.homeLoaded, !client.homeLoading { await client.loadHome() }
         }
     }
 
     @ViewBuilder private var content: some View {
-        if !client.isSignedIn {
+        if client.isSignedIn {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 28) {
+                    if !client.homeChips.isEmpty {
+                        HomeChips(chips: client.homeChips, loading: client.homeFiltering) { chip in
+                            await client.loadHome(chipParams: chip.params)
+                        }
+                    }
+                    feed
+                }
+                .padding(.top, 4)
+                .padding(.bottom, 20)
+            }
+            .refreshable { await client.refreshHome() }
+            .areaList()
+        } else {
             ContentUnavailableView {
                 Label("Your Home on YouTube Music", systemImage: "house")
             } description: {
@@ -41,7 +54,24 @@ struct HomeView: View {
                 Button("Sign In") { showingSignIn = true }
                     .buttonStyle(.borderedProminent)
             }
-        } else if client.homeShelves.isEmpty, !client.homeLoading, let error = client.homeError {
+        }
+    }
+
+    /// Under the chips: the shelves (with why Home didn't load again over them, if it
+    /// didn't), or why there are none, or their shapes while the first load comes.
+    @ViewBuilder private var feed: some View {
+        if !client.homeShelves.isEmpty {
+            if let error = client.homeError {
+                HomeErrorBanner(message: error) { await client.refreshHome() }
+            }
+            ForEach(client.homeShelves) { shelf in
+                HomeShelfView(shelf: shelf)
+            }
+            .opacity(client.homeFiltering ? 0.4 : 1)
+            .allowsHitTesting(!client.homeFiltering)
+            .animation(.easeInOut(duration: 0.2), value: client.homeFiltering)
+            more
+        } else if let error = client.homeError, !client.homeLoading {
             ContentUnavailableView {
                 Label("Couldn't Load Home", systemImage: "exclamationmark.triangle")
             } description: {
@@ -50,33 +80,26 @@ struct HomeView: View {
                 Button("Try Again") { Task { await client.refreshHome() } }
                     .buttonStyle(.bordered)
             }
-        } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 28) {
-                    if !client.homeChips.isEmpty {
-                        HomeChips(chips: client.homeChips) { chip in
-                            filtering = true
-                            await client.loadHome(chipParams: chip.params)
-                            filtering = false
-                        }
-                    }
-                    if client.homeShelves.isEmpty {
-                        HomePlaceholder()
-                    } else {
-                        ForEach(client.homeShelves) { shelf in
-                            HomeShelfView(shelf: shelf)
-                        }
-                        .opacity(filtering ? 0.4 : 1)
-                        .allowsHitTesting(!filtering)
-                        .animation(.easeInOut(duration: 0.2), value: filtering)
-                        more
-                    }
+            .padding(.top, 40)
+        } else if client.homeLoaded, !client.homeLoading {
+            ContentUnavailableView {
+                Label("Nothing Here Yet", systemImage: "house")
+            } description: {
+                Text(client.homeSelectedChip == nil
+                     ? String(localized: "YouTube Music has nothing on Home for now.")
+                     : String(localized: "YouTube Music has nothing for this filter."))
+            } actions: {
+                if let chip = client.homeChips.first(where: \.selected) {
+                    // A selected chip's params are the ones that clear it.
+                    Button("Clear Filter") { Task { await client.loadHome(chipParams: chip.params) } }
+                        .buttonStyle(.borderedProminent)
                 }
-                .padding(.top, 4)
-                .padding(.bottom, 20)
+                Button("Try Again") { Task { await client.refreshHome() } }
+                    .buttonStyle(.bordered)
             }
-            .refreshable { await client.refreshHome() }
-            .areaList()
+            .padding(.top, 40)
+        } else {
+            HomePlaceholder()
         }
     }
 
@@ -84,7 +107,7 @@ struct HomeView: View {
     @ViewBuilder private var more: some View {
         if let token = client.homeContinuation {
             Group {
-                if let error = client.homeError {
+                if let error = client.homeMoreError {
                     VStack(spacing: 8) {
                         Text(error).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         Button("Load More") { Task { await client.loadMoreHome() } }
@@ -92,8 +115,11 @@ struct HomeView: View {
                     }
                 } else {
                     ProgressView()
-                        // Each page's token once: a new one, still in view, asks again.
-                        .task(id: token) { await client.loadMoreHome() }
+                        // Each page's token once, and again once Home itself is done loading,
+                        // which holds more shelves back meanwhile.
+                        .task(id: "\(token)|\(client.homeLoading)") {
+                            if !client.homeLoading { await client.loadMoreHome() }
+                        }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -102,10 +128,43 @@ struct HomeView: View {
     }
 }
 
+/// Why Home didn't load again (a chip's, or a pull to refresh), over the shelves still
+/// showing, with Try Again for the chip last asked for.
+private struct HomeErrorBanner: View {
+    let message: String
+    let retry: () async -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Couldn't Load Home")
+                    .font(.subheadline.weight(.semibold))
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            Button("Try Again") { Task { await retry() } }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+        }
+        .padding(12)
+        .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 20)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("Home error")
+    }
+}
+
 /// Home's mood chips, in a row that scrolls. Tapping one filters Home; tapping the one
 /// selected clears it (its params are the ones that do), as on the Mac.
 private struct HomeChips: View {
     let chips: [YtmHomeChip]
+    /// A chip's Home is loading.
+    let loading: Bool
     let pick: (YtmHomeChip) async -> Void
 
     var body: some View {
@@ -130,6 +189,7 @@ private struct HomeChips: View {
         .contentMargins(.horizontal, 20, for: .scrollContent)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("Home chips")
+        .accessibilityValue(loading ? String(localized: "Loading") : "")
     }
 }
 

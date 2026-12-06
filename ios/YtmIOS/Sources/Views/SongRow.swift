@@ -204,14 +204,4 @@ struct MosaicArtwork: View {
             .frame(width: side, height: side)
             .clipped()
     }
-
-    /// The distinct covers among `tracks`, in order, four at most.
-    static func covers(_ tracks: [TrackRecordDTO]) -> [String] {
-        var covers: [String] = []
-        for url in tracks.lazy.compactMap(\.art_url) where !covers.contains(url) {
-            covers.append(url)
-            if covers.count == 4 { break }
-        }
-        return covers
-    }
 }

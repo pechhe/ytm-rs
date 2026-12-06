@@ -6,7 +6,7 @@ import Foundation
 /// Home, read as the Mac reads it (`src/ytm.rs`: `parse_home`, `shelf`, `two_row`), from a
 /// response shaped as YouTube Music sends one, trimmed: the chips (Podcasts left out, a
 /// selected chip's params the ones that clear it), Quick picks' song rows (videos left out,
-/// the album from its link, not the play count), cards for songs, releases, playlists and
+/// the album from its link, not the play count, every artist of a credit without links), cards for songs, releases, playlists and
 /// artists (videos and pages Home can't open left out, a shelf left empty dropped), the
 /// continuation and its page, and playlist ids kept without the page's `VL`, so they're
 /// never read as `VLVL…`.
@@ -33,7 +33,7 @@ struct HomeParserProbe {
         check(page.chips.first?.params == "ggNCrelax" && page.chips.first?.selected == false, "an unselected chip selects itself")
         check(page.chips.last?.params == "ggNCclear" && page.chips.last?.selected == true, "a selected chip's params clear it")
         check(page.continuation == "CONT1", "continuation: \(String(describing: page.continuation))")
-        check(page.shelves.map(\.title) == ["Quick picks", "Listen again"], "shelves: \(page.shelves.map(\.title))")
+        check(page.shelves.map(\.title) == ["Quick picks", "Listen again", "Unlinked"], "shelves: \(page.shelves.map(\.title))")
 
         let shelf = { (title: String) in page.shelves.first { $0.title == title } }
         if case let .songs(songs, rows)? = shelf("Quick picks")?.kind, songs.count == 2 {
@@ -45,6 +45,13 @@ struct HomeParserProbe {
             check(s.artURL?.contains("w120") == true, "a song's cover")
         } else {
             failures.append("Quick picks isn't its two songs")
+        }
+        // Artists without links: every one of them, never "Song" or the first alone.
+        if case let .songs(songs, _)? = shelf("Unlinked")?.kind, songs.count == 2 {
+            check(songs[0].artist == "Artist A & Artist B" && songs[0].artistId == nil, "an unlinked credit after Song: \(songs[0].artist)")
+            check(songs[1].artist == "Artist A & Artist B", "an unlinked credit in runs: \(songs[1].artist)")
+        } else {
+            failures.append("Unlinked isn't its two songs")
         }
         check(shelf("Quick picks")?.strapline == nil && shelf("Listen again")?.strapline == "HENRY", "straplines")
 
@@ -99,7 +106,9 @@ struct HomeParserProbe {
         """#
     }
 
-    static func row(_ id: String, _ title: String, video: String = "MUSIC_VIDEO_TYPE_ATV") -> String {
+    static let linkedByline = #"[{"text": "Tame Impala", "navigationEndpoint": \#(browse("UCtame", "MUSIC_PAGE_TYPE_ARTIST"))}, {"text": " • "}, {"text": "512M plays"}]"#
+
+    static func row(_ id: String, _ title: String, video: String = "MUSIC_VIDEO_TYPE_ATV", byline: String = linkedByline) -> String {
         #"""
         {"musicResponsiveListItemRenderer": {
           "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://i/\#(id)=w60"}, {"url": "https://i/\#(id)=w120"}]}}},
@@ -107,7 +116,7 @@ struct HomeParserProbe {
             "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "\#(video)"}}}}}}}},
           "flexColumns": [
             {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "\#(title)", "navigationEndpoint": {"watchEndpoint": {"videoId": "\#(id)"}}}]}}},
-            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Tame Impala", "navigationEndpoint": \#(browse("UCtame", "MUSIC_PAGE_TYPE_ARTIST"))}, {"text": " • "}, {"text": "512M plays"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": \#(byline)}}},
             {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Currents", "navigationEndpoint": \#(browse("MPREb_currents", "MUSIC_PAGE_TYPE_ALBUM"))}]}}}
           ],
           "playlistItemData": {"videoId": "\#(id)"}}}
@@ -150,6 +159,11 @@ struct HomeParserProbe {
           ]}},
         {"musicCarouselShelfRenderer": {"header": {"musicCarouselShelfBasicHeaderRenderer": {"title": {"runs": [{"text": "Music videos for you"}]}}},
           "contents": [\#(card("Video", subtitle: "[]", nav: #"{"watchEndpoint": {"videoId": "vid2", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}"#))]}},
+        {"musicCarouselShelfRenderer": {"header": {"musicCarouselShelfBasicHeaderRenderer": {"title": {"runs": [{"text": "Unlinked"}]}}},
+          "contents": [
+            \#(row("song3", "Duet", byline: #"[{"text": "Song"}, {"text": " • "}, {"text": "Artist A & Artist B"}]"#)),
+            \#(row("song4", "Duet Again", byline: #"[{"text": "Artist A"}, {"text": " & "}, {"text": "Artist B"}, {"text": " • "}, {"text": "1.2M plays"}]"#))
+          ]}},
         {"musicTastebuilderShelfRenderer": {}}
       ],
       "continuations": [{"nextContinuationData": {"continuation": "CONT1"}}]

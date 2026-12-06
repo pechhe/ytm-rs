@@ -1050,7 +1050,7 @@ extension YTMAPI {
     }
 
     /// A song row on Home: the artists in the second column (then " • " and plays), the
-    /// album in the third, as a link.
+    /// album in the third, as a link. Artists without links are read as any row's are.
     static func homeSong(_ item: [String: Any]) -> YtmTrack? {
         guard let t = track(item) else { return nil }
         let cols = ((item["flexColumns"] as? [[String: Any]]) ?? []).map {
@@ -1058,9 +1058,8 @@ extension YTMAPI {
         }
         let byline = cols.count > 1 ? cols[1] : []
         let credit = credit(in: byline)
-        let artist = credit.names.isEmpty
-            ? ((byline.first?["text"] as? String) ?? t.artist)
-            : credit.names.joined(separator: ", ")
+        // Unlinked, the credit is the line as a row reads it: every artist, without "Song".
+        let artist = credit.names.isEmpty ? t.artist : credit.names.joined(separator: ", ")
         let album = cols.dropFirst().joined().first { browse($0)?.type == "MUSIC_PAGE_TYPE_ALBUM" }?["text"] as? String
         return YtmTrack(videoId: t.videoId, title: t.title, artist: artist, album: album, durationSecs: t.durationSecs, artURL: t.artURL,
                         setVideoId: nil, artistId: credit.artistId, firstArtist: credit.names.first)

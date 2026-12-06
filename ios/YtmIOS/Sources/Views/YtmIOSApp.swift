@@ -31,6 +31,10 @@ struct YtmIOSApp: App {
                     if phase == .active, old != .active { alerts.reschedule() }
                     if phase == .background { RadioAlerts.scheduleBackgroundRefresh() }
                 }
+                // Library's smart playlist rows count the account's songs, as their pages do.
+                .onChange(of: client.smartPlaylistAccountScope, initial: true) { _, scope in
+                    store.setSmartPlaylistAccountScope(scope)
+                }
                 .onAppear {
                     player.bind(store: store, client: client)
                     if Self.libraryDirectory == nil { store.removeRadioFixtures() }
@@ -251,8 +255,13 @@ enum Demo {
             YtmHomeCard(title: track.title, subtitle: "Song • \(track.artist)", artURL: big(track.artURL), target: .song(track),
                         artist: track.artist, artistId: nil)
         }
-        let chips = ["Relax", "Energize", "Feel good", "Workout", "Party", "Focus"].map {
-            YtmHomeChip(title: $0, params: "demo-\($0.lowercased())", selected: false)
+        let titles = ["Relax", "Energize", "Party", "Focus", "Feel good", "Workout"]
+        // As YouTube Music sends them: a selected chip's params are the ones that clear it.
+        func chips(selected: String?) -> [YtmHomeChip] {
+            titles.map { title in
+                let params = "demo-\(title.lowercased())"
+                return YtmHomeChip(title: title, params: params == selected ? nil : params, selected: params == selected)
+            }
         }
         let listenAgain: [YtmHomeCard] = [
             card(tracks[0]),
@@ -273,11 +282,36 @@ enum Demo {
             YtmHomeCard(title: "Late Night Drives", subtitle: "Playlist • Henry • 8 songs", artURL: big(tracks[7].artURL), target: .playlist("PLdemo1"),
                         artist: nil, artistId: nil),
         ]
-        client.showDemoHome(chips: chips, shelves: [
+        let shelves = [
             YtmHomeShelf(id: "listen-again", title: "Listen again", strapline: "HENRY", kind: .cards(listenAgain)),
             YtmHomeShelf(id: "quick-picks", title: "Quick picks", strapline: nil, kind: .songs(tracks, rows: 4)),
             YtmHomeShelf(id: "mixes", title: "Your playlists", strapline: nil, kind: .cards(mixes)),
-        ])
+        ]
+        // Read as YouTube Music's pages are, after a moment: more shelves after the first
+        // page; Focus has none; Party fails the first time it's asked for (Try Again then
+        // brings it); Relax comes quickly and Energize slowly, so one tapped before the other
+        // is an earlier load ending first.
+        var partyAsked = false
+        client.showDemoHome { params, continuation in
+            let wait: Duration = params == "demo-energize" ? .seconds(3) : params == "demo-relax" ? .seconds(1) : .milliseconds(400)
+            try await Task.sleep(for: wait)
+            if continuation != nil {
+                return YtmHomePage(chips: [], shelves: [
+                    YtmHomeShelf(id: "mixed-for-you", title: "Mixed for you", strapline: nil, kind: .cards(mixes.reversed())),
+                ], continuation: nil)
+            }
+            switch params {
+            case nil:
+                return YtmHomePage(chips: chips(selected: nil), shelves: shelves, continuation: "demo-more")
+            case "demo-focus":
+                return YtmHomePage(chips: chips(selected: params), shelves: [], continuation: nil)
+            case "demo-party" where !partyAsked:
+                partyAsked = true
+                throw URLError(.notConnectedToInternet)
+            default:
+                return YtmHomePage(chips: chips(selected: params), shelves: Array(shelves.reversed()), continuation: nil)
+            }
+        }
     }
 
     /// The songs' albums saved over the last year, with stars and genres as a Mac sync

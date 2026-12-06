@@ -79,17 +79,26 @@ public final class YTMClient: ObservableObject {
     @Published public private(set) var homeShelves: [YtmHomeShelf] = []
     @Published public private(set) var homeSelectedChip: String?
     @Published public private(set) var homeContinuation: String?
+    /// Home itself is loading (first, for a chip, or again): not its next shelves.
     @Published public private(set) var homeLoading = false
-    /// Why Home, or its next shelves, didn't load.
+    /// A chip's Home is loading over the shelves showing, which are dimmed meanwhile.
+    @Published public private(set) var homeFiltering = false
+    /// Home's next shelves are loading.
+    @Published public private(set) var homeLoadingMore = false
+    /// Home has loaded at least once since sign-in: no shelves then is Home empty, not loading.
+    @Published public private(set) var homeLoaded = false
+    /// Why Home itself (first, for a chip, or again) didn't load.
     @Published public private(set) var homeError: String?
-    /// The latest Home load asked for: an answer to an earlier one, come late, is dropped.
+    /// Why Home's next shelves didn't load.
+    @Published public private(set) var homeMoreError: String?
+    /// The latest Home load asked for: an answer to an earlier one, come late, is dropped,
+    /// and so is a page of more shelves asked for before it.
     private var homeRequest: UInt64 = 0
-    /// The chip params the shelves showing were loaded with.
-    private var homeParams: String?
-    #if DEBUG
-    /// Screenshot runs' Home, which a chip filters here rather than on YouTube Music.
-    private var homeIsDemo = false
-    #endif
+    /// The chip params the shelves showing were loaded with, and those last asked for.
+    private var homeShownParams: String?
+    private var homeAskedParams: String?
+    /// Where Home's pages come from: YouTube Music, or in screenshot runs, fixtures.
+    private var homeSource: ((_ params: String?, _ continuation: String?) async throws -> YtmHomePage)?
 
     private let api: YTMAPI
     private let cacheURL: URL?
@@ -194,8 +203,13 @@ public final class YTMClient: ObservableObject {
         homeSelectedChip = nil
         homeContinuation = nil
         homeLoading = false
+        homeFiltering = false
+        homeLoadingMore = false
+        homeLoaded = false
         homeError = nil
-        homeParams = nil
+        homeMoreError = nil
+        homeShownParams = nil
+        homeAskedParams = nil
         if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
     }
 
@@ -332,35 +346,45 @@ public final class YTMClient: ObservableObject {
     // MARK: - Home (the Mac's `home`, `home_more`)
 
     /// Loads Home, filtered by a chip's `params` (nil: unfiltered). Shelves already showing
-    /// for the same chip stay, unless `force` (a pull to refresh).
+    /// for the same chip stay, unless `force` (a pull to refresh, Try Again). The latest load
+    /// asked for wins: one tapped after another drops the earlier one's answer, and only the
+    /// latest ends `homeLoading` and `homeFiltering`.
     public func loadHome(chipParams: String? = nil, force: Bool = false) async {
         guard isSignedIn else { return }
-        #if DEBUG
-        if homeIsDemo { selectDemoChip(chipParams); return }
-        #endif
-        if !force, !homeShelves.isEmpty, chipParams == homeParams { return }
+        if !force, homeLoaded, !homeShelves.isEmpty, chipParams == homeShownParams { return }
         homeRequest &+= 1
         let request = homeRequest, scope = smartPlaylistAccountScope
+        homeAskedParams = chipParams
         homeLoading = true
+        homeFiltering = !homeShelves.isEmpty && chipParams != homeShownParams
+        homeLoadingMore = false
         homeError = nil
-        defer { if request == homeRequest { homeLoading = false } }
+        homeMoreError = nil
+        defer {
+            if request == homeRequest {
+                homeLoading = false
+                homeFiltering = false
+            }
+        }
         do {
-            let page = try await api.home(params: chipParams)
+            let page = try await homePage(params: chipParams, continuation: nil)
             guard request == homeRequest, scope == smartPlaylistAccountScope else { return }
             homeChips = page.chips
             homeSelectedChip = page.chips.first(where: \.selected)?.title
             homeShelves = page.shelves
             homeContinuation = page.continuation
-            homeParams = chipParams
+            homeShownParams = chipParams
+            homeLoaded = true
         } catch {
             guard request == homeRequest, scope == smartPlaylistAccountScope, !Self.isCancellation(error) else { return }
             homeError = error.localizedDescription
         }
     }
 
-    /// Home again from YouTube Music, with the chip it showing was loaded with (a pull to refresh).
+    /// Home again from YouTube Music, for the chip last asked for: a pull to refresh, or
+    /// Try Again after Home, or a chip's Home, didn't load.
     public func refreshHome() async {
-        await loadHome(chipParams: homeParams, force: true)
+        await loadHome(chipParams: homeAskedParams, force: true)
     }
 
     /// A load given up on (its view went away), not one that failed.
@@ -369,22 +393,28 @@ public final class YTMClient: ObservableObject {
     }
 
     /// Home's next shelves, after those showing. A shelf already showing isn't repeated.
+    /// Not while Home itself loads: its answer brings its own token.
     public func loadMoreHome() async {
-        guard let token = homeContinuation, !homeLoading else { return }
+        guard let token = homeContinuation, !homeLoading, !homeLoadingMore else { return }
         let request = homeRequest, scope = smartPlaylistAccountScope
-        homeLoading = true
-        homeError = nil
-        defer { if request == homeRequest { homeLoading = false } }
+        homeLoadingMore = true
+        homeMoreError = nil
+        defer { if request == homeRequest { homeLoadingMore = false } }
         do {
-            let page = try await api.home(continuation: token)
+            let page = try await homePage(params: nil, continuation: token)
             guard request == homeRequest, scope == smartPlaylistAccountScope else { return }
             let showing = Set(homeShelves.map(\.id))
             homeShelves += page.shelves.filter { !showing.contains($0.id) }
             homeContinuation = page.continuation
         } catch {
             guard request == homeRequest, scope == smartPlaylistAccountScope, !Self.isCancellation(error) else { return }
-            homeError = error.localizedDescription
+            homeMoreError = error.localizedDescription
         }
+    }
+
+    private func homePage(params: String?, continuation: String?) async throws -> YtmHomePage {
+        if let homeSource { return try await homeSource(params, continuation) }
+        return try await api.home(params: params, continuation: continuation)
     }
 
     // MARK: - Artists
@@ -569,20 +599,10 @@ public final class YTMClient: ObservableObject {
         searchResults = results
     }
 
-    /// Screenshot runs: Home without asking YouTube Music.
-    public func showDemoHome(chips: [YtmHomeChip], shelves: [YtmHomeShelf]) {
-        homeIsDemo = true
-        homeChips = chips
-        homeShelves = shelves
-        homeSelectedChip = chips.first(where: \.selected)?.title
-        homeContinuation = nil
-    }
-
-    /// A demo chip tapped: it's selected, or, selected already, cleared.
-    private func selectDemoChip(_ params: String?) {
-        let clears = homeChips.contains { $0.params == params && $0.selected }
-        homeChips = homeChips.map { YtmHomeChip(title: $0.title, params: $0.params, selected: !clears && params != nil && $0.params == params) }
-        homeSelectedChip = homeChips.first(where: \.selected)?.title
+    /// Screenshot runs: Home's pages from fixtures, not YouTube Music, read as YouTube
+    /// Music's are, chips, more shelves, failures and all.
+    public func showDemoHome(_ source: @escaping (_ params: String?, _ continuation: String?) async throws -> YtmHomePage) {
+        homeSource = source
     }
     #endif
 
