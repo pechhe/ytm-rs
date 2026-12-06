@@ -8,6 +8,8 @@ use ytm_core::recipe::Recipe;
 use ytm_core::smart_playlist::Library;
 
 /// Why the model can't be used, by the bridge's reason.
+// Only the Mac's bridge gives the reasons past the first.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unavailable {
     /// Not macOS, or macOS before 26, or built without the bridge.

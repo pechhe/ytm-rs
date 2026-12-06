@@ -417,6 +417,7 @@ fn apply(plan: &Plan) -> bool {
 }
 
 /// A notification's title and the line under it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn text(a: &Alert) -> (String, String) {
     let title = if a.heads_up {
         crate::tr!("radio-alert-soon", show = a.title.as_str(), station = a.station_name.as_str())
