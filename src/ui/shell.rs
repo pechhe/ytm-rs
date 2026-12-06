@@ -2936,9 +2936,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             app.actions.push(Action::Go(Page::Jam));
         }
         // Mixing goes on for the session, or off (whichever turned it on).
-        let mixing = if dj_on { widgets::menu_choice(ui, crate::tr!("dj-mixing"), true) } else { widgets::menu_action(ui, Some(icon::DISC_3), crate::tr!("dj-mixing")) };
-        if mixing {
+        // A right-click on it opens Edit transition, as one on its button in the bar does.
+        let mixing = ui.scope(|ui| if dj_on { widgets::menu_choice(ui, crate::tr!("dj-mixing"), true) } else { widgets::menu_action(ui, Some(icon::DISC_3), crate::tr!("dj-mixing")) });
+        if mixing.inner {
             app.dj_click();
+        }
+        if ui.rect_contains_pointer(mixing.response.rect) && ui.input(|i| i.pointer.secondary_clicked()) {
+            app.dj_open_panel(None);
+            ui.close();
         }
         if widgets::menu_action(ui, Some(icon::SETTINGS), crate::tr!("dj-edit-transition")) {
             app.dj_toggle_panel();
@@ -2999,9 +3004,19 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             app.dj_open_panel(None);
         }
     }
-    // A jam: how many are listening; a click opens it.
-    if jam_on && right.mode(ui, icon::USERS, mode_names.then_some(jam_name.as_str()), &jam_name, false).clicked() {
-        app.actions.push(Action::Go(Page::Jam));
+    // A jam: how many are listening. Leaving one isn't a single click (the host's ends it
+    // for everyone): the chip opens the way out, and the way to its page.
+    if jam_on {
+        let jam = right.mode(ui, icon::USERS, mode_names.then_some(jam_name.as_str()), &jam_name, false);
+        widgets::menu_popup(&jam).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]).show(|ui| {
+            widgets::menu_body(ui, 210.0);
+            if widgets::menu_action(ui, Some(icon::USERS), crate::tr!("nav-listen-together")) {
+                app.actions.push(Action::Go(Page::Jam));
+            }
+            if widgets::menu_action(ui, Some(icon::LOG_OUT), if app.jam.is_host() { crate::tr!("jam-end") } else { crate::tr!("jam-leave") }) {
+                super::jam::leave(app);
+            }
+        });
     }
     let rx = right.x;
     // Every button drawn (Devices, on macOS, in the output's slot) is one the budget made room for.
