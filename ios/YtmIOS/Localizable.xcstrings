@@ -1,0 +1,580 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "%@ behind": {},
+    "%@ held": {},
+    "%@ of %@": {},
+    "%@ s buffered": {},
+    "%@ with %@": {},
+    "%@ · %@ s behind": {},
+    "%@ · closest YouTube Music match": {},
+    "%@ · couldn't search": {},
+    "%@ · not on YouTube Music": {},
+    "%@: Advanced %lld ms in %@; %@; stream title: %@": {},
+    "%@: Buffer grew while paused: %@; playhead changed by %lld ms": {},
+    "%@: capture %@": {},
+    "%@: Returned to live: %@; %@ s behind live": {},
+    "%@: Rewound: %@; %@ s behind live": {},
+    "%lld BPM": {},
+    "%lld BPM%@": {},
+    "%lld h %lld min": {},
+    "%lld min": {},
+    "%lld s": {},
+    "%lld songs": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld song"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld songs"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld tracks": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld track"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld tracks"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "6-digit code": {},
+    "A private playlist, named for the episode. Closest matches aren't picked until you tick them.": {},
+    "Account and Settings": {},
+    "Add": {},
+    "Add a stream": {},
+    "Add Audio Files": {},
+    "Add Rule": {},
+    "Add to playlist": {},
+    "Add to queue": {},
+    "Added to %@": {},
+    "Added to Liked Music": {},
+    "Added to queue": {},
+    "Another app is using audio. Tap play to try again.": {},
+    "Another transfer is in progress.": {},
+    "All": {},
+    "Analyzed for DJ Mixing": {},
+    "Audio can't start in the background. Tap play to try again.": {},
+    "Back 30 seconds": {},
+    "Beat-matched · %llds phrase": {},
+    "Behind live": {},
+    "Can't reach NTS right now.": {},
+    "Cancel": {},
+    "Capture": {},
+    "Capture failed: %@": {},
+    "Close": {},
+    "Closest match: %@ · %@": {},
+    "Code": {},
+    "Code didn't match. Check the code on your Mac and try again.": {},
+    "Compact bar with player": {},
+    "Connecting to radio…": {},
+    "Connecting…": {},
+    "Couldn't add this stream": {},
+    "Couldn't add to %@: %@": {},
+    "Couldn't create %@: %@": {},
+    "Couldn't forget this Mac. Try again.": {},
+    "Couldn't like %@: %@": {},
+    "Couldn't move playback.": {},
+    "Couldn't pair. Make sure the code is still showing on your Mac, or show a new one.": {},
+    "Couldn't play here.": {},
+    "Couldn't play this song. Tap play to try again.": {},
+    "Couldn't play this song: %@": {},
+    "Couldn't play this station: %@": {},
+    "Couldn't reach YouTube Music.": {},
+    "Couldn't reach YouTube Music. Tap play to try again.": {},
+    "Couldn't remove from %@: %@": {},
+    "Couldn't remove from the playlist: %@": {},
+    "Couldn't search for stations: %@": {},
+    "Couldn't start audio. Tap play to try again.": {},
+    "Couldn't unlike %@: %@": {},
+    "Create": {},
+    "Devices": {},
+    "Delete": {},
+    "DJ mixing": {},
+    "DJ settings": {},
+    "Done": {},
+    "Edit": {},
+    "Edit Smart Playlist": {},
+    "End value (e.g. 2025-08-31, 132)": {},
+    "Episodes": {},
+    "Export Sync Snapshot": {},
+    "Exported sync snapshot": {},
+    "FAIL %@: %@": {},
+    "FAIL %@: Apple did not select HE-AAC (format %u)": {},
+    "FAIL: A failed station didn't take the player, or offered Retry with audio left to play.": {},
+    "FAIL: A handed-over station's own logo didn't replace the one sent, or counted as a new tune.": {},
+    "FAIL: A slow picture held up the schedule or hid a picture already read, or a forgotten station's old read overwrote the new line-up.": {},
+    "FAIL: A song asked about again after another was caught was saved twice, or matched the wrong capture.": {},
+    "FAIL: A song didn't take over from the played-out station.": {},
+    "FAIL: A stream refused before any audio left playback shown as playing, or offered no Retry.": {},
+    "FAIL: An interruption without resume did not preserve paused playback.": {},
+    "FAIL: Back 30 s on a played-out station a song had taken over reconnected, or didn't play what was held.": {},
+    "FAIL: Station not found: %@": {},
+    "FAIL: The lock screen kept the station's tile after its logo was found, lost a logo it had drawn, or never tried a failed logo again.": {},
+    "FAIL: The rewind check's held audio didn't play out to Retry.": {},
+    "FAIL: The rewind check's stream didn't hold 40 s of audio and then give up.": {},
+    "FAIL: Today's schedule ended at the wrong time on a day the clocks change, or mixed in tomorrow's shows.": {},
+    "Field": {},
+    "Filter": {},
+    "Find songs in your library and on YouTube Music.": {},
+    "Find stations": {},
+    "Finding songs on YouTube Music… %lld of %lld": {},
+    "Finds these songs on YouTube Music to save as a private playlist": {},
+    "Fixtures finished": {},
+    "Folder name": {},
+    "Forget %@?": {},
+    "Forget This Mac": {},
+    "Folders": {},
+    "From the song’s sound, once it’s been analyzed for DJ mixing. Songs not yet analyzed don’t match.": {},
+    "Go back": {},
+    "Go back as far as the tape holds of %@": {},
+    "Go back to the start of %@": {},
+    "Go Live": {},
+    "Go live": {},
+    "Heard at %@ on %@": {},
+    "Heard on the radio": {},
+    "Heavy": {},
+    "High": {},
+    "Imported %lld liked timestamps": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %lld liked timestamp"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %lld liked timestamps"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Imported %lld watch-history plays": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %lld watch-history play"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %lld watch-history plays"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Infinite Mixtapes": {},
+    "Layout": {},
+    "Light": {},
+    "Listen to the mix": {},
+    "Low": {},
+    "Make playlist": {},
+    "Medium": {},
+    "No episodes found.": {},
+    "NTS": {},
+    "NTS has no tracklist for this episode.": {},
+    "NTS sent something this app can't read.": {},
+    "NTS's non-stop themed streams. Rewind them and ask what's playing, as with any station.": {},
+    "PASS: A handed-over station drew the logo sent until its own was found, on the same tune.": {},
+    "Next: %@ at %@": {},
+    "PASS: A schedule was kept at once with the pictures already read, though others were slow, and a forgotten station's old read left the new line-up alone.": {},
+    "PASS: A song asked about again after another was caught returned its first capture.": {},
+    "PASS: A stream refused before any audio offered Retry and showed playback stopped.": {},
+    "PASS: Back 30 s on a played-out station a song had taken over replayed what was held, without reconnecting.": {},
+    "https://…/stream": {},
+    "Identifies each song as it comes on": {},
+    "Identifying songs": {},
+    "Identifying the song…": {},
+    "Import from Google Takeout": {},
+    "Import Liked Videos CSV": {},
+    "Import Mac Sync Snapshot": {},
+    "Import Watch History JSON": {},
+    "Its playback now shows on this iPhone.": {},
+    "In Your Library": {},
+    "Just identified · %@ · %@": {},
+    "Library": {},
+    "Like": {},
+    "Listening to %@": {},
+    "Live radio": {},
+    "Looking for Macs on this Wi-Fi…": {},
+    "Mac": {},
+    "Liked": {},
+    "Listening…": {},
+    "Live": {},
+    "Live checks finished": {},
+    "Looking for a match on YouTube Music…": {},
+    "Match ALL rules (AND)": {},
+    "Merged %lld songs from the Mac snapshot": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Merged %lld song from the Mac snapshot"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Merged %lld songs from the Mac snapshot"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "More": {},
+    "Name": {},
+    "New Folder": {},
+    "New Playlist Folder": {},
+    "New Smart Playlist": {},
+    "Next": {},
+    "Next on Mac": {},
+    "Next transition": {},
+    "Next Up": {},
+    "No": {},
+    "No Matches": {},
+    "No Smart Playlists": {},
+    "No song was recognized.": {},
+    "No Songs": {},
+    "No songs match these rules yet.": {},
+    "No Songs Yet": {},
+    "No station selected": {},
+    "No stations found.": {},
+    "Not playing": {},
+    "No stream title": {},
+    "Not enough audio is buffered yet.": {},
+    "Not recorded yet": {},
+    "Nothing after this song": {},
+    "Nothing heard yet. Play a station and turn on What's this song?": {},
+    "Nothing playing": {},
+    "Nothing to move.": {},
+    "Now Playing": {},
+    "Off": {},
+    "Offline": {},
+    "OK": {},
+    "On": {},
+    "On air": {},
+    "On Wi-Fi": {},
+    "On your Mac, open Peach Music and choose Settings → Devices → Pair iPhone to show a code.": {},
+    "Opens Now Playing": {},
+    "Operator": {},
+    "Pair": {},
+    "Pair again": {},
+    "Pair with Mac": {},
+    "Paired with %@": {},
+    "PASS %@: seek #%llu, behind 1500 ms, fingerprint %u ms, stereo PCM %lld frames at 48 kHz": {},
+    "PASS: A failed station took the player and offered Retry only with nothing left to play.": {},
+    "PASS: An interruption without resume preserved the rewind position.": {},
+    "PASS: The lock screen drew a station's logo once found, kept it once drawn, and drew one that failed at first once a later try had it.": {},
+    "PASS: Today's schedule ended at local midnight on the days the clocks change, with tomorrow's shows apart.": {},
+    "Pause": {},
+    "Pause on Mac": {},
+    "Paused on %@": {},
+    "Paused on Mac": {},
+    "Paused": {},
+    "Peach Music": {},
+    "Pick a station to start listening. You can rewind up to three hours once it's on.": {},
+    "Picked %lld of %lld": {},
+    "Play": {},
+    "Play here": {},
+    "Play next": {},
+    "Play on Mac": {},
+    "Playing": {},
+    "Playing on %@": {},
+    "Playing on Mac": {},
+    "Playback": {},
+    "Player": {},
+    "Playlist": {},
+    "Playlist Folders": {},
+    "Playlists": {},
+    "Plays next": {},
+    "Position": {},
+    "Previous": {},
+    "Probe Results": {},
+    "Pull to sync this playlist from YouTube Music.": {},
+    "Queue": {},
+    "Radio": {},
+    "Radio Debug": {},
+    "Radio failed: %@": {},
+    "Radio is connected": {},
+    "Radio is idle": {},
+    "Ready to identify a song": {},
+    "Recently added": {},
+    "Recognition is temporarily rate limited.": {},
+    "Reconnecting to radio: %@": {},
+    "Remove": {},
+    "Remove from Liked Music": {},
+    "Remove from this playlist": {},
+    "Removed from %@": {},
+    "Removed from Liked Music": {},
+    "Removed from the playlist": {},
+    "Reorder queue for harmonic mixing": {},
+    "Repeat all": {},
+    "Repeat off": {},
+    "Repeat one": {},
+    "Repeating this song": {},
+    "Resume on Mac": {},
+    "Retry": {},
+    "Rewind": {},
+    "Rewinds to %@ · %@ held": {},
+    "Rule group (%lld items)": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rule group (%lld item)"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rule group (%lld items)"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Rules": {},
+    "Save": {},
+    "Save station": {},
+    "Saved %@ to your library": {},
+    "Saved: %@ — %@ (matched on YouTube Music)": {},
+    "Saved: %@ — %@ (no YouTube Music match)": {},
+    "Search": {},
+    "Search 50,000 stations": {},
+    "Search NTS episodes": {},
+    "See and control what your Mac is playing, and move playback between them.": {},
+    "Settings": {},
+    "Share": {},
+    "Show more": {},
+    "Shown on your Mac in Settings → Devices → Pair iPhone.": {},
+    "Shows the tabs": {},
+    "Shuffle": {},
+    "Shuffle off": {},
+    "Shuffle on": {},
+    "Sign in to create playlists": {},
+    "Sign in to YouTube Music": {},
+    "Sign in to YouTube Music to save playlists.": {},
+    "Sign in to YouTube Music, import a Mac sync snapshot, or add audio files.": {},
+    "Sign Out": {},
+    "Signed in": {},
+    "Siri is listening. Tap play to try again.": {},
+    "Smart": {},
+    "Smart Playlists": {},
+    "Smooth %llds %@ transition": {},
+    "Song menu": {},
+    "Songs": {},
+    "Songs, artists, uploads": {},
+    "Stations": {},
+    "Stations found": {},
+    "Stop": {},
+    "Sync Library & Uploads Now": {},
+    "Sync with Mac": {},
+    "Synced %lld playlists, %lld songs": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synced %#@playlists@, %#@songs@"
+          },
+          "substitutions": {
+            "playlists": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg playlist"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg playlists"
+                    }
+                  }
+                }
+              }
+            },
+            "songs": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg song"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg songs"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Syncing...": {},
+    "Tab bar with player card": {},
+    "Tap + to make a playlist that fills itself by rules.": {},
+    "Tape": {},
+    "The other device didn't answer in time.": {},
+    "That file isn’t a sync snapshot": {},
+    "The radio audio could not be decoded (%d).": {},
+    "The radio library could not be saved.": {},
+    "The radio service returned HTTP %lld.": {},
+    "The radio stream ended.": {},
+    "The stream dropped. Reconnecting…": {},
+    "This can't play on the other device.": {},
+    "This iPhone": {},
+    "This iPhone's pairing with your Mac can't be used anymore.": {},
+    "To use it again, pair with a new code from the Mac.": {},
+    "Today on %@": {},
+    "Tomorrow": {},
+    "Tomorrow on %@": {},
+    "Tracklist": {},
+    "Transition style": {},
+    "Try again": {},
+    "Unsupported radio stream": {},
+    "Unsupported rule": {},
+    "until %@": {},
+    "Uploads": {},
+    "Value (e.g. 30, 2025-06-01, 120, 8A)": {},
+    "Via internet": {},
+    "What's This Song?": {},
+    "What's this song?": {},
+    "You're offline. Tap play to try again.": {},
+    "Your Mac needs Peach Music open, on the same Wi-Fi as this iPhone.": {},
+    "Yes": {},
+    "Your stations": {},
+    "YouTube Music": {},
+    "YouTube Music answered %lld.": {},
+    "YouTube Music didn't make the change.": {},
+    "YouTube Music doesn't recognize this sign-in. Sign out and sign in again.": {},
+    "%@ is on %@ now": {},
+    "%@ starts on %@ in 5 minutes": {},
+    "%@ with %@": {},
+    "Also notify me 5 minutes before": {},
+    "Follow": {},
+    "Follow %@": {},
+    "Follow a show from On air to get a notification when it starts.": {},
+    "Following": {},
+    "Get a notification when it starts": {},
+    "Looking for its next airing": {},
+    "Next: %@ at %@": {},
+    "Next: %@ on %@": {},
+    "Not on in the next two weeks": {},
+    "Notifications are off for Peach Music. Turn them on in Settings.": {},
+    "Today": {},
+    "Today on %@": {},
+    "Tomorrow": {},
+    "Unfollow %@": {},
+    "with %@": {},
+    "On now on %@": {},
+    "Back": {},
+    "Follow a Few Shows": {},
+    "Following ^[%lld show](inflect: true)": {},
+    "Get Started": {},
+    "Get a notification when a show you follow is on.": {},
+    "Here's what's ready.": {},
+    "None of these stations list their shows yet. You can follow shows later from Radio.": {},
+    "Not signed in: sign in any time from Settings": {},
+    "On now": {},
+    "Pick the Stations You Like": {},
+    "Reading the schedules…": {},
+    "Show Welcome Again": {},
+    "Sign In to YouTube Music": {},
+    "Sign in, pick stations and follow shows, as when the app first opened.": {},
+    "Signed in to YouTube Music": {},
+    "Skip": {},
+    "Skip Setup": {},
+    "Skips the opening animation": {},
+    "Start Listening": {},
+    "Step %lld of %lld": {},
+    "They'll come first in Radio. Pick as many as you like.": {},
+    "Welcome to Peach Music": {},
+    "You're All Set": {},
+    "Your library, playlists, likes and mixes come with you. You can listen without signing in, too.": {},
+    "Your music, your radio, and the shows you love. A few quick steps and you're in. Skip any of them.": {},
+    "^[%lld station](inflect: true) picked": {},
+    "%@ Station": {},
+    "Couldn't Load Artist": {},
+    "Couldn't play %@: %@": {},
+    "Couldn't start the station: %@": {},
+    "Explicit": {},
+    "FEATURED ALBUM": {},
+    "FEATURED SINGLE": {},
+    "Play %@": {},
+    "Station": {},
+    "Subscribe": {},
+    "These songs aren't available.": {},
+    "Top Songs": {},
+    "Unsubscribe": {},
+    "YouTube Music has no artist called %@.": {},
+    "Go to Artist": {},
+    "Opens the artist's page": {},
+    "Artists": {},
+    "Couldn't subscribe to %@: %@": {},
+    "Couldn't unsubscribe from %@: %@": {}
+  },
+  "version": "1.0"
+}

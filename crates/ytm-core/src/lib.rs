@@ -6,6 +6,12 @@
 
 pub mod dj;
 pub mod ffi;
+pub mod handoff;
 pub mod library_db;
+pub mod nts;
 pub mod queue;
+pub mod radio;
+pub mod recipe;
+pub mod series;
 pub mod smart_playlist;
+pub mod suggest;

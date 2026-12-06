@@ -1059,6 +1059,7 @@ mod tests {
             duration_secs: Some(200),
             art_url: None,
             is_upload: false,
+            ..Default::default()
         }
     }
 

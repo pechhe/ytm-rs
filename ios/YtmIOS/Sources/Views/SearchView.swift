@@ -4,7 +4,8 @@ struct SearchView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
-    @State private var query = ""
+    @Environment(\.openArtist) private var openArtist
+    @Binding var query: String
 
     private var localMatches: [TrackRecordDTO] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -19,39 +20,61 @@ struct SearchView: View {
     var body: some View {
         NavigationStack {
             List {
-                if !localMatches.isEmpty {
-                    Section("In Your Library & Uploads") {
-                        ForEach(Array(localMatches.enumerated()), id: \.element.id) { idx, track in
-                            TrackRowView(track: track)
-                                .contentShape(Rectangle())
-                                .onTapGesture { player.playList(localMatches, startAt: idx) }
+                let local = localMatches
+                if !local.isEmpty {
+                    Section("In Your Library") {
+                        ForEach(Array(local.enumerated()), id: \.element.id) { idx, track in
+                            SongRow(track: track)
+                                .songRowActions(track.toInput()) { player.playList(local, startAt: idx) }
                         }
                     }
                 }
 
-                if !client.searchResults.isEmpty {
+                if !query.isEmpty, !client.artistResults.isEmpty, let openArtist {
+                    Section("Artists") {
+                        ForEach(client.artistResults) { artist in
+                            Button { openArtist(ArtistRoute(browseId: artist.id, name: artist.name)) } label: {
+                                HStack(spacing: 12) {
+                                    ArtworkView(url: artist.artURL, placeholder: "music.mic", size: 48, corner: 24)
+                                    Text(artist.name).font(.body).lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if !query.isEmpty, !client.searchResults.isEmpty {
                     Section("YouTube Music") {
                         ForEach(client.searchResults, id: \.video_id) { item in
-                            Button {
-                                store.upsertTrack(item, liked: nil)
-                                if let rec = store.tracks.first(where: { $0.video_id == item.video_id }) {
-                                    player.playList([rec], startAt: 0)
+                            SongRow(song: item)
+                                .songRowActions(item) {
+                                    store.upsertTrack(item, liked: nil)
+                                    if let rec = store.tracks.first(where: { $0.video_id == item.video_id }) {
+                                        player.playList([rec], startAt: 0)
+                                    }
                                 }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.title).foregroundStyle(.primary)
-                                    Text(item.artist).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
                         }
                     }
                 }
             }
-            .navigationTitle("Search")
-            .searchable(text: $query, prompt: "Songs, artists, uploads...")
-            .onSubmit(of: .search) {
-                Task { await client.search(query: query) }
+            .listStyle(.plain)
+            .headerProminence(.increased)
+            .overlay {
+                if query.isEmpty {
+                    ContentUnavailableView("Search", systemImage: "magnifyingglass", description: Text("Find songs in your library and on YouTube Music."))
+                }
             }
+            .navigationTitle("Search")
+            .areaList()
+        }
+        // Under the title, always: the tab bar's own search field doesn't show beside the player.
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Songs, artists, uploads")
+        .onSubmit(of: .search) {
+            Task { await client.search(query: query) }
         }
     }
 }

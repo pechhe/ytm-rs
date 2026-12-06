@@ -3,14 +3,35 @@
 
 use std::collections::HashSet;
 
-use crate::backend::{Collection, Req};
+use crate::backend::{Collection, PlaylistAdd, Req};
 use crate::model::{Card, ShelfKind, Target, Track};
 use crate::ytm::Duplicates;
 
 use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start, Taken};
 use super::pages::thousands;
 use super::queue::QueueFill;
-use super::{App, Dialog};
+use super::{Action, App, Dialog};
+
+fn likes_after_add(tracks: &[Track], liked: &HashSet<String>, from_suggestion: bool) -> Vec<Track> {
+    // The listener already rated a suggested song before adding it. A later reply
+    // must not override an unlike made while it was in flight.
+    if from_suggestion {
+        return Vec::new();
+    }
+    tracks.iter().filter(|t| !liked.contains(&t.id)).cloned().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn unlike_during_a_suggestion_add_is_not_reversed_by_its_reply() {
+    let song = Track { id: "v".into(), ..Default::default() };
+    let mut liked = HashSet::from([song.id.clone()]);
+    let selected = std::slice::from_ref(&song);
+    // The suggestion was clicked while liked; unlike changes the local rating immediately.
+    assert!(liked.remove(&song.id));
+    assert!(likes_after_add(selected, &liked, true).is_empty());
+    assert_eq!(likes_after_add(selected, &liked, false), selected);
+}
 
 impl App {
     /// What the queue was started from, while the song playing is one of it: what kind
@@ -48,7 +69,7 @@ impl App {
                 let from_song = || current?.artists.iter().find(|a| a.id.as_deref() == Some(id.as_str())).map(|a| a.name.clone());
                 (crate::tr!("player-playing-artist"), self.artist.as_ref().filter(|a| &a.id == id).map(|a| a.name.clone()).or_else(played).or_else(from_song)?)
             }
-            Target::Song(_) => return None,
+            Target::Song(_) | Target::SmartSeries(_) => return None,
         };
         (!name.trim().is_empty()).then(|| (label, name, source.clone()))
     }
@@ -61,9 +82,11 @@ impl App {
         }
     }
 
-    /// Opening an album or playlist page: loaded unless a copy from the last few minutes is kept.
+    /// Sorting playlists refresh on open even when the cached copy is recent.
     pub(super) fn visit_list(&mut self, id: &str, album: bool) {
-        if let Some(s) = self.lists.visit(id, album, std::time::Instant::now()) {
+        if !album && self.suggest.is_target(id) && self.logged_in {
+            self.start_sort_read(id);
+        } else if let Some(s) = self.lists.visit(id, album, std::time::Instant::now()) {
             self.start_load(s);
         }
     }
@@ -72,16 +95,39 @@ impl App {
     /// YouTube Music goes on listing it without them. With [`Duplicates::Ask`], YouTube
     /// Music adds none if it has some already, and the listener is asked (issue #339).
     pub(super) fn add_to_playlist(&mut self, playlist_id: String, tracks: &[Track], duplicates: Duplicates) {
-        self.lists.added(&playlist_id, tracks);
-        self.sync_card_count(&playlist_id);
+        self.send_playlist_add(&playlist_id, tracks, PlaylistAdd::Manual(duplicates));
+    }
+
+    pub(super) fn send_playlist_add(&mut self, playlist_id: &str, tracks: &[Track], kind: PlaylistAdd) -> bool {
+        if !self.logged_in || self.account_epoch != self.backend.api().epoch() {
+            return false;
+        }
+        if !crate::smart_mirror::can_add_manually(&self.library_db, playlist_id) {
+            self.toast(crate::tr!("smart-add-blocked"));
+            return false;
+        }
+        self.lists.added(playlist_id, tracks);
+        self.sync_card_count(playlist_id);
         // Kept downloaded: they're downloaded at once, as liked songs are. Turned on and not
         // checked yet, they join its first check, which a check of these alone would end.
-        if self.kept_asking.contains(&playlist_id) && !self.kept_pending.contains_key(&playlist_id) {
-            self.kept_followup.entry(playlist_id.clone()).or_default().extend_from_slice(tracks);
+        if self.kept_asking.contains(playlist_id) && !self.kept_pending.contains_key(playlist_id) {
+            self.kept_followup.entry(playlist_id.to_owned()).or_default().extend_from_slice(tracks);
         } else {
-            self.download_kept(&playlist_id, tracks);
+            self.download_kept(playlist_id, tracks);
         }
-        self.backend.request(Req::AddToPlaylist { playlist_id, tracks: tracks.to_vec(), duplicates });
+        self.backend.request(Req::AddToPlaylist { epoch: self.account_epoch, playlist_id: playlist_id.to_owned(), tracks: tracks.to_vec(), kind, db: self.library_db.clone() });
+        true
+    }
+
+    /// Manually added songs are liked too, unless its "Adding songs likes them" is off.
+    pub(super) fn like_added(&mut self, playlist_id: &str, tracks: &[Track], from_suggestion: bool, epoch: u64) {
+        if playlist_id == LIKED_MUSIC || self.like_on_add_off.contains(playlist_id) {
+            return;
+        }
+        let unliked = likes_after_add(tracks, &self.liked, from_suggestion);
+        if !unliked.is_empty() {
+            self.apply(Action::LikeMany(unliked, true, epoch));
+        }
     }
 
     /// A song unticked in the Add to playlist dialog: out of playlist `id` at once, and
@@ -145,10 +191,12 @@ impl App {
     /// The listener's playlists songs can be added to, pinned ones first, that `query` matches.
     pub(super) fn playlists_to_add_to(&self, query: &str) -> Vec<Card> {
         let cards = self.library.as_ref().map_or(&[][..], |l| &l.playlists[..]);
+        let mirrors = self.smart_ui.mirrors();
         pinned_first(&self.pinned, cards, 0..cards.len())
             .into_iter()
             .map(|i| &cards[i])
-            .filter(|c| matches!(&c.target, Target::Playlist(id) if id.starts_with("PL")))
+            // A smart playlist's copy follows its rules: songs aren't added to it by hand.
+            .filter(|c| matches!(&c.target, Target::Playlist(id) if id.starts_with("PL") && !mirrors.contains(id.as_str())))
             .filter(|c| query.trim().is_empty() || super::find::has_words(&c.title, query))
             .cloned()
             .collect()
@@ -170,7 +218,7 @@ impl App {
     pub(super) fn start_load(&self, s: Start) {
         self.backend.request(match s.album {
             true => Req::Album { id: s.id, load: s.load },
-            false => Req::Playlist { id: s.id, load: s.load, stream: s.stream },
+            false => Req::Playlist { quiet: self.suggest.is_target(&s.id) && self.page_list() != Some(s.id.as_str()), id: s.id, load: s.load, stream: s.stream },
         });
     }
 
@@ -191,26 +239,6 @@ impl App {
         }
     }
 
-    /// Likes made here show at once, in the hearts and in Liked Music as kept. (A whole
-    /// reload asked for just before can still come back without them.)
-    pub(super) fn set_liked(&mut self, tracks: &[Track], like: bool) {
-        log::debug!("like={like}: {} songs, e.g. {:?}", tracks.len(), tracks.iter().take(3).map(|t| &t.id).collect::<Vec<_>>());
-        if like {
-            self.download_kept(LIKED_MUSIC, tracks);
-        }
-        for t in tracks {
-            if like {
-                self.liked.insert(t.id.clone());
-            } else {
-                self.liked.remove(&t.id);
-            }
-        }
-        self.lists.set_liked(tracks, like);
-        // The rows moved: picks are by row number.
-        if self.page_list() == Some(LIKED_MUSIC) {
-            self.selection.clear();
-        }
-    }
 
     /// Play a kept album or playlist from the start; one still coming in fills the queue
     /// as the rest arrives.
@@ -234,7 +262,7 @@ impl App {
 
     /// An album or playlist (or a playlist's first page) came in. Only the load under way
     /// counts: one from before a sign-in change or a deletion is dropped.
-    pub(super) fn collection_in(&mut self, load: u64, c: Collection, more: bool) {
+    pub(super) fn collection_in(&mut self, load: u64, c: Collection, more: bool, scope: Option<&(String, String)>) {
         let id = c.id.clone();
         let mut keep = self.keep_lists();
         if self.wants_downloaded(&id) {
@@ -252,7 +280,8 @@ impl App {
             log::debug!("hearts: {} liked (from Liked Music's first page or whole copy)", self.liked.len());
         }
         if let Arrival::Done(done) = arrival {
-            self.load_done(&id, done);
+            self.keep_sort_read(&id, load);
+            self.load_done(&id, done, scope);
         }
         self.sync_card_count(&id);
         // Its card's play button was pressed before it was here (in someone else's jam the host plays).
@@ -267,9 +296,30 @@ impl App {
         }
     }
 
+    /// One of my playlists, all of it in: its songs kept for smart playlists' Playlist
+    /// rules (Liked Music, Songs and the copies of smart playlists aside).
+    fn seen_whole(&mut self, id: &str, scope: Option<&(String, String)>) {
+        let Some(scope) = scope else { return };
+        let Some(o) = self.lists.get(id).filter(|o| o.complete && !o.c.is_album) else { return };
+        let mine = o.c.owned || self.library.as_ref().is_some_and(|l| l.playlists.iter().any(|c| matches!(&c.target, Target::Playlist(p) if p == id)));
+        if !mine || id == LIKED_MUSIC || id == super::LIBRARY_SONGS || self.smart_ui.mirrors().contains(id) {
+            return;
+        }
+        // Its songs join the library index, so rules can find them.
+        for t in &o.c.tracks {
+            let _ = crate::library_db::LibraryDbDesktopExt::upsert_ytm_track(&*self.library_db, t, false, None);
+        }
+        let ids: Vec<String> = o.c.tracks.iter().map(|t| t.id.clone()).collect();
+        match self.library_db.set_seen_playlist(scope, id, &o.c.title, &ids) {
+            Ok(()) => self.smart_ui.mark_dirty(),
+            Err(e) => log::warn!("keeping playlist {id} for smart rules: {e:#}"),
+        }
+    }
+
     /// A playlist's next page: onto the kept copy, and onto the queue when that was played
     /// before all of it was in. An empty last one also ends a load that failed.
-    pub(super) fn collection_more(&mut self, id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collection_more(&mut self, id: String, load: u64, tracks: Vec<Track>, set_ids: Vec<Option<String>>, more: bool, failed: bool, scope: Option<&(String, String)>) {
         let mut keep = self.keep_lists();
         if self.wants_downloaded(&id) {
             keep.push(id.clone());
@@ -287,14 +337,20 @@ impl App {
         }
         self.fill_queue(&id, load, page.tracks, more);
         if let Some(done) = page.done {
-            self.load_done(&id, done);
+            if !failed {
+                self.keep_sort_read(&id, load);
+            }
+            self.load_done(&id, done, scope);
         }
         self.sync_card_count(&id);
     }
 
     /// An album or playlist load ended. One that changed meanwhile loads again; one that
     /// failed before anything came leaves its page with the retry.
-    fn load_done(&mut self, id: &str, done: Done) {
+    fn load_done(&mut self, id: &str, done: Done, scope: Option<&(String, String)>) {
+        if !matches!(done, Done::NotKept) {
+            self.seen_whole(id, scope);
+        }
         match done {
             Done::Kept if self.wants_downloaded(id) && self.lists.get(id).is_some_and(|o| o.complete) => self.download_all_kept(id),
             Done::Kept => {}
@@ -416,7 +472,7 @@ impl App {
     }
 
     /// The backend checks its queue and the files before deciding what still needs to go.
-    fn download_kept(&mut self, id: &str, tracks: &[Track]) {
+    pub(super) fn download_kept(&mut self, id: &str, tracks: &[Track]) {
         if !self.wants_downloaded(id) {
             return;
         }
@@ -551,7 +607,7 @@ mod tests {
 
     #[test]
     fn pinned_playlists_come_first() {
-        let card = |id: &str| Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
+        let card = |id: &str| Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), cover_kind: Default::default(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
         let cards = [card("a"), card("b"), card("c"), card("d")];
         let pinned = ["d".to_owned(), "b".to_owned(), "gone".to_owned()];
         assert_eq!(pinned_first(&pinned, &cards, 0..4), [3, 1, 0, 2]);

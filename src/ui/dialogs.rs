@@ -106,7 +106,7 @@ impl App {
                 Some(n) => crate::tr!("dialog-cache-freed-size", size = crate::cache::size_text(n)),
                 None => crate::tr!("dialog-cache-frees-space").to_owned(),
             };
-            match confirm(ctx, crate::tr!("dialog-clear-cache-title"), &body, crate::tr!("settings-clear"), crate::tr!("settings-clear-cache")) {
+            match confirm(ctx, crate::tr!("dialog-clear-cache-title"), &body, crate::tr!("settings-clear"), crate::tr!("settings-clear-cache"), |_| {}) {
                 Some(true) => {
                     self.clear_cache(ctx);
                     self.dialog = None;
@@ -119,7 +119,7 @@ impl App {
         if let Some(Dialog::ConfirmDelete { id, title }) = &self.dialog {
             let (id, title) = (id.clone(), title.clone());
             let body = crate::tr!("dialog-delete-playlist-body", title = title.as_str());
-            match confirm(ctx, crate::tr!("dialog-delete-playlist-title"), &body, crate::tr!("ui-delete"), crate::tr!("dialog-delete-playlist")) {
+            match confirm(ctx, crate::tr!("dialog-delete-playlist-title"), &body, crate::tr!("ui-delete"), crate::tr!("dialog-delete-playlist"), |_| {}) {
                 Some(true) => {
                     self.dialog = None;
                     self.delete_soon(id);
@@ -129,10 +129,42 @@ impl App {
             }
             return;
         }
+        if let Some(Dialog::ConfirmDeleteMirrorDuplicates { copies, .. }) = &self.dialog {
+            let title = crate::tr!("smart-delete-extra-title");
+            match confirm(ctx, title, crate::tr!("smart-delete-extra-body"), crate::tr!("ui-delete"), title, |ui| {
+                ui.add_space(10.0);
+                let height = (ctx.content_rect().height() - 230.0).clamp(70.0, 260.0);
+                egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                    for copy in copies {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(&copy.title);
+                            if let Some(count) = copy.count {
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new(crate::tr!("smart-extra-track-count", count = count)).color(theme::text_dim()));
+                            }
+                            ui.add_space(10.0);
+                            let link = egui::RichText::new(crate::tr!("smart-extra-open")).underline();
+                            ui.hyperlink_to(link, format!("https://music.youtube.com/playlist?list={}", copy.id));
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+            }) {
+                Some(true) => {
+                    if let Some(Dialog::ConfirmDeleteMirrorDuplicates { epoch, smart, copies }) = self.dialog.take() {
+                        let ids = copies.into_iter().map(|copy| copy.id).collect();
+                        self.backend.request(Req::DeleteMirrorDuplicates { epoch, db: self.library_db.clone(), smart, ids });
+                    }
+                }
+                Some(false) => self.dialog = None,
+                None => {}
+            }
+            return;
+        }
         if let Some(Dialog::ConfirmDeleteUpload { entity, title }) = &self.dialog {
             let (entity, title) = (entity.clone(), title.clone());
             let body = crate::tr!("dialog-delete-upload-body", title = title.as_str());
-            match confirm(ctx, crate::tr!("dialog-delete-upload-title"), &body, crate::tr!("ui-delete"), crate::tr!("dialog-delete-upload")) {
+            match confirm(ctx, crate::tr!("dialog-delete-upload-title"), &body, crate::tr!("ui-delete"), crate::tr!("dialog-delete-upload"), |_| {}) {
                 Some(true) => {
                     self.dialog = None;
                     self.backend.request(Req::DeleteUpload { entity, title });
@@ -150,6 +182,7 @@ impl App {
             Dialog::NewPlaylist { .. } => crate::tr!("ui-new-playlist"),
             Dialog::EditPlaylist { .. } => crate::tr!("dialog-edit-playlist"),
             Dialog::ConfirmDelete { .. } => crate::tr!("dialog-delete-playlist"),
+            Dialog::ConfirmDeleteMirrorDuplicates { .. } => crate::tr!("smart-delete-extra-title"),
             Dialog::ConfirmDeleteUpload { .. } => crate::tr!("dialog-delete-upload"),
             Dialog::ConfirmClearCache => crate::tr!("settings-clear-cache"),
             Dialog::ConfirmAddDuplicates { .. } => crate::tr!("dialog-add-duplicates-title"),
@@ -174,7 +207,7 @@ impl App {
                 Dialog::ConfirmAddDuplicates { .. } => 3,
                 Dialog::Collaborate { .. } => 5,
                 Dialog::SongInfo { .. } => 7,
-                Dialog::ConfirmDelete { .. } | Dialog::ConfirmDeleteUpload { .. } | Dialog::ConfirmClearCache => 6,
+                Dialog::ConfirmDelete { .. } | Dialog::ConfirmDeleteMirrorDuplicates { .. } | Dialog::ConfirmDeleteUpload { .. } | Dialog::ConfirmClearCache => 6,
             },
         ));
         // The same modal card as "Delete playlist?" and the update dialog.
@@ -248,16 +281,34 @@ impl App {
                         ui.add_space(18.0);
                         done |= done_button(ui);
                     }
-                    Dialog::NewPlaylist { title, tracks } => {
+                    Dialog::NewPlaylist { title, tracks, smart } => {
+                        // Normal or smart: a smart one can't be given songs, so it's offered without them.
+                        if tracks.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if ui.add_enabled_ui(self.logged_in, |ui| widgets::chip(ui, crate::tr!("dialog-playlist-normal"), !*smart)).inner.clicked() {
+                                    *smart = false;
+                                }
+                                if widgets::chip(ui, crate::tr!("dialog-playlist-smart"), *smart).clicked() {
+                                    *smart = true;
+                                }
+                            });
+                            ui.add_space(14.0);
+                        }
                         let name = text_field(ui, crate::tr!("dialog-name"), title, false, crate::tr!("dialog-my-playlist"));
                         if ui.memory(|m| m.focused().is_none()) { name.request_focus(); }
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new(crate::tr!("dialog-private-desc")).font(theme::regular(12.5)).color(theme::text_faint()));
+                        let desc = if *smart { crate::tr!("dialog-smart-desc") } else { crate::tr!("dialog-private-desc") };
+                        ui.label(egui::RichText::new(desc).font(theme::regular(12.5)).color(theme::text_faint()));
                         ui.add_space(24.0);
                         let enter = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let (ok, _, cancel) = dialog_buttons(ui, crate::tr!("ui-create"), None, !title.trim().is_empty(), accent);
                         if (ok || enter) && !title.trim().is_empty() {
-                            self.backend.request(Req::CreatePlaylist { title: title.trim().to_owned(), video_ids: tracks.iter().map(|t| t.id.clone()).collect() });
+                            if *smart {
+                                super::smart_playlists::create(self, title);
+                            } else {
+                                self.backend.request(Req::CreatePlaylist { title: title.trim().to_owned(), tracks: tracks.clone() });
+                            }
                             done = true;
                         }
                         done |= cancel;
@@ -323,7 +374,7 @@ impl App {
                     }
                     Dialog::Collaborate { info, busy, confirm_off, .. } => done = self.collaborate_dialog(ui, info, busy, confirm_off, accent),
                     Dialog::SongInfo { track, credits } => done = song_info_dialog(ui, track, credits),
-                    Dialog::ConfirmDelete { .. } | Dialog::ConfirmDeleteUpload { .. } | Dialog::ConfirmClearCache => unreachable!("drawn by confirm"),
+                    Dialog::ConfirmDelete { .. } | Dialog::ConfirmDeleteMirrorDuplicates { .. } | Dialog::ConfirmDeleteUpload { .. } | Dialog::ConfirmClearCache => unreachable!("drawn by confirm"),
                 }
             });
         });
@@ -806,7 +857,7 @@ fn download_confirmation(ctx: &egui::Context, prompt: &DownloadConfirmation, acc
 
 /// A question like "Delete playlist?" as a modal card, its answer in red: Some(true)
 /// yes, Some(false) cancel, None still open. `name` is the button's, for screen readers.
-fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &str) -> Option<bool> {
+fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &str, details: impl FnOnce(&mut Ui)) -> Option<bool> {
     let mut answer = None;
     widgets::modal_extras(ctx, egui::Id::unique("confirm-delete"));
     let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
@@ -816,6 +867,7 @@ fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &s
             ui.label(egui::RichText::new(heading).font(theme::bold(22.0)).color(theme::text()));
             ui.add_space(10.0);
             ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
+            details(ui);
             ui.add_space(22.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;

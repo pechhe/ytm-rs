@@ -10,6 +10,8 @@ use crate::backend::{ArtistPage, ArtistReleaseLoad, ArtistReleasePage, ArtistRel
 use crate::model::{Card, Chip, Link, Shelf, ShelfKind, Target, Thumb, Track};
 use crate::ytmapi::Api;
 
+pub(crate) mod mirror;
+
 pub struct HomePage {
     pub chips: Vec<Chip>,
     pub shelves: Vec<Shelf>,
@@ -222,7 +224,7 @@ fn search_rows(v: &Value) -> Vec<Value> {
     search_page_rows(v).0
 }
 
-fn track_page(v: &Value) -> SearchPage {
+pub(crate) fn track_page(v: &Value) -> SearchPage {
     let (rows, continuation) = search_page_rows(v);
     SearchPage { tracks: rows.iter().filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"])).collect(), continuation }
 }
@@ -252,7 +254,7 @@ pub async fn search_songs(api: &Api, query: &str, auth: bool) -> anyhow::Result<
 /// by "ザ・ウィークエンド" wouldn't.
 pub async fn search_songs_in_english(api: &Api, query: &str, auth: bool) -> anyhow::Result<Vec<Track>> {
     let v = api.call_in_english("search", json!({ "query": query, "params": Filter::Songs.params() }), auth).await?;
-    Ok(search_rows(&v).iter().filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"])).collect())
+    Ok(track_page(&v).tracks)
 }
 
 /// Videos for a search: music videos and plain uploads, which song results leave out.
@@ -281,6 +283,15 @@ pub async fn search_episodes(api: &Api, query: &str, auth: bool) -> anyhow::Resu
 
 pub async fn search_cards(api: &Api, query: &str, filter: Filter, auth: bool) -> anyhow::Result<Vec<Card>> {
     Ok(search_as(api, query, filter, auth).await?.iter().filter_map(|i| list_card(&i["musicResponsiveListItemRenderer"])).collect())
+}
+
+pub async fn search_albums_in_english(api: &Api, query: &str) -> anyhow::Result<Vec<Card>> {
+    let v = api.call_in_english("search", json!({ "query": query, "params": Filter::Albums.params() }), false).await?;
+    Ok(parse_album_search(&v))
+}
+
+pub(crate) fn parse_album_search(v: &Value) -> Vec<Card> {
+    search_rows(v).iter().filter_map(|i| list_card(&i["musicResponsiveListItemRenderer"])).collect()
 }
 
 /// Where a search looks, as the tabs over music.youtube.com's results do: all of YouTube
@@ -369,7 +380,7 @@ fn suggested_hit(r: &Value, podcasts: bool) -> Option<Card> {
     // An episode names its show where a song names its artists.
     if !show_links(detail).is_empty() {
         let t = episode_row(r).filter(|_| podcasts)?;
-        return Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None });
+        return Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), cover_kind: Default::default(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None });
     }
     let mut t = list_item(r)?;
     // These rows lead with their kind ("Song • Daft Punk • 401M plays"), in the language
@@ -384,7 +395,7 @@ fn suggested_hit(r: &Value, podcasts: bool) -> Option<Card> {
             t.artists.remove(0);
         }
     }
-    Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None })
+    Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), cover_kind: Default::default(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None })
 }
 
 fn parse_suggestions(v: &Value) -> Vec<Suggestion> {
@@ -415,12 +426,22 @@ pub async fn album(api: &Api, id: &str) -> anyhow::Result<Collection> {
     if uploaded(id) {
         return upload_album(api, id).await;
     }
-    let v = api.call("browse", json!({ "browseId": id }), false).await?;
+    catalog_album(api, id, false).await
+}
+
+/// Open a catalog album for title matching, with the same language as transfer searches.
+pub async fn album_in_english(api: &Api, id: &str) -> anyhow::Result<Collection> {
+    catalog_album(api, id, true).await
+}
+
+async fn catalog_album(api: &Api, id: &str, english: bool) -> anyhow::Result<Collection> {
+    let body = json!({ "browseId": id });
+    let v = if english { api.call_in_english("browse", body, false).await? } else { api.call("browse", body, false).await? };
     let (mut a, videos) = parse_album(&v, id).ok_or_else(|| anyhow::anyhow!("YouTube Music returned an empty album"))?;
     if !videos.is_empty() {
         // The song list it's matched against is in English whatever Settings › Song info
         // says ("Starboy" for "スターボーイ"): so are the titles it's matched by.
-        let english = if api.locale().hl == crate::locale::ENGLISH.hl {
+        let english = if english || api.locale().hl == crate::locale::ENGLISH.hl {
             None
         } else {
             let v = api.call_in_english("browse", json!({ "browseId": id }), false).await;
@@ -712,20 +733,24 @@ fn words(s: &str) -> String {
 /// `english`: the album's titles in English, row for row, when the page came in another language.
 async fn songs_for_videos(a: &mut Collection, videos: &[usize], english: Option<&[String]>) {
     let Some(list) = a.save_id.clone().filter(|l| l.starts_with("OLAK")) else { return };
-    let songs = match crate::innertube::album_queue(&crate::proxy::http(), &list).await {
-        Ok(q) => album_songs(&q),
+    let swapped = match crate::innertube::album_queue(&crate::proxy::http(), &list).await {
+        Ok(q) => restore_album_songs(a, videos, &q, english),
         Err(e) => {
             log::debug!("album {}: Android VR song list failed: {e:#}", a.id);
             None
         }
     };
-    // All or nothing on the count: a row the page leaves out would shift every pair after it.
-    let Some(songs) = songs.filter(|s| s.len() == a.tracks.len()) else {
+    let Some(swapped) = swapped else {
         log::info!("album {}: no song list that lines up with its {} rows; playing as listed", a.id, a.tracks.len());
         return;
     };
-    let swapped = swap_songs(a, videos, &songs, english);
     log::info!("album {}: {swapped} of {} music videos swapped for the songs", a.id, videos.len());
+}
+
+pub(crate) fn restore_album_songs(a: &mut Collection, videos: &[usize], queue: &Value, english: Option<&[String]>) -> Option<usize> {
+    // All or nothing on the count: a row the page leaves out would shift every pair after it.
+    let songs = album_songs(queue).filter(|s| s.len() == a.tracks.len())?;
+    Some(swap_songs(a, videos, &songs, english))
 }
 
 /// A song of an album, as the Android VR client lists it.
@@ -795,7 +820,7 @@ fn without_guests(s: &str) -> &str {
 }
 
 /// The album, and which of its rows are music videos rather than songs.
-fn parse_album(v: &Value, id: &str) -> Option<(Collection, Vec<usize>)> {
+pub(crate) fn parse_album(v: &Value, id: &str) -> Option<(Collection, Vec<usize>)> {
     let two = &v["contents"]["twoColumnBrowseResultsRenderer"];
     let h = header(two)?;
     let title = text(&h["title"])?;
@@ -884,7 +909,7 @@ pub async fn playlist_start(api: &Api, id: &str, auth: bool, limit: Option<usize
     // A podcast show's own page lists its episodes; a playlist's is "VL" and its id.
     let browse = if id.starts_with(SHOW_PREFIX) { id.to_owned() } else { format!("VL{id}") };
     let v = api.call("browse", json!({ "browseId": browse }), auth).await?;
-    let Some((mut pl, token, count)) = parse_playlist(&v, id) else {
+    let Some((mut pl, token)) = parse_playlist(&v, id) else {
         // A session Google has revoked still gets answers, just signed-out ones.
         anyhow::ensure!(!(auth && api.account().is_some() && crate::ytmapi::logged_out(&v)), "Your YouTube sign-in has expired");
         anyhow::bail!("YouTube Music returned an empty playlist");
@@ -892,7 +917,7 @@ pub async fn playlist_start(api: &Api, id: &str, auth: bool, limit: Option<usize
     // Mixes (RD…) continue without end: stop at the length the header gives, or at 500.
     // Other lists end, and their header lags behind an edit: it would cut off a song just
     // added, or liked.
-    let all = if id.starts_with("RD") { count.map_or(500, |c| c as usize) } else { usize::MAX };
+    let all = if id.starts_with("RD") { pl.count.map_or(500, |c| c as usize) } else { usize::MAX };
     let limit = limit.map_or(all, |l| l.min(all));
     pl.tracks.truncate(limit);
     pl.set_ids.truncate(limit);
@@ -932,8 +957,8 @@ pub async fn playlist_more(api: &Api, token: &str, auth: bool) -> anyhow::Result
     Ok(playlist_continuation(&v))
 }
 
-/// The page, the next page's token, and the song count from the header.
-fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>, Option<u64>)> {
+/// The first page and the next page's token. Count only a labeled subtitle or a complete list.
+fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>)> {
     let two = &v["contents"]["twoColumnBrowseResultsRenderer"];
     let h = header(two)?;
     let shelf = &two["secondaryContents"]["sectionListRenderer"]["contents"][0];
@@ -947,9 +972,10 @@ fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>, Op
         id: face["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"]["browseEndpoint"]["browseId"].as_str().map(str::to_owned),
     });
     let owners: Vec<Link> = owner.into_iter().chain(links(&h["straplineTextOne"])).collect();
-    let count = song_count(&h["secondSubtitle"]);
     let sub: Vec<String> = owners.first().map(|o| o.name.clone()).into_iter().collect();
-    let count = count.or(Some(tracks.len() as u64));
+    let count = song_count(&h["secondSubtitle"]).or_else(|| {
+        (token.is_none() && shelf["contents"].is_array()).then_some(tracks.len() as u64)
+    });
     let thumb = &h["thumbnail"];
     let thumb = if thumb["musicThumbnailRenderer"].is_null() { &thumb["croppedSquareThumbnailRenderer"] } else { &thumb["musicThumbnailRenderer"] };
     Some((
@@ -970,7 +996,6 @@ fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>, Op
             sorts: sorts(shelf),
         },
         token,
-        count,
     ))
 }
 
@@ -1112,6 +1137,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
         library: Vec::new(),
         playlists: Vec::new(),
         similar: Vec::new(),
+        tint: None,
         name,
     };
     for s in sections {
@@ -1145,6 +1171,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
                 Target::Playlist(_) => page.playlists.push(card),
                 Target::Artist(_) => page.similar.push(card),
                 Target::Song(_) => page.videos.push(card),
+                Target::SmartSeries(_) => {},
             }
         }
         if !releases.is_empty() {
@@ -1295,31 +1322,44 @@ pub fn lyrics_names(t: &Track) -> (String, String) {
     (without_guests(&title).to_owned(), t.artists.first().map(|a| a.name.clone()).unwrap_or_default())
 }
 
-/// How many songs a playlist header's second subtitle says it has: "[views •] 39 songs
-/// [• duration]". In English by the word, in another language by where it stands.
+/// A subtitle can also contain views and duration. Never infer a count from position.
 fn song_count(subtitle: &Value) -> Option<u64> {
-    let parts: Vec<&str> = runs(subtitle).filter_map(|r| r["text"].as_str()).filter(|t| t.trim() != "•").collect();
-    let part = parts
-        .iter()
-        .find(|t| ["song", "track", "episode", "video"].iter().any(|w| t.contains(w)))
-        .or(parts.get(if parts.len() == 3 { 1 } else { 0 }))?;
-    // Some languages put words first ("عدد الأغاني: 125").
-    leading_int(&part[part.find(|c: char| c.is_ascii_digit())?..])
+    let subtitle = text(subtitle)?;
+    let mut counts = subtitle.split('•').filter_map(|part| {
+        let part = part.trim();
+        let number = if let Some(number) = part.strip_prefix("عدد الأغاني:").or_else(|| part.strip_suffix('曲')) {
+            number.trim()
+        } else {
+            let (number, unit) = part.rsplit_once(char::is_whitespace)?;
+            match unit.to_ascii_lowercase().as_str() {
+                "song" | "songs" | "track" | "tracks" | "titre" | "titres" => number.trim_end(),
+                _ => return None,
+            }
+        };
+        grouped_integer(number)
+    });
+    let count = counts.next()?;
+    counts.next().is_none().then_some(count)
 }
 
-/// The whole number `s` starts with, its digits grouped by commas, dots or spaces as a
-/// language writes them ("1,046", "1.046", "1 046"); `None` when it doesn't start with one.
-fn leading_int(s: &str) -> Option<u64> {
-    let mut digits = String::new();
-    let mut chars = s.trim_start().chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit() {
-            digits.push(c);
-        } else if digits.is_empty() || !matches!(c, ',' | '.' | ' ' | '\u{a0}' | '\u{202f}') || !chars.peek().is_some_and(char::is_ascii_digit) {
-            break;
-        }
+/// Parse a whole integer, optionally grouped as in "1,046", "1.046", or "1 046".
+fn grouped_integer(s: &str) -> Option<u64> {
+    let mut groups = s.split([',', '.', ' ', '\u{a0}', '\u{202f}']);
+    let first = groups.next()?;
+    if groups.clone().next().is_some() && !(1..=3).contains(&first.len()) {
+        return None;
     }
-    digits.parse().ok()
+    if !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut n: u64 = first.parse().ok()?;
+    for group in groups {
+        if group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        n = n.checked_mul(1000)?.checked_add(group.parse().ok()?)?;
+    }
+    Some(n)
 }
 
 /// A song or video by its id alone, as the queue lists it. `None`: there's no such thing.
@@ -1572,8 +1612,10 @@ fn item_token(items: &[Value]) -> Option<String> {
     items.iter().find_map(|i| i["continuationItemRenderer"]["continuationEndpoint"]["continuationCommand"]["token"].as_str().map(str::to_owned))
 }
 
+const SAVED_PLAYLISTS: &str = "4qmFsgIrEhdGRW11c2ljX2xpa2VkX3BsYXlsaXN0cxoQZ2dNR0tnUUlBQkFCb0FZQg%3D%3D";
+
 pub async fn saved_playlists(api: &Api) -> anyhow::Result<Vec<Card>> {
-    saved(api, "4qmFsgIrEhdGRW11c2ljX2xpa2VkX3BsYXlsaXN0cxoQZ2dNR0tnUUlBQkFCb0FZQg%3D%3D").await
+    saved(api, SAVED_PLAYLISTS).await
 }
 
 /// The podcast shows saved to the library, with its own lists (New episodes, Episodes
@@ -1749,20 +1791,25 @@ pub async fn history(api: &Api) -> anyhow::Result<Vec<Track>> {
 
 /// Songs the account uploaded (Library > Uploads on music.youtube.com).
 pub async fn uploads(api: &Api) -> anyhow::Result<Vec<Track>> {
-    let v = api.call_signed_in("browse", json!({ "browseId": format!("{UPLOADS}tracks") })).await?;
+    uploads_at(api, api.epoch()).await
+}
+
+pub(crate) async fn uploads_at(api: &Api, epoch: u64) -> anyhow::Result<Vec<Track>> {
+    let v = api.call_at(epoch, "browse", json!({ "browseId": format!("{UPLOADS}tracks") }), false).await?;
     let Some(shelf) = upload_shelf(&v) else { return Ok(Vec::new()) };
     let mut tracks = upload_rows(shelf);
-    tracks.extend(more_uploads(api, continuation(shelf)).await?);
+    tracks.extend(more_uploads(api, epoch, continuation(shelf)).await?);
     Ok(tracks)
 }
 
 /// One of your uploaded albums (opened from its songs, or a search of your uploads). Only
 /// the account sees it, so it's asked for as the account.
 async fn upload_album(api: &Api, id: &str) -> anyhow::Result<Collection> {
-    let v = api.call_signed_in("browse", json!({ "browseId": id })).await?;
+    let epoch = api.epoch();
+    let v = api.call_at(epoch, "browse", json!({ "browseId": id }), false).await?;
     let (mut a, token) = parse_upload_album(&v, id).ok_or_else(|| anyhow::anyhow!("YouTube Music returned an empty album"))?;
     let link = Link { name: a.title.clone(), id: Some(id.to_owned()) };
-    for t in more_uploads(api, token).await? {
+    for t in more_uploads(api, epoch, token).await? {
         let t = album_song(t, &a.thumbs, &a.artists, &link);
         a.tracks.push(t);
     }
@@ -1771,18 +1818,19 @@ async fn upload_album(api: &Api, id: &str) -> anyhow::Result<Collection> {
 
 /// One of your uploads' artists: the page lists your songs by them, as on the website.
 async fn upload_artist(api: &Api, id: &str) -> anyhow::Result<ArtistPage> {
-    let v = api.call_signed_in("browse", json!({ "browseId": id })).await?;
+    let epoch = api.epoch();
+    let v = api.call_at(epoch, "browse", json!({ "browseId": id }), false).await?;
     let (mut page, token) = parse_upload_artist(&v, id).ok_or_else(|| anyhow::anyhow!("YouTube Music returned an empty artist page"))?;
-    page.top.extend(more_uploads(api, token).await?);
+    page.top.extend(more_uploads(api, epoch, token).await?);
     Ok(page)
 }
 
 /// The songs after `token` on a page of your uploads, up to 20 pages more.
-async fn more_uploads(api: &Api, mut token: Option<String>) -> anyhow::Result<Vec<Track>> {
+async fn more_uploads(api: &Api, epoch: u64, mut token: Option<String>) -> anyhow::Result<Vec<Track>> {
     let mut tracks = Vec::new();
     for _ in 0..20 {
         let Some(t) = token.take() else { break };
-        let v = api.call_signed_in("browse", json!({ "continuation": t })).await?;
+        let v = api.call_at(epoch, "browse", json!({ "continuation": t }), false).await?;
         let more = &v["continuationContents"]["musicShelfContinuation"];
         tracks.extend(upload_rows(more));
         token = continuation(more);
@@ -1805,7 +1853,7 @@ fn upload_rows(shelf: &Value) -> Vec<Track> {
 /// An uploaded song's row. Some may name the song only in their menu (Play next, Add to
 /// queue), which is where ytmusicapi reads it from.
 fn upload_row(r: &Value) -> Option<Track> {
-    let t = list_item(r).or_else(|| {
+    let mut t = list_item(r).or_else(|| {
         let id = arr(&r["menu"]["menuRenderer"]["items"]).iter().find_map(|i| {
             let queued = &i["menuServiceItemRenderer"]["serviceEndpoint"]["queueAddEndpoint"]["queueTarget"]["videoId"];
             queued.as_str().or_else(|| i["menuNavigationItemRenderer"]["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())
@@ -1822,6 +1870,7 @@ fn upload_row(r: &Value) -> Option<Track> {
     if let Some(e) = entity {
         UPLOAD_ENTITIES.lock().unwrap().insert(t.id.clone(), e.to_owned());
     }
+    t.upload = true;
     Some(t)
 }
 
@@ -1907,6 +1956,7 @@ fn parse_upload_artist(v: &Value, id: &str) -> Option<(ArtistPage, Option<String
         library: Vec::new(),
         playlists: Vec::new(),
         similar: Vec::new(),
+        tint: None,
     };
     Some((page, shelf.and_then(continuation)))
 }
@@ -1967,10 +2017,33 @@ fn parse_song_rating(v: &Value, video_id: &str) -> Option<SongRating> {
 }
 
 /// Like or un-like a song for the signed-in account.
-pub async fn set_like(api: &Api, video_id: &str, like: bool) -> anyhow::Result<()> {
-    let endpoint = if like { "like/like" } else { "like/removelike" };
-    write(api, endpoint, json!({ "target": { "videoId": video_id } })).await?;
+pub async fn set_like(api: &Api, epoch: u64, video_id: &str, like: bool) -> anyhow::Result<()> {
+    rate(api, epoch, if like { "like/like" } else { "like/removelike" }, video_id).await
+}
+
+async fn rate(api: &Api, epoch: u64, endpoint: &str, video_id: &str) -> anyhow::Result<()> {
+    let body = json!({"target": {"videoId": video_id}});
+    check_write(api.call_at(epoch, endpoint, body, false).await?)?;
     Ok(())
+}
+
+#[tokio::test]
+async fn rating_after_a_worker_checks_the_epoch_cannot_be_sent_as_the_new_account() {
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = sent.clone();
+    let api = Api::mocked(move |endpoint, _, account| {
+        requests.lock().unwrap().push((endpoint.to_owned(), account.unwrap().cookie.clone()));
+        Ok(json!({"status": "STATUS_SUCCEEDED"}))
+    });
+    api.switch_mock_account("A");
+    let epoch = api.epoch();
+    assert_eq!(api.epoch(), epoch); // The worker's early check passed.
+    api.switch_mock_account("B");
+
+    assert!(set_like(&api, epoch, "song", false).await.is_err());
+    assert!(sent.lock().unwrap().is_empty());
+    set_like(&api, api.epoch(), "song", true).await.unwrap();
+    assert_eq!(*sent.lock().unwrap(), [("like/like".into(), "B".into())]);
 }
 
 /// After taking a song's like away, its other half's. A music video and its song are
@@ -1983,19 +2056,18 @@ pub async fn remove_other_half_like(api: &Api, video_id: &str, epoch: u64, keep:
         return Ok(None);
     }
     let body = json!({"videoId": video_id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true});
-    let v = api.call_signed_in("next", body).await?;
+    let v = api.call_at(epoch, "next", body, false).await?;
     let Some(other) = parse_other_half(&v, video_id, keep) else { return Ok(None) };
     tokio::time::sleep(crate::backend::LIKE_GAP).await;
     if api.epoch() != epoch {
         return Ok(None);
     }
-    set_like(api, &other, false).await?;
+    set_like(api, epoch, &other, false).await?;
     Ok(Some(other))
 }
 
-pub async fn dislike(api: &Api, video_id: &str) -> anyhow::Result<()> {
-    write(api, "like/dislike", json!({"target": {"videoId": video_id}})).await?;
-    Ok(())
+pub async fn dislike(api: &Api, epoch: u64, video_id: &str) -> anyhow::Result<()> {
+    rate(api, epoch, "like/dislike", video_id).await
 }
 
 /// Tell YouTube the account played a song, so it lands in watch history (and from
@@ -2068,7 +2140,10 @@ fn cpn() -> String {
 
 /// Check the response here so a rejected edit never looks successful in the UI.
 async fn write(api: &Api, endpoint: &str, body: Value) -> anyhow::Result<Value> {
-    let value = api.call_signed_in(endpoint, body).await?;
+    check_write(api.call_signed_in(endpoint, body).await?)
+}
+
+fn check_write(value: Value) -> anyhow::Result<Value> {
     if value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")) {
         anyhow::bail!("YouTube Music rejected the change");
     }
@@ -2076,7 +2151,7 @@ async fn write(api: &Api, endpoint: &str, body: Value) -> anyhow::Result<Value> 
 }
 
 pub async fn create_playlist(api: &Api, title: &str, video_id: Option<&str>) -> anyhow::Result<String> {
-    let mut body = json!({"title": title, "description": "", "privacyStatus": "PRIVATE"});
+    let mut body = json!({"title": playlist_title(title), "description": "", "privacyStatus": "PRIVATE"});
     if let Some(id) = video_id {
         body["videoIds"] = json!([id]);
     }
@@ -2086,10 +2161,14 @@ pub async fn create_playlist(api: &Api, title: &str, video_id: Option<&str>) -> 
 
 /// Create a private playlist holding `video_ids` (a few hundred at most; add more with [`add_videos`]).
 pub async fn create_playlist_with(api: &Api, title: &str, video_ids: &[String]) -> anyhow::Result<String> {
-    // YouTube Music errors out on titles containing these.
-    let title: String = title.chars().filter(|c| !matches!(c, '<' | '>')).collect();
+    let title = playlist_title(title);
     let value = write(api, "playlist/create", json!({"title": title, "description": "", "privacyStatus": "PRIVATE", "videoIds": video_ids})).await?;
     value["playlistId"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("YouTube Music did not return a playlist"))
+}
+
+pub(crate) fn playlist_title(title: &str) -> String {
+    // YouTube Music errors out on titles containing these.
+    title.chars().filter(|c| !matches!(c, '<' | '>')).collect()
 }
 
 /// What an add does with songs the playlist has already.
@@ -2103,9 +2182,30 @@ pub enum Duplicates {
     Add,
 }
 
+#[derive(Debug)]
+pub(crate) struct UnconfirmedPlaylistAdd;
+
+impl std::fmt::Display for UnconfirmedPlaylistAdd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("playlist add response had neither a success status nor a receipt")
+    }
+}
+
+impl std::error::Error for UnconfirmedPlaylistAdd {}
+
 /// Add songs to a playlist in one request: `Ok(false)` when [`Duplicates::Ask`] found
 /// some there already, and none went in.
 pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<bool> {
+    Ok(add_videos_confirmed(api, playlist_id, video_ids, duplicates).await?.is_some())
+}
+
+/// The videos with confirmed new entries, or `None` when a duplicate prompt is needed.
+/// A successful overall status alone doesn't identify individual adds (e.g. Skip).
+pub async fn add_videos_confirmed(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
+    add_videos_confirmed_at(api, api.epoch(), playlist_id, video_ids, duplicates).await
+}
+
+pub async fn add_videos_confirmed_at(api: &Api, epoch: u64, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
     // DEDUPE_OPTION_SKIP skips the check, not the songs: it's the one that adds twice.
     let option = match duplicates {
         Duplicates::Ask => "DEDUPE_OPTION_CHECK",
@@ -2113,12 +2213,68 @@ pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], dupl
         Duplicates::Add => "DEDUPE_OPTION_SKIP",
     };
     let actions: Vec<Value> = video_ids.iter().map(|v| json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": v, "dedupeOption": option})).collect();
-    let value = api.call_signed_in("browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
-    if duplicates == Duplicates::Ask && asks_about_duplicates(&value) {
-        return Ok(false);
+    let value = api.call_at(epoch, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions}), false).await?;
+    confirmed_adds(&value, duplicates)
+}
+
+fn confirmed_adds(value: &Value, duplicates: Duplicates) -> anyhow::Result<Option<HashSet<String>>> {
+    if duplicates == Duplicates::Ask && asks_about_duplicates(value) {
+        return Ok(None);
     }
-    anyhow::ensure!(!value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")), "YouTube Music rejected the change");
-    Ok(true)
+    let status = value.get("status");
+    let succeeded = matches!(status.and_then(Value::as_str), Some("STATUS_SUCCEEDED" | "SUCCEEDED"));
+    anyhow::ensure!((succeeded || status.is_none()) && value["error"].is_null(), "YouTube Music rejected the change");
+    let mut has_receipt = false;
+    let ids = arr(&value["playlistEditResults"]).iter().filter_map(|result| {
+        let entry = &result["playlistEditVideoAddedResultData"];
+        entry["setVideoId"].as_str().filter(|id| !id.is_empty())?;
+        has_receipt = true;
+        entry["videoId"].as_str().map(str::to_owned)
+    }).collect();
+    // Skip can succeed without a new entry when the song was already there. Without
+    // a success status or a receipt, an empty result tells us nothing about membership.
+    anyhow::ensure!(succeeded || has_receipt, UnconfirmedPlaylistAdd);
+    Ok(Some(ids))
+}
+
+#[cfg(test)]
+#[test]
+fn only_confirmed_new_entries_can_trigger_likes() {
+    let success = json!({"status": "STATUS_SUCCEEDED", "playlistEditResults": [
+        {"playlistEditVideoAddedResultData": {"setVideoId": "new-entry", "videoId": "new-song"}},
+        {"playlistEditVideoAddedResultData": {"videoId": "skipped-song"}},
+        {},
+    ]});
+    assert_eq!(confirmed_adds(&success, Duplicates::Skip).unwrap().unwrap(), HashSet::from(["new-song".to_owned()]));
+
+    let refused = json!({"status": "STATUS_FAILED", "actions": [{"dedupeOption": "DEDUPE_OPTION_SKIP"}]});
+    // The prompt gets no successful additions. Cancel has no second response to like from.
+    assert!(confirmed_adds(&refused, Duplicates::Ask).unwrap().is_none());
+    assert!(confirmed_adds(&refused, Duplicates::Add).is_err());
+    assert!(confirmed_adds(&json!({"status": "STATUS_SUCCEEDED"}), Duplicates::Skip).unwrap().unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn playlist_add_requires_an_acknowledgement() {
+    let receipt = json!({"playlistEditVideoAddedResultData": {"setVideoId": "new-entry", "videoId": "new-song"}});
+    for unconfirmed in [
+        json!({"responseContext": {}}),
+        json!({"playlistEditResults": [{"playlistEditVideoAddedResultData": {"videoId": "new-song"}}]}),
+    ] {
+        let error = confirmed_adds(&unconfirmed, Duplicates::Skip).unwrap_err();
+        assert!(error.is::<UnconfirmedPlaylistAdd>(), "{error:#}");
+    }
+    for rejected in [
+        json!({"error": {"code": 403}}),
+        json!({"status": "STATUS_FAILED", "playlistEditResults": [receipt.clone()]}),
+        json!({"status": "STATUS_NOT_SUCCEEDED"}),
+    ] {
+        let error = confirmed_adds(&rejected, Duplicates::Skip).unwrap_err();
+        assert!(!error.is::<UnconfirmedPlaylistAdd>(), "{rejected}");
+    }
+    let accepted = json!({"playlistEditResults": [receipt]});
+    assert_eq!(confirmed_adds(&accepted, Duplicates::Skip).unwrap().unwrap(), HashSet::from(["new-song".to_owned()]));
 }
 
 /// The account's playlists that have the song, as youtube.com's "Save to playlist" ticks
@@ -2229,6 +2385,10 @@ pub async fn delete_upload(api: &Api, entity: &str) -> anyhow::Result<()> {
 
 pub async fn delete_playlist(api: &Api, id: &str) -> anyhow::Result<()> {
     let response = write(api, "playlist/delete", json!({"playlistId": id})).await?;
+    confirm_playlist_deleted(&response, id)
+}
+
+fn confirm_playlist_deleted(response: &Value, id: &str) -> anyhow::Result<()> {
     let deleted_id = arr(&response["command"]["commandExecutorCommand"]["commands"])
         .iter()
         .find_map(|command| command["handlePlaylistDeletionCommand"]["playlistId"].as_str());
@@ -2415,7 +2575,7 @@ fn two_row(r: &Value) -> Option<Card> {
         Target::Song(Track {
             id: video_id.to_owned(),
             title: title.clone(),
-            artists: artist_links(&r["subtitle"]),
+            artists: credit_links(&r["subtitle"]),
             album: None,
             duration: None,
             thumbs: thumbs.clone(),
@@ -2425,6 +2585,8 @@ fn two_row(r: &Value) -> Option<Card> {
             video: has_video(&[nav]),
             explicit: explicit(&r["subtitleBadges"]),
             stands_for: None,
+            first_artist: None,
+            upload: false,
         })
     } else if let Some(playlist) = nav["watchPlaylistEndpoint"]["playlistId"].as_str() {
         Target::Playlist(playlist.to_owned())
@@ -2433,7 +2595,7 @@ fn two_row(r: &Value) -> Option<Card> {
     };
     let round = matches!(target, Target::Artist(_));
     let album = matches!(target, Target::Song(_)).then(|| menu_album(&r["menu"])).flatten();
-    Some(Card { title, subtitle, thumbs, target, round, links: artist_links(&r["subtitle"]), album })
+    Some(Card { title, subtitle, thumbs, cover_kind: Default::default(), target, round, links: artist_links(&r["subtitle"]), album })
 }
 
 /// What a browse endpoint opens.
@@ -2479,7 +2641,7 @@ fn list_card(r: &Value) -> Option<Card> {
         _ => parts.join(" • "),
     };
     let round = matches!(target, Target::Artist(_));
-    Some(Card { title, subtitle, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), target, round, links: artist_links(detail), album: None })
+    Some(Card { title, subtitle, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), cover_kind: Default::default(), target, round, links: artist_links(detail), album: None })
 }
 
 /// A podcast episode as Home's Podcasts feed and a show's page list it: its show stands
@@ -2624,7 +2786,7 @@ fn list_item(r: &Value) -> Option<Track> {
     }
     let track_nr = text(&r["index"]).and_then(|n| n.parse().ok());
     let stands_for = like_target(&r["menu"]).filter(|v| *v != id);
-    Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]), stands_for })
+    Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]), stands_for, first_artist: None, upload: false })
 }
 
 /// The video a row's menu likes or unlikes. In Liked Music, a video liked on YouTube is
@@ -2645,7 +2807,7 @@ fn panel_item(r: &Value) -> Option<Track> {
     let id = r["videoId"].as_str()?.to_owned();
     let title = text(&r["title"])?;
     let byline = &r["longBylineText"];
-    let mut artists = artist_links(byline);
+    let mut artists = credit_links(byline);
     if artists.is_empty()
         && let Some(name) = runs(byline).next().and_then(|r| r["text"].as_str())
     {
@@ -2667,6 +2829,8 @@ fn panel_item(r: &Value) -> Option<Track> {
         video: has_video(&[&r["navigationEndpoint"]]),
         explicit: explicit(&r["badges"]),
         stands_for: None,
+        first_artist: None,
+        upload: false,
     })
 }
 
@@ -2674,6 +2838,22 @@ fn artist_links(v: &Value) -> Vec<Link> {
     runs(v)
         .filter(|run| matches!(upload_page(run).or_else(|| page_type(run)), Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL")))
         .map(|run| Link { name: run["text"].as_str().unwrap_or_default().to_owned(), id: browse_id(run) })
+        .collect()
+}
+
+/// The artists a song's byline credits, in order, linked or not: the part of it between
+/// "•"s with an artist's link in it. A first name without a link stays first, without an
+/// id ("DJ Fresh & Diplo" with only Diplo linked), so its artist is never taken for the next.
+fn credit_links(v: &Value) -> Vec<Link> {
+    let all = arr(&v["runs"]);
+    let artist = |run: &Value| matches!(upload_page(run).or_else(|| page_type(run)), Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL"));
+    let Some(part) = all.split(|run| run["text"].as_str().is_some_and(|t| t.trim() == "•")).find(|part| part.iter().any(artist)) else { return Vec::new() };
+    (0..part.len())
+        .filter(|&i| !joins_names(part, i))
+        .filter_map(|i| {
+            let name = part[i]["text"].as_str()?.trim();
+            (!name.is_empty()).then(|| Link { name: name.to_owned(), id: browse_id(&part[i]).filter(|_| artist(&part[i])) })
+        })
         .collect()
 }
 
@@ -3284,6 +3464,32 @@ mod tests {
         assert!(!uploaded("FEmusic_library_privately_owned_tracks") && !uploaded("MPREb_54uxDZG0XOp"));
     }
 
+    /// An upload without its artist's link has no artist page to look for by name, read
+    /// from the uploads page or a list, or kept in the library; with it, its uploads page.
+    #[test]
+    fn an_unlinked_upload_has_no_artist_to_go_to() {
+        use crate::ui::{Action, go_to_artist};
+        let unlinked = UPLOAD_ROW.replacen(r#","navigationEndpoint":{"browseEndpoint":{"browseId":"FEmusic_library_privately_owned_artist_detaila_po_CICr2crg7OWpchIIY29sZHBsYXk","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_UNKNOWN"}}}}"#, "", 1);
+        assert_ne!(unlinked, UPLOAD_ROW);
+        let listed = upload_row(&row(&unlinked)).unwrap();
+        assert_eq!((listed.artists[0].name.as_str(), listed.artists[0].id.as_deref()), ("Coldplay", None));
+        assert!(go_to_artist(&listed).is_none(), "from the uploads page");
+        assert!(go_to_artist(&list_item(&row(&unlinked)).unwrap()).is_none(), "from a list, by its album's uploads page");
+        // The library keeps both as uploads by the same rule.
+        let from_list = list_item(&row(&unlinked)).unwrap();
+        assert!(!from_list.upload && from_list.is_upload() && crate::library_db::track_input(&from_list).is_upload, "by its album's uploads page");
+        assert!(listed.upload && crate::library_db::track_input(&listed).is_upload, "marked where it was read");
+        let kept: ytm_core::library_db::TrackRecord = serde_json::from_value(json!({
+            "video_id": listed.id, "title": "A Sky Full Of Stars", "artist": "Coldplay", "album": null, "duration_secs": null, "art_url": null,
+            "is_upload": true, "liked_at": null, "first_seen_at": 0, "play_count": 0, "skip_count": 0, "last_played_at": null, "release_year": null,
+            "bpm": null, "musical_key": null, "beat_offset_ms": null, "outro_cue_ms": null, "intro_cue_ms": null, "source": "upload", "spotify_uri": null,
+        }))
+        .unwrap();
+        assert!(go_to_artist(&crate::library_db::TrackRecordExt::to_track(&kept)).is_none(), "kept in the library");
+        let linked = list_item(&row(UPLOAD_ROW)).unwrap();
+        assert!(matches!(go_to_artist(&linked), Some(Action::Open(crate::model::Target::Artist(id))) if uploaded(&id)));
+    }
+
     #[test]
     fn an_uploaded_song_knows_what_deletes_it() {
         // Its menu's Delete, as the uploads page has it (checked against a live answer).
@@ -3300,6 +3506,44 @@ mod tests {
         assert_eq!(upload_entity("delete_test").as_deref(), Some("t_po_CL-T5LKR7Zrq4QEQ2fetwwY"));
         // Without one, nothing to delete it by.
         assert_eq!(upload_entity("not_uploaded"), None);
+    }
+
+    /// An upload read again as a playlist's row, without its uploads pages' links, is still
+    /// the upload the app knows (by what deletes it): no public artist to go to, still Delete
+    /// Upload, and the library keeps it as an upload the first time it saves it.
+    #[test]
+    fn a_known_upload_read_as_a_playlist_row_is_still_an_upload() {
+        use crate::ui::go_to_artist;
+        let mut row: Value = serde_json::from_str(UPLOAD_ROW).unwrap();
+        row["musicResponsiveListItemRenderer"]["menu"] = json!({"menuRenderer": {"items": [
+            {"menuNavigationItemRenderer": {"icon": {"iconType": "DELETE"}, "navigationEndpoint": {"confirmDialogEndpoint": {"content": {"confirmDialogRenderer": {
+                "confirmButton": {"buttonRenderer": {"command": {"musicDeletePrivatelyOwnedEntityCommand": {"entityId": "t_po_knownupload"}}}}
+            }}}}}},
+        ]}});
+        let video = &mut row["musicResponsiveListItemRenderer"]["flexColumns"][0]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0];
+        video["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!("knownUpld01");
+        let uploaded = upload_row(&row["musicResponsiveListItemRenderer"]).unwrap();
+        assert!(uploaded.upload && upload_entity("knownUpld01").is_some());
+
+        // The same song in a playlist: plain names, no uploads pages, no Delete in its menu.
+        let mut listed = row.clone();
+        listed["musicResponsiveListItemRenderer"]["menu"] = Value::Null;
+        for column in [1, 2] {
+            listed["musicResponsiveListItemRenderer"]["flexColumns"][column]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0]["navigationEndpoint"] = Value::Null;
+        }
+        let (tracks, _, _) = list_page(&[listed]);
+        let [t] = &tracks[..] else { panic!("one row: {tracks:?}") };
+        assert_eq!((t.id.as_str(), t.artist_line().as_str(), t.upload, t.is_upload()), ("knownUpld01", "Coldplay", false, false));
+        assert!(go_to_artist(t).is_none(), "no public search for Coldplay");
+        assert!(upload_entity(&t.id).is_some(), "Delete Upload still offered");
+        assert!(crate::library_db::track_input(t).is_upload, "saved as an upload");
+        let dir = std::env::temp_dir().join(format!("ytm-known-upload-{}-scratch", uuid::Uuid::new_v4()));
+        let db = crate::library_db::LibraryDb::open(&dir).unwrap();
+        crate::library_db::LibraryDbDesktopExt::upsert_ytm_track(&*db, t, false, None).unwrap();
+        let saved = db.all_tracks().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(saved[0].is_upload && saved[0].source == "upload", "first saved from the playlist, an upload");
     }
 
     // An uploaded album's page as ytmusicapi reads one (not checked against a live answer):
@@ -3442,6 +3686,35 @@ mod tests {
         let t = panel_item(&v["playlistPanelVideoRenderer"]).unwrap();
         assert!(!t.id.is_empty() && !t.title.is_empty());
         assert!(!t.artists.is_empty() && t.album.is_some() && t.duration.is_some());
+    }
+
+    /// "DJ Fresh & Diplo" with only Diplo linked: DJ Fresh stays first, without an id, in a
+    /// row, a radio panel and a card, so their artist is looked up by name rather than
+    /// taken for Diplo; the store keeps no id for the song.
+    #[test]
+    fn a_partly_linked_credit_keeps_its_first_artist_first() {
+        let artist = |name: &str, id: &str| json!({"text": name, "navigationEndpoint": {"browseEndpoint": {"browseId": id,
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}});
+        let album = json!({"text": "Earthquake", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_x",
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}});
+        let credit = json!([{"text": "DJ Fresh"}, {"text": " & "}, artist("Diplo", "UCdiplo"), {"text": " • "}, album, {"text": " • "}, {"text": "3:10"}]);
+        let want = [("DJ Fresh".to_owned(), None), ("Diplo".to_owned(), Some("UCdiplo".to_owned()))];
+        let pairs = |t: &Track| t.artists.iter().map(|a| (a.name.clone(), a.id.clone())).collect::<Vec<_>>();
+        let row = json!({"playlistItemData": {"videoId": "v"}, "flexColumns": [
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Earthquake"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": credit}}}]});
+        let t = list_item(&row).unwrap();
+        assert_eq!(pairs(&t), want);
+        assert_eq!(crate::library_db::track_input(&t).artist_id, None);
+        let panel = json!({"videoId": "v", "title": {"runs": [{"text": "Earthquake"}]}, "longBylineText": {"runs": credit}});
+        assert_eq!(pairs(&panel_item(&panel).unwrap()), want);
+        let card = json!({"title": {"runs": [{"text": "Earthquake"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "v"}},
+            "subtitle": {"runs": [{"text": "Song"}, {"text": " • "}, {"text": "DJ Fresh"}, {"text": " & "}, artist("Diplo", "UCdiplo")]}});
+        assert!(matches!(two_row(&card).unwrap().target, Target::Song(t) if pairs(&t) == want));
+        // Linked first, its id is the song's.
+        let linked = json!([artist("DJ Fresh", "UCfresh"), {"text": " & "}, artist("Diplo", "UCdiplo")]);
+        let panel = json!({"videoId": "v", "title": {"runs": [{"text": "Earthquake"}]}, "longBylineText": {"runs": linked}});
+        assert_eq!(crate::library_db::track_input(&panel_item(&panel).unwrap()).artist_id.as_deref(), Some("UCfresh"));
     }
 
     #[test]
@@ -3639,7 +3912,7 @@ mod tests {
 
     #[test]
     fn playlist_header_owner_count_and_next_page() {
-        let v = json!({"contents": {"twoColumnBrowseResultsRenderer": {
+        let mut v = json!({"contents": {"twoColumnBrowseResultsRenderer": {
             "tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicResponsiveHeaderRenderer": {
                 "title": {"runs": [{"text": "Official Videos"}]},
                 "secondSubtitle": {"runs": [{"text": "22M views"}, {"text": " • "}, {"text": "1,046 tracks"}]},
@@ -3650,12 +3923,24 @@ mod tests {
                 {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "NEXT"}}}}
             ]}}]}}
         }}});
-        let (p, token, count) = parse_playlist(&v, "PLx").unwrap();
-        assert_eq!(count, Some(1046));
+        let (p, token) = parse_playlist(&v, "PLx").unwrap();
+        assert_eq!(p.count, Some(1046));
         assert_eq!(p.byline(), "The Weeknd • 1046 songs");
         assert_eq!(p.artists[0].id.as_deref(), Some("UC0"));
         assert_eq!(p.tracks.len(), 1);
         assert_eq!(token.as_deref(), Some("NEXT"));
+
+        let two = &mut v["contents"]["twoColumnBrowseResultsRenderer"];
+        two["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"][0]["musicResponsiveHeaderRenderer"]["secondSubtitle"] =
+            json!({"runs": [{"text": "103 views"}]});
+        assert_eq!(parse_playlist(&v, "PLx").unwrap().0.count, None);
+
+        let shelf = &mut v["contents"]["twoColumnBrowseResultsRenderer"]["secondaryContents"]["sectionListRenderer"]["contents"][0]["musicPlaylistShelfRenderer"];
+        shelf["contents"].as_array_mut().unwrap().pop();
+        assert_eq!(parse_playlist(&v, "PLx").unwrap().0.count, Some(1));
+
+        v["contents"]["twoColumnBrowseResultsRenderer"]["secondaryContents"] = Value::Null;
+        assert_eq!(parse_playlist(&v, "PLx").unwrap().0.count, None);
     }
 
     fn release_grid_card(id: &str) -> Value {
@@ -3955,6 +4240,16 @@ mod tests {
         assert_eq!(count("2,5 mlr kali ditonton"), Some(2_500_000_000));
         // A fraction with no unit is no count.
         assert_eq!(count("1.5"), None);
+    }
+
+    #[test]
+    fn song_count_requires_an_explicit_unambiguous_label() {
+        let count = |s| song_count(&json!({"runs": [{"text": s}]}));
+        for subtitle in ["103 views", "103 views • 2 hours", "103", "103 video views", "103 tracks played", "12 songs • 13 tracks"] {
+            assert_eq!(count(subtitle), None, "{subtitle}");
+        }
+        assert_eq!(count("12 songs"), Some(12));
+        assert_eq!(count("12 tracks"), Some(12));
     }
 
     #[test]

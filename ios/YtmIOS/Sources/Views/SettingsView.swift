@@ -1,19 +1,29 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Settings, as a sheet from Library's account button: Apple Music has no Settings tab.
 struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.supportsShellStyles) private var supportsShellStyles
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var welcome: WelcomeModel
 
     @State private var showingSignIn = false
     @State private var showingTakeoutCsv = false
     @State private var showingTakeoutJson = false
     @State private var importStatus: String?
+    /// Nothing stored is the default layout, as the shell reads it.
+    @AppStorage(ShellStyle.key) private var shellStyle: String?
 
     var body: some View {
         NavigationStack {
             List {
-                Section("YouTube Music Account") {
+                Section {
+                    NavigationLink { DevicesSettingsView() } label: { Label("Devices", systemImage: "laptopcomputer.and.iphone") }
+                }
+
+                Section("YouTube Music") {
                     if client.isSignedIn {
                         HStack {
                             Label("Signed in", systemImage: "checkmark.circle.fill")
@@ -40,7 +50,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("Google Takeout History Import") {
+                Section("Import from Google Takeout") {
                     Button {
                         showingTakeoutCsv = true
                     } label: {
@@ -56,37 +66,56 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("Shared Rust Core Index (ytm-core)") {
-                    LabeledContent("Indexed Tracks", value: "\(store.tracks.count)")
-                    LabeledContent("Uploaded Tracks", value: "\(store.tracks.filter { $0.is_upload }.count)")
-                    LabeledContent("DJ Analyzed Tracks", value: "\(store.tracks.filter { $0.bpm != nil }.count)")
+                Section("Library") {
+                    LabeledContent("Songs", value: "\(store.tracks.count)")
+                    LabeledContent("Uploads", value: "\(store.tracks.filter { $0.is_upload }.count)")
+                    LabeledContent("Analyzed for DJ Mixing", value: "\(store.tracks.filter { $0.bpm != nil }.count)")
                     LabeledContent("Smart Playlists", value: "\(store.smartPlaylists.count)")
                     LabeledContent("Playlist Folders", value: "\(store.folders.count)")
                 }
-            }
-            .navigationTitle("Settings")
-            .sheet(isPresented: $showingSignIn) {
-                NavigationStack {
-                    YTMWebAuthView { cookies in
-                        client.setCookies(cookies)
-                        showingSignIn = false
-                        Task { await client.syncLibrary(into: store) }
+
+                Section {
+                    Button {
+                        dismiss()
+                        welcome.restart()
+                    } label: {
+                        Label("Show Welcome Again", systemImage: "sparkles")
                     }
-                    .navigationTitle("Sign in to YouTube Music")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { showingSignIn = false }
+                } footer: {
+                    Text("Sign in, pick stations and follow shows, as when the app first opened.")
+                }
+
+                if supportsShellStyles {
+                    Section {
+                        Picker("Layout", selection: Binding(get: { ShellStyle(stored: shellStyle) },
+                                                            set: { shellStyle = $0.rawValue })) {
+                            ForEach(ShellStyle.allCases) { style in
+                                Text(String(localized: style.name)).tag(style)
+                            }
                         }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    } header: {
+                        Text("Layout")
                     }
                 }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showingSignIn) {
+                YouTubeSignInSheet { showingSignIn = false }
             }
             .fileImporter(isPresented: $showingTakeoutCsv, allowedContentTypes: [.commaSeparatedText]) { result in
                 guard case let .success(url) = result else { return }
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 if let stats = store.importTakeoutLikedCSV(url: url) {
-                    importStatus = "Imported \(stats.likes_imported) liked timestamps"
+                    importStatus = String(localized: "Imported \(stats.likes_imported) liked timestamps")
                 }
             }
             .fileImporter(isPresented: $showingTakeoutJson, allowedContentTypes: [.json]) { result in
@@ -94,7 +123,7 @@ struct SettingsView: View {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 if let stats = store.importTakeoutWatchHistoryJSON(url: url) {
-                    importStatus = "Imported \(stats.plays_imported) watch-history plays"
+                    importStatus = String(localized: "Imported \(stats.plays_imported) watch-history plays")
                 }
             }
         }

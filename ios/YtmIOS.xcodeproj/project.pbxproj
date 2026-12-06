@@ -7,33 +7,138 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000370000000000000001 /* SongRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000370000000000000001 /* SongRow.swift */; };
+		A100003A0000000000000001 /* ArtistView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200003A0000000000000001 /* ArtistView.swift */; };
+		A10000360000000000000001 /* MiniPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000360000000000000001 /* MiniPlayer.swift */; };
+		A10000350000000000000001 /* Shell.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000350000000000000001 /* Shell.swift */; };
+		A10000B20000000000000001 /* ArtworkSizes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000B20000000000000001 /* ArtworkSizes.swift */; };
+		A10000B10000000000000001 /* ShellLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000B10000000000000001 /* ShellLayout.swift */; };
+		A10000340000000000000001 /* SmartPlaylistDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000340000000000000001 /* SmartPlaylistDTO.swift */; };
 		A10000010000000000000001 /* YtmCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* YtmCoreBridge.swift */; };
 		A10000020000000000000001 /* YTMClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* YTMClient.swift */; };
 		A100000A0000000000000001 /* YTMAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* YTMAPI.swift */; };
+		A100003B0000000000000001 /* ArtistTint.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200003B0000000000000001 /* ArtistTint.swift */; };
 		A10000030000000000000001 /* DjAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000030000000000000001 /* DjAudioEngine.swift */; };
 		A10000040000000000000001 /* YtmIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000040000000000000001 /* YtmIOSApp.swift */; };
 		A10000050000000000000001 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* LibraryView.swift */; };
 		A10000060000000000000001 /* SmartPlaylistsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000060000000000000001 /* SmartPlaylistsView.swift */; };
 		A10000070000000000000001 /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000070000000000000001 /* SearchView.swift */; };
-		A10000080000000000000001 /* NowPlayingSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* NowPlayingSheet.swift */; };
+		A10000080000000000000001 /* NowPlayingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* NowPlayingView.swift */; };
 		A10000090000000000000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000090000000000000001 /* SettingsView.swift */; };
 		A10000100000000000000001 /* YtmCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000100000000000000001 /* YtmCore.xcframework */; };
+		A100000B0000000000000001 /* Artwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000B0000000000000001 /* Artwork.swift */; };
+		A10000190000000000000001 /* RadioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000190000000000000001 /* RadioView.swift */; };
+		A10000270000000000000001 /* RadioOnAirView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000270000000000000001 /* RadioOnAirView.swift */; };
+		A10000280000000000000001 /* RadioStationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000280000000000000001 /* RadioStationsView.swift */; };
+		A10000290000000000000001 /* RadioTapeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000290000000000000001 /* RadioTapeView.swift */; };
+		A100004E0000000000000001 /* WelcomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004E0000000000000001 /* WelcomeView.swift */; };
+		A100000C0000000000000001 /* SongActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000C0000000000000001 /* SongActions.swift */; };
+		A100000D0000000000000001 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A200000D0000000000000001 /* Localizable.xcstrings */; };
+		A10000F10000000000000001 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A20000F10000000000000001 /* InfoPlist.xcstrings */; };
+		A100000E0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A200000E0000000000000001 /* Assets.xcassets */; };
+		A10000200000000000000001 /* RadioStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000200000000000000001 /* RadioStream.swift */; };
+		A10000210000000000000001 /* RadioDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000210000000000000001 /* RadioDecoder.swift */; };
+		A10000220000000000000001 /* RadioOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000220000000000000001 /* RadioOutput.swift */; };
+		A10000D10000000000000001 /* NtsDiscover.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000D10000000000000001 /* NtsDiscover.swift */; };
+		A10000D20000000000000001 /* RadioNtsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000D20000000000000001 /* RadioNtsView.swift */; };
+		A10000230000000000000001 /* RadioRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000230000000000000001 /* RadioRecognition.swift */; };
+		A100004B0000000000000001 /* RadioAlerts.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004B0000000000000001 /* RadioAlerts.swift */; };
+		A100004C0000000000000001 /* RadioAlertPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004C0000000000000001 /* RadioAlertPlan.swift */; };
+		A10000240000000000000001 /* RadioModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000240000000000000001 /* RadioModel.swift */; };
+		A10000480000000000000001 /* RadioTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000480000000000000001 /* RadioTimeline.swift */; };
+		A10000490000000000000001 /* RadioCadence.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000490000000000000001 /* RadioCadence.swift */; };
+		A100004F0000000000000001 /* Peach.metal in Sources */ = {isa = PBXBuildFile; fileRef = A200004F0000000000000001 /* Peach.metal */; };
+		A100004D0000000000000001 /* Welcome.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004D0000000000000001 /* Welcome.swift */; };
+		A100004A0000000000000001 /* RadioLive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200004A0000000000000001 /* RadioLive.swift */; };
+		A10000250000000000000001 /* PlaybackSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000250000000000000001 /* PlaybackSession.swift */; };
+		A10000260000000000000001 /* RadioDebugView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000260000000000000001 /* RadioDebugView.swift */; };
+		A10000400000000000000001 /* HandoffCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000400000000000000001 /* HandoffCore.swift */; };
+		A10000410000000000000001 /* HandoffLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000410000000000000001 /* HandoffLinks.swift */; };
+		A10000420000000000000001 /* HandoffVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000420000000000000001 /* HandoffVault.swift */; };
+		A10000430000000000000001 /* HandoffModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000430000000000000001 /* HandoffModel.swift */; };
+		A10000440000000000000001 /* HandoffAppPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000440000000000000001 /* HandoffAppPlayback.swift */; };
+		A10000990000000000000001 /* HandoffQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000990000000000000001 /* HandoffQueue.swift */; };
+		A10000990000000000000002 /* ArtistRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000990000000000000002 /* ArtistRoute.swift */; };
+		A10000450000000000000001 /* DevicesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000450000000000000001 /* DevicesSettingsView.swift */; };
+		A10000460000000000000001 /* DevicePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000460000000000000001 /* DevicePickerSheet.swift */; };
+		A10000470000000000000001 /* RemoteNowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000470000000000000001 /* RemoteNowPlaying.swift */; };
+		A10000C10000000000000001 /* CompactBarUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000001 /* CompactBarUITests.swift */; };
+		A10000C10000000000000002 /* NtsMixtapeMenuUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */; };
+		A10000C10000000000000003 /* PlaybackProblemUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000C10000000000000003 /* PlaybackProblemUITests.swift */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		A50000040000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A70000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A50000010000000000000001;
+			remoteInfo = YtmIOS;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
+		A20000370000000000000001 /* SongRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SongRow.swift; sourceTree = "<group>"; };
+		A200003A0000000000000001 /* ArtistView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/ArtistView.swift; sourceTree = "<group>"; };
+		A20000360000000000000001 /* MiniPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/MiniPlayer.swift; sourceTree = "<group>"; };
+		A20000350000000000000001 /* Shell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/Shell.swift; sourceTree = "<group>"; };
+		A20000B20000000000000001 /* ArtworkSizes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/ArtworkSizes.swift; sourceTree = "<group>"; };
+		A20000B10000000000000001 /* ShellLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/ShellLayout.swift; sourceTree = "<group>"; };
+		A20000340000000000000001 /* SmartPlaylistDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/SmartPlaylistDTO.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* YtmIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = YtmIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000010000000000000001 /* YtmCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YtmCoreBridge.swift; sourceTree = "<group>"; };
 		A20000020000000000000001 /* YTMClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YTMClient.swift; sourceTree = "<group>"; };
 		A200000A0000000000000001 /* YTMAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YTMAPI.swift; sourceTree = "<group>"; };
+		A200003B0000000000000001 /* ArtistTint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/ArtistTint.swift; sourceTree = "<group>"; };
 		A20000030000000000000001 /* DjAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/DjAudioEngine.swift; sourceTree = "<group>"; };
 		A20000040000000000000001 /* YtmIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/YtmIOSApp.swift; sourceTree = "<group>"; };
 		A20000050000000000000001 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/LibraryView.swift; sourceTree = "<group>"; };
 		A20000060000000000000001 /* SmartPlaylistsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SmartPlaylistsView.swift; sourceTree = "<group>"; };
 		A20000070000000000000001 /* SearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SearchView.swift; sourceTree = "<group>"; };
-		A20000080000000000000001 /* NowPlayingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/NowPlayingSheet.swift; sourceTree = "<group>"; };
+		A20000080000000000000001 /* NowPlayingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/NowPlayingView.swift; sourceTree = "<group>"; };
 		A20000090000000000000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SettingsView.swift; sourceTree = "<group>"; };
 		A20000100000000000000001 /* YtmCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/YtmCore.xcframework; sourceTree = "<group>"; };
 		A20000110000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = YtmIOS/Info.plist; sourceTree = "<group>"; };
+		A200000B0000000000000001 /* Artwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/Artwork.swift; sourceTree = "<group>"; };
+		A20000190000000000000001 /* RadioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioView.swift; sourceTree = "<group>"; };
+		A20000270000000000000001 /* RadioOnAirView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioOnAirView.swift; sourceTree = "<group>"; };
+		A20000280000000000000001 /* RadioStationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioStationsView.swift; sourceTree = "<group>"; };
+		A20000290000000000000001 /* RadioTapeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioTapeView.swift; sourceTree = "<group>"; };
+		A200004E0000000000000001 /* WelcomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/WelcomeView.swift; sourceTree = "<group>"; };
+		A200000C0000000000000001 /* SongActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/SongActions.swift; sourceTree = "<group>"; };
+		A200000D0000000000000001 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = YtmIOS/Localizable.xcstrings; sourceTree = "<group>"; };
+		A20000F10000000000000001 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = YtmIOS/InfoPlist.xcstrings; sourceTree = "<group>"; };
+		A200000E0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = YtmIOS/Assets.xcassets; sourceTree = "<group>"; };
+		A20000200000000000000001 /* RadioStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioStream.swift; sourceTree = "<group>"; };
+		A20000210000000000000001 /* RadioDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioDecoder.swift; sourceTree = "<group>"; };
+		A20000220000000000000001 /* RadioOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioOutput.swift; sourceTree = "<group>"; };
+		A20000D10000000000000001 /* NtsDiscover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/NtsDiscover.swift; sourceTree = "<group>"; };
+		A20000D20000000000000001 /* RadioNtsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioNtsView.swift; sourceTree = "<group>"; };
+		A20000230000000000000001 /* RadioRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioRecognition.swift; sourceTree = "<group>"; };
+		A200004B0000000000000001 /* RadioAlerts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioAlerts.swift; sourceTree = "<group>"; };
+		A200004C0000000000000001 /* RadioAlertPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioAlertPlan.swift; sourceTree = "<group>"; };
+		A20000240000000000000001 /* RadioModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioModel.swift; sourceTree = "<group>"; };
+		A20000480000000000000001 /* RadioTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioTimeline.swift; sourceTree = "<group>"; };
+		A20000490000000000000001 /* RadioCadence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioCadence.swift; sourceTree = "<group>"; };
+		A200004F0000000000000001 /* Peach.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = YtmIOS/Sources/Peach.metal; sourceTree = "<group>"; };
+		A200004D0000000000000001 /* Welcome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Welcome.swift; sourceTree = "<group>"; };
+		A200004A0000000000000001 /* RadioLive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/RadioLive.swift; sourceTree = "<group>"; };
+		A20000250000000000000001 /* PlaybackSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/PlaybackSession.swift; sourceTree = "<group>"; };
+		A20000260000000000000001 /* RadioDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/RadioDebugView.swift; sourceTree = "<group>"; };
+		A20000400000000000000001 /* HandoffCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffCore.swift; sourceTree = "<group>"; };
+		A20000410000000000000001 /* HandoffLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffLinks.swift; sourceTree = "<group>"; };
+		A20000420000000000000001 /* HandoffVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffVault.swift; sourceTree = "<group>"; };
+		A20000430000000000000001 /* HandoffModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffModel.swift; sourceTree = "<group>"; };
+		A20000440000000000000001 /* HandoffAppPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffAppPlayback.swift; sourceTree = "<group>"; };
+		A20000990000000000000001 /* HandoffQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/HandoffQueue.swift; sourceTree = "<group>"; };
+		A20000990000000000000002 /* ArtistRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/ArtistRoute.swift; sourceTree = "<group>"; };
+		A20000450000000000000001 /* DevicesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/DevicesSettingsView.swift; sourceTree = "<group>"; };
+		A20000460000000000000001 /* DevicePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/DevicePickerSheet.swift; sourceTree = "<group>"; };
+		A20000470000000000000001 /* RemoteNowPlaying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Handoff/RemoteNowPlaying.swift; sourceTree = "<group>"; };
+		A20000C10000000000000001 /* CompactBarUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/CompactBarUITests.swift; sourceTree = "<group>"; };
+		A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/NtsMixtapeMenuUITests.swift; sourceTree = "<group>"; };
+		A20000C10000000000000003 /* PlaybackProblemUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/PlaybackProblemUITests.swift; sourceTree = "<group>"; };
+		A20000C20000000000000001 /* YtmUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = YtmUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -47,22 +152,82 @@
 		};
 /* End PBXFrameworksBuildPhase section */
 
+/* Begin PBXResourcesBuildPhase section */
+		A30000020000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A100000D0000000000000001 /* Localizable.xcstrings in Resources */,
+				A10000F10000000000000001 /* InfoPlist.xcstrings in Resources */,
+				A100000E0000000000000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
 /* Begin PBXGroup section */
 		A40000010000000000000001 = {
 			isa = PBXGroup;
 			children = (
 				A20000010000000000000001 /* YtmCoreBridge.swift */,
+				A20000340000000000000001 /* SmartPlaylistDTO.swift */,
 				A20000020000000000000001 /* YTMClient.swift */,
 				A200000A0000000000000001 /* YTMAPI.swift */,
+				A200003B0000000000000001 /* ArtistTint.swift */,
+				A20000990000000000000002 /* ArtistRoute.swift */,
+				A20000200000000000000001 /* RadioStream.swift */,
+				A20000210000000000000001 /* RadioDecoder.swift */,
+				A20000220000000000000001 /* RadioOutput.swift */,
+				A20000D10000000000000001 /* NtsDiscover.swift */,
+				A20000D20000000000000001 /* RadioNtsView.swift */,
+				A20000230000000000000001 /* RadioRecognition.swift */,
+				A200004B0000000000000001 /* RadioAlerts.swift */,
+				A200004C0000000000000001 /* RadioAlertPlan.swift */,
+				A20000240000000000000001 /* RadioModel.swift */,
+				A20000480000000000000001 /* RadioTimeline.swift */,
+				A20000490000000000000001 /* RadioCadence.swift */,
+				A200004F0000000000000001 /* Peach.metal */,
+				A200004D0000000000000001 /* Welcome.swift */,
+				A200004A0000000000000001 /* RadioLive.swift */,
+				A20000250000000000000001 /* PlaybackSession.swift */,
+				A20000260000000000000001 /* RadioDebugView.swift */,
 				A20000030000000000000001 /* DjAudioEngine.swift */,
 				A20000040000000000000001 /* YtmIOSApp.swift */,
 				A20000050000000000000001 /* LibraryView.swift */,
 				A20000060000000000000001 /* SmartPlaylistsView.swift */,
 				A20000070000000000000001 /* SearchView.swift */,
-				A20000080000000000000001 /* NowPlayingSheet.swift */,
+				A20000080000000000000001 /* NowPlayingView.swift */,
 				A20000090000000000000001 /* SettingsView.swift */,
+				A200000C0000000000000001 /* SongActions.swift */,
+				A20000190000000000000001 /* RadioView.swift */,
+				A20000270000000000000001 /* RadioOnAirView.swift */,
+				A20000280000000000000001 /* RadioStationsView.swift */,
+				A20000290000000000000001 /* RadioTapeView.swift */,
+				A200004E0000000000000001 /* WelcomeView.swift */,
+				A20000370000000000000001 /* SongRow.swift */,
+				A200003A0000000000000001 /* ArtistView.swift */,
+				A20000360000000000000001 /* MiniPlayer.swift */,
+				A20000350000000000000001 /* Shell.swift */,
+				A20000B20000000000000001 /* ArtworkSizes.swift */,
+				A20000B10000000000000001 /* ShellLayout.swift */,
+				A200000B0000000000000001 /* Artwork.swift */,
+				A20000400000000000000001 /* HandoffCore.swift */,
+				A20000410000000000000001 /* HandoffLinks.swift */,
+				A20000420000000000000001 /* HandoffVault.swift */,
+				A20000430000000000000001 /* HandoffModel.swift */,
+				A20000440000000000000001 /* HandoffAppPlayback.swift */,
+				A20000990000000000000001 /* HandoffQueue.swift */,
+				A20000450000000000000001 /* DevicesSettingsView.swift */,
+				A20000460000000000000001 /* DevicePickerSheet.swift */,
+				A20000470000000000000001 /* RemoteNowPlaying.swift */,
+				A200000D0000000000000001 /* Localizable.xcstrings */,
+				A20000F10000000000000001 /* InfoPlist.xcstrings */,
+				A200000E0000000000000001 /* Assets.xcassets */,
 				A20000100000000000000001 /* YtmCore.xcframework */,
 				A20000110000000000000001 /* Info.plist */,
+				A20000C10000000000000001 /* CompactBarUITests.swift */,
+				A20000C10000000000000002 /* NtsMixtapeMenuUITests.swift */,
+				A20000C10000000000000003 /* PlaybackProblemUITests.swift */,
 				A40000020000000000000001 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -71,6 +236,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000001 /* YtmIOS.app */,
+				A20000C20000000000000001 /* YtmUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -84,6 +250,7 @@
 			buildPhases = (
 				A60000010000000000000001 /* Sources */,
 				A30000010000000000000001 /* Frameworks */,
+				A30000020000000000000001 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -93,6 +260,22 @@
 			productName = YtmIOS;
 			productReference = A20000000000000000000001 /* YtmIOS.app */;
 			productType = "com.apple.product-type.application";
+		};
+		A50000020000000000000001 /* YtmUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000030000000000000001 /* Build configuration list for PBXNativeTarget "YtmUITests" */;
+			buildPhases = (
+				A60000020000000000000001 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A50000030000000000000001 /* PBXTargetDependency */,
+			);
+			name = YtmUITests;
+			productName = YtmUITests;
+			productReference = A20000C20000000000000001 /* YtmUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
 		};
 /* End PBXNativeTarget section */
 
@@ -110,6 +293,7 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
+				Base,
 			);
 			mainGroup = A40000010000000000000001;
 			productRefGroup = A40000020000000000000001 /* Products */;
@@ -117,6 +301,7 @@
 			projectRoot = "";
 			targets = (
 				A50000010000000000000001 /* YtmIOS */,
+				A50000020000000000000001 /* YtmUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -127,19 +312,78 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000010000000000000001 /* YtmCoreBridge.swift in Sources */,
+				A10000340000000000000001 /* SmartPlaylistDTO.swift in Sources */,
 				A10000020000000000000001 /* YTMClient.swift in Sources */,
 				A100000A0000000000000001 /* YTMAPI.swift in Sources */,
+				A100003B0000000000000001 /* ArtistTint.swift in Sources */,
+				A10000990000000000000002 /* ArtistRoute.swift in Sources */,
+				A10000200000000000000001 /* RadioStream.swift in Sources */,
+				A10000210000000000000001 /* RadioDecoder.swift in Sources */,
+				A10000220000000000000001 /* RadioOutput.swift in Sources */,
+				A10000D10000000000000001 /* NtsDiscover.swift in Sources */,
+				A10000D20000000000000001 /* RadioNtsView.swift in Sources */,
+				A10000230000000000000001 /* RadioRecognition.swift in Sources */,
+				A100004B0000000000000001 /* RadioAlerts.swift in Sources */,
+				A100004C0000000000000001 /* RadioAlertPlan.swift in Sources */,
+				A10000240000000000000001 /* RadioModel.swift in Sources */,
+				A10000480000000000000001 /* RadioTimeline.swift in Sources */,
+				A10000490000000000000001 /* RadioCadence.swift in Sources */,
+				A100004F0000000000000001 /* Peach.metal in Sources */,
+				A100004D0000000000000001 /* Welcome.swift in Sources */,
+				A100004A0000000000000001 /* RadioLive.swift in Sources */,
+				A10000250000000000000001 /* PlaybackSession.swift in Sources */,
+				A10000260000000000000001 /* RadioDebugView.swift in Sources */,
 				A10000030000000000000001 /* DjAudioEngine.swift in Sources */,
 				A10000040000000000000001 /* YtmIOSApp.swift in Sources */,
 				A10000050000000000000001 /* LibraryView.swift in Sources */,
 				A10000060000000000000001 /* SmartPlaylistsView.swift in Sources */,
 				A10000070000000000000001 /* SearchView.swift in Sources */,
-				A10000080000000000000001 /* NowPlayingSheet.swift in Sources */,
+				A10000080000000000000001 /* NowPlayingView.swift in Sources */,
 				A10000090000000000000001 /* SettingsView.swift in Sources */,
+				A100000C0000000000000001 /* SongActions.swift in Sources */,
+				A10000190000000000000001 /* RadioView.swift in Sources */,
+				A10000270000000000000001 /* RadioOnAirView.swift in Sources */,
+				A10000280000000000000001 /* RadioStationsView.swift in Sources */,
+				A10000290000000000000001 /* RadioTapeView.swift in Sources */,
+				A100004E0000000000000001 /* WelcomeView.swift in Sources */,
+				A10000370000000000000001 /* SongRow.swift in Sources */,
+				A100003A0000000000000001 /* ArtistView.swift in Sources */,
+				A10000360000000000000001 /* MiniPlayer.swift in Sources */,
+				A10000350000000000000001 /* Shell.swift in Sources */,
+				A10000B20000000000000001 /* ArtworkSizes.swift in Sources */,
+				A10000B10000000000000001 /* ShellLayout.swift in Sources */,
+				A100000B0000000000000001 /* Artwork.swift in Sources */,
+				A10000400000000000000001 /* HandoffCore.swift in Sources */,
+				A10000410000000000000001 /* HandoffLinks.swift in Sources */,
+				A10000420000000000000001 /* HandoffVault.swift in Sources */,
+				A10000430000000000000001 /* HandoffModel.swift in Sources */,
+				A10000440000000000000001 /* HandoffAppPlayback.swift in Sources */,
+				A10000990000000000000001 /* HandoffQueue.swift in Sources */,
+				A10000450000000000000001 /* DevicesSettingsView.swift in Sources */,
+				A10000460000000000000001 /* DevicePickerSheet.swift in Sources */,
+				A10000470000000000000001 /* RemoteNowPlaying.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A60000020000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000C10000000000000001 /* CompactBarUITests.swift in Sources */,
+				A10000C10000000000000002 /* NtsMixtapeMenuUITests.swift in Sources */,
+				A10000C10000000000000003 /* PlaybackProblemUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A50000030000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A50000010000000000000001 /* YtmIOS */;
+			targetProxy = A50000040000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A90000010000000000000001 /* Debug */ = {
@@ -148,7 +392,9 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -168,6 +414,7 @@
 		A90000030000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 34GXVCJRQ2;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -185,6 +432,7 @@
 		A90000040000000000000001 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 34GXVCJRQ2;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -196,6 +444,36 @@
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A90000050000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 34GXVCJRQ2;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.henrypetch.ytmrs.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = YtmIOS;
+			};
+			name = Debug;
+		};
+		A90000060000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 34GXVCJRQ2;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.henrypetch.ytmrs.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = YtmIOS;
 			};
 			name = Release;
 		};
@@ -216,6 +494,15 @@
 			buildConfigurations = (
 				A90000030000000000000001 /* Debug */,
 				A90000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A80000030000000000000001 /* Build configuration list for PBXNativeTarget "YtmUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90000050000000000000001 /* Debug */,
+				A90000060000000000000001 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

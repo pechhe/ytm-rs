@@ -21,6 +21,55 @@ public struct YtmTrack: Hashable, Codable {
     public let album: String?
     public let durationSecs: UInt32?
     public let artURL: String?
+    /// Its entry's id in a playlist (`playlistSetVideoId`): the same song twice in one
+    /// playlist is two entries, and taking one out names it.
+    public let setVideoId: String?
+    /// The first credited artist's page (`UC…`), from the row's runs.
+    public var artistId: String? = nil
+    /// The first credited artist's name, from the row's runs: what to look them up by
+    /// without `artistId` ("Diplo & DJ Fresh" with only DJ Fresh linked: Diplo).
+    public var firstArtist: String? = nil
+}
+
+/// One entry of a playlist.
+public struct PlaylistEntry: Codable, Hashable {
+    public let videoId: String
+    /// YouTube Music's id for this entry (`setVideoId`). Nil when it isn't known (a cache
+    /// from before it was kept, or an add YouTube Music didn't name): such an entry can't be
+    /// taken out until a sync names it.
+    public let setVideoId: String?
+
+    public init(videoId: String, setVideoId: String?) {
+        self.videoId = videoId
+        self.setVideoId = setVideoId
+    }
+
+    /// Whether taking `removed` out of its playlist takes this entry with it.
+    public func isTaken(by removed: PlaylistEntry) -> Bool {
+        if let set = removed.setVideoId { return setVideoId == set }
+        return videoId == removed.videoId
+    }
+}
+
+/// A change made to a playlist here.
+public enum PlaylistChange: Hashable {
+    case added(PlaylistEntry, atStart: Bool)
+    case removed(PlaylistEntry)
+}
+
+extension Array where Element == PlaylistEntry {
+    /// The list with `change` made, unless it has it already: a list YouTube Music read
+    /// after the change, or one it read before, ends the same.
+    public func applying(_ change: PlaylistChange) -> [PlaylistEntry] {
+        switch change {
+        case let .removed(entry):
+            return filter { !$0.isTaken(by: entry) }
+        case let .added(entry, atStart):
+            let listed = contains { e in entry.setVideoId.map { e.setVideoId == $0 } ?? (e.videoId == entry.videoId) }
+            if listed { return self }
+            return atStart ? [entry] + self : self + [entry]
+        }
+    }
 }
 
 public enum YTMError: LocalizedError {
@@ -28,13 +77,15 @@ public enum YTMError: LocalizedError {
     case http(Int)
     case unplayable(String)
     case noVisitor
+    case rejected
 
     public var errorDescription: String? {
         switch self {
-        case .signedOut: return "YouTube Music doesn't recognise this sign-in. Sign out and sign in again."
-        case let .http(code): return "YouTube Music answered \(code)."
+        case .signedOut: return String(localized: "YouTube Music doesn't recognize this sign-in. Sign out and sign in again.")
+        case let .http(code): return String(localized: "YouTube Music answered \(code).")
         case let .unplayable(why): return why
-        case .noVisitor: return "Couldn't reach YouTube Music."
+        case .noVisitor: return String(localized: "Couldn't reach YouTube Music.")
+        case .rejected: return String(localized: "YouTube Music didn't make the change.")
         }
     }
 }
@@ -47,19 +98,12 @@ public final class YTMAPI: @unchecked Sendable {
 
     /// Cookies are sent as given and never stored by the system: URLSession's own cookie
     /// handling would replace the signed-in Cookie header with its jar's.
-    private let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.httpShouldSetCookies = false
-        c.httpCookieAcceptPolicy = .never
-        c.httpCookieStorage = nil
-        c.urlCache = nil
-        c.timeoutIntervalForRequest = 20
-        return URLSession(configuration: c)
-    }()
+    private let session: URLSession
 
     private let lock = NSLock()
     /// The signed-in cookies, `name=value; …`, youtube.com's only.
     private var cookie: String?
+    private var signInGeneration: UInt64 = 0
     /// Which of the browser's signed-in accounts (`X-Goog-AuthUser`), and the brand
     /// channel acted as (`X-Goog-PageId`), read from the page.
     private var sessionIndex = 0
@@ -68,23 +112,38 @@ public final class YTMAPI: @unchecked Sendable {
     private var clientVersion = YTMAPI.fallbackVersion
     private var pageReadAt: Date?
     /// Called with the cookies when Google replaces some of them, to be saved: a copy that
-    /// never takes the new ones is treated as stolen.
+    /// never takes the new ones is treated as stolen. Called under the session lock;
+    /// the handler must not call back into the API.
     public var onCookiesChanged: ((String) -> Void)?
 
-    public init(cookie: String?) {
+    public convenience init(cookie: String?) {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpShouldSetCookies = false
+        c.httpCookieAcceptPolicy = .never
+        c.httpCookieStorage = nil
+        c.urlCache = nil
+        c.timeoutIntervalForRequest = 20
+        self.init(cookie: cookie, session: URLSession(configuration: c))
+    }
+
+    init(cookie: String?, session: URLSession) {
         self.cookie = cookie.map(Self.youtubeOnly)
+        self.session = session
     }
 
     public func setCookie(_ c: String?) {
         lock.withLock {
+            signInGeneration &+= 1
             cookie = c.map(Self.youtubeOnly)
             pageReadAt = nil
+            visitorData = nil
             pageId = nil
             sessionIndex = 0
         }
     }
 
     public var currentCookie: String? { lock.withLock { cookie } }
+    var currentSignInGeneration: UInt64 { lock.withLock { signInGeneration } }
 
     /// `name=value` pairs, once each, from a header that may hold google.com's too.
     public static func youtubeOnly(_ header: String) -> String {
@@ -126,7 +185,7 @@ public final class YTMAPI: @unchecked Sendable {
     }
 
     /// Takes the cookies Google replaced in `response`.
-    private func keep(_ response: URLResponse) {
+    private func keep(_ response: URLResponse, generation: UInt64) {
         guard let http = response as? HTTPURLResponse, let url = http.url else { return }
         let fields = http.allHeaderFields.reduce(into: [String: String]()) { out, kv in
             if let k = kv.key as? String, let v = kv.value as? String { out[k] = v }
@@ -134,8 +193,8 @@ public final class YTMAPI: @unchecked Sendable {
         let set = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
             .filter { $0.domain.hasSuffix("youtube.com") && ($0.expiresDate.map { $0 > Date() } ?? true) && !$0.value.isEmpty }
         guard !set.isEmpty else { return }
-        let changed: String? = lock.withLock {
-            guard let old = cookie else { return nil }
+        lock.withLock {
+            guard signInGeneration == generation, let old = cookie else { return }
             var pairs = old.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
             var updated = false
             for c in set {
@@ -147,18 +206,18 @@ public final class YTMAPI: @unchecked Sendable {
                     updated = true
                 }
             }
-            guard updated else { return nil }
-            cookie = pairs.joined(separator: "; ")
-            return cookie
+            guard updated else { return }
+            let changed = pairs.joined(separator: "; ")
+            cookie = changed
+            onCookiesChanged?(changed)
         }
-        if let changed { onCookiesChanged?(changed) }
     }
 
     /// Reads music.youtube.com's page for the visitor ID, the web client's version and,
     /// signed in, which account and channel the cookies act as. True when it shows signed in.
     @discardableResult
     public func readPage(force: Bool = false) async throws -> Bool {
-        let (fresh, signedCookie) = lock.withLock { (pageReadAt.map { Date().timeIntervalSince($0) < 3600 } ?? false, cookie) }
+        let (fresh, signedCookie, generation) = lock.withLock { (pageReadAt.map { Date().timeIntervalSince($0) < 3600 } ?? false, cookie, signInGeneration) }
         if fresh && !force { return signedCookie != nil }
         var req = URLRequest(url: URL(string: Self.origin + "/")!)
         req.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
@@ -166,10 +225,11 @@ public final class YTMAPI: @unchecked Sendable {
         let consent = "SOCS=CAISAiAD"
         req.setValue(signedCookie.map { Self.value("SOCS", in: $0) == nil ? "\($0); \(consent)" : $0 } ?? consent, forHTTPHeaderField: "Cookie")
         let (data, resp) = try await session.data(for: req)
-        if signedCookie != nil { keep(resp) }
+        if signedCookie != nil { keep(resp, generation: generation) }
         let html = String(decoding: data, as: UTF8.self)
         let loggedIn = html.contains("\"LOGGED_IN\":true")
-        lock.withLock {
+        try lock.withLock {
+            guard generation == signInGeneration else { throw YTMError.signedOut }
             visitorData = Self.between(html, "\"VISITOR_DATA\":\"", "\"").flatMap { $0.isEmpty ? nil : $0 } ?? visitorData
             clientVersion = Self.between(html, "\"INNERTUBE_CLIENT_VERSION\":\"", "\"") ?? clientVersion
             sessionIndex = Self.between(html, "\"SESSION_INDEX\":\"", "\"").flatMap(Int.init) ?? 0
@@ -186,10 +246,21 @@ public final class YTMAPI: @unchecked Sendable {
     /// POSTs `body` to `/youtubei/v1/<endpoint>` as the web client, signed in when there
     /// are cookies.
     public func call(_ endpoint: String, _ body: [String: Any]) async throws -> [String: Any] {
-        if lock.withLock({ pageReadAt == nil }) {
+        try await call(endpoint, body, generation: currentSignInGeneration)
+    }
+
+    private func call(_ endpoint: String, _ body: [String: Any], generation: UInt64) async throws -> [String: Any] {
+        let needsPage = try lock.withLock {
+            guard generation == signInGeneration else { throw YTMError.signedOut }
+            return pageReadAt == nil
+        }
+        if needsPage {
             _ = try? await readPage()
         }
-        let (cookie, index, page, visitor, version) = lock.withLock { (cookie, sessionIndex, pageId, visitorData, clientVersion) }
+        let (cookie, index, page, visitor, version) = try lock.withLock {
+            guard generation == signInGeneration else { throw YTMError.signedOut }
+            return (cookie, sessionIndex, pageId, visitorData, clientVersion)
+        }
         var req = URLRequest(url: URL(string: "\(Self.origin)/youtubei/v1/\(endpoint)?prettyPrint=false")!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -216,12 +287,18 @@ public final class YTMAPI: @unchecked Sendable {
         payload["context"] = ["client": client]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, resp) = try await session.data(for: req)
-        if cookie != nil { keep(resp) }
+        if cookie != nil { keep(resp, generation: generation) }
+        guard lock.withLock({ generation == signInGeneration }) else { throw YTMError.signedOut }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else { throw YTMError.http(code) }
         let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         if cookie != nil, Self.loggedIn(json) == false { throw YTMError.signedOut }
         return json
+    }
+
+    func searchSongs(_ query: String) async throws -> [YtmTrack] {
+        let json = try await call("search", ["query": query, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"])
+        return Self.tracks(in: json)
     }
 
     /// What the response says of the sign-in (`logged_in` in its tracking parameters).
@@ -280,20 +357,93 @@ public final class YTMAPI: @unchecked Sendable {
 
     /// Every row of a list, page after page (`maxPages` at most).
     public func browseList(_ browseId: String, maxPages: Int = 100) async throws -> [Any] {
-        var (rows, token) = Self.listPage(try await call("browse", ["browseId": browseId]))
+        try await browsePages(browseId, maxPages: maxPages).rows
+    }
+
+    /// A list's first page as it came, and every row of it.
+    private func browsePages(_ browseId: String, maxPages: Int = 100) async throws -> (first: [String: Any], rows: [Any]) {
+        let generation = currentSignInGeneration
+        let first = try await call("browse", ["browseId": browseId], generation: generation)
+        var (rows, token) = Self.listPage(first)
         var seen = Set<String>()
         for _ in 1..<maxPages {
             guard let t = token, seen.insert(t).inserted else { break }
-            let next = Self.listPage(try await call("browse", ["continuation": t]))
+            let next = Self.listPage(try await call("browse", ["continuation": t], generation: generation))
             rows += next.rows
             token = next.token
         }
-        return rows
+        return (first, rows)
     }
 
-    /// The songs of a playlist (`LM`: Liked Music), in order.
-    public func playlistTracks(_ id: String) async throws -> [YtmTrack] {
-        Self.tracks(in: try await browseList("VL" + id))
+    /// The songs of a playlist (`LM`: Liked Music), in order, and whether it's the
+    /// account's own (its page has the editable header), so songs can come out of it.
+    public func playlistTracks(_ id: String) async throws -> (tracks: [YtmTrack], own: Bool) {
+        let (first, rows) = try await browsePages("VL" + id)
+        let own = Self.dig(first, ["contents", "twoColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents", 0, "musicEditablePlaylistDetailHeaderRenderer"]) != nil
+        return (Self.tracks(in: rows), own)
+    }
+
+    // MARK: - Library edits (`src/ytm.rs`: `set_like`, `add_videos`, `remove_videos`)
+
+    #if YTM_LIBRARY_SIGN_IN_PROBE
+    // Pause the probe after the client's executor hop, before building the request.
+    var pauseBeforeEdit: (@Sendable () async -> Void)?
+    #endif
+
+    /// A change the response says didn't happen.
+    @discardableResult
+    private func edit(_ endpoint: String, _ body: [String: Any], generation: UInt64) async throws -> [String: Any] {
+        #if YTM_LIBRARY_SIGN_IN_PROBE
+        await pauseBeforeEdit?()
+        #endif
+        let json = try await call(endpoint, body, generation: generation)
+        if let status = json["status"] as? String, !status.contains("SUCCEEDED") {
+            throw YTMError.rejected
+        }
+        return json
+    }
+
+    /// Likes or un-likes a song for the signed-in account.
+    func setLike(videoId: String, like: Bool, generation: UInt64) async throws {
+        try await edit(like ? "like/like" : "like/removelike", ["target": ["videoId": videoId]], generation: generation)
+    }
+
+    /// Adds a song to a playlist, unless it's there already. The new entry's
+    /// `setVideoId`, when the response names one.
+    func addToPlaylist(_ playlistId: String, videoId: String, generation: UInt64) async throws -> String? {
+        let json = try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
+            ["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId, "dedupeOption": "DEDUPE_OPTION_DROP_DUPLICATE"],
+        ]], generation: generation)
+        return Self.addedSetVideoId(json, videoId: videoId)
+    }
+
+    /// The entry an add made, from `playlistEditResults`.
+    static func addedSetVideoId(_ json: [String: Any], videoId: String) -> String? {
+        let results = (json["playlistEditResults"] as? [[String: Any]]) ?? []
+        return results.lazy.compactMap { r -> String? in
+            guard let added = r["playlistEditVideoAddedResultData"] as? [String: Any],
+                  (added["videoId"] as? String).map({ $0 == videoId }) ?? true
+            else { return nil }
+            return added["setVideoId"] as? String
+        }.first
+    }
+
+    /// Makes a private playlist of `videoIds`, as the desktop app's `create_playlist_with`
+    /// does: its id.
+    func createPlaylist(_ title: String, videoIds: [String], generation: UInt64) async throws -> String {
+        // YouTube Music refuses titles with these in.
+        let title = String(title.filter { $0 != "<" && $0 != ">" })
+        let json = try await edit("playlist/create", ["title": title, "description": "", "privacyStatus": "PRIVATE", "videoIds": videoIds], generation: generation)
+        guard let id = json["playlistId"] as? String, !id.isEmpty else { throw YTMError.rejected }
+        return id
+    }
+
+    /// Takes one entry out of a playlist, as the desktop app's `remove_videos` does. Only
+    /// that entry: the same song elsewhere in the playlist stays.
+    func removeFromPlaylist(_ playlistId: String, videoId: String, setVideoId: String, generation: UInt64) async throws {
+        try await edit("browse/edit_playlist", ["playlistId": playlistId, "actions": [
+            ["action": "ACTION_REMOVE_VIDEO", "removedVideoId": videoId, "setVideoId": setVideoId],
+        ]], generation: generation)
     }
 
     /// The playlists saved in the library, Liked Music among them.
@@ -313,14 +463,15 @@ public final class YTMAPI: @unchecked Sendable {
         return parts.reduce(0) { $0 * 60 + $1 }
     }
 
-    /// The songs in a response, in order, once each.
+    /// The songs in a response, in order: each of a playlist's entries (a song can be in
+    /// one twice), other lists' songs once each.
     public static func tracks(in node: Any) -> [YtmTrack] {
         var out: [YtmTrack] = []
         var seen = Set<String>()
         func walk(_ obj: Any) {
             if let dict = obj as? [String: Any] {
                 if let item = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
-                    if let t = track(item), seen.insert(t.videoId).inserted { out.append(t) }
+                    if let t = track(item), seen.insert(t.setVideoId ?? t.videoId).inserted { out.append(t) }
                     return
                 }
                 for v in dict.values { walk(v) }
@@ -334,7 +485,8 @@ public final class YTMAPI: @unchecked Sendable {
 
     static func track(_ item: [String: Any]) -> YtmTrack? {
         let overlayId = ((((((item["overlay"] as? [String: Any])?["musicItemThumbnailOverlayRenderer"] as? [String: Any])?["content"] as? [String: Any])?["musicPlayButtonRenderer"] as? [String: Any])?["playNavigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any])?["videoId"] as? String
-        guard let videoId = ((item["playlistItemData"] as? [String: Any])?["videoId"] as? String) ?? overlayId, !videoId.isEmpty else { return nil }
+        let itemData = item["playlistItemData"] as? [String: Any]
+        guard let videoId = (itemData?["videoId"] as? String) ?? overlayId, !videoId.isEmpty else { return nil }
         let cols = (item["flexColumns"] as? [[String: Any]]) ?? []
         func col(_ i: Int) -> [[String: Any]] {
             guard i < cols.count else { return [] }
@@ -362,7 +514,32 @@ public final class YTMAPI: @unchecked Sendable {
             duration = secs(runsText((fixed["musicResponsiveListItemFixedColumnRenderer"] as? [String: Any])?["text"]))
         }
         let thumbs = ((((item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]) ?? []
-        return YtmTrack(videoId: videoId, title: title, artist: artist, album: album, durationSecs: duration, artURL: thumbs.last?["url"] as? String)
+        let setVideoId = (itemData?["playlistSetVideoId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let credit = credit(in: cols.indices.dropFirst().flatMap { col($0) })
+        return YtmTrack(videoId: videoId, title: title, artist: artist, album: album, durationSecs: duration, artURL: thumbs.last?["url"] as? String,
+                        setVideoId: setVideoId, artistId: credit.artistId, firstArtist: credit.names.first)
+    }
+
+    /// The first credited artist's page (`UC…`) in a row's runs, if they're linked.
+    static func artistId(in runs: [[String: Any]]) -> String? { credit(in: runs).artistId }
+
+    /// The artists a song's credit names, in order, linked or not, and the first one's page
+    /// (`UC…`) only if that one is linked: the part of the runs between "•"s with an artist's
+    /// link in it. "DJ Fresh & Diplo" with only Diplo linked has no id, never Diplo's. As the
+    /// core's `credit_links`, a run between names (",", "&", or a word between two linked
+    /// names) isn't one.
+    static func credit(in runs: [[String: Any]]) -> (names: [String], artistId: String?) {
+        let isArtist = { (run: [String: Any]) in browse(run)?.type == "MUSIC_PAGE_TYPE_ARTIST" }
+        let parts = runs.split { ($0["text"] as? String)?.trimmingCharacters(in: .whitespaces) == "•" }
+        guard let part = parts.first(where: { $0.contains(where: isArtist) }).map(Array.init) else { return ([], nil) }
+        let linked = { (i: Int) in part.indices.contains(i) && part[i]["navigationEndpoint"] != nil }
+        let names = part.indices.filter { i in
+            let text = part[i]["text"] as? String ?? ""
+            let joins = !linked(i) && (!text.contains { $0.isLetter || $0.isNumber } || (linked(i - 1) && linked(i + 1)))
+            return !joins && !text.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        let id = names.first.flatMap { isArtist(part[$0]) ? browse(part[$0])?.id : nil }.flatMap { $0.hasPrefix("UC") ? $0 : nil }
+        return (names.compactMap { (part[$0]["text"] as? String)?.trimmingCharacters(in: .whitespaces) }, id)
     }
 
     /// The playlists in a library page (Liked Music among them).
@@ -433,4 +610,247 @@ public final class YTMAPI: @unchecked Sendable {
         }
         return url
     }
+}
+
+// MARK: - Artists (`src/ytm.rs`: `artist`, `set_subscribed`)
+
+/// An album, single or EP on an artist's page.
+public struct YtmRelease: Hashable, Identifiable {
+    /// Its page (`MPREb_…`).
+    public let id: String
+    public let title: String
+    /// "Album", "Single" or "EP"; an artist's Albums shelf leaves it out, so "Album" there.
+    public let kind: String
+    public let year: Int?
+    public let artURL: String?
+    /// The playlist its songs play from (`OLAK5uy_…`).
+    public let playlistId: String?
+    public let explicit: Bool
+    /// The shelf it's from names its kind alone ("Albums"), not two ("Singles & EPs").
+    public var kindSaid = false
+
+    /// Its line, the year before the artist so a cut-off end loses the artist: "Album ·
+    /// 2025 · Charli XCX". On its artist's page (no `artist`), without the kind where its
+    /// shelf says it alone: "2025" from Albums, "Single · 2025" from Singles & EPs.
+    public func line(artist: String? = nil) -> String {
+        [artist == nil && kindSaid ? nil : kind, year.map(String.init), artist].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// An artist found by searching.
+public struct YtmArtistSummary: Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let artURL: String?
+}
+
+/// What an artist's page shows.
+public struct YtmArtist: Hashable {
+    public let id: String
+    public let name: String
+    /// The wide photo across the top of the page, the largest offered.
+    public let photoURL: String?
+    /// The channel a Subscribe follows, and whether the account does.
+    public let channelId: String?
+    public var subscribed: Bool
+    public let subscribers: String?
+    /// Their station: the mix YouTube Music starts from the page.
+    public let radio: (playlistId: String, videoId: String?, params: String?)?
+    public let topSongs: [YtmTrack]
+    /// Every top song, as a playlist (the page lists five).
+    public let topSongsPlaylistId: String?
+    public let albums: [YtmRelease]
+    public let singles: [YtmRelease]
+
+    public static func == (a: YtmArtist, b: YtmArtist) -> Bool {
+        a.id == b.id && a.subscribed == b.subscribed && a.topSongs == b.topSongs && a.albums == b.albums && a.singles == b.singles
+    }
+
+    public func hash(into h: inout Hasher) { h.combine(id) }
+
+    /// The release to feature: the newest album, or the newest single without one. Of the
+    /// same year, the first listed (YouTube Music lists the latest first). True for a single.
+    public var featured: (release: YtmRelease, single: Bool)? {
+        func newest(_ list: [YtmRelease]) -> YtmRelease? {
+            list.reduce(nil) { best, r in
+                guard let best else { return r }
+                return (r.year ?? 0) > (best.year ?? 0) ? r : best
+            }
+        }
+        if let a = newest(albums) { return (a, false) }
+        return newest(singles).map { ($0, true) }
+    }
+}
+
+extension YTMAPI {
+    /// An artist's page (`UC…`).
+    public func artist(_ browseId: String) async throws -> YtmArtist {
+        Self.artist(id: browseId, from: try await call("browse", ["browseId": browseId]))
+    }
+
+    /// Artists matching `query`, best first.
+    public func searchArtists(_ query: String) async throws -> [YtmArtistSummary] {
+        let json = try await call("search", ["query": query, "params": "EgWKAQIgAWoMEAMQBBAJEAoQBRAV"])
+        return Self.artists(in: json)
+    }
+
+    /// The artist a song credits by `name` alone, its first artist's where the credit's runs
+    /// told it ("Diplo" of "Diplo & DJ Fresh"), else its whole credit (a song kept from
+    /// before either was): an artist of exactly that name ("Tyler, The Creator"), else of
+    /// its first name of several ("Doja Cat, The Weeknd": Doja Cat), else the best match.
+    public func findArtist(named name: String) async throws -> YtmArtistSummary? {
+        let found = try await searchArtists(name)
+        if let exact = Self.named(name, in: found) { return exact }
+        let first = name.components(separatedBy: ", ").first ?? name
+        if first != name, let exact = Self.named(first, in: try await searchArtists(first)) { return exact }
+        return found.first
+    }
+
+    static func named(_ name: String, in found: [YtmArtistSummary]) -> YtmArtistSummary? {
+        found.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    /// A release's songs from its page (`MPREb_…`), for one whose playlist isn't known.
+    /// Its rows leave out an artist the release is by, and covers: those are `artist`'s,
+    /// and the release's.
+    public func releaseTracks(_ browseId: String, title: String, artist: String, artistId: String?, artURL: String?) async throws -> [YtmTrack] {
+        Self.releaseTracks(in: try await call("browse", ["browseId": browseId]), title: title, artist: artist, artistId: artistId, artURL: artURL)
+    }
+
+    static func releaseTracks(in json: [String: Any], title: String, artist: String, artistId: String?, artURL: String?) -> [YtmTrack] {
+        tracks(in: json).map { t in
+            let credited = !t.artist.isEmpty
+            return YtmTrack(videoId: t.videoId, title: t.title, artist: credited ? t.artist : artist, album: title,
+                            durationSecs: t.durationSecs, artURL: t.artURL ?? artURL, setVideoId: nil,
+                            artistId: credited ? t.artistId : artistId, firstArtist: credited ? t.firstArtist : nil)
+        }
+    }
+
+    /// The songs of a station: `next` with its playlist, as the web player starts it.
+    public func station(playlistId: String, videoId: String?, params: String?) async throws -> [YtmTrack] {
+        var body: [String: Any] = ["playlistId": playlistId, "isAudioOnly": true]
+        if let videoId { body["videoId"] = videoId }
+        if let params { body["params"] = params }
+        return Self.panelTracks(in: try await call("next", body))
+    }
+
+    /// Subscribes the account to a channel, or stops; a response that says it didn't
+    /// happen throws.
+    func setSubscribed(channelId: String, _ on: Bool, generation: UInt64) async throws {
+        try await edit(on ? "subscription/subscribe" : "subscription/unsubscribe", ["channelIds": [channelId]], generation: generation)
+    }
+
+    static func thumbs(_ node: Any?) -> [[String: Any]] {
+        (dig(node, ["musicThumbnailRenderer", "thumbnail", "thumbnails"]) as? [[String: Any]]) ?? []
+    }
+
+    /// The page a run or item opens, and its type.
+    static func browse(_ node: Any?) -> (id: String, type: String?)? {
+        guard let b = dig(node, ["navigationEndpoint", "browseEndpoint"]) as? [String: Any], let id = b["browseId"] as? String else { return nil }
+        return (id, dig(b, ["browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig", "pageType"]) as? String)
+    }
+
+    static func artist(id: String, from json: [String: Any]) -> YtmArtist {
+        let header = (dig(json, ["header", "musicImmersiveHeaderRenderer"]) ?? dig(json, ["header", "musicVisualHeaderRenderer"])) as? [String: Any] ?? [:]
+        let photo = thumbs(header["thumbnail"]).max { ($0["width"] as? Int ?? 0) < ($1["width"] as? Int ?? 0) }?["url"] as? String
+        let sub = dig(header, ["subscriptionButton", "subscribeButtonRenderer"]) as? [String: Any]
+        let radio = (dig(header, ["startRadioButton", "buttonRenderer", "navigationEndpoint", "watchEndpoint"])
+            ?? dig(header, ["startRadioButton", "buttonRenderer", "navigationEndpoint", "watchPlaylistEndpoint"])) as? [String: Any]
+        let sections = (dig(json, ["contents", "singleColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents"]) as? [[String: Any]]) ?? []
+        var top: [YtmTrack] = []
+        var topList: (id: String, type: String?)?
+        var albums: [YtmRelease] = []
+        var singles: [YtmRelease] = []
+        for section in sections {
+            if let shelf = section["musicShelfRenderer"] as? [String: Any] {
+                // Top songs: each row's album is the run that opens one, not the play count.
+                top = ((shelf["contents"] as? [[String: Any]]) ?? []).compactMap { row in
+                    guard let item = row["musicResponsiveListItemRenderer"] as? [String: Any], let t = track(item) else { return nil }
+                    let runs = ((item["flexColumns"] as? [[String: Any]]) ?? []).flatMap {
+                        (dig($0, ["musicResponsiveListItemFlexColumnRenderer", "text", "runs"]) as? [[String: Any]]) ?? []
+                    }
+                    let album = runs.first { browse($0)?.type == "MUSIC_PAGE_TYPE_ALBUM" }?["text"] as? String
+                    return YtmTrack(videoId: t.videoId, title: t.title, artist: t.artist, album: album, durationSecs: t.durationSecs, artURL: t.artURL,
+                                    setVideoId: nil, artistId: t.artistId, firstArtist: t.firstArtist)
+                }
+                topList = browse(dig(shelf, ["title", "runs", 0])) ?? browse(["navigationEndpoint": dig(shelf, ["bottomEndpoint"]) ?? [:]])
+            } else if let shelf = section["musicCarouselShelfRenderer"] as? [String: Any] {
+                let title = runsText(dig(shelf, ["header", "musicCarouselShelfBasicHeaderRenderer", "title"]))
+                guard title == "Albums" || title.hasPrefix("Singles") else { continue }
+                let items = ((shelf["contents"] as? [[String: Any]]) ?? []).compactMap { $0["musicTwoRowItemRenderer"] as? [String: Any] }
+                let releases = items.compactMap { r -> YtmRelease? in
+                    guard let page = browse(r), page.type == "MUSIC_PAGE_TYPE_ALBUM" else { return nil }
+                    let parts = runsText(r["subtitle"]).components(separatedBy: " • ")
+                    let kind = parts.count > 1 ? parts[0] : (title == "Albums" ? "Album" : "Single")
+                    let explicit = ((r["subtitleBadges"] as? [[String: Any]]) ?? []).contains {
+                        dig($0, ["musicInlineBadgeRenderer", "icon", "iconType"]) as? String == "MUSIC_EXPLICIT_BADGE"
+                    }
+                    return YtmRelease(
+                        id: page.id, title: runsText(r["title"]), kind: kind, year: parts.last.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) },
+                        artURL: thumbs(r["thumbnailRenderer"]).last?["url"] as? String,
+                        playlistId: dig(r, ["thumbnailOverlay", "musicItemThumbnailOverlayRenderer", "content", "musicPlayButtonRenderer", "playNavigationEndpoint", "watchPlaylistEndpoint", "playlistId"]) as? String,
+                        explicit: explicit,
+                        kindSaid: !title.contains(" ")
+                    )
+                }
+                if title == "Albums" { albums = releases } else { singles = releases }
+            }
+        }
+        let listId = topList.map { $0.id.hasPrefix("VL") ? String($0.id.dropFirst(2)) : $0.id }
+        return YtmArtist(
+            id: id, name: runsText(header["title"]), photoURL: photo,
+            channelId: sub?["channelId"] as? String, subscribed: sub?["subscribed"] as? Bool ?? false,
+            subscribers: runsText(sub?["subscriberCountText"]).nilIfEmpty,
+            radio: (radio?["playlistId"] as? String).map { ($0, radio?["videoId"] as? String, radio?["params"] as? String) },
+            topSongs: top, topSongsPlaylistId: listId,
+            albums: albums, singles: singles
+        )
+    }
+
+    /// The artists in a search response.
+    static func artists(in json: [String: Any]) -> [YtmArtistSummary] {
+        var out: [YtmArtistSummary] = []
+        var seen = Set<String>()
+        func walk(_ obj: Any) {
+            if let dict = obj as? [String: Any] {
+                if let item = (dict["musicResponsiveListItemRenderer"] ?? dict["musicCardShelfRenderer"]) as? [String: Any] {
+                    if let page = browse(item), page.type == "MUSIC_PAGE_TYPE_ARTIST", seen.insert(page.id).inserted {
+                        let name = (dig(item, ["flexColumns", 0, "musicResponsiveListItemFlexColumnRenderer", "text"]).map(runsText) ?? runsText(item["title"]))
+                        out.append(YtmArtistSummary(id: page.id, name: name, artURL: thumbs(item["thumbnail"]).last?["url"] as? String))
+                    }
+                    return
+                }
+                for v in dict.values { walk(v) }
+            } else if let arr = obj as? [Any] {
+                for v in arr { walk(v) }
+            }
+        }
+        walk(json)
+        return out
+    }
+
+    /// The songs of a queue (`next`'s playlist panel).
+    static func panelTracks(in json: [String: Any]) -> [YtmTrack] {
+        let rows = (dig(json, ["contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer", "watchNextTabbedResultsRenderer", "tabs", 0, "tabRenderer", "content", "musicQueueRenderer", "content", "playlistPanelRenderer", "contents"]) as? [[String: Any]]) ?? []
+        return rows.compactMap { row in
+            guard let v = (row["playlistPanelVideoRenderer"] ?? dig(row, ["playlistPanelVideoWrapperRenderer", "primaryRenderer", "playlistPanelVideoRenderer"])) as? [String: Any],
+                  let id = v["videoId"] as? String else { return nil }
+            let byline = (dig(v, ["longBylineText", "runs"]) as? [[String: Any]]) ?? []
+            // The whole credit, linked or not: an unlinked first name stays first.
+            let credit = credit(in: byline)
+            let artist = credit.names.joined(separator: ", ")
+            let album = byline.first { browse($0)?.type == "MUSIC_PAGE_TYPE_ALBUM" }?["text"] as? String
+            return YtmTrack(
+                videoId: id, title: runsText(v["title"]),
+                artist: artist.isEmpty ? (byline.first?["text"] as? String ?? "") : artist,
+                album: album, durationSecs: secs(runsText(v["lengthText"])),
+                artURL: (dig(v, ["thumbnail", "thumbnails"]) as? [[String: Any]])?.last?["url"] as? String, setVideoId: nil,
+                artistId: credit.artistId, firstArtist: credit.names.first
+            )
+        }
+    }
+}
+
+extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

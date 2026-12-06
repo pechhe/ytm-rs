@@ -93,14 +93,14 @@ struct Entry {
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
 /// As Settings titles them, in this run's language: a search for one finds it there.
-fn sections() -> [(&'static str, SettingsTab); 30] {
+fn sections() -> [(&'static str, SettingsTab); SettingsTab::ALL.len() + 12] {
     use SettingsTab::*;
-    let mut all = [("", Account); 30];
+    let mut all = [("", Account); SettingsTab::ALL.len() + 12];
     // Each category as itself, then the sections that aren't named as theirs.
     for (slot, tab) in all.iter_mut().zip(SettingsTab::ALL) {
         *slot = (tab.label(), tab);
     }
-    all[18..].copy_from_slice(&[
+    all[SettingsTab::ALL.len()..].copy_from_slice(&[
         (tr!("settings-playback-speed"), Playback),
         (tr!("settings-lyrics-timing"), Lyrics),
         (tr!("settings-lyrics-sources"), Lyrics),
@@ -172,7 +172,6 @@ fn entries(app: &App) -> Vec<Entry> {
         }
     }
     add(Group::Pages, Command::Go(Page::Jam), crate::tr!("nav-listen-together"), "", icon::USERS);
-    add(Group::Pages, Command::Go(Page::SmartPlaylists), crate::tr!("smart-title"), "", icon::SPARKLES);
     add(Group::Pages, Command::Go(Page::Radio), crate::tr!("radio-title"), "", icon::RADIO);
     add(Group::Pages, Command::Go(Page::Uploader), crate::tr!("uploader-title"), "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Transfer), crate::tr!("transfer-title"), "", icon::UPLOAD);
@@ -186,7 +185,7 @@ fn entries(app: &App) -> Vec<Entry> {
     }
     let cards = app.library.as_ref().map(|l| l.playlists.as_slice()).or(app.sidebar_cache.as_deref()).unwrap_or_default();
     // Pinned first, as in the sidebar.
-    let lists: Vec<_> = super::collections::pinned_first(&app.pinned, cards, 0..cards.len()).into_iter().map(|i| &cards[i]).filter(|c| !matches!(c.target, Target::Song(_))).collect();
+    let lists: Vec<_> = super::collections::pinned_first(&app.pinned, cards, 0..cards.len()).into_iter().map(|i| &cards[i]).filter(|c| !matches!(c.target, Target::Song(_)) && !app.smart_ui.is_mirror(&c.target)).collect();
     for c in &lists {
         add(Group::Playlists, Command::Open(c.target.clone()), &c.title, "", icon::LIST_MUSIC);
     }

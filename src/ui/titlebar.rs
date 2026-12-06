@@ -315,10 +315,17 @@ pub fn notch_button(ui: &mut Ui, glyph: char, size: f32, name: &str, on: bool) -
     resp
 }
 
+/// The room a [`notch_chip`] takes, to tell beforehand whether a row of them fits.
+pub fn notch_chip_width(ui: &Ui, label: &str) -> f32 {
+    ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(12.5), Color32::PLACEHOLDER).size().x + NOTCH_CHIP_PAD
+}
+
+const NOTCH_CHIP_PAD: f32 = 22.0;
+
 /// A chip that fits a notch: white while `selected`.
 pub fn notch_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(12.5), Color32::PLACEHOLDER);
-    let (r, resp) = ui.allocate_exact_size(vec2(text.size().x + 22.0, NOTCH_BUTTON.y), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(text.size().x + NOTCH_CHIP_PAD, NOTCH_BUTTON.y), Sense::click());
     let resp = super::widgets::named(resp, label).on_hover_cursor(CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);

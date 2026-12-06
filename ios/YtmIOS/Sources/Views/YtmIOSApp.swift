@@ -2,119 +2,235 @@ import SwiftUI
 
 @main
 struct YtmIOSApp: App {
-    @StateObject private var store = YtmCoreStore()
+    @UIApplicationDelegateAdaptor(YtmAppDelegate.self) private var appDelegate
+    @StateObject private var store = YtmCoreStore(directory: Self.libraryDirectory)
     @StateObject private var client = YTMClient()
     @StateObject private var player = DjAudioEngine()
+    @StateObject private var radio = RadioModel()
+    @StateObject private var handoff = HandoffModel.app()
+    @StateObject private var welcome = WelcomeModel()
+    @ObservedObject private var alerts = RadioAlerts.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
-        WindowGroup {
-            RootTabView()
+        WindowGroup("Peach Music") {
+            root
+                // The welcome the first time, and the splash at each launch, over the app.
+                .overlay { WelcomeGate() }
+                .environmentObject(welcome)
                 .environmentObject(store)
                 .environmentObject(client)
                 .environmentObject(player)
-                .preferredColorScheme(.dark)
+                .environmentObject(radio)
+                .environmentObject(handoff)
+                .environmentObject(alerts)
+                .onChange(of: scenePhase, initial: true) { old, phase in
+                    handoff.setActive(phase != .background)
+                    // Back in the app: the followed shows' notifications are brought up to
+                    // date; leaving it, background app refresh keeps them going.
+                    if phase == .active, old != .active { alerts.reschedule() }
+                    if phase == .background { RadioAlerts.scheduleBackgroundRefresh() }
+                }
                 .onAppear {
                     player.bind(store: store, client: client)
+                    if Self.libraryDirectory == nil { store.removeRadioFixtures() }
+                    #if DEBUG
+                    RadioSample.seed(store: store)
+                    #endif
+                    radio.bind(store: store)
+                    alerts.bind(store: store, radio: radio)
+                    handoff.bind(HandoffAppPlayback(player: player, radio: radio, store: store))
+                    #if DEBUG
+                    alerts.openAfterLaunch()
+                    if ProcessInfo.processInfo.arguments.contains("--radio-debug") { return }
+                    if Demo.isOn {
+                        Demo.seed(store: store, client: client, player: player)
+                        if Demo.radio, let station = radio.stations.first(where: { Demo.station == nil || $0.name == Demo.station }) {
+                            radio.tune(Demo.broken ? Demo.brokenStation(station) : station)
+                            radio.setCapturing(Demo.capture)
+                            if Demo.rewind {
+                                Task { try? await Task.sleep(for: .seconds(40)); radio.rewind() }
+                            }
+                            if Demo.scrub {
+                                Task {
+                                    let steps: [() -> Void] = [radio.pause, radio.resume, { radio.rewind() }, radio.pause, radio.resume, radio.goLive]
+                                    try? await Task.sleep(for: .seconds(40))
+                                    for step in steps {
+                                        step()
+                                        try? await Task.sleep(for: .seconds(5))
+                                    }
+                                }
+                            }
+                        }
+                        return
+                    }
+                    #endif
                     if client.isSignedIn {
                         Task { await client.syncLibrary(into: store) }
                     }
                 }
         }
     }
-}
 
-struct RootTabView: View {
-    @EnvironmentObject private var player: DjAudioEngine
-    @State private var showNowPlaying = false
+    /// The app's own library, but a separate one for a Debug run with fixtures, so they never
+    /// reach the real library, nor a Release build installed over this one.
+    static var libraryDirectory: URL? {
+        #if DEBUG
+        Fixtures.directory
+        #else
+        nil
+        #endif
+    }
 
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            TabView {
-                LibraryView()
-                    .tabItem { Label("Library", systemImage: "music.note.list") }
-
-                SmartPlaylistsView()
-                    .tabItem { Label("Smart", systemImage: "sparkles") }
-
-                SearchView()
-                    .tabItem { Label("Search", systemImage: "magnifyingglass") }
-
-                SettingsView()
-                    .tabItem { Label("Settings", systemImage: "gearshape") }
-            }
-            .tint(.pink)
-
-            if let track = player.currentTrack {
-                MiniPlayerBar(track: track)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 54)
-                    .onTapGesture { showNowPlaying = true }
-            }
+    @ViewBuilder private var root: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--radio-debug") {
+            RadioDebugView()
+        } else {
+            RootView()
         }
-        .sheet(isPresented: $showNowPlaying) {
-            NowPlayingSheet()
-        }
+        #else
+        RootView()
+        #endif
     }
 }
 
-struct MiniPlayerBar: View {
-    @EnvironmentObject private var player: DjAudioEngine
-    let track: TrackRecordDTO
-
-    var body: some View {
-        HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.pink.opacity(0.22))
-                .frame(width: 42, height: 42)
-                .overlay(Image(systemName: player.djMixEnabled ? "waveform.circle.fill" : "music.note").foregroundStyle(.pink))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                if let banner = player.statusBanner {
-                    Text(banner)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .lineLimit(2)
-                } else {
-                HStack(spacing: 6) {
-                        Text(track.artist)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if let bpm = track.bpm {
-                            Text("\(Int(bpm.rounded())) BPM\(track.musical_key.map { " · \($0)" } ?? "")")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.pink)
-                        }
-                    }
-                }
-            }
-
-            Spacer()
-
-            Button {
-                player.togglePlayPause()
-            } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.title3)
-                    .foregroundStyle(.primary)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                player.next(manual: true)
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+#if DEBUG
+/// Runs that seed fixtures (`-YtmDemo`, `-YtmRadioSample`) keep their library apart from the
+/// app's own: a launch without those flags, or any Release build, never sees what they saved.
+enum Fixtures {
+    static var directory: URL? {
+        guard Demo.isOn || RadioSample.isOn else { return nil }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ytm-rs-fixtures", isDirectory: true)
     }
 }
+
+/// Screenshot runs, without signing in or playing audio: `-YtmDemo YES` fills the fixtures
+/// library with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
+/// `-YtmDemoPanel library|playlist|smart|search|settings|radio|menu|dj|queue` what's open,
+/// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song;
+/// `-YtmDemoCapture YES` switches "What's this song?" on, and `-YtmDemoRewind YES` goes back
+/// 30 s once 40 s are held; `-YtmDemoScrub YES` instead, from 40 s in, pauses, plays, goes
+/// back 30 s, pauses, plays and goes live, 5 s apart, for the rewind bars' measurements.
+/// `-YtmDemoBroken YES` makes it fail for real: a song that won't load is played, or the
+/// station's stream can't be reached. `-YtmDemoAudioBusy YES` plays the song, and the
+/// system refuses the audio session the first time it's asked, as when a call or another
+/// app holds it; play asks again. `-YtmDemoIdle YES` queues nothing, so nothing is playing.
+enum Demo {
+    static var isOn: Bool { UserDefaults.standard.bool(forKey: "YtmDemo") }
+    static var panel: String? { UserDefaults.standard.string(forKey: "YtmDemoPanel") }
+    static var radio: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRadio") }
+    static var capture: Bool { UserDefaults.standard.bool(forKey: "YtmDemoCapture") }
+    static var rewind: Bool { UserDefaults.standard.bool(forKey: "YtmDemoRewind") }
+    static var scrub: Bool { UserDefaults.standard.bool(forKey: "YtmDemoScrub") }
+    static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
+    static var audioBusy: Bool { UserDefaults.standard.bool(forKey: "YtmDemoAudioBusy") }
+    static var idle: Bool { UserDefaults.standard.bool(forKey: "YtmDemoIdle") }
+    /// `-YtmDemoStation <name>`: the station `-YtmDemoRadio` tunes in, rather than the first.
+    static var station: String? { UserDefaults.standard.string(forKey: "YtmDemoStation") }
+    /// `-YtmDemoRadioPage stations|tape|nts`: the Radio page shown, rather than On air.
+    static var radioPage: String? { UserDefaults.standard.string(forKey: "YtmDemoRadioPage") }
+    /// On NTS, `-YtmDemoNts episodes` scrolls to the episodes; `-YtmDemoNts <episode path>`
+    /// opens that episode, and `-YtmDemoNtsPlaylist YES` then its playlist, matched for
+    /// real (signed out) and never saved.
+    static var nts: String? { UserDefaults.standard.string(forKey: "YtmDemoNts") }
+    static var ntsPlaylist: Bool { UserDefaults.standard.bool(forKey: "YtmDemoNtsPlaylist") }
+
+    /// The station, at an address that can't resolve.
+    static func brokenStation(_ station: RadioStation) -> RadioStation {
+        RadioStation(name: station.name, url: "https://stream.invalid/live", about: station.about, added: false, logo: station.logo)
+    }
+    static let searchQuery = "e"
+    /// `-YtmDemoArtist <UC… id or name>`: the artist page opened over the area;
+    /// `-YtmDemoArtist song:<video id>`, one of `twoNamesakes`' artist, as Go to Artist opens it.
+    @MainActor static func artist(in store: YtmCoreStore) -> ArtistRoute? {
+        guard isOn, let a = UserDefaults.standard.string(forKey: "YtmDemoArtist"), !a.isEmpty else { return nil }
+        if a.hasPrefix("song:") {
+            store.upsertTracks(twoNamesakes)
+            return store.tracks.first { $0.video_id == a.dropFirst(5) }.flatMap { ArtistRoute.of($0.toInput()) }
+        }
+        return a.hasPrefix("UC") && !a.contains(" ") ? ArtistRoute(browseId: a, name: "") : ArtistRoute(browseId: nil, name: a)
+    }
+
+    /// Songs by two artists both called Phoenix (the French band, a Romanian one), kept
+    /// with their artists' ids as a search or a library sync keeps them.
+    static let twoNamesakes = [
+        TrackInputDTO(video_id: "QXtfX050l9k", title: "Lisztomania", artist: "Phoenix", album: "Wolfgang Amadeus Phoenix", duration_secs: 242,
+                      art_url: "https://yt3.googleusercontent.com/atX0HYZyj-i1Wce_xYDBQN0RpA4bd2ae-eiF5ovyAVvJSACnVLnAn2Q5Yi1ulA0ON4PCrOlCrN3h0kI=w120-h120-l90-rj",
+                      is_upload: false, artist_id: "UCAoGVyUtK3AHYwjJ0xDFbFw"),
+        TrackInputDTO(video_id: "hyPohAVa980", title: "Numai una", artist: "Phoenix", album: "În umbra marelui urs", duration_secs: 344,
+                      art_url: "https://yt3.googleusercontent.com/4JBoHTr3faDhvqEg1J5DHh7Ph5HrkriCEevaDmLzFrJVMqRYY7RIO5DJCoc8JQrC1-P2aoNoMx-NSqSzPQ=w120-h120-l90-rj",
+                      is_upload: false, artist_id: "UCoeZmQNRj50SU1ggwNQR5bA"),
+    ]
+
+    /// Now Playing opens over the area unless the panel is an area or a playlist.
+    static var opensNowPlaying: Bool {
+        isOn && [nil, "menu", "dj", "queue"].contains(panel)
+    }
+
+    static var area: Area? {
+        guard isOn else { return nil }
+        switch panel {
+        case "smart": return .smart
+        case "search": return .search
+        case "radio": return .radio
+        default: return .library
+        }
+    }
+
+    private static let songs: [(String, String, String, String, UInt32, String)] = [
+        ("NMRhx71bGo4", "Let It Happen", "Tame Impala", "Currents", 468, "J67cuSWAzGMlj8d9orcAZjPHsl8RWcXIXkT1d8mGmx9jmXPvXkYpFzuLnucmaqJwVMqxPlSq1GbqPeQy"),
+        ("NSTUVHsb9xw", "Happier Than Ever", "Billie Eilish", "Happier Than Ever", 299, "pWO2rD8Q-ewDGhzt6_WU4ML9IVEdSxys8ENJMKr1msKrGC1PDIFycSNbwhoT9zoDdTp4X7ioo2T42S0"),
+        ("wU26xVT_vBU", "One More Time (Radio Edit)", "Daft Punk", "One More Time", 321, "_pY9BvNbeIpT2PUw_hQszOM3PZzmBRdi5uGNL8U6ZVE8AvApw7WqgMotzoGg7kk_ip8yj9VBkAJlgwv7_A"),
+        ("Q6MhT4n9nKI", "Delilah (pull me out of this)", "Fred again.. & Delilah Montagu", "Actual Life 3", 251, "-Z36hDM3qPoz7zOQN0npbjGB1tAhuSNqmuKSGq_LmX7hzcqPOwf7HZTGfFq0dH4jevzJ5pL_GxwzfcbX"),
+        ("JFaNw765L2E", "10% (feat. Kali Uchis)", "KAYTRANADA", "BUBBA", 187, "2N3HPOLUebBuocb-Qb-yx7VxPEg20RyFmOtA7pgoHJVxIyWbIkea5P5R1N5rIhLPg0ZeBxGOb7_TBOMGOQ"),
+        ("VNg3MxYKSi0", "Latch (feat. Sam Smith)", "Disclosure", "Latch", 257, "G05aLusDwl3E2LE3jVnIQ_GERNgkzhhyUDU9tViR9Ajbl_QyQcg-2ucWf_EsibIV8z3ST7Y4OoijiZL9"),
+        ("lXc8EHmFXOM", "Glue", "Bicep", "Bicep", 270, "z1XbjaEeIeXgmAsR3HuBZa9euPyg6LfqxsXhBRTCMWnqTJ7cj8-5kkztsnlfXFHllFdF_RUZP5Kxc7ZK"),
+        ("J7p4bzqLvCw", "Blinding Lights", "The Weeknd", "Blinding Lights", 202, "R_cjQK3wwLPEzri1jerx-79zgzGocoKvwGU3NMONaTsaMM0Idd641pfB8r5jgfpn6I8JAoFtf9RBIcI"),
+    ]
+
+    @MainActor
+    static func seed(store: YtmCoreStore, client: YTMClient, player: DjAudioEngine) {
+        let inputs = songs.map { id, title, artist, album, secs, art in
+            TrackInputDTO(video_id: id, title: title, artist: artist, album: album, duration_secs: secs,
+                          art_url: "https://yt3.googleusercontent.com/\(art)=w120-h120-l90-rj", is_upload: false)
+        }
+        store.upsertTracks(Array(inputs.prefix(3)), liked: true)
+        store.upsertTracks(Array(inputs.dropFirst(3)))
+        func entries(_ ids: [String], _ list: String) -> [PlaylistEntry] {
+            ids.enumerated().map { PlaylistEntry(videoId: $1, setVideoId: "\(list)-\($0)") }
+        }
+        let ids = inputs.map(\.video_id)
+        let lateNight = entries(ids, "PLdemo1")
+        client.showDemoPlaylists([
+            YtmPlaylistSummary(id: "LM", title: "Liked Music", subtitle: "Auto playlist", artURL: nil),
+            YtmPlaylistSummary(id: "PLdemo1", title: "Late Night Drives", subtitle: "Henry · 8 songs", artURL: inputs[0].art_url),
+            YtmPlaylistSummary(id: "PLdemo2", title: "Warm-up", subtitle: "Henry · 5 songs", artURL: inputs[4].art_url),
+        ], entries: ["LM": entries(Array(ids.prefix(3)), "LM"), "PLdemo1": lateNight, "PLdemo2": entries(Array(ids.suffix(5)), "PLdemo2")])
+        let byId = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Playing from Late Night Drives, as a tap on one of its songs would.
+        let queue = lateNight.compactMap { entry in
+            byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: "PLdemo1", entry: entry)) }
+        }
+        if !idle {
+            player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"), context: "Late Night Drives")
+            if audioBusy { player.jump(to: player.currentIndex ?? 0) }
+        }
+        if broken, !radio {
+            let wontLoad = TrackInputDTO(video_id: "zzzzzzzzzzz", title: "Won't Load", artist: "Sample", album: nil,
+                                         duration_secs: 200, art_url: inputs[0].art_url, is_upload: false)
+            store.upsertTracks([wontLoad])
+            if let track = store.tracks.first(where: { $0.video_id == wontLoad.video_id }) {
+                player.playList([track], startAt: 0, context: "Late Night Drives")
+            }
+        }
+        client.showDemoSearch(Array(inputs.reversed().prefix(5)))
+        store.upsertSmartPlaylist(SmartPlaylistDTO(
+            id: "smart-demo", name: "Loved Lately", match_all: true,
+            rules: [SmartRuleNodeDTO(SmartRuleDTO(field: "PlayCount", op: "GreaterOrEqual", value: "0"))],
+            sort_by: "Title", sort_desc: false, limit: 100, ytm_mirror_playlist_id: nil, created_at: 0, updated_at: 0
+        ))
+    }
+}
+#endif

@@ -1,23 +1,59 @@
 //! What clicks and keys ask for: the actions pages queue up, and keyboard shortcuts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::backend::{LinkUse, Req, UnlikeVersions};
 use crate::link::Link;
 use crate::model::{Target, Track};
+use crate::smart_playlist::is_smart_id;
 
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
-use super::{Action, App, Dialog, LibTab, NpTab, Page, SongCredits, Unlike, jam, palette, transfer};
+use super::{Action, App, Dialog, LibTab, NpTab, Page, SongCredits, Unlike, jam, palette, radio, transfer};
+
+fn selection_unlike(mut tracks: Vec<Track>, liked: &HashSet<String>) -> Option<(Vec<Track>, Req)> {
+    let (mut seen, mut stand_ins) = (HashSet::new(), HashMap::new());
+    tracks.retain(|t| {
+        if !liked.contains(&t.id) { return false; }
+        // Duplicate rows can carry different metadata for the same upload.
+        if let Some(video) = &t.stands_for {
+            stand_ins.insert(t.id.clone(), video.clone());
+        }
+        seen.insert(t.id.clone())
+    });
+    if tracks.is_empty() { return None; }
+    let versions = UnlikeVersions { stand_ins, ..Default::default() };
+    let send = Req::LikeMany { video_ids: tracks.iter().map(|t| t.id.clone()).collect(), like: false, versions };
+    Some((tracks, send))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_duplicate_rows_send_one_unlike_for_the_song() {
+        let song = Track { id: "song".into(), ..Default::default() };
+        let duplicate = Track { stands_for: Some("video".into()), ..song.clone() };
+        let extra = Track { id: "extra".into(), ..Default::default() };
+        let unliked = Track { id: "untouched".into(), ..Default::default() };
+        let liked = ["song".into(), "extra".into()].into();
+        let (tracks, req) = selection_unlike(vec![song, extra, duplicate, unliked], &liked).unwrap();
+        let Req::LikeMany { video_ids, like: false, versions } = req else { panic!("expected a batch unlike") };
+        assert_eq!(video_ids, ["song", "extra"]);
+        assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["song", "extra"]);
+        assert_eq!(versions.stand_ins.get("song").map(String::as_str), Some("video"));
+    }
+}
 
 impl App {
     pub(super) fn heard_like_action(&self, like: bool) -> Option<Action> {
-        Some(Action::LikeHeard { like, video_id: self.playing_id()?.to_owned(), generation: self.generation })
+        Some(Action::LikeHeard { like, video_id: self.playing_id()?.to_owned(), generation: self.generation, epoch: self.account_epoch })
     }
 
-    fn request_unlike(&mut self, unlike: Unlike) {
+    fn request_unlike(&mut self, unlike: Unlike, epoch: u64) {
         if !self.logged_in {
             self.toast(crate::tr!("status-sign-in-like"));
             return;
@@ -26,51 +62,37 @@ impl App {
             Unlike::Track(track) => {
                 if let Some(id) = track.stands_for.clone() {
                     let video = Track { id, video: true, stands_for: None, ..track.clone() };
-                    self.unlike_versions(track, video);
+                    self.unlike_versions(track, video, epoch);
                     return;
                 }
                 let send = Req::Like { video_id: track.id.clone(), like: false };
-                self.unlike_soon(vec![track], send);
+                self.unlike_soon(vec![track], send, epoch);
             }
-            Unlike::Versions(song, video) => self.unlike_versions(song, video),
-            Unlike::Selection(tracks) => self.set_many_likes(tracks, false),
+            Unlike::Versions(both) => {
+                let (song, video) = *both;
+                self.unlike_versions(song, video, epoch)
+            }
+            Unlike::Selection(tracks) => self.unlike_selection(tracks, epoch),
             Unlike::Rating(track) => {
                 let send = Req::RemoveRating { video_id: track.id.clone(), was_disliked: false };
-                self.unlike_soon(vec![track], send);
+                self.unlike_soon(vec![track], send, epoch);
             }
         }
     }
 
-    fn unlike_versions(&mut self, song: Track, video: Track) {
+    fn unlike_versions(&mut self, song: Track, video: Track, epoch: u64) {
         let send = Req::UnlikeBoth { song: song.id.clone(), video: video.id.clone() };
-        self.unlike_soon(vec![song, video], send);
+        self.unlike_soon(vec![song, video], send, epoch);
     }
 
-    fn set_many_likes(&mut self, tracks: Vec<Track>, like: bool) {
-        if !self.logged_in {
-            self.toast(crate::tr!("status-sign-in-like"));
-            return;
+    fn unlike_selection(&mut self, tracks: Vec<Track>, epoch: u64) {
+        if let Some((tracks, send)) = selection_unlike(tracks, &self.liked) {
+            self.unlike_soon(tracks, send, epoch);
         }
-        // Liking songs whose unlike waits: those stay liked, so it doesn't go.
-        if like && tracks.iter().any(|t| self.unliking_soon(&t.id)) {
-            self.undo();
-        }
-        let tracks: Vec<Track> = tracks.into_iter().filter(|t| self.liked.contains(&t.id) != like).collect();
-        if tracks.is_empty() { return; }
-        let stand_ins = tracks.iter().filter(|_| !like).filter_map(|t| Some((t.id.clone(), t.stands_for.clone()?))).collect();
-        let versions = UnlikeVersions { stand_ins, ..Default::default() };
-        let send = Req::LikeMany { video_ids: tracks.iter().map(|t| t.id.clone()).collect(), like, versions };
-        if !like {
-            return self.unlike_soon(tracks, send);
-        }
-        self.set_liked(&tracks, true);
-        if tracks.len() > 10 {
-            self.toast(crate::tr!("status-liking", count = tracks.len()));
-        }
-        self.backend.request(send);
     }
 
     pub(super) fn apply(&mut self, a: Action) {
+        let Some(a) = a.for_rating_epoch(self.backend.api().epoch()) else { return };
         // In someone else's jam, playback changes become requests to the host.
         let a = if self.jam.guest() {
             match jam::guest_action(self, a) {
@@ -103,8 +125,23 @@ impl App {
                 let fill = self.page_fill(&tracks);
                 self.play_shuffled(tracks, fill);
             }
+            Action::PlayRadioCapture(track) => radio::open_capture(self, track),
             Action::TogglePlay => self.toggle(),
             Action::TransferPick(t) => transfer::use_pick(self, t),
+            // A smart playlist's songs are here: at once.
+            Action::PlayCollection(Target::Playlist(id), shuffle) if is_smart_id(&id) => {
+                let tracks = self.smart_ui.songs(&id);
+                if tracks.is_empty() {
+                    return;
+                }
+                self.queue_source = None;
+                if shuffle { self.play_shuffled(tracks, None) } else { self.play_list(tracks, 0) }
+            }
+            Action::QueueCollection(Target::Playlist(id), next) if is_smart_id(&id) => {
+                let tracks = self.smart_ui.songs(&id);
+                self.queue_tracks(tracks, next);
+            }
+            Action::Open(Target::Playlist(id)) if is_smart_id(&id) => self.go(Page::Smart(id)),
             // Kept already: at once. A playlist that isn't starts with its first page.
             Action::PlayCollection(Target::Album(id) | Target::Playlist(id), shuffle) if self.opened(&id).is_some() => self.play_opened(id, shuffle),
             Action::PlayCollection(target, shuffle) => {
@@ -148,6 +185,7 @@ impl App {
             Action::Open(Target::Playlist(id)) if id == LIBRARY_SONGS => self.go(Page::Library(LibTab::Saved)),
             Action::Open(Target::Playlist(id)) => self.go(Page::Playlist(id)),
             Action::Open(Target::Artist(id)) => self.go(Page::Artist(id)),
+            Action::Open(Target::SmartSeries(id)) => self.go(Page::SmartSeries(id)),
             Action::OpenLink(link, queue) => self.open_link(link, queue),
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
@@ -245,53 +283,65 @@ impl App {
                 self.clear_staged();
                 self.audio.send(crate::audio::AudioCmd::ClearNext);
             }
-            Action::Like(t, false) => self.request_unlike(Unlike::Track(t)),
-            Action::Like(t, true) => {
-                if !self.logged_in {
-                    self.toast(crate::tr!("status-sign-in-like"));
-                    return;
-                }
-                // Liked again while its unlike waits: that unlike just doesn't go.
-                if self.unliking_soon(&t.id) {
-                    return self.undo();
-                }
-                // Optimistic: update the like state and the cached Liked songs list now.
-                self.set_liked(std::slice::from_ref(&t), true);
-                self.backend.request(Req::Like { video_id: t.id, like: true });
-            }
+            Action::Like(t, false, epoch) => self.request_unlike(Unlike::Track(t), epoch),
+            Action::Like(t, true, epoch) => { self.like_tracks(vec![t], None, false, epoch); }
             // The heart of what's playing stands for both a music video and the song version
             // standing in for it: taking it away takes both likes, whichever are there.
-            Action::LikeHeard { like, video_id, generation } => {
+            Action::LikeHeard { like, video_id, generation, epoch } => {
                 if generation != self.generation || self.playing_id() != Some(video_id.as_str()) {
                     return;
                 }
                 let Some(heard) = self.playing_track().cloned() else { return };
                 let video = self.playing_as().and(self.current()).cloned();
-                // Liked again while its unlike waits: both come back as they were.
-                if like && [Some(&heard), video.as_ref()].into_iter().flatten().any(|t| self.unliking_soon(&t.id)) {
-                    return self.undo();
+                if like {
+                    self.like_tracks(vec![heard], video.as_ref().map(|t| t.id.as_str()), false, epoch);
+                    return;
                 }
-                match video.filter(|_| !like) {
-                    Some(video) => self.request_unlike(Unlike::Versions(heard, video)),
-                    _ => self.apply(Action::Like(heard, like)),
+                match video {
+                    Some(video) => self.request_unlike(Unlike::Versions(Box::new((heard, video))), epoch),
+                    None => self.request_unlike(Unlike::Track(heard), epoch),
                 }
             }
-            Action::LikeMany(tracks, false) => self.request_unlike(Unlike::Selection(tracks)),
-            Action::LikeMany(tracks, true) => self.set_many_likes(tracks, true),
-            Action::Dislike(t) => {
+            Action::LikeMany(tracks, false, epoch) => self.request_unlike(Unlike::Selection(tracks), epoch),
+            Action::LikeMany(tracks, true, epoch) => { self.like_tracks(tracks, None, true, epoch); }
+            Action::Dislike(t, epoch) => {
                 if !self.logged_in { self.toast(crate::tr!("status-sign-in-rate")); return; }
                 let id = Some(t.id.as_str());
                 let skip_generation = (!self.jam.guest() && (self.current_id() == id || self.playing_id() == id)).then_some(self.generation);
+                if let Err(e) = self.set_unliked(std::slice::from_ref(&t)) {
+                    return self.rating_db_error(e);
+                }
                 self.rating(|id| id == t.id);
-                self.set_liked(std::slice::from_ref(&t), false);
-                self.backend.request(Req::Dislike { video_id: t.id, skip_generation });
+                self.backend.request_at(Req::Dislike { video_id: t.id, skip_generation }, epoch);
             }
-            Action::RemoveDislike(video_id) => {
+            Action::RemoveDislike(video_id, epoch) => {
                 if !self.logged_in { self.toast(crate::tr!("status-sign-in-rate")); return; }
                 self.rating(|id| id == video_id);
-                self.backend.request(Req::RemoveRating { video_id, was_disliked: true });
+                self.backend.request_at(Req::RemoveRating { video_id, was_disliked: true }, epoch);
             }
-            Action::RemoveLike(track) => self.request_unlike(Unlike::Rating(track)),
+            Action::RemoveLike(track, epoch) => self.request_unlike(Unlike::Rating(track), epoch),
+            Action::Love(track, epoch) => self.love_track(track, epoch),
+            Action::SortTarget(id, title, on) => self.set_sort_target(id, title, on),
+            Action::LikeOnAdd(id, on) => {
+                if let Err(e) = self.library_db.set_like_on_add(&id, on) {
+                    log::warn!("playlist {id}: {e:#}");
+                }
+                if on {
+                    self.like_on_add_off.remove(&id);
+                } else {
+                    self.like_on_add_off.insert(id);
+                }
+            }
+            Action::RateAlbum { id, title, artist, stars } => {
+                if let Err(e) = self.library_db.set_album_rating(&id, &title, &artist, stars) {
+                    log::warn!("rate album {id}: {e:#}");
+                }
+                if stars == 0 {
+                    self.album_stars.remove(&id);
+                } else {
+                    self.album_stars.insert(id, stars.min(5));
+                }
+            }
             Action::Share(target) => {
                 self.share_pending = Some(share_url(&target));
                 self.toast(crate::tr!("status-link-copied"));
@@ -373,13 +423,17 @@ impl App {
                 }
             }
             Action::NewPlaylist(tracks) => {
-                if self.logged_in { self.dialog = Some(Dialog::NewPlaylist { title: String::new(), tracks }); }
+                // Signed out, only a smart one can be made: it's kept here.
+                if self.logged_in || tracks.is_empty() {
+                    self.dialog = Some(Dialog::NewPlaylist { title: String::new(), smart: !self.logged_in, tracks });
+                }
                 else { self.toast(crate::tr!("status-sign-in-create")); }
             }
             Action::SortPlaylist(id, actions) => {
                 self.sorting.insert(id.clone(), super::lists::SortWait::new(actions.clone()));
                 self.backend.request(Req::SortPlaylist { id, actions });
             }
+            Action::DjPlaylist(id, on) => self.dj_set_playlist(&id, on),
             Action::EditPlaylist => {
                 // Not a picture picked for an Edit playlist that was closed since: a picker
                 // still open from then writes to the old slot.
@@ -658,7 +712,7 @@ impl App {
             self.refresh();
         }
         if space {
-            self.toggle();
+            super::radio::front(self, super::radio::Transport::Toggle);
         }
         if back {
             self.nav_back(ctx);
@@ -667,10 +721,10 @@ impl App {
             self.nav_forward();
         }
         if next {
-            self.next();
+            super::radio::front(self, super::radio::Transport::Next);
         }
         if prev {
-            self.prev();
+            super::radio::front(self, super::radio::Transport::Prev);
         }
         if lyr {
             self.toggle_lyrics();
@@ -731,12 +785,16 @@ impl App {
 
     /// In now playing the queue is its Up next panel; elsewhere, the side panel.
     pub(super) fn queue_shown(&self) -> bool {
-        if self.np_open { self.np_tab == NpTab::UpNext } else { self.queue_open }
+        if self.np_open { self.np_tab == NpTab::UpNext } else { self.queue_open && self.dj.panel.is_none() }
     }
 
     pub(super) fn toggle_queue(&mut self) {
         if self.np_open {
             self.np_tab = if self.queue_shown() { NpTab::Art } else { NpTab::UpNext };
+        } else if self.dj.panel.is_some() && self.queue_open {
+            // Edit transition gives Up next its place back.
+            self.dj_close_panel();
+            self.queue_open = true;
         } else {
             self.queue_open = !self.queue_open;
         }
@@ -790,7 +848,7 @@ impl App {
 /// Whether a link to it opens for others: an uploaded album's or artist's page opens
 /// only for the account that uploaded it.
 pub(super) fn shareable(target: &Target) -> bool {
-    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id))
+    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id)) && !matches!(target, Target::Playlist(id) if is_smart_id(id)) && !matches!(target, Target::SmartSeries(_))
 }
 
 fn share_url(target: &Target) -> String {
@@ -799,6 +857,7 @@ fn share_url(target: &Target) -> String {
         Target::Playlist(id) => format!("https://music.youtube.com/playlist?list={}", crate::ytm::list_id(id)),
         Target::Album(id) => format!("https://music.youtube.com/browse/{id}"),
         Target::Artist(id) => format!("https://music.youtube.com/channel/{id}"),
+        Target::SmartSeries(_) => String::new(),
     }
 }
 

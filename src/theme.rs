@@ -9,12 +9,12 @@ use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 /// Base surface under the animated background (seen while it fades in).
 const BG: Color32 = Color32::from_rgb(12, 10, 14);
 pub const TEXT: Color32 = Color32::from_rgb(242, 240, 245);
-const TEXT_DIM: Color32 = Color32::from_rgb(178, 172, 186);
+pub(crate) const TEXT_DIM: Color32 = Color32::from_rgb(178, 172, 186);
 const TEXT_FAINT: Color32 = Color32::from_rgb(130, 124, 140);
 /// Light mode's counterparts.
 const BG_LIGHT: Color32 = Color32::from_rgb(246, 244, 248);
-const TEXT_LIGHT: Color32 = Color32::from_rgb(22, 20, 26);
-const TEXT_DIM_LIGHT: Color32 = Color32::from_rgb(86, 82, 94);
+pub(crate) const TEXT_LIGHT: Color32 = Color32::from_rgb(22, 20, 26);
+pub(crate) const TEXT_DIM_LIGHT: Color32 = Color32::from_rgb(86, 82, 94);
 const TEXT_FAINT_LIGHT: Color32 = Color32::from_rgb(124, 118, 132);
 /// Default accent until a cover provides one (YouTube Music red, slightly warm).
 pub const RED: Color32 = Color32::from_rgb(255, 48, 72);
@@ -133,6 +133,90 @@ pub fn surface_fill() -> Color32 {
     filed(F_SURFACE).unwrap_or(if light() { Color32::from_rgb(252, 251, 253) } else { Color32::from_rgb(28, 24, 32) })
 }
 
+/// The quiet layer under a page card (`app.page_card`): top and bottom of its gradient, a
+/// peach-tinted grey in light mode, a deeper plum-black in dark.
+pub fn chrome() -> [Color32; 2] {
+    chrome_in(light())
+}
+
+fn chrome_in(light: bool) -> [Color32; 2] {
+    if light { [Color32::from_rgb(238, 232, 230), Color32::from_rgb(226, 218, 216)] } else { [Color32::from_rgb(25, 21, 27), Color32::from_rgb(14, 11, 16)] }
+}
+
+/// The page card: near-white in light mode, raised above the chrome in dark.
+pub fn card() -> Color32 {
+    card_in(light())
+}
+
+fn card_in(light: bool) -> Color32 {
+    if light { Color32::from_rgb(253, 252, 251) } else { Color32::from_rgb(32, 28, 35) }
+}
+
+/// What's raised out of a tray on the chrome: the selected area in the sidebar.
+pub fn raised() -> Color32 {
+    raised_in(light())
+}
+
+fn raised_in(light: bool) -> Color32 {
+    if light { Color32::WHITE } else { Color32::from_rgb(60, 54, 64) }
+}
+
+/// The surfaces a focus ring can sit on, in light or dark mode: the chrome from top to
+/// bottom, the page card, what's raised in a tray, and the pages' background.
+fn ring_surfaces(light: bool, bg: Color32) -> [Color32; 5] {
+    let [top, bottom] = chrome_in(light);
+    [top, bottom, card_in(light), raised_in(light), bg]
+}
+
+/// The ring on what has keyboard focus, in `c` (a theme's, or the accent): darkened on
+/// light pages or lightened on dark ones as far as it takes to reach 3:1 on every surface
+/// it can sit on, or else the text's colour.
+pub fn focus_ring_color(c: Color32) -> Color32 {
+    legible_on(c, &ring_surfaces(light(), bg()), light(), text())
+}
+
+/// `c`, mixed with black (`light`) or white only as far as it takes to reach 3:1 against
+/// each of `surfaces`; `fallback` where even that doesn't.
+fn legible_on(c: Color32, surfaces: &[Color32], light: bool, fallback: Color32) -> Color32 {
+    const RATIO: f32 = 3.0;
+    let reads = |c: Color32| surfaces.iter().all(|&s| contrast(c, s) >= RATIO);
+    if reads(c) {
+        return c;
+    }
+    let toward = if light { Color32::BLACK } else { Color32::WHITE };
+    if !reads(toward) {
+        return fallback;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..10 {
+        let mid = (lo + hi) / 2.0;
+        if reads(lerp_color(c, toward, mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp_color(c, toward, hi)
+}
+
+/// The page card's hairline edge.
+pub fn card_edge() -> Color32 {
+    if light() { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(14) }
+}
+
+/// The shadow of a surface on the chrome (the page card, the player bar): faint, straight
+/// down and close in, so it reads as a sheet resting there rather than glowing over it.
+pub fn card_shadow() -> egui::epaint::Shadow {
+    let a = if light() { 14 } else { 70 };
+    egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(a) }
+}
+
+/// The player bar's own surface on the chrome: apart from both the sidebar's chrome and
+/// the page card.
+pub fn bar_surface() -> Color32 {
+    if light() { Color32::from_rgb(249, 246, 244) } else { Color32::from_rgb(39, 34, 43) }
+}
+
 fn luma(c: Color32) -> f32 {
     0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
 }
@@ -225,7 +309,7 @@ impl FileTheme {
 pub fn theme_template(accent: Color32) -> String {
     let hex = |c: Color32| egui::ecolor::HexColor::Hex6(c).to_string();
     format!(
-        "# ytm-rs colours. One \"name = #rrggbb\" on each line.\n\
+        "# Peach Music colors. One \"name = #rrggbb\" on each line.\n\
          # Save the file and the app follows within a couple of seconds: no restart.\n\
          # Lines starting with # are ignored. Remove the # to use one.\n\
          \n\
@@ -762,7 +846,7 @@ fn luminance(c: Color32) -> f32 {
 }
 
 /// WCAG contrast between two opaque colours.
-fn contrast(a: Color32, b: Color32) -> f32 {
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -991,6 +1075,7 @@ pub mod icon {
     pub const MUSIC: char = '\u{e122}';
     pub const SPARKLES: char = '\u{e412}';
     pub const CHECK: char = '\u{e06c}';
+    pub const PLUS: char = '\u{e13d}';
     pub const CIRCLE_USER: char = '\u{e461}';
     pub const EXPAND: char = '\u{e21a}';
     pub const SHRINK: char = '\u{e220}';
@@ -1697,11 +1782,9 @@ pub fn install_style(ctx: &egui::Context) {
         // egui fades a scrolled list's edges in its own panel colour, square: over the app's
         // own backgrounds that's a dark band, showing at the corners of a rounded row.
         s.spacing.scroll.fade.strength = 0.0;
-        // A page stops at its ends under a finger, as it does under the wheel and the
-        // touchpad, instead of pulling past them and springing back (#190). Not on macOS:
-        // there the trackpad's scrolling reaches egui untouched, and egui stretches it
-        // past the ends as macOS itself does. Macs have no touch screens.
-        s.spacing.scroll.kinetic.rubber_band = cfg!(target_os = "macos");
+        // Keep native trackpad momentum, but stop at either end instead of stretching
+        // the content past its bounds and springing back.
+        s.spacing.scroll.kinetic.rubber_band = false;
         if crate::preset::active().app.hide_scrollbars {
             let bar = &mut s.spacing.scroll;
             (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (0.0, 0.0, 0.0);
@@ -1775,6 +1858,30 @@ fn visuals() -> egui::Visuals {
 
 #[cfg(test)]
 mod tests {
+    /// A custom accent of black or white still makes a focus ring at least 3:1 on every
+    /// surface it can sit on, in light mode and dark; one that reads already is kept.
+    #[test]
+    fn focus_ring_reaches_three_to_one_in_both_modes() {
+        use super::{BG, BG_LIGHT, Color32, TEXT, TEXT_LIGHT, contrast, legible_on, ring_surfaces};
+        for light in [false, true] {
+            let surfaces = ring_surfaces(light, if light { BG_LIGHT } else { BG });
+            let text = if light { TEXT_LIGHT } else { TEXT };
+            for accent in [Color32::BLACK, Color32::WHITE, Color32::from_rgb(0xfb, 0x5b, 0x70), Color32::from_rgb(0xf5, 0xe6, 0x9a)] {
+                let ring = legible_on(accent, &surfaces, light, text);
+                for s in surfaces {
+                    assert!(contrast(ring, s) >= 3.0, "light: {light}, accent {accent:?}: ring {ring:?} is {:.2}:1 on {s:?}", contrast(ring, s));
+                }
+            }
+            // Already 3:1 everywhere: unchanged.
+            let strong = if light { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(240, 240, 240) };
+            assert_eq!(legible_on(strong, &surfaces, light, text), strong);
+        }
+        // Surfaces nothing lighter reaches 3:1 on (a near-white theme file over a dark
+        // chrome): the text's colour.
+        let grey = [Color32::from_gray(118), Color32::from_gray(250)];
+        assert_eq!(legible_on(Color32::from_gray(120), &grey, false, TEXT), TEXT);
+    }
+
     use super::*;
 
     #[test]
@@ -1819,7 +1926,6 @@ mod tests {
     }
 
     /// How far past the top a page goes while a finger pulls it down from there and holds.
-    #[cfg(not(target_os = "macos"))]
     fn pulled_past_top(styled: bool) -> f32 {
         use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
         let ctx = egui::Context::default();
@@ -1856,12 +1962,41 @@ mod tests {
         past
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_finger_doesnt_pull_a_page_past_its_top() {
         assert_eq!(pulled_past_top(true), 0.0);
         // egui's own default does, which is what the app turns off.
         assert!(pulled_past_top(false) > 10.0);
+    }
+
+    #[test]
+    fn trackpad_and_momentum_stop_at_both_ends() {
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase};
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, "", &[]);
+        install_style(&ctx);
+        let wheel = |phase, source, delta| Event::MouseWheel { unit: MouseWheelUnit::Point, delta, phase, modifiers: Modifiers::NONE, source };
+        let frame = |events, edge: Option<bool>| {
+            let raw = RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let mut scroll = egui::ScrollArea::both().auto_shrink(false);
+                if let Some(end) = edge {
+                    scroll = scroll.scroll_offset(egui::Vec2::splat(if end { 10_000.0 } else { 0.0 }));
+                }
+                let area = scroll.show(ui, |ui| ui.allocate_space(egui::Vec2::splat(3000.0)));
+                assert_eq!(area.state.overscroll(), egui::Vec2::ZERO);
+            }).textures_delta.clear();
+        };
+        for end in [false, true] {
+            let delta = egui::Vec2::splat(if end { -110.0 } else { 110.0 });
+            frame(vec![Event::PointerMoved(egui::pos2(400.0, 200.0))], Some(end));
+            for source in [MouseWheelSource::Trackpad, MouseWheelSource::Momentum] {
+                frame(vec![wheel(TouchPhase::Start, source, egui::Vec2::ZERO), wheel(TouchPhase::Move, source, delta)], None);
+                frame(vec![wheel(TouchPhase::Move, source, delta)], None);
+                frame(vec![wheel(TouchPhase::End, source, egui::Vec2::ZERO)], None);
+            }
+            frame(vec![], None);
+        }
     }
 
     #[cfg(target_os = "linux")]

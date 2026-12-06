@@ -25,6 +25,16 @@ public struct TrackRecordDTO: Codable, Identifiable, Hashable {
     public let intro_cue_ms: Float?
     public let source: String
     public let spotify_uri: String?
+    /// The first credited artist's page (`UC…`), where it's known: names can be shared,
+    /// and can hold commas.
+    public var artist_id: String? = nil
+    /// The first credited artist's name, to find them by without `artist_id`: the credit
+    /// ("Diplo & DJ Fresh") can name several, and only a later one be linked.
+    public var first_artist: String? = nil
+    /// How energetic and how bass-heavy the song sounds, 0...1, once it's been analyzed
+    /// for DJ mixing.
+    public var energy: Float? = nil
+    public var bass: Float? = nil
 
     public func toInput() -> TrackInputDTO {
         TrackInputDTO(
@@ -34,7 +44,9 @@ public struct TrackRecordDTO: Codable, Identifiable, Hashable {
             album: album,
             duration_secs: duration_secs,
             art_url: art_url,
-            is_upload: is_upload
+            is_upload: is_upload,
+            artist_id: artist_id,
+            first_artist: first_artist
         )
     }
 }
@@ -47,34 +59,10 @@ public struct TrackInputDTO: Codable, Hashable {
     public let duration_secs: UInt32?
     public let art_url: String?
     public let is_upload: Bool
-}
-
-public struct SmartRuleDTO: Codable, Identifiable, Hashable {
-    public var id: String { "\(field)-\(op)-\(value)-\(value2)" }
-    public var field: String
-    public var op: String
-    public var value: String
-    public var value2: String
-
-    public init(field: String, op: String, value: String, value2: String = "") {
-        self.field = field
-        self.op = op
-        self.value = value
-        self.value2 = value2
-    }
-}
-
-public struct SmartPlaylistDTO: Codable, Identifiable, Hashable {
-    public var id: String
-    public var name: String
-    public var match_all: Bool
-    public var rules: [SmartRuleDTO]
-    public var sort_by: String
-    public var sort_desc: Bool
-    public var limit: Int?
-    public var ytm_mirror_playlist_id: String?
-    public var created_at: Int64
-    public var updated_at: Int64
+    /// The first credited artist's page (`UC…`), where it's known.
+    public var artist_id: String? = nil
+    /// The first credited artist's name, where the credit's runs told it.
+    public var first_artist: String? = nil
 }
 
 public struct PlaylistFolderDTO: Codable, Identifiable, Hashable {
@@ -122,13 +110,35 @@ public enum DjPreset: UInt8, CaseIterable, Identifiable, Codable {
     }
 }
 
-public struct DjTransitionPlanDTO: Codable, Hashable {
+/// How a transition is set (ytm-core's `TransitionSpec`): its preset and lanes.
+public struct DjTransitionSpecDTO: Codable, Hashable {
     public let preset: String
-    public let transition_ms: UInt32
-    public let incoming_tempo_ratio: Float
-    public let phase_nudge_ms: UInt32
-    public let beat_matched: Bool
-    public let harmonic_match: Bool
+    public let bars: UInt8
+    public let volume: String
+    public let eq: String
+    public let filter: String
+    public let beatmatch: Bool
+}
+
+/// Where and how a transition happens (ytm-core's `Plan`), times in ms.
+public struct DjTransitionPlanDTO: Codable, Hashable {
+    public let spec: DjTransitionSpecDTO
+    /// Where on the outgoing song it starts, and how long it runs on it.
+    public let mix_out_ms: Double
+    public let len_ms: Double
+    /// Where the incoming song comes in from.
+    public let mix_in_ms: Double
+    public let out_beat_ms: Double
+    public let out_anchor_ms: Double
+    public let in_beat_ms: Double
+    public let in_anchor_ms: Double
+    /// How fast the incoming song plays while they're mixed (1 without beatmatching).
+    public let ratio: Double
+
+    /// How long it lasts.
+    public var transition_ms: UInt32 { UInt32(max(0, len_ms.rounded())) }
+    /// The incoming song's tempo is matched to the outgoing one's.
+    public var beat_matched: Bool { ratio != 1 }
 }
 
 public struct TakeoutImportStatsDTO: Codable {
@@ -176,6 +186,7 @@ public final class YtmCoreStore: ObservableObject {
     @Published public private(set) var tracks: [TrackRecordDTO] = []
     @Published public private(set) var smartPlaylists: [SmartPlaylistDTO] = []
     @Published public private(set) var folders: [PlaylistFolderDTO] = []
+    @Published private(set) var radioImportRevision = 0
 
     public init(directory: URL? = nil) {
         let dir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -195,6 +206,113 @@ public final class YtmCoreStore: ObservableObject {
         guard let ptr else { return nil }
         defer { ytm_core_free_string(ptr) }
         return String(cString: ptr)
+    }
+
+    func radioStations() -> [RadioStation] {
+        radioJSON([RadioStation].self, ytm_core_radio_stations_json(handle)) ?? []
+    }
+
+    func radioCaptures() -> [RadioCapture] {
+        guard let handle else { return [] }
+        return radioJSON([RadioCapture].self, ytm_core_radio_captures_json(handle, 500)) ?? []
+    }
+
+    /// The capture of `title` by `artist` on `station` heard within `withinMs` of `at`, the
+    /// nearest if there are more: asked of the whole library, not the newest page of it.
+    func radioCapture(near at: Int64, station: String, title: String, artist: String, withinMs: Int64) -> RadioCapture? {
+        guard let handle else { return nil }
+        let json = station.withCString { s in
+            title.withCString { t in artist.withCString { ytm_core_radio_capture_near_json(handle, s, t, $0, at, withinMs) } }
+        }
+        return radioJSON(RadioCapture.self, json)
+    }
+
+    func saveRadioStation(url: String, name: String) -> Bool {
+        guard let handle else { return false }
+        return url.withCString { u in name.withCString { ytm_core_radio_save_station(handle, u, $0) } }
+    }
+
+    /// A station whose logo is yet to be looked for, and which time it was added: what's
+    /// found is kept only while that's still the station.
+    struct RadioLogoWanted: Decodable {
+        let url: String
+        let name: String
+        let generation: Int64
+
+        /// Which station this is: its address and which time it was added. Its name can change.
+        struct Station: Hashable {
+            let url: String
+            let generation: Int64
+        }
+
+        var station: Station { Station(url: url, generation: generation) }
+    }
+
+    /// The user's stations whose logo is yet to be looked for.
+    func radioLogosWanted() -> [RadioLogoWanted] {
+        guard let handle else { return [] }
+        return radioJSON([RadioLogoWanted].self, ytm_core_radio_logos_wanted_json(handle)) ?? []
+    }
+
+    /// What looking for a station's logo found: its address, or empty for none. False if
+    /// the station was removed (or removed and added again) meanwhile, so it wasn't kept.
+    func setRadioLogo(_ wanted: RadioLogoWanted, logo: String) -> Bool {
+        guard let handle else { return false }
+        return wanted.url.withCString { u in logo.withCString { ytm_core_radio_set_logo(handle, u, wanted.generation, $0) } }
+    }
+
+    func removeRadioStation(_ url: String) -> Bool {
+        guard let handle else { return false }
+        return url.withCString { ytm_core_radio_remove_station(handle, $0) }
+    }
+
+    /// Every show followed and unfollowed, or nil if they couldn't be read.
+    func radioFollows() -> [RadioFollow]? {
+        handle.flatMap { RadioFollow.kept(in: $0) }
+    }
+
+    func followRadioShow(_ show: RadioShow, url: String, name: String) -> Bool {
+        guard let handle, let data = try? encoder.encode(show) else { return false }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        return url.withCString { u in
+            name.withCString { n in
+                String(decoding: data, as: UTF8.self).withCString { radioJSON(RadioFollow.self, ytm_core_radio_follow_json(handle, u, n, $0, now)) }
+            }
+        } != nil
+    }
+
+    func unfollowRadioShow(_ id: String) -> Bool {
+        guard let handle else { return false }
+        return id.withCString { ytm_core_radio_unfollow(handle, $0, Int64(Date().timeIntervalSince1970 * 1_000)) }
+    }
+
+    func saveRadioCapture(_ capture: RadioCapture) -> Bool {
+        guard let handle, let data = try? encoder.encode(capture) else { return false }
+        return String(decoding: data, as: UTF8.self).withCString { ytm_core_radio_save_capture_json(handle, $0) }
+    }
+
+    func removeRadioCapture(_ id: String) -> Bool {
+        guard let handle else { return false }
+        return id.withCString { ytm_core_radio_remove_capture(handle, $0) }
+    }
+
+    /// Debug builds once seeded exactly these songs heard and this Broken Station into the
+    /// app's own library; they keep a library of their own now. Removed by key, however old
+    /// or many the captures: a real capture's id is a UUID, saved here or imported, so none
+    /// is ever one of these.
+    private static let legacyRadioFixtures = (
+        captures: [
+            "sample-lXc8EHmFXOM", "sample-JFaNw765L2E", "sample-VNg3MxYKSi0", "sample-Q6MhT4n9nKI",
+            "sample-wU26xVT_vBU", "sample-NMRhx71bGo4", "sample-unmatched", "sample-broken",
+        ],
+        station: "sample:not-a-stream"
+    )
+
+    /// Clears any fixtures an older Debug build left in the app's own library, so no build,
+    /// Release over Debug included, shows them.
+    func removeRadioFixtures() {
+        for id in Self.legacyRadioFixtures.captures { _ = removeRadioCapture(id) }
+        _ = removeRadioStation(Self.legacyRadioFixtures.station)
     }
 
     public func refresh() {
@@ -278,11 +396,16 @@ public final class YtmCoreStore: ObservableObject {
         refresh()
     }
 
-    public func evaluateSmartPlaylist(_ sp: SmartPlaylistDTO, djOrder: Bool) -> [TrackRecordDTO] {
+    public func evaluateSmartPlaylist(_ sp: SmartPlaylistDTO, djOrder: Bool, accountScope: String?) -> [TrackRecordDTO] {
         guard let handle,
               let data = try? encoder.encode(sp),
               let json = String(data: data, encoding: .utf8),
-              let out = json.withCString({ takeString(ytm_core_evaluate_smart_playlist_json(handle, $0, djOrder)) }),
+              let out = json.withCString({ playlist in
+                  if let accountScope {
+                      return accountScope.withCString { takeString(ytm_core_evaluate_smart_playlist_json(handle, playlist, djOrder, $0)) }
+                  }
+                  return takeString(ytm_core_evaluate_smart_playlist_json(handle, playlist, djOrder, nil))
+              }),
               let outData = out.data(using: .utf8),
               let decoded = try? decoder.decode([TrackRecordDTO].self, from: outData)
         else { return [] }
@@ -390,6 +513,7 @@ public final class YtmCoreStore: ObservableObject {
         let count = json.withCString { ytm_core_merge_sync_json(handle, $0) }
         if count >= 0 {
             refresh()
+            radioImportRevision &+= 1
         }
         return count
     }

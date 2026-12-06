@@ -34,9 +34,7 @@ impl App {
     }
 
     pub(super) fn upload_files(&mut self, files: Vec<std::path::PathBuf>) {
-        let (ok, skipped): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| {
-            f.extension().and_then(|e| e.to_str()).is_some_and(|e| UPLOAD_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-        });
+        let (ok, skipped): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| uploadable(f));
         if !self.logged_in {
             self.toast(crate::tr!("status-sign-in-upload"));
         } else if ok.is_empty() {
@@ -85,3 +83,8 @@ impl App {
 
 /// File types YouTube Music accepts for upload.
 const UPLOAD_EXTS: &[&str] = &["mp3", "m4a", "flac", "ogg", "wma"];
+
+/// Whether a file dropped on the window goes up to the library: one of the formats it takes.
+pub(super) fn uploadable(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| UPLOAD_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use super::Problem;
-use super::signature::Signature;
+use ytm_core::radio::Signature;
 
 /// What Shazam heard.
 #[derive(Clone, Debug)]

@@ -11,6 +11,8 @@ const DIRS: &[&str] = &[
     "thumbs",
     // Romanized and translated lyrics.
     "translations",
+    // What NTS Discover read: the mixtapes, genres, moods, lists and episodes.
+    crate::radio::nts::DIR,
     // The browser profile the lyrics check runs in (its token, `lyrics_jwt`, stays).
     "webview-lyrics",
     // Downloaded updates: an installer, an unpacked build, the last install's log.

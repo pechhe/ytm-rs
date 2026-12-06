@@ -15,7 +15,9 @@ mod comments;
 mod related;
 mod dev;
 mod dialogs;
+mod dj;
 mod find;
+mod handoff;
 mod hotkeys;
 mod integrations;
 mod jam;
@@ -33,6 +35,8 @@ mod palette;
 mod playback;
 mod queue;
 mod ratings;
+#[cfg(test)]
+pub(crate) use ratings::Loved;
 mod responses;
 mod resume;
 mod row_drag;
@@ -45,13 +49,17 @@ pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as ti
 pub use titlebar::set_view as set_titlebar_view;
 mod radio;
 mod smart_playlists;
+mod suggest;
 mod transfer;
 mod uploader_ui;
+mod welcome;
 mod recognize;
 mod undo;
 mod vector;
 mod wheel;
 mod widgets;
+#[cfg(test)]
+pub(crate) use widgets::go_to_artist;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -62,7 +70,7 @@ use crossbeam_channel::Receiver;
 use egui::{Color32, Ui};
 use souvlaki::MediaControlEvent;
 
-use crate::audio::{AudioEvent, AudioHandle};
+use crate::audio::{AudioCmd, AudioEvent, AudioHandle};
 use crate::backend::{ArtistPage, Backend, Explore, Library, Req, Resp, SearchResults};
 use crate::link::Link;
 use crate::lyrics::LyricsSet;
@@ -92,8 +100,9 @@ pub enum Page {
     Settings,
     /// Transfer from Spotify.
     Transfer,
-    /// Apple Music-style Smart Playlists.
-    SmartPlaylists,
+    /// A smart playlist (kept here, listed with the others), by its id.
+    Smart(String),
+    SmartSeries(String),
     /// Seamless Upload Manager & watched inbox.
     Uploader,
     /// Live radio, with rewind and song capture.
@@ -116,15 +125,19 @@ pub enum LibTab {
     Podcasts,
     History,
     Uploads,
+    /// Liked songs in none of the playlists picked to sort them into, with suggestions.
+    ToSort,
     /// Songs saved on this computer: played from their files, so offline and signed out too.
     Downloads,
 }
 
 impl LibTab {
-    pub(super) const ALL: [Self; 9] = [
-        Self::Playlists, Self::Saved, Self::Songs, Self::Albums, Self::Artists,
-        Self::Podcasts, Self::History, Self::Uploads, Self::Downloads,
-    ];
+    /// The kinds of music the library keeps, its main tabs: Songs stands for its views.
+    pub(super) const KINDS: [Self; 5] = [Self::Playlists, Self::Saved, Self::Albums, Self::Artists, Self::Podcasts];
+    /// Songs' views: all that's saved, the liked ones, and those of them still to sort.
+    pub(super) const SONG_VIEWS: [Self; 3] = [Self::Saved, Self::Songs, Self::ToSort];
+    /// Where songs have been rather than a kind of them: quieter, after the main tabs.
+    pub(super) const PLACES: [Self; 3] = [Self::History, Self::Uploads, Self::Downloads];
 
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -136,6 +149,7 @@ impl LibTab {
             Self::Podcasts => crate::tr!("nav-podcasts"),
             Self::History => crate::tr!("nav-history"),
             Self::Uploads => crate::tr!("nav-uploads"),
+            Self::ToSort => crate::tr!("suggest-to-sort"),
             Self::Downloads => crate::tr!("settings-downloads"),
         }
     }
@@ -244,6 +258,8 @@ pub(super) fn queue_float_layer() -> egui::LayerId {
 /// User intents collected while drawing; applied after the frame's UI pass.
 pub enum Action {
     Play(Vec<Track>, usize),
+    /// Play a captured song, handing off from the live station first.
+    PlayRadioCapture(Track),
     /// The songs a list was narrowed to: they stay the whole queue, however much more of
     /// the list comes in.
     PlayFound(Vec<Track>, usize),
@@ -287,14 +303,22 @@ pub enum Action {
     /// The Song/Video switch on a song: its music video in its place (`true`), or the
     /// song again.
     SongVideo(bool),
-    Like(Track, bool),
+    Like(Track, bool, u64),
     /// The heart of what's playing, in the player bar, the mini player and Now playing's menu.
-    LikeHeard { like: bool, video_id: String, generation: u64 },
+    LikeHeard { like: bool, video_id: String, generation: u64, epoch: u64 },
     /// Like (or unlike) a selection of songs.
-    LikeMany(Vec<Track>, bool),
-    Dislike(Track),
-    RemoveLike(Track),
-    RemoveDislike(String),
+    LikeMany(Vec<Track>, bool, u64),
+    Dislike(Track, u64),
+    RemoveLike(Track, u64),
+    /// Love a liked song (the heart's second click): marked here, and liked if it isn't.
+    Love(Track, u64),
+    RemoveDislike(String, u64),
+    /// A playlist's "Adding songs likes them" switch.
+    LikeOnAdd(String, bool),
+    /// Sort liked songs into the playlist (id, title), or stop.
+    SortTarget(String, String, bool),
+    /// Rate an album 1-5 stars (0 clears it): its browse id, title and artist.
+    RateAlbum { id: String, title: String, artist: String, stars: u8 },
     Share(Target),
     /// Keep a playlist at the top of the sidebar and Library › Playlists (true), or not.
     Pin(String, bool),
@@ -311,6 +335,8 @@ pub enum Action {
     CancelDownload(String),
     /// Keep a playlist downloaded (its songs, and those that join it), or stop.
     KeepDownloaded(String, bool),
+    /// A playlist's DJ switch: its songs mix into each other when it plays.
+    DjPlaylist(String, bool),
     NewPlaylist(Vec<Track>),
     EditPlaylist,
     /// Save one of your playlist's sort orders to it: (playlist id, what to send).
@@ -333,9 +359,23 @@ pub enum Action {
     TransferPick(Track),
 }
 
+impl Action {
+    fn for_rating_epoch(self, current: u64) -> Option<Self> {
+        match &self {
+            Self::Like(_, _, epoch) | Self::LikeHeard { epoch, .. } | Self::LikeMany(_, _, epoch)
+            | Self::Dislike(_, epoch) | Self::RemoveLike(_, epoch) | Self::Love(_, epoch) | Self::RemoveDislike(_, epoch)
+                if *epoch != current => {
+                    log::warn!("account or channel changed before applying queued song rating");
+                    None
+                }
+            _ => Some(self),
+        }
+    }
+}
+
 enum Unlike {
     Track(Track),
-    Versions(Track, Track),
+    Versions(Box<(Track, Track)>),
     Selection(Vec<Track>),
     Rating(Track),
 }
@@ -351,10 +391,12 @@ enum NewCover {
 enum Dialog {
     /// `query` narrows the list down to the playlists whose names have its words.
     PickPlaylist { tracks: Vec<Track>, query: String, ticks: dialogs::Ticks },
-    NewPlaylist { title: String, tracks: Vec<Track> },
+    /// `smart`: a smart playlist (kept here, by its rules), offered when no songs come with it.
+    NewPlaylist { title: String, tracks: Vec<Track>, smart: bool },
     /// `thumbs`: its cover now; `cover`: what Save does to it.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover> },
     ConfirmDelete { id: String, title: String },
+    ConfirmDeleteMirrorDuplicates { epoch: u64, smart: String, copies: Vec<crate::smart_mirror::ExtraCopy> },
     /// Deleting an uploaded song (`Track::upload`), asked about first.
     ConfirmDeleteUpload { entity: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
@@ -450,6 +492,13 @@ pub struct Channels {
 /// its answer (works, message).
 type ProxyTest = Option<Option<(bool, String)>>;
 type PickedCover = (String, anyhow::Result<Vec<u8>>);
+
+/// Where a media-controls cover download says it's done: (video id, `file://` path, or
+/// None when it failed).
+type MediaCoverSlot = Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
+/// The page's margin on its left, from the sidebar; a full-bleed picture reaches across it.
+pub(super) const PAGE_LEFT: i8 = 28;
 
 pub struct App {
     backend: Backend,
@@ -650,6 +699,9 @@ pub struct App {
     gen_counter: u64,
     /// Next song staged into the audio engine ahead of the current track's end for gapless playback.
     staged: Option<StagedNext>,
+    /// The next song, started under the one playing to be mixed into from it. It's the
+    /// one playing (the queue moves on, Now playing shows it) once it's heard.
+    mixing_in: Option<MixingIn>,
     buffering: bool,
     /// Unplayable songs skipped in a row; a run of them stops playback instead of
     /// racing through the queue.
@@ -890,16 +942,27 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
+    /// Account and channel whose playlists and ratings the UI currently shows.
+    account_epoch: u64,
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
+    /// Playlists to sort liked songs into, and what's suggested for them.
+    pub(super) suggest: suggest::Suggest,
+    /// Songs loved (the heart's second click): liked, and marked here.
+    pub(super) loved: ratings::Loved,
+    /// Albums' star ratings (1-5), by browse id.
+    pub(super) album_stars: HashMap<String, u8>,
+    /// Playlists adding to which doesn't like the songs (it does, unless turned off).
+    pub(super) like_on_add_off: HashSet<String>,
     /// Live radio: the station playing, its buffer and song capture.
     pub(super) radio: Arc<crate::radio::Radio>,
     pub(super) radio_ui: radio::RadioUi,
+    /// The splash, and the welcome's steps the first time.
+    welcome: welcome::Welcome,
     pub(super) uploader_ui: uploader_ui::UploaderState,
-    /// Spotify-style DJ Mixing mode + transition preset.
-    pub(super) dj_mix: bool,
-    pub(super) dj_preset: crate::audio::dj::DjPreset,
+    /// DJ mixing: its switches, songs' analyses and the Edit transition panel.
+    dj: dj::Dj,
     /// Cached sidebar playlist folders from library_db.
     pub(super) folders_cache: Vec<crate::library_db::PlaylistFolder>,
     pub(super) folders_refresh_at: f64,
@@ -914,6 +977,8 @@ pub struct App {
     recognizing: recognize::Recognizing,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
+    device_handoff: Option<crate::handoff::Mac>,
+    handoff_playback: handoff::Playback,
     signing_in: Arc<AtomicBool>,
     toast: Option<(String, f64)>,
     toast_after_unlike: Option<String>,
@@ -948,9 +1013,10 @@ pub struct App {
     proxy_test: Arc<std::sync::Mutex<ProxyTest>>,
     /// Close and start again (the proxy changed).
     restart_app: bool,
-    /// The media controls' cover as a local file (video id, `file://` path), fetched
-    /// through the proxy: Windows would otherwise download the URL itself, directly.
-    media_cover: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// The media controls' cover as a local file (video id, `file://` path, or None when
+    /// its download failed), fetched through the proxy: Windows would otherwise download
+    /// the URL itself, directly.
+    media_cover: MediaCoverSlot,
 
     // window
     /// Clicking × hides the window to the tray instead of quitting.
@@ -975,6 +1041,8 @@ pub struct App {
     pub(super) disable_rtss: bool,
     /// Settings › App icon (`appicon::ALL` id).
     app_icon: &'static str,
+    /// The window shows the icon's art for while music plays (`sync_window_icon`).
+    icon_playing: bool,
     /// The tray icon, while "Close to tray" is on.
     tray: Option<crate::tray::Tray>,
     /// The window's title as last set (`sync_title`).
@@ -1040,7 +1108,7 @@ impl App {
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let remote_enabled = get("remote_enabled").is_some_and(|v| v == "1");
         let app_icon = crate::appicon::load(backend.data_dir());
-        let offline_playlist_scope = backend.playlist_cache_scope();
+        let (account_epoch, offline_playlist_scope) = backend.playlist_account();
         let offline_playlists = offline_playlists::Snapshots::load(backend.data_dir(), offline_playlist_scope.as_ref());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
         let disable_rtss = crate::rtss::load(backend.data_dir());
@@ -1057,7 +1125,7 @@ impl App {
             get("download_opus_only").is_some_and(|v| v == "1"),
         );
         crate::lastfm::init(backend.data_dir());
-        let logged_in = backend.is_logged_in();
+        let logged_in = offline_playlist_scope.is_some();
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
@@ -1085,10 +1153,9 @@ impl App {
         }
         let library_db = crate::library_db::LibraryDb::open(backend.data_dir())
             .expect("opening local library.db");
+        let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
         let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());
-        let dj_mix = get("dj_mix").is_some_and(|v| v == "1");
-        let dj_preset = crate::audio::dj::DjPreset::from_u8(get("dj_preset").and_then(|v| v.parse().ok()).unwrap_or(0));
         let mut uploader_ui = uploader_ui::UploaderState::default();
         if let Some(dir) = get("uploader_inbox_dir").filter(|s| !s.is_empty()) {
             uploader_ui.inbox_dir = Some(std::path::PathBuf::from(dir));
@@ -1210,6 +1277,7 @@ impl App {
             generation: 0,
             gen_counter: 0,
             staged: None,
+            mixing_in: None,
             buffering: false,
             skip_streak: 0,
             recoveries: 0,
@@ -1269,8 +1337,9 @@ impl App {
             wgpu_renderer,
             disable_rtss,
             app_icon,
+            icon_playing: false,
             tray: None,
-            window_title: "YT Music".to_owned(),
+            window_title: crate::APP_NAME.to_owned(),
             song_notifications: get("song_notifications").is_some_and(|v| v == "1"),
             notifier: None,
             notified: None,
@@ -1410,14 +1479,19 @@ impl App {
             lyric_clock: Default::default(),
             record_angle: 0.0,
             logged_in,
+            account_epoch,
             signing_in: Default::default(),
+            loved: ratings::Loved::load(&library_db),
+            album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
+            like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
+            smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
+            suggest,
             library_db,
-            smart_ui: Default::default(),
             radio,
-            radio_ui: Default::default(),
+            radio_ui: radio::RadioUi::new(get("radio_heads_up").is_some_and(|v| v == "1"), get("radio_picks").as_deref()),
+            welcome: welcome::Welcome::new(get("welcome").as_deref(), || transfer_handle.saved()),
             uploader_ui,
-            dj_mix,
-            dj_preset,
+            dj: Default::default(),
             folders_cache,
             folders_refresh_at: 0.0,
             new_folder_open: false,
@@ -1427,6 +1501,8 @@ impl App {
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
             jam: Default::default(),
+            device_handoff: None,
+            handoff_playback: Default::default(),
             toast: None,
             toast_after_unlike: None,
             undo: None,
@@ -1477,23 +1553,32 @@ impl App {
             Ok("liked") => app.go(Page::Library(LibTab::Songs)),
             Ok("history") => app.go(Page::Library(LibTab::History)),
             Ok("downloads") => app.go(Page::Library(LibTab::Downloads)),
+            Ok("tosort") => app.go(Page::Library(LibTab::ToSort)),
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
             Ok("radio") => app.go(Page::Radio),
+            // Radio's NTS view, or an episode in it by its path ("nts:/shows/…/episodes/…").
+            #[cfg(debug_assertions)]
+            Ok("nts") => radio::show_nts(&mut app, None),
+            #[cfg(debug_assertions)]
+            Ok(p) if p.starts_with("nts:") => radio::show_nts(&mut app, Some(p[4..].to_owned())),
             Ok(p) if p.starts_with("album:") => app.go(Page::Album(p[6..].to_owned())),
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),
             Ok(p) if p.starts_with("playlist:") => app.go(Page::Playlist(p[9..].to_owned())),
+            Ok(p) if p.starts_with("smart:") => app.go(Page::Smart(p[6..].to_owned())),
             Ok(p) if p.starts_with("search:") => app.go(Page::Search(p[7..].to_owned())),
             _ => {}
         }
-        // Dev hook: YTM_RADIO=<station name> tunes in to that preset; YTM_RADIO_CAPTURE=1
-        // switches song capture on.
-        if let Some(name) = dev_var("YTM_RADIO")
-            && let Some(station) = crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))
-        {
-            app.radio.play(station);
+        // Dev hook: YTM_RADIO=<station name> tunes in to that preset, or YTM_RADIO=<stream
+        // address> to that stream (a broken one, say); YTM_RADIO_CAPTURE=1 switches song
+        // capture on.
+        if let Some(name) = dev_var("YTM_RADIO") {
+            let stream = name.starts_with("http").then(|| crate::radio::stations::Station { name: "Test stream".into(), url: name.into(), about: String::new(), added: true, logo: None });
+            if let Some(station) = stream.or_else(|| crate::radio::stations::presets().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))) {
+                radio::tune(&mut app, station);
+            }
         }
         if dev_var("YTM_RADIO_CAPTURE") == Some("1") {
             app.radio.set_capture(true);
@@ -1521,6 +1606,13 @@ impl App {
             _ => {}
         }
         app.jam.name = get("jam_name").unwrap_or_default();
+        // Dev hook: YTM_FAKE_PLAYLISTS=<file of playlist cards, JSON> lays out as signed in
+        // with those playlists, for screenshots; nothing is asked of YouTube Music for them.
+        if let Some(cards) = dev_var("YTM_FAKE_PLAYLISTS").and_then(|p| std::fs::read(p).ok()).and_then(|j| serde_json::from_slice::<Vec<Card>>(&j).ok()) {
+            app.logged_in = true;
+            app.library = Some(crate::backend::Library { playlists: cards, albums: Vec::new(), podcasts: Vec::new(), artists: Vec::new(), playlists_failed: false, albums_failed: false, artists_failed: false });
+            app.liked = app.library_db.all_tracks().unwrap_or_default().into_iter().filter(|t| t.liked_at.is_some()).map(|t| t.video_id).collect();
+        }
         // Last launch's name, picture and playlists, so they show at once; the account
         // menu and the library replace them when they arrive.
         if app.logged_in
@@ -1547,11 +1639,9 @@ impl App {
         app.set_gapless();
         app.audio.set_spectrum(app.visualizer);
         app.set_crossfade();
-        app.audio.set_dj_mix(app.dj_mix, app.dj_preset);
-        if app.logged_in && app.library_db.list_pending_uploads().map(|v| !v.is_empty()).unwrap_or(false) {
-            let wake = app.backend.clone();
-            crate::uploader::spawn_pending_watcher(app.backend.api(), app.library_db.clone(), move |_| wake.wake());
-        }
+        // Uploads still waiting from the last run, for the sign-in and channel in use.
+        let wake = app.backend.clone();
+        app.backend.spawn(crate::uploader::watch_pending_uploads(app.backend.api(), app.library_db.clone(), move |_| wake.wake()));
         app.audio.set_pause_fade(app.pause_fade);
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
@@ -1663,6 +1753,9 @@ impl App {
     /// each visit (things change outside the app: likes, other devices, new releases),
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
+        if self.page == Page::Radio {
+            self.radio_ui.enter();
+        }
         self.offline_play_pending = None;
         self.page_changed = -1.0; // stamped with the frame time on the next pass
         // Its marker was over the page that went.
@@ -1729,7 +1822,7 @@ impl App {
             Page::Library(LibTab::Uploads) => self.uploads.is_some(),
             Page::Library(LibTab::Songs) => self.opened(LIKED_MUSIC).is_some(),
             Page::Library(LibTab::Saved) => self.opened(LIBRARY_SONGS).is_some(),
-            Page::Library(LibTab::Downloads) => true,
+            Page::Library(LibTab::Downloads | LibTab::ToSort) => true,
             Page::Library(_) => self.library.is_some(),
             _ => false,
         };
@@ -1895,7 +1988,14 @@ impl App {
 
     fn bar_height(&self) -> f32 {
         let c = &self.look().chrome;
-        if c.player_bar == crate::preset::PlayerBar::Floating { c.bar_height + c.bar_margin[1] } else { c.bar_height }
+        if c.player_bar == crate::preset::PlayerBar::Floating {
+            c.bar_height + c.bar_margin[1]
+        } else if shell::card_on(self) {
+            // The bar's own surface stands off the window's bottom edge.
+            c.bar_height + shell::CARD_GAP
+        } else {
+            c.bar_height
+        }
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -1945,7 +2045,13 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        pace::frame(ctx);
+        pace::frame(ctx, frame);
+        // On ProMotion, keep submitting while precise input is arriving, even if a
+        // refresh falls between two native events. Let vsync, not a 16 ms timer, pace it.
+        #[cfg(target_os = "macos")]
+        if ctx.input(|i| matches!(i.scroll_source(), Some(egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum)) && f64::from(i.time_since_last_scroll()) < wheel::PAUSE) {
+            ctx.request_repaint();
+        }
         // Before anything is timed this frame: toasts and the recognize window expire here.
         theme::set_anim_speed(ctx, self.anim_speed);
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
@@ -1960,6 +2066,7 @@ impl eframe::App for App {
         self.pump(ctx, now);
         self.sync_sleep();
         self.sync_staged();
+        dj::tick(self, ctx);
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
@@ -1969,15 +2076,28 @@ impl eframe::App for App {
         hotkeys::poll(self, ctx, frame);
         // System media controls and taskbar buttons follow the player however it changed.
         let playing = self.playing() || self.buffering;
+        // They show what has the player bar: the song, the station, or with neither, nothing.
+        let owner = radio::media_owner(self);
+        if self.media.as_mut().is_some_and(|m| m.set_owner(owner))
+            && owner == crate::media::Owner::Song
+            && let Some(t) = self.playing_track().or(self.current()).cloned()
+        {
+            self.show_in_media(&t);
+        }
+        radio::sync_media(self);
         if let Some(m) = &mut self.media {
-            // Play and pause from the OS skip the frame while they'd do what `toggle` does.
-            m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest());
-            // Not for a song shown without loading, while the last one may still be stopping.
-            if self.resume_at.is_none() {
-                m.sync_length(self.audio.status.stream_duration(self.generation));
+            if owner != crate::media::Owner::Station {
+                // Play and pause from the OS skip the frame while they'd do what `toggle` does.
+                m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest() && !self.radio_ui.capture_resume_pending());
             }
-            // A song not loaded yet is at its start point; the player may still be stopping.
-            m.sync(playing, self.buffering, self.resume_at.unwrap_or_else(|| self.audio.status.position()));
+            if owner == crate::media::Owner::Song {
+                // Not for a song shown without loading, while the last one may still be stopping.
+                if self.resume_at.is_none() {
+                    m.sync_length(self.audio.status.stream_duration(self.generation));
+                }
+                // A song not loaded yet is at its start point; the player may still be stopping.
+                m.sync(playing, self.buffering, self.resume_at.unwrap_or_else(|| self.audio.status.position()));
+            }
             if let Some(wait) = m.sync_volume(self.audio.volume()) {
                 ctx.request_repaint_after(wait);
             }
@@ -1997,14 +2117,22 @@ impl eframe::App for App {
         let mut files = self.picked_uploads.lock().unwrap().take().unwrap_or_default();
         files.extend(ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()));
         if !files.is_empty() {
-            if self.page == Page::Uploader {
+            // Signed out, they wait in the Uploader for sign-in, opened to show them.
+            if shell::drops_to_uploader(self.page == Page::Uploader, self.logged_in) {
+                let staged = files.iter().any(|f| crate::uploader::is_supported_audio(f));
                 self.uploader_ui.add_paths(files);
+                if staged && self.page != Page::Uploader {
+                    self.go(Page::Uploader);
+                }
             } else {
                 self.upload_files(files);
             }
         }
         uploader_ui::poll_inbox(self, now);
         radio::logic(self);
+        self.publish_loved(ctx);
+        smart_playlists::logic(self, ctx, now);
+        suggest::logic(self, ctx, now);
         if now - self.folders_refresh_at > 4.0 {
             self.folders_cache = self.library_db.list_folders().unwrap_or_default();
             self.folders_refresh_at = now;
@@ -2021,14 +2149,24 @@ impl eframe::App for App {
             self.bring_back(ctx, wayland);
             self.actions.push(Action::OpenLink(link, false));
         }
+        // A followed show's notification, pressed: its station, live.
+        if radio::notification_opened(self) {
+            // Its station, not the welcome over it: that's back at the next launch.
+            self.welcome.notification_opened();
+            self.start_hidden = None;
+            self.bring_back(ctx, wayland);
+            self.actions.push(Action::Go(Page::Radio));
+        }
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);
         }
+        self.sync_dj_preroll();
         jam::tick(self);
         self.poll_offline_play();
         self.seek_wheel_rest(ctx, now);
         jam::dev_script(self, ctx, now);
         self.dev_skip(ctx, now);
+        handoff::tick(self, ctx);
         if self.page_changed < 0.0 {
             self.page_changed = now;
         }
@@ -2071,7 +2209,14 @@ impl eframe::App for App {
         }
         self.mini.tick(ctx, now);
         self.tray_window(ctx, frame);
+        // Only once this frame's media keys (`pump`), shortcuts, actions and tray
+        // clicks are applied: any of them is newer than a capture retry from the audio
+        // thread, and claimed playback as it came in, so the retry gives way.
+        if radio::finish_capture_resume(self) {
+            self.sync_dj_preroll();
+        }
         self.sync_title(ctx);
+        self.sync_window_icon(ctx);
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.
         if self.window_hidden || self.mini.busy() {
@@ -2143,8 +2288,9 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        radio::pass_begins(&mut self.radio_ui);
         self.shortcuts(&ctx);
         // Full screen is now playing's: whatever closes it (L, a link to a page, the queue
         // emptied under it) leaves full screen too, or the window would stay full screen
@@ -2152,7 +2298,7 @@ impl eframe::App for App {
         if self.fullscreen && !(self.np_open && self.current().is_some()) && dev_var("YTM_FAKE_FULLSCREEN").is_none() {
             self.set_fullscreen(&ctx, false);
         }
-        self.rating_settings.share_unlike_settings(&ctx, self.backend.api().epoch());
+        self.rating_settings.share_unlike_settings(&ctx, self.account_epoch);
         crate::shader::set_glass_on(self.glass_on);
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
@@ -2253,13 +2399,24 @@ impl eframe::App for App {
             self.autoscroll.after_frame(&ctx);
             return;
         }
+        // The splash over what's drawn, or the welcome in place of it.
+        if welcome::gate(self, ui, frame, now) {
+            return;
+        }
         // Now playing all the way up paints over all of it, under the player bar too.
+        let card = shell::card_on(self);
         if np >= 1.0 {
             // Not drawn, but now playing's own backdrop runs on the same clock.
             shell::background_clock(self, now);
+        } else if card {
+            shell::chrome(self, ui, screen, now);
         } else {
             shell::background(self, ui, screen, now);
         }
+        // The page card's shadow goes under the sidebar, which is drawn before the card's
+        // place is known: a slot for it, filled in once it is.
+        let card_shadow = card.then(|| ui.painter().add(egui::Shape::Noop));
+        let root_painter = ui.painter().clone();
         if !self.fullscreen && !covered {
             // The top of the window, down to the search box's row: what's on it comes after.
             titlebar::drag_area(ui, egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), titlebar::HEIGHT)), "main");
@@ -2280,6 +2437,19 @@ impl eframe::App for App {
             let frame = if floating {
                 let [x, y] = look.chrome.bar_margin;
                 egui::Frame::new().inner_margin(egui::Margin { left: x as i8, right: x as i8, top: 0, bottom: y as i8 })
+            } else if card {
+                // On the chrome, a surface of its own below the sidebar and the card, which
+                // gives way to now playing as that comes up under it.
+                let gap = shell::CARD_GAP as i8;
+                let fade = 1.0 - np;
+                let mut shadow = theme::card_shadow();
+                shadow.color = shadow.color.gamma_multiply(fade);
+                egui::Frame::new()
+                    .fill(theme::bar_surface().gamma_multiply(fade))
+                    .stroke(egui::Stroke::new(1.0, theme::card_edge().gamma_multiply(fade)))
+                    .shadow(shadow)
+                    .corner_radius(shell::CARD_RADIUS)
+                    .outer_margin(egui::Margin { left: gap, right: gap, top: 0, bottom: gap })
             } else {
                 let fill = match look.chrome.bar_np_alpha.filter(|_| self.np_open) {
                     Some(a) => theme::shade(a),
@@ -2294,7 +2464,7 @@ impl eframe::App for App {
             egui::Panel::bottom("player").resizable(false)
                 .exact_size(self.bar_height())
                 // Over now playing its fill goes on the bar's own layer, with the rest of it.
-                .frame(if over_np.is_some() && !floating { egui::Frame::new() } else { frame })
+                .frame(if over_np.is_some() && !floating && !card { egui::Frame::new() } else { frame })
                 .show_separator_line(false)
                 .show(ui, |ui| {
                     if bar_light != light {
@@ -2309,7 +2479,9 @@ impl eframe::App for App {
                         Some(layer) => {
                             let r = ui.max_rect();
                             let mut bar = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(r));
-                            bar.painter().add(frame.paint(r));
+                            if !card {
+                                bar.painter().add(frame.paint(r));
+                            }
                             bar_layer_state(&ctx, layer, r);
                             shell::player_bar(self, &mut bar, now)
                         }
@@ -2333,6 +2505,8 @@ impl eframe::App for App {
             let side_margin = egui::Margin { left: 14, right: 14, top: titlebar::top_margin(16, 32.0) + below, bottom: 16 };
             let border = egui::Stroke::new(if app_style.sidebar_border > 0.0 { 1.0 } else { 0.0 }, theme::glass(app_style.sidebar_border));
             let side_frame = match app_style.sidebar {
+                // Straight on the chrome; its top row is the window buttons' (and the collapse button's).
+                _ if card => egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: if below > 0 { below + 4 } else { 12 }, bottom: 12 }),
                 SidebarStyle::Glass => egui::Frame::new().fill(theme::panel(side_alpha)).inner_margin(side_margin),
                 SidebarStyle::Transparent => egui::Frame::new().inner_margin(side_margin),
                 SidebarStyle::Solid => egui::Frame::new().fill(look.solid()).stroke(border).inner_margin(side_margin),
@@ -2389,7 +2563,8 @@ impl eframe::App for App {
                 let w = shell::queue_w(self, room);
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
-                    .frame(egui::Frame::new().fill(theme::panel(0.42)).inner_margin(egui::Margin::symmetric(14, 16)))
+                    // On the chrome, beside the card, it needs no fill of its own.
+                    .frame(egui::Frame::new().fill(if card { Color32::TRANSPARENT } else { theme::panel(0.42) }).inner_margin(egui::Margin::symmetric(14, 16)))
                     .show_separator_line(false)
                     .show(ui, |ui| shell::queue_drawer(self, ui));
                 // Once it's all the way out: the left edge drags.
@@ -2397,41 +2572,81 @@ impl eframe::App for App {
                     shell::queue_resize_handle(self, &ctx, panel.response.rect, room);
                 }
             }
-            let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 28, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
-                .show(ui, |ui| {
-                    let glass = crate::shader::glass_ready() && !light;
-                    let under_top = glass && app_style.glass.top_bar.is_some();
-                    let under_bar = glass && app_style.glass.bar.is_some() && floating_slot.is_some();
-                    // The page is one place in either arrangement, so where it's scrolled to (and
-                    // the rest of what it remembers) stays when a theme switches between them.
-                    let page_id = egui::Id::unique("main-page");
-                    if !under_top && !under_bar {
+            // A page with colours of its own (an artist's) is that colour edge to edge,
+            // fading in and out as it's opened and left: how much shows now, and its colour.
+            let tint = pages::page_tint(self).map(|t| t.bg);
+            let tint_id = egui::Id::unique("page-tint");
+            if let Some(c) = tint {
+                ctx.data_mut(|d| d.insert_temp(tint_id, c));
+            }
+            let shown = theme::anim_bool(&ctx, "page-tint", tint.is_some(), 0.3);
+            let tint = tint.or_else(|| ctx.data(|d| d.get_temp::<Color32>(tint_id))).filter(|_| shown > 0.0).map(|c| theme::with_alpha(c, shown));
+            if card {
+                let gap = shell::CARD_GAP as i8;
+                // Its inner margin: the page's own, and the top bar's row inside the card's top.
+                let inner = egui::Margin { left: PAGE_LEFT, right: 0, top: 8, bottom: 0 };
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::card()).corner_radius(shell::CARD_RADIUS).outer_margin(egui::Margin { left: 0, right: gap, top: gap, bottom: gap }).inner_margin(inner))
+                    .show(ui, |ui| {
+                        let card = ui.max_rect() + inner;
+                        if let Some(slot) = card_shadow {
+                            root_painter.set(slot, theme::card_shadow().as_shape(card, shell::CARD_RADIUS));
+                        }
+                        // What the page draws stays on the card.
+                        ui.set_clip_rect(card);
+                        // The tint fills the card, under its top bar too, in its corners.
+                        if let Some(c) = tint {
+                            ui.painter().rect_filled(card, shell::CARD_RADIUS, c);
+                        }
                         self.page_insets = [0.0, 0.0];
                         shell::top_bar(self, ui);
                         ui.add_space(6.0);
-                        ui.scope_builder(egui::UiBuilder::new().scope_id(page_id), |ui| pages::page(self, ui, now));
-                        return;
-                    }
-                    // The page first, running under the glass, then what's over it.
-                    let panel = ui.max_rect();
-                    let row_h = app_style.search_look.height.max(42.0) + 6.0;
-                    let top = if under_top { screen.top() } else { panel.top() + row_h };
-                    let bottom = if under_bar { screen.bottom() } else { panel.bottom() };
-                    let page_rect = egui::Rect::from_min_max(egui::pos2(panel.left(), top), egui::pos2(panel.right(), bottom));
-                    self.page_insets = [if under_top { panel.top() + row_h - screen.top() } else { 0.0 }, if under_bar { self.bar_height() } else { 0.0 }];
-                    let mut page_ui = ui.new_child(egui::UiBuilder::new().scope_id(page_id).max_rect(page_rect));
-                    page_ui.set_clip_rect(page_rect);
-                    pages::page(self, &mut page_ui, now);
-                    if under_top {
-                        // Dragging the window still works over what's scrolled up there.
-                        titlebar::drag_area(ui, egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), titlebar::HEIGHT)), "main-over");
-                    }
-                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(panel));
-                    row.set_clip_rect(egui::Rect::from_min_max(screen.min, panel.max));
-                    shell::top_bar(self, &mut row);
-                });
+                        ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("main-page")), |ui| pages::page(self, ui, now));
+                        shell::card_corners(ui, card);
+                    });
+            } else {
+                let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: PAGE_LEFT, right: 0, top: titlebar::top_margin(14, 42.0), bottom: 0 }))
+                    .show(ui, |ui| {
+                        // Under the top bar too.
+                        if let Some(c) = tint {
+                            let r = ui.max_rect();
+                            let full = egui::Rect::from_min_max(egui::pos2(r.left() - f32::from(PAGE_LEFT), screen.top()), egui::pos2(screen.right(), r.bottom()));
+                            ui.painter().with_clip_rect(full).rect_filled(full, egui::CornerRadius { nw: sheet.1, ..Default::default() }, c);
+                        }
+                        let glass = crate::shader::glass_ready() && !light;
+                        let under_top = glass && app_style.glass.top_bar.is_some();
+                        let under_bar = glass && app_style.glass.bar.is_some() && floating_slot.is_some();
+                        // The page is one place in either arrangement, so where it's scrolled to (and
+                        // the rest of what it remembers) stays when a theme switches between them.
+                        let page_id = egui::Id::unique("main-page");
+                        if !under_top && !under_bar {
+                            self.page_insets = [0.0, 0.0];
+                            shell::top_bar(self, ui);
+                            ui.add_space(6.0);
+                            ui.scope_builder(egui::UiBuilder::new().scope_id(page_id), |ui| pages::page(self, ui, now));
+                            return;
+                        }
+                        // The page first, running under the glass, then what's over it.
+                        let panel = ui.max_rect();
+                        let row_h = app_style.search_look.height.max(42.0) + 6.0;
+                        let top = if under_top { screen.top() } else { panel.top() + row_h };
+                        let bottom = if under_bar { screen.bottom() } else { panel.bottom() };
+                        let page_rect = egui::Rect::from_min_max(egui::pos2(panel.left(), top), egui::pos2(panel.right(), bottom));
+                        self.page_insets = [if under_top { panel.top() + row_h - screen.top() } else { 0.0 }, if under_bar { self.bar_height() } else { 0.0 }];
+                        let mut page_ui = ui.new_child(egui::UiBuilder::new().scope_id(page_id).max_rect(page_rect));
+                        page_ui.set_clip_rect(page_rect);
+                        pages::page(self, &mut page_ui, now);
+                        if under_top {
+                            // Dragging the window still works over what's scrolled up there.
+                            titlebar::drag_area(ui, egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), titlebar::HEIGHT)), "main-over");
+                        }
+                        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(panel));
+                        row.set_clip_rect(egui::Rect::from_min_max(screen.min, panel.max));
+                        shell::top_bar(self, &mut row);
+                    });
+            }
         }
         if let Some(r) = floating_slot {
             let mut builder = egui::UiBuilder::new().max_rect(r);
@@ -2475,6 +2690,8 @@ impl eframe::App for App {
         shell::suggestions(self, &ctx);
         recognize::inline(self, &ctx);
         shell::toast(self, &ctx, now);
+        suggest::prompt(self, &ctx, now);
+        shell::drop_overlay(self, &ctx);
 
         // Full screen may have come or gone this frame, and the buttons go with it.
         titlebar::set_fullscreen(&ctx, self.fullscreen);
@@ -2492,6 +2709,7 @@ impl eframe::App for App {
         self.autoscroll.after_frame(&ctx);
         // Next frame's root starts from the pages' mode.
         theme::set_mode(&ctx, light);
+        radio::pass_ends(&mut self.radio_ui, &ctx);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -2524,7 +2742,10 @@ impl eframe::App for App {
             self.wheel.stop();
         }
         self.autoscroll.tell(ctx);
-        frame_pace(raw, std::mem::take(&mut self.full_rate_frame));
+        // egui may still have scroll deltas to apply on a frame without a wheel event.
+        // Measure from the incoming frame's clock, not the last pass (which may be old).
+        let scrolling = ctx.input(|i| raw.time.is_some_and(|now| now - i.time + f64::from(i.time_since_last_scroll()) < wheel::PAUSE));
+        frame_pace(raw, std::mem::take(&mut self.full_rate_frame) || scrolling);
     }
 
     /// egui's memory is ~200 KB of scroll offsets and text cursors, written every 30 s
@@ -2612,6 +2833,9 @@ impl eframe::App for App {
         storage.set_string("tray_click_plays", b(self.tray_click_plays));
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
+        storage.set_string("radio_heads_up", b(self.radio_ui.heads_up));
+        storage.set_string("radio_picks", self.radio_ui.picked_saved());
+        self.welcome.save(storage);
         let start = START_PAGES.iter().find(|(.., p)| *p == self.start_page).map_or("home", |(k, ..)| k);
         storage.set_string("start_page", start.to_owned());
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
@@ -2662,8 +2886,6 @@ impl eframe::App for App {
         storage.set_string("crossfade", b(self.crossfade));
         storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
         storage.set_string("crossfade_skips", b(self.crossfade_skips));
-        storage.set_string("dj_mix", b(self.dj_mix));
-        storage.set_string("dj_preset", self.dj_preset.as_u8().to_string());
         storage.set_string("uploader_inbox_on", b(self.uploader_ui.inbox_enabled));
         storage.set_string("uploader_inbox_dir", self.uploader_ui.inbox_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         storage.set_string("eq", b(self.eq_on));
@@ -2697,6 +2919,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(mac) = self.device_handoff.take() {
+            mac.shutdown(std::time::Instant::now() + Duration::from_millis(1500));
+        }
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
@@ -2846,6 +3071,57 @@ struct PlayingAs {
     generation: u64,
     listed: String,
     song: Track,
+}
+
+/// The next song being mixed into, asked for as play `generation`.
+struct MixingIn {
+    generation: u64,
+    entry: queue::Entry,
+    cancel: Option<MixCancel>,
+    /// What the backend said plays for it, once it has: its song version, or itself (None).
+    playing_as: Option<Option<Track>>,
+}
+
+enum MixCancel {
+    Requested,
+    LoadFailed(String),
+}
+
+impl MixingIn {
+    fn mark_cancel_requested(&mut self) {
+        self.cancel.get_or_insert(MixCancel::Requested);
+    }
+
+    /// Record intent before asking the engine. A later PlayError must not turn a
+    /// user cancellation into a failure that removes a queue entry.
+    fn request_cancel(&mut self, reason: MixCancel) -> Option<AudioCmd> {
+        if self.cancel.is_some() {
+            return None;
+        }
+        self.cancel = Some(reason);
+        Some(AudioCmd::CancelDjPreroll { generation: Some(self.generation) })
+    }
+
+    fn cancel_if_replaced(&mut self, queue: &Queue) -> Option<AudioCmd> {
+        if queue.upcoming_entry().is_some_and(|next| next.id == self.entry.id) {
+            return None;
+        }
+        self.request_cancel(MixCancel::Requested)
+    }
+
+    /// Only a confirmed cancellation can remove a failed entry: B may have been
+    /// heard while the request was in flight, in which case the engine adopts it.
+    fn finish_cancel(pending: &mut Option<Self>, generation: u64, exhausted: bool, queue: &mut Queue) -> Option<(String, String)> {
+        let mix = pending.take_if(|m| m.generation == generation)?;
+        let reason = match mix.cancel {
+            Some(MixCancel::LoadFailed(reason)) => reason,
+            None if exhausted => crate::tr!("status-dj-unheard-end").to_owned(),
+            _ => return None,
+        };
+        let index = queue.entries.iter().position(|e| e.id == mix.entry.id)?;
+        queue.remove(index)?;
+        Some((mix.entry.track.title, reason))
+    }
 }
 
 /// The next track staged into the audio engine for gapless handoff behind `after`.
@@ -3108,6 +3384,21 @@ mod start_page_tests {
         assert_eq!(start_page(&Page::Explore, false, false), Page::Explore);
         assert_eq!(start_page(&lib(LibTab::Podcasts), true, false), Page::Home);
         assert_eq!(start_page(&lib(LibTab::Podcasts), true, true), lib(LibTab::Podcasts));
+    }
+
+    #[test]
+    fn every_library_tab_has_a_place_among_its_tabs() {
+        use LibTab::*;
+        for tab in [Playlists, Saved, Songs, Albums, Artists, Podcasts, History, Uploads, ToSort, Downloads] {
+            // A tab added to the library has to be added to the list above too.
+            match tab {
+                Playlists | Saved | Songs | Albums | Artists | Podcasts | History | Uploads | ToSort | Downloads => {}
+            }
+            let places = [LibTab::KINDS.contains(&tab), LibTab::SONG_VIEWS.contains(&tab) && tab != Saved, LibTab::PLACES.contains(&tab)];
+            assert_eq!(places.iter().filter(|p| **p).count(), 1, "{tab:?}");
+        }
+        // Songs' chip stands for its views: it is the first of them.
+        assert_eq!(LibTab::SONG_VIEWS[0], Saved);
     }
 }
 

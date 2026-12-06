@@ -134,7 +134,7 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
 
 /// Dev hook: `YTM_SCRIPT="<secs>:<step>;…"` drives a test window that has no mouse or
 /// keyboard, with seconds from the first frame. Steps: `m:x,y` moves the pointer, `c:x,y`
-/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
+/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `rd:x,y` and `ru:x,y` with the right button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits. In debug builds only, `h:path|path` drags those files over the window until `h:` with none (a drop it doesn't make), `n:<station address>|<name>` presses a followed show's notification for that station (short of the OS's click) and `l` logs the notifications pending and delivered.
 pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -147,6 +147,12 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         Wheel(f32),
         Swipe(egui::TouchPhase, f32),
         Shot(&'static str),
+        #[cfg(debug_assertions)]
+        Hover(Vec<std::path::PathBuf>),
+        #[cfg(debug_assertions)]
+        Notification(&'static str),
+        #[cfg(debug_assertions)]
+        Report,
         Quit,
     }
     let Some(script) = dev_var("YTM_SCRIPT") else { return };
@@ -155,7 +161,11 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let steps = STEPS.get_or_init(|| {
         let point = |v: &str| v.split_once(',').and_then(|(x, y)| Some(egui::pos2(x.parse().ok()?, y.parse().ok()?)));
-        let button = |kind: &str| if kind.starts_with('m') { egui::PointerButton::Middle } else { egui::PointerButton::Primary };
+        let button = |kind: &str| match kind.as_bytes().first() {
+            Some(b'm') => egui::PointerButton::Middle,
+            Some(b'r') => egui::PointerButton::Secondary,
+            _ => egui::PointerButton::Primary,
+        };
         let mut steps = Vec::new();
         for step in script.split(';') {
             let mut parts = step.splitn(3, ':');
@@ -165,8 +175,8 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 ("m", Some(p)) => steps.push((at, Step::Move(p))),
                 ("c", Some(p)) => steps.extend([(at, Step::Move(p)), (at + 0.2, Step::Press(p, egui::PointerButton::Primary, true)), (at + 0.3, Step::Press(p, egui::PointerButton::Primary, false))]),
                 // Press and let go as two steps, with moves between them: a drag.
-                ("d" | "md", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), true))]),
-                ("u" | "mu", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), false))]),
+                ("d" | "md" | "rd", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), true))]),
+                ("u" | "mu" | "ru", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), false))]),
                 ("r", Some(p)) => steps.push((at, Step::Resize(p))),
                 ("t", _) => steps.push((at, Step::Text(value))),
                 ("k", _) if let Some(key) = script_key(value) => steps.push((at, Step::Key(key))),
@@ -179,6 +189,12 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     steps.push((at + 0.11, Step::Swipe(egui::TouchPhase::End, 0.0)));
                 }
                 ("s", _) => steps.push((at, Step::Shot(value))),
+                #[cfg(debug_assertions)]
+                ("h", _) => steps.push((at, Step::Hover(value.split('|').filter(|p| !p.is_empty()).map(Into::into).collect()))),
+                #[cfg(debug_assertions)]
+                ("n", _) => steps.push((at, Step::Notification(value))),
+                #[cfg(debug_assertions)]
+                ("l", _) => steps.push((at, Step::Report)),
                 ("q", _) => steps.push((at, Step::Quit)),
                 _ => log::warn!("YTM_SCRIPT: can't read {step}"),
             }
@@ -187,6 +203,9 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         steps
     });
     let now = START.get_or_init(Instant::now).elapsed().as_secs_f64();
+    // The files dragged over the window (`h:`): the window says so every frame they're there.
+    #[cfg(debug_assertions)]
+    static HOVERED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
     let mut next = NEXT.load(Ordering::Relaxed);
     while let Some((_, step)) = steps.get(next).filter(|(at, _)| *at <= now) {
         next += 1;
@@ -203,6 +222,13 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     raw.events.push(egui::Event::Key { key: *key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
                 }
             }
+            #[cfg(debug_assertions)]
+            Step::Notification(v) => {
+                let (url, name) = v.split_once('|').unwrap_or((v, ""));
+                crate::radio::alerts::dev_press(url, name);
+            }
+            #[cfg(debug_assertions)]
+            Step::Report => crate::radio::alerts::dev_report(),
             Step::Shot(name) => {
                 let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(shot_file(name));
                 ctx.request_screenshot(move |img| {
@@ -213,10 +239,19 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     }
                 });
             }
+            #[cfg(debug_assertions)]
+            Step::Hover(files) => *HOVERED.lock().unwrap() = files.clone(),
             Step::Quit => std::process::exit(0),
         }
     }
     NEXT.store(next, Ordering::Relaxed);
+    #[cfg(debug_assertions)]
+    {
+        let hovered = HOVERED.lock().unwrap();
+        if !hovered.is_empty() {
+            raw.hovered_files = hovered.iter().map(|p| egui::HoveredFile { path: Some(p.clone()), ..Default::default() }).collect();
+        }
+    }
     // A repaint asked for here wouldn't last the frame: an idle window has to be kept going.
     static TICKING: AtomicBool = AtomicBool::new(false);
     if !TICKING.swap(true, Ordering::Relaxed) {

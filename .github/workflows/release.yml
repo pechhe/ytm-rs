@@ -327,7 +327,7 @@ jobs:
           ln -s /Applications "$stage/Applications"
           # hdiutil on the hosted runners sometimes fails with "Resource busy"; retry.
           for try in 1 2 3; do
-            hdiutil create -volname "YT Music" -srcfolder "$stage" -ov -format UDZO "$dmg" && break
+            hdiutil create -volname "Peach Music" -srcfolder "$stage" -ov -format UDZO "$dmg" && break
             sleep 10
           done
           [ -f "$dmg" ]

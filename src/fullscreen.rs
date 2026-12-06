@@ -36,6 +36,7 @@ pub fn work_area() -> Option<egui::Rect> {
 }
 
 /// The refresh rate (Hz) of the monitor the window is on. None where the app can't ask.
+#[cfg(not(target_os = "macos"))]
 pub fn refresh_rate() -> Option<f64> {
     #[cfg(windows)]
     return imp::refresh_rate();

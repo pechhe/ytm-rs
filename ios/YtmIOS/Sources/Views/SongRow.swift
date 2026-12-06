@@ -1,0 +1,190 @@
+import SwiftUI
+
+/// A song in a list: cover, title and artist, and its menu at the end. The song playing
+/// now has moving bars over its cover.
+struct SongRow: View {
+    @EnvironmentObject private var player: DjAudioEngine
+    let song: TrackInputDTO
+    /// Tempo and key, where the song's been analyzed for DJ mixing.
+    var tempo: String?
+    /// The playlist entry the row shows, for its menu's "Remove from this playlist".
+    var origin: PlaylistOrigin?
+
+    init(track: TrackRecordDTO, origin: PlaylistOrigin? = nil) {
+        song = track.toInput()
+        tempo = track.bpm.map { bpm in
+            [String(localized: "\(Int(bpm.rounded())) BPM"), track.musical_key].compactMap { $0 }.joined(separator: " · ")
+        }
+        self.origin = origin
+    }
+
+    /// What shows under the title instead of the artist: on an artist's page, the album.
+    var detail: String?
+    /// The colour of what says less (the detail, the menu's dots) where `.secondary`, the
+    /// title's colour faded, wouldn't read: on an artist page's tint, the tint's own.
+    var ink: Color?
+
+    init(song: TrackInputDTO, detail: String? = nil, ink: Color? = nil) {
+        self.song = song
+        self.detail = detail
+        self.ink = ink
+    }
+
+    var body: some View {
+        let current = player.currentTrack?.video_id == song.video_id
+        HStack(spacing: 12) {
+            ArtworkView(url: song.art_url, placeholder: song.is_upload ? "arrow.up.circle.fill" : "music.note", size: 48, corner: 8)
+                .overlay {
+                    if current { PlayingBars(playing: player.isPlaying) }
+                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title)
+                    .font(.body)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+            }
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+            Spacer(minLength: 8)
+            Menu {
+                SongMenuItems(track: song, origin: origin)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.body)
+                    .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
+                    .frame(width: 32, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .tint(.secondary)
+            .accessibilityLabel("More")
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(current ? .isSelected : [])
+    }
+
+    private var subtitle: String {
+        [detail ?? song.artist, tempo].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// The playing song's mark over its cover: bars that move while it plays.
+struct PlayingBars: View {
+    let playing: Bool
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.black.opacity(0.45))
+            Image(systemName: "waveform")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+                .symbolEffect(.variableColor.iterative.dimInactiveLayers, options: .repeating, isActive: playing)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityHidden(true)
+    }
+}
+
+extension View {
+    /// A song row's tap to play, its swipes to queue, and its long-press menu with a
+    /// bigger look at the song.
+    func songRowActions(_ song: TrackInputDTO, from origin: PlaylistOrigin? = nil, play: @escaping () -> Void) -> some View {
+        modifier(SongRowActions(song: song, origin: origin, play: play))
+    }
+}
+
+private struct SongRowActions: ViewModifier {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var player: DjAudioEngine
+    let song: TrackInputDTO
+    let origin: PlaylistOrigin?
+    let play: () -> Void
+
+    func body(content: Content) -> some View {
+        let actions = SongActions.groups(for: song, from: origin, store: store, client: client, player: player).flatMap { $0 }
+        content
+            .contentShape(Rectangle())
+            .onTapGesture(perform: play)
+            .accessibilityAction(named: "Play", play)
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                swipe(actions.first { $0.id == "next" }, tint: .indigo)
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                swipe(actions.first { $0.id == "queue" }, tint: .orange)
+            }
+            .contextMenu {
+                SongMenuItems(track: song, origin: origin)
+            } preview: {
+                SongPreview(song: song)
+            }
+    }
+
+    @ViewBuilder
+    private func swipe(_ action: SongAction?, tint: Color) -> some View {
+        if let action, case let .run(run) = action.kind {
+            Button(action: run) { Label(action.title, systemImage: action.icon) }
+                .tint(tint)
+        }
+    }
+}
+
+/// A long-pressed song: its cover, large, with its title.
+private struct SongPreview: View {
+    let song: TrackInputDTO
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ArtworkImage(url: Artwork.url(song.art_url, px: 720), placeholder: "music.note")
+                .frame(width: 240, height: 240)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title).font(.headline).lineLimit(2)
+                Text(song.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .padding(16)
+        .frame(width: 272, alignment: .leading)
+    }
+}
+
+/// A smart playlist's cover: its first four songs' covers, two by two, or the one it has.
+struct MosaicArtwork: View {
+    let urls: [String]
+    var size: CGFloat = 48
+    var corner: CGFloat = 8
+
+    var body: some View {
+        let half = size / 2
+        Group {
+            if urls.count >= 4 {
+                Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+                    GridRow { tile(urls[0], half); tile(urls[1], half) }
+                    GridRow { tile(urls[2], half); tile(urls[3], half) }
+                }
+            } else {
+                ArtworkImage(url: Artwork.url(urls.first, px: Int(size * 3)), placeholder: "sparkles")
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+    }
+
+    private func tile(_ url: String, _ side: CGFloat) -> some View {
+        ArtworkImage(url: Artwork.url(url, px: Int(side * 3)), placeholder: "music.note")
+            .frame(width: side, height: side)
+            .clipped()
+    }
+
+    /// The distinct covers among `tracks`, in order, four at most.
+    static func covers(_ tracks: [TrackRecordDTO]) -> [String] {
+        var covers: [String] = []
+        for url in tracks.lazy.compactMap(\.art_url) where !covers.contains(url) {
+            covers.append(url)
+            if covers.count == 4 { break }
+        }
+        return covers
+    }
+}

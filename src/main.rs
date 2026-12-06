@@ -3,6 +3,7 @@
 // First: its tr! is used everywhere after.
 #[macro_use]
 mod i18n;
+mod ai;
 mod appicon;
 mod autostart;
 mod fullscreen;
@@ -26,12 +27,14 @@ mod discord;
 mod downloads;
 mod hotkeys;
 mod images;
+mod handoff;
 mod jam;
 mod innertube;
 mod jsc;
 mod lastfm;
 mod library_db;
 mod scrobble_store;
+mod smart_mirror;
 mod smart_playlist;
 #[cfg(test)]
 mod scrobble_tests;
@@ -51,6 +54,7 @@ mod radio;
 mod recognize;
 mod remote;
 mod shader;
+mod splash;
 mod sponsorblock;
 mod stream;
 mod theme;
@@ -71,6 +75,8 @@ mod ytmapi;
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::unbounded;
+
+pub const APP_NAME: &str = "Peach Music";
 
 /// Window size on first launch, and the smallest it may be (points).
 pub const DEFAULT_SIZE: [f32; 2] = [1200.0, 780.0];
@@ -100,6 +106,10 @@ fn main() -> eframe::Result {
     }
     // A relaunch: let the copy that started this one finish exiting.
     update::wait_for_predecessor();
+    // AppKit's default menu uses the process display name, not the bundle executable's name.
+    #[cfg(target_os = "macos")]
+    objc2_foundation::NSProcessInfo::processInfo().setProcessName(&objc2_foundation::NSString::from_str(APP_NAME));
+
     // Child-process modes for the webview windows (see login.rs / turnstile.rs).
     let mut args = std::env::args_os().skip(1);
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
@@ -145,8 +155,11 @@ fn main() -> eframe::Result {
     // taskbar, so automated test runs don't pop up over whatever the user is doing.
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
+    // Before the app finishes launching, so a show's notification that launched it opens
+    // its station.
+    radio::alerts::install();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("YT Music")
+        .with_title(APP_NAME)
         .with_app_id("ytm-rs")
         .with_inner_size(DEFAULT_SIZE)
         .with_min_inner_size(MIN_SIZE)
@@ -230,6 +243,7 @@ fn main() -> eframe::Result {
 
             // Links from later launches arrive over a pipe (first instance only).
             deeplink::listen(wake);
+            radio::alerts::set_wake(wake);
             // Before the first frame, which then draws in the desktop's light or dark style.
             #[cfg(target_os = "linux")]
             theme::follow_system_scheme(wake);
@@ -267,6 +281,7 @@ fn main() -> eframe::Result {
 
             egui_extras::install_image_loaders(&ctx);
             ctx.add_bytes_loader(Arc::new(images::HttpImages::new(backend.clone())));
+            ctx.add_bytes_loader(Arc::new(radio::logos::Loader::new(backend.clone())));
 
             // Which GL driver this is, for reports of drawing problems (Windows on ARM runs
             // GL through Mesa's D3D12 layer), and for the title bar's driver workaround.
@@ -377,6 +392,40 @@ fn hwnd(_: &eframe::CreationContext) -> Option<*mut std::ffi::c_void> {
     None
 }
 
+struct AppLogger(env_logger::Logger);
+
+impl log::Log for AppLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        // The WebSocket client can trace the serialized upgrade, bypassing the
+        // Authorization header's sensitive flag. Even module-specific RUST_LOG
+        // directives must not expose the relay bearer or room URL.
+        let websocket = matches!(metadata.target().split("::").next(), Some("tungstenite" | "tokio_tungstenite"));
+        (!websocket || metadata.level() <= log::Level::Warn) && self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+#[test]
+fn websocket_upgrade_logs_cannot_be_enabled_by_specific_trace_directives() {
+    let logger = AppLogger(env_logger::Builder::new()
+        .parse_filters("trace,tungstenite::handshake::client=trace,tokio_tungstenite::connect=trace")
+        .build());
+    for target in ["tungstenite::handshake::client", "tokio_tungstenite::connect"] {
+        assert!(!log::Log::enabled(&logger, &log::Metadata::builder().target(target).level(log::Level::Trace).build()));
+        assert!(log::Log::enabled(&logger, &log::Metadata::builder().target(target).level(log::Level::Warn).build()));
+    }
+    assert!(log::Log::enabled(&logger, &log::Metadata::builder().target("ytm_rs").level(log::Level::Trace).build()));
+}
+
 /// Log to stderr in debug builds; release builds have no console, so log to a file
 /// next to the settings (overwritten each launch).
 fn init_logging() {
@@ -398,7 +447,10 @@ fn init_logging() {
             builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
     }
-    builder.init();
+    let logger = builder.build();
+    let level = logger.filter();
+    log::set_boxed_logger(Box::new(AppLogger(logger))).expect("install app logger");
+    log::set_max_level(level);
     // Panics in the log too: the default hook only writes to stderr, which an app opened
     // from the menu doesn't have, and some panics end the app.
     let default = std::panic::take_hook();

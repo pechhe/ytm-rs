@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use souvlaki::MediaControlEvent;
 
-use crate::audio::{AudioCmd, AudioEvent};
+use crate::audio::{AudioCmd, AudioEvent, DjMode};
 use crate::backend::{LinkTo, LinkUse, PlaylistChange, Req, Resp, SearchSection};
 use crate::link::Link;
 use crate::library_db::LibraryDbDesktopExt;
@@ -15,13 +15,15 @@ use crate::ytm::{HomePage, Scope};
 use crate::remote::{Cmd, RepeatMode};
 
 use super::dialogs::DownloadConfirmation;
-use super::{Action, App, Dialog, HomeState, LibTab, Page, PlayingAs, Repeat, Sleep, SongCredits, dev_var};
+use super::{Action, App, Dialog, HomeState, LibTab, MixCancel, MixingIn, Page, PlayingAs, Repeat, Sleep, SongCredits, dev_var};
 
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
         let cover = self.media_cover.lock().unwrap().take();
-        // The listed track's art.
+        // The listed track's art, or the radio's picture (None: its download failed).
         if let Some((id, file)) = cover
+            && !super::radio::media_cover_fetched(self, &id, file.as_deref())
+            && let Some(file) = file
             && self.current().is_some_and(|t| t.id == id)
             && let Some(m) = &mut self.media
         {
@@ -30,6 +32,7 @@ impl App {
         while let Ok(r) = self.ch.resp_rx.try_recv() {
             self.on_resp(r, now);
         }
+        self.sync_dj_preroll();
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
                 AudioEvent::Finished { generation } if generation == self.generation && self.jam.guest() => {}
@@ -50,7 +53,9 @@ impl App {
                     if self.repeats_one() {
                         self.play_current();
                     } else {
+                        self.handoff = self.dj_mode() == DjMode::Mix;
                         self.next();
+                        self.handoff = false;
                         // The last song ran out: radio's next songs carry on when they come.
                         self.ended = self.queue.at_end() && !self.buffering;
                         if self.ended {
@@ -65,8 +70,9 @@ impl App {
                 // Looping a stretch, `keep_looping` goes back at its end: a song whose music
                 // ends before its length asks for the next one before that end (and asks
                 // again after the seek back). Missed, `Finished` goes back.
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) && self.ab_stretch().is_some() => {}
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) => {
+                // Drop a queued Ending if Repeat One was switched on after it went out.
+                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd)
+                    && self.ab_stretch().is_none() && self.dj_mode() != DjMode::RepeatOne => {
                     self.handoff = true;
                     if self.repeats_one() {
                         self.play_current();
@@ -78,30 +84,32 @@ impl App {
                 AudioEvent::Ending { .. } => {}
                 AudioEvent::PrepareNext { generation } => self.stage_next(generation),
                 AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
-                AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
-                AudioEvent::Interrupted { .. } => {}
-                AudioEvent::DjAnalyzed { generation, analysis } => {
-                    if generation == self.generation
-                        && let Some(t) = self.current()
-                    {
-                        let _ = self.library_db.save_dj_analysis(&t.id, &analysis);
-                        if self.dj_mix {
-                            let next_dj = self.queue.index.and_then(|i| self.queue.entries.get(i + 1)).and_then(|e| self.library_db.get_dj_analysis(&e.track.id).ok().flatten());
-                            let plan = crate::audio::dj::plan_transition(Some(&analysis), next_dj.as_ref(), self.dj_preset, self.crossfade_secs * 1000);
-                            self.audio.set_dj_transition_ms(plan.transition_ms);
-                        }
-                        self.smart_ui.mark_dirty();
+                AudioEvent::MixedIn { generation } => self.mixed_in(generation),
+                AudioEvent::MixCanceled { generation, exhausted } => {
+                    if let Some((title, reason)) = MixingIn::finish_cancel(&mut self.mixing_in, generation, exhausted, &mut self.queue) {
+                        self.toast(crate::tr!("status-skipped-track", title = title.as_str(), reason = reason.as_str()));
                     }
                 }
+                AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
+                AudioEvent::Interrupted { .. } => {}
                 AudioEvent::Error(e) => self.toast(e),
             }
         }
         while let Ok(ev) = self.ch.media_rx.try_recv() {
+            if super::radio::media_key(self, &ev) {
+                continue;
+            }
             match ev {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
                 MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
-                MediaControlEvent::Play => self.audio.send(AudioCmd::Resume),
-                MediaControlEvent::Pause | MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
+                MediaControlEvent::Play => {
+                    self.radio_ui.cancel_capture_resume(&self.audio);
+                    self.audio.send(AudioCmd::Resume);
+                }
+                MediaControlEvent::Pause | MediaControlEvent::Stop => {
+                    self.radio_ui.cancel_capture_resume(&self.audio);
+                    self.audio.send(AudioCmd::Pause);
+                }
                 MediaControlEvent::Toggle => self.toggle(),
                 MediaControlEvent::Next => self.next(),
                 MediaControlEvent::Previous => self.prev(),
@@ -199,6 +207,9 @@ impl App {
     }
 
     fn on_remote(&mut self, cmd: Cmd) {
+        if super::radio::websocket_skip(self, &cmd) {
+            return;
+        }
         match cmd {
             Cmd::Toggle => self.toggle(),
             Cmd::Next => self.next(),
@@ -225,7 +236,19 @@ impl App {
     }
 
     fn on_resp(&mut self, r: Resp, now: f64) {
+        let Some(r) = r.for_playlist_add_epoch(self.account_epoch)
+            .and_then(|r| r.for_playlist_add_epoch(self.backend.api().epoch())) else { return };
+        let r = if let Resp::RatingWrite { stamp, response } = r {
+            if self.account_epoch != self.backend.api().epoch() {
+                return;
+            }
+            let Some(current) = self.backend.current_rating_response(stamp, *response) else { return };
+            current
+        } else {
+            r
+        };
         match r {
+            Resp::RatingWrite { .. } => unreachable!(),
             Resp::Home(page) => self.on_home(page),
             Resp::HomeMore(page) => {
                 if let Some(h) = &mut self.home {
@@ -304,7 +327,8 @@ impl App {
                     self.suggest_sel = None;
                 }
             }
-            Resp::Collection { load, c, more } => {
+            Resp::Collection { load, c, more, account } => {
+                if !self.backend.collection_account_is_current(&account) { return; }
                 // Index Liked Music & Saved Songs into local library.db for Smart Playlists.
                 if c.id == super::LIKED_MUSIC || c.id == super::LIBRARY_SONGS {
                     let liked_flag = if c.id == super::LIKED_MUSIC { Some(true) } else { None };
@@ -317,7 +341,7 @@ impl App {
                 let id = c.id.clone();
                 let rows = |app: &Self| app.opened(&id).map(|o| o.c.tracks.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
                 let before = rows(&*self);
-                self.collection_in(load, c, more);
+                self.collection_in(load, c, more, account.scope());
                 // A sort waiting for its order, from this load (an older one isn't kept).
                 let sorted = self.lists.get(&id).filter(|o| o.load == load).zip(self.sorting.get_mut(&id)).is_some_and(|(o, w)| w.arrived(&o.c.sorts, now));
                 if sorted {
@@ -327,8 +351,9 @@ impl App {
                     self.selection.clear();
                 }
             }
-            Resp::CollectionMore { id, load, tracks, set_ids, more, failed } => {
-                self.collection_more(id, load, tracks, set_ids, more, failed);
+            Resp::CollectionMore { id, load, tracks, set_ids, more, failed, account } => {
+                if !self.backend.collection_account_is_current(&account) { return; }
+                self.collection_more(id, load, tracks, set_ids, more, failed, account.scope());
             }
             Resp::Artist(mut a) => {
                 // A slow answer for an artist left meanwhile doesn't replace the one on screen.
@@ -371,6 +396,8 @@ impl App {
                 // One deleted here, waiting on its Undo, stays out.
                 l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
                 self.library = Some(l);
+                // A sync: series gain the windows that have started, and copies are checked.
+                self.smart_ui.synced();
                 for id in edited {
                     self.sync_card_count(&id);
                 }
@@ -560,23 +587,22 @@ impl App {
                     self.queue_tracks(tracks, next);
                 }
             }
-            Resp::Liked { video_id, like, other } => {
-                self.ratings.invalidate(&video_id);
-                if !self.unliking_soon(&video_id) {
-                    self.lists.edits.confirm_likes(std::slice::from_ref(&video_id), &[]);
-                    if let Some(cur) = self.current().filter(|t| t.id == video_id).cloned() {
-                        let _ = self.library_db.record_like_state(&cur, like);
-                        self.smart_ui.mark_dirty();
-                    }
-                    if like {
-                        self.liked.insert(video_id);
-                    }
+            Resp::Liked { video_ids, like, others } => {
+                let video_ids: Vec<_> = video_ids.into_iter().filter(|id| !self.unliking_soon(id)).collect();
+                self.persist_confirmed_likes(&video_ids, like);
+                for id in &video_ids {
+                    self.ratings.invalidate(id);
                 }
-                self.other_half_unliked(other);
+                self.lists.edits.confirm_likes(&video_ids, &[]);
+                if like {
+                    self.liked.extend(video_ids);
+                }
+                self.other_half_unliked(others);
             }
             Resp::Disliked { video_id, skip_generation, ok } => {
                 let id = std::slice::from_ref(&video_id);
                 if ok {
+                    self.persist_confirmed_likes(id, false);
                     self.ratings.confirm(&video_id, crate::ytm::SongRating::Dislike);
                     self.lists.edits.confirm_likes(id, &[]);
                     if self.rating_settings.dislike_notices {
@@ -603,6 +629,7 @@ impl App {
                             self.toast(crate::tr!("status-undisliked"));
                         }
                     } else {
+                        self.persist_confirmed_likes(std::slice::from_ref(&video_id), false);
                         self.liked.remove(&video_id);
                         self.lists.edits.forget_like_edit(&video_id);
                         // YouTube Music may list a video like under its matched audio track.
@@ -651,22 +678,37 @@ impl App {
                     self.toast(note);
                 }
             }
-            Resp::LikedMany { video_ids, failed, like, others } => {
+            Resp::LikedMany { mut video_ids, mut failed, like, others } => {
+                video_ids.retain(|id| !self.unliking_soon(id));
+                failed.retain(|id| !self.unliking_soon(id));
+                self.persist_confirmed_likes(&video_ids, like);
                 for id in &video_ids {
                     self.ratings.invalidate(id);
                 }
-                self.on_liked_many(video_ids, failed, like);
+                if !video_ids.is_empty() || !failed.is_empty() {
+                    self.on_liked_many(video_ids, failed, like);
+                }
                 self.other_half_unliked(others);
             }
-            Resp::PlaylistCreated { id, songs } => {
+            Resp::PlaylistCreated { id, added, add_error, epoch } => {
                 self.request_library();
+                let songs = added.len();
+                self.like_added(&id, &added, false, epoch);
                 self.toast(match songs {
                     0 => crate::tr!("status-playlist-created").to_owned(),
                     n => crate::tr!("status-new-playlist-tracks", count = n),
                 });
                 self.go(Page::Playlist(id));
+                if let Some(error) = add_error { self.on_error(error); }
             }
-            Resp::PlaylistChanged { id, change } => self.on_playlist_changed(id, change),
+            Resp::SmartMirrors { epoch, view } => super::smart_playlists::mirrored(self, epoch, view),
+            Resp::SmartMirrorDuplicatesDeleted { epoch, error } => {
+                self.smart_ui.mark_dirty();
+                if let Some(error) = error.filter(|_| self.backend.api().epoch() == epoch) {
+                    self.toast(error);
+                }
+            }
+            Resp::PlaylistChanged { id, change } => self.on_playlist_changed(id, change, true),
             Resp::Subscribed { channel_id, on, ok } => {
                 // As it now stands, over a reload fetched before the change.
                 let now = self.subscriptions.finish(&channel_id, on, ok);
@@ -703,11 +745,15 @@ impl App {
                 }
                 self.toast(error);
             }
-            Resp::AddedToPlaylist { id, video_ids, error: None } => {
-                self.lists.edits.confirm_add(&id, &video_ids);
-                self.on_playlist_changed(id, PlaylistChange::Added);
+            Resp::AddedToPlaylist { epoch, id, video_ids, attempt, added, sorted, error: None } => {
+                self.like_added(&id, &added, sorted.is_some(), epoch);
+                let members = sorted.as_deref().unwrap_or(&added);
+                self.sorted_into(&id, members);
+                self.lists.confirm_add(&id, &video_ids, members);
+                let notify = attempt.is_none_or(|a| matches!(&video_ids[..], [song] if self.suggest.add_answered(song, a, true)));
+                self.on_playlist_changed(id, PlaylistChange::Added, notify);
             }
-            Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
+            Resp::AlreadyInPlaylist { id, tracks, .. } => self.already_in_playlist(id, tracks),
             Resp::PlaylistsWith { video_id, ids } => {
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && matches!(&tracks[..], [t] if t.id == video_id)
@@ -715,20 +761,17 @@ impl App {
                     ticks.answered(ids);
                 }
             }
-            Resp::AddedToPlaylist { id, video_ids, error: Some(e) } => {
-                // Ticked in the Add to playlist dialog: not after all.
-                if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
-                    && tracks.iter().any(|t| video_ids.contains(&t.id))
-                {
-                    ticks.on.remove(&id);
-                }
+            Resp::AddedToPlaylist { id, video_ids, attempt, error: Some(e), .. } => {
+                settle_picker_add_failure(&mut self.dialog, &id, &video_ids, attempt);
                 // Shown as added: out again, and a reload makes sure of the rest.
                 self.lists.add_failed(&id, &video_ids);
                 self.sync_card_count(&id);
                 if self.lists.get(&id).is_some() {
                     self.load_list(&id, false, true);
                 }
-                self.on_error(e);
+                if attempt.is_none_or(|a| matches!(&video_ids[..], [song] if self.suggest.add_answered(song, a, false))) {
+                    self.on_error(e);
+                }
             }
             Resp::PlaylistMoved { id, move_id, ok } => {
                 // Not for moves of an account or channel left since.
@@ -754,6 +797,12 @@ impl App {
                     *busy = false;
                 }
             }
+            // For the next song being mixed into: kept for when it's heard.
+            Resp::PlayingAs { generation, listed, song } if self.mixing_in.as_ref().is_some_and(|m| m.generation == generation && m.entry.track.id == listed) => {
+                if let Some(m) = &mut self.mixing_in {
+                    m.playing_as = Some(song);
+                }
+            }
             Resp::PlayingAs { generation, listed, song } => {
                 // For the track it was looked up for: joining a jam swaps the queue without a new play.
                 if generation == self.generation
@@ -763,7 +812,7 @@ impl App {
                     let shown = match song {
                         // The song keeps the listed track's album and art when it has none.
                         Some(song) => {
-                            let song = Track { album: song.album.or(track.album.clone()), thumbs: if song.thumbs.is_empty() { track.thumbs.clone() } else { song.thumbs }, ..song };
+                            let song = super::playback::as_listed(song, &track);
                             self.playing_as = Some(PlayingAs { generation, listed: track.id.clone(), song: song.clone() });
                             song
                         }
@@ -780,6 +829,8 @@ impl App {
                     }
                 }
             }
+            Resp::DjAnalyzed { video_id, analysis } => self.dj_analyzed(video_id, analysis),
+            Resp::DjPreview { ask, mix } => self.dj_previewed(ask, mix),
             Resp::StagedSong { generation, listed, song } => {
                 if let Some(staged) = &mut self.staged
                     && staged.generation == generation
@@ -807,13 +858,13 @@ impl App {
                         // with the same channels: only which one is used changed.
                         let channels = self.channels.take().map(|c| crate::backend::Channels { current: page_id, epoch, ..c });
                         let asked = self.channels_asked;
-                        self.on_resp(Resp::LoggedIn(true), now);
+                        self.on_logged_in(true, epoch, now);
                         (self.channels, self.channels_asked) = (channels, asked);
                         self.toast(crate::tr!("status-switched-channel", name = name.as_str()));
                     }
                 }
             }
-            Resp::LoggedIn(v) => self.on_logged_in(v, now),
+            Resp::LoggedIn(v) => self.on_logged_in(v, self.backend.api().epoch(), now),
             // Only what the page was waiting for says why it failed, not some other request.
             Resp::Error(e) => {
                 if self.page_waiting() {
@@ -893,16 +944,39 @@ impl App {
         }
     }
 
+    fn persist_confirmed_likes(&mut self, ids: &[String], like: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let result = if like {
+            ids.iter().try_for_each(|id| {
+                let fallback;
+                let track = if let Some(track) = self.lists.edits.like_track(id) {
+                    track
+                } else {
+                    fallback = Track { id: id.clone(), ..Default::default() };
+                    &fallback
+                };
+                self.library_db.record_like_state(track, true)
+            })
+        } else {
+            self.suggest.unoffer(|id| ids.iter().any(|unliked| unliked == id));
+            self.loved.confirm_unliked(&self.library_db, ids)
+        };
+        self.smart_ui.mark_dirty();
+        if let Err(e) = result {
+            self.rating_db_error(e);
+        }
+    }
+
     /// Songs whose likes went along with their other versions': not liked here either.
-    fn other_half_unliked(&mut self, ids: impl IntoIterator<Item = String>) {
+    fn other_half_unliked(&mut self, mut ids: Vec<String>) {
+        ids.retain(|id| !self.unliking_soon(id));
+        self.persist_confirmed_likes(&ids, false);
         for id in ids {
             self.ratings.invalidate(&id);
             self.liked.remove(&id);
-            let listed = self.opened(super::LIKED_MUSIC).and_then(|o| o.c.tracks.iter().find(|t| t.id == id).cloned());
-            if let Some(t) = listed {
-                self.set_liked(&[t], false);
-                self.lists.edits.confirm_likes(std::slice::from_ref(&id), &[]);
-            }
+            self.lists.confirm_unliked(&id);
         }
     }
 
@@ -1012,7 +1086,7 @@ impl App {
     }
 
     /// Apply an acknowledged playlist change.
-    fn on_playlist_changed(&mut self, id: String, change: PlaylistChange) {
+    fn on_playlist_changed(&mut self, id: String, change: PlaylistChange, notify: bool) {
         self.request_library();
         // A sort taken waits on, for the reload in its order; anything else ends it.
         match self.sorting.get_mut(&id) {
@@ -1043,6 +1117,9 @@ impl App {
                 self.load_list(&id, false, true);
             }
         }
+        if !notify {
+            return;
+        }
         let message = match change {
             // Their earlier toasts offer Undo.
             PlaylistChange::Removed | PlaylistChange::Deleted => return,
@@ -1058,6 +1135,16 @@ impl App {
 
     /// A song couldn't play: skip it, or stop when skipping can't help.
     fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
+        self.sync_dj_preroll();
+        if let Some(mix) = self.mixing_in.as_mut().filter(|m| m.generation == generation) {
+            // The backend has already tried any song-version alternative. Do not
+            // offer the global backup stream for A, which is still what we show.
+            if let Some(cmd) = mix.request_cancel(MixCancel::LoadFailed(msg)) {
+                self.audio.send(cmd);
+            }
+            return;
+        }
+        if super::handoff::song_failed(self, generation) { return; }
         if generation == self.generation {
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {
                 return;
@@ -1093,17 +1180,23 @@ impl App {
 
     /// Signed in or out: what belonged to the last account goes, and the new one's home,
     /// library and likes load.
-    fn on_logged_in(&mut self, v: bool, now: f64) {
-        // An Undo made meanwhile was the last account's: it isn't sent as this one.
+    fn on_logged_in(&mut self, v: bool, epoch: u64, now: f64) {
+        // Report a late unlike as unsent rather than sending it to the new channel.
+        if self.account_epoch != epoch && !self.pending_unlikes().is_empty() {
+            self.settle();
+        }
         self.undo = None;
         // So is a question about adding to its playlist.
-        if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. })) {
+        if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. } | Dialog::PickPlaylist { .. })) {
             self.dialog = None;
         }
         self.toast_after_unlike = None;
         self.ratings.reset();
-        self.related.sync_account(self.backend.api().epoch());
+        let (epoch, scope) = self.backend.playlist_account();
+        self.account_epoch = epoch;
+        self.related.sync_account(epoch);
         self.logged_in = v;
+        self.suggest.reset_account(&self.library_db, scope.as_ref());
         self.switch_offline_playlists();
         self.channels = None;
         self.channels_asked = None;
@@ -1158,6 +1251,9 @@ impl App {
             self.request_library();
             self.request_liked(false);
             self.backend.request(Req::Account);
+            // Uploads left waiting for this sign-in and channel can be placed now.
+            let wake = self.backend.clone();
+            self.backend.spawn(crate::uploader::watch_pending_uploads(self.backend.api(), self.library_db.clone(), move |_| wake.wake()));
         }
         self.toast(if v { crate::tr!("status-signed-in") } else { crate::tr!("status-signed-out") });
     }
@@ -1186,6 +1282,36 @@ impl App {
         }
         self.toast(e);
     }
+}
+
+fn settle_picker_add_failure(dialog: &mut Option<Dialog>, id: &str, video_ids: &[String], attempt: Option<u64>) {
+    // Suggestions never set picker ticks, so their replies don't roll them back.
+    if attempt.is_none()
+        && let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = dialog
+        && tracks.iter().any(|t| video_ids.contains(&t.id))
+    {
+        ticks.on.remove(id);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_suggestion_playlist_add_failure_keeps_the_newer_picker_tick() {
+    use super::dialogs::{Membership, Ticks};
+
+    let id = "PLA";
+    let video_ids = ["v".to_owned()];
+    let suggestion_attempt = 1;
+    let mut ticks = Ticks::new(Membership::Known);
+    ticks.on.insert(id.to_owned()); // The listener ticks A while the suggestion is pending.
+    let track = Track { id: video_ids[0].clone(), ..Default::default() };
+    let mut dialog = Some(Dialog::PickPlaylist { tracks: vec![track], query: String::new(), ticks });
+
+    settle_picker_add_failure(&mut dialog, id, &video_ids, Some(suggestion_attempt));
+    assert!(matches!(&dialog, Some(Dialog::PickPlaylist { ticks, .. }) if ticks.on.contains(id)));
+
+    settle_picker_add_failure(&mut dialog, id, &video_ids, None);
+    assert!(matches!(&dialog, Some(Dialog::PickPlaylist { ticks, .. }) if !ticks.on.contains(id)));
 }
 
 /// Unplayable songs skipped in a row before playback stops.

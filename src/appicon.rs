@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy)]
 pub struct Variant {
     pub id: &'static str,
     /// Its name in the app's language; looked up when shown, once the language is picked.
@@ -17,19 +18,22 @@ pub struct Variant {
     /// A 128 px square of it filled to the edges, for a badge cut to a circle (Discord's
     /// card): the website serves the same file, at [`Variant::badge_url`].
     pub badge: &'static [u8],
+    /// An ICO like `ico` for the window and taskbar, or the Dock, while music plays: sound bars
+    /// in the ring, for an icon that has them.
+    playing: Option<&'static [u8]>,
 }
 
 macro_rules! variant {
     ($id:literal, $label:expr) => {
-        Variant { id: $id, label: $label, ico: include_bytes!(concat!("../assets/icon/variants/", $id, ".ico")), badge: include_bytes!(concat!("../site/badge/", $id, ".png")) }
+        Variant { id: $id, label: $label, ico: include_bytes!(concat!("../assets/icon/variants/", $id, ".ico")), badge: include_bytes!(concat!("../site/badge/", $id, ".png")), playing: None }
     };
 }
 
 pub const CLASSIC: &str = "classic";
 
 pub static ALL: &[Variant] = &[
-    Variant { id: CLASSIC, label: || crate::tr!("settings-app-icon-classic"), ico: include_bytes!("../assets/icon/icon.ico"), badge: include_bytes!("../site/badge/classic.png") },
-    variant!("official", || "YT Music"),
+    Variant { id: CLASSIC, label: || crate::tr!("settings-app-icon-classic"), ico: include_bytes!("../assets/icon/icon.ico"), badge: include_bytes!("../site/badge/classic.png"), playing: Some(include_bytes!("../assets/icon/icon-playing.ico")) },
+    variant!("official", || "YouTube Music"),
     variant!("smilering", || crate::tr!("settings-app-icon-smile-ring")),
     variant!("gear", || crate::tr!("settings-app-icon-rust-gear")),
     variant!("wave", || crate::tr!("settings-app-icon-waveform")),
@@ -56,6 +60,19 @@ impl Variant {
         format!("{BADGE_BASE}{}.png", self.id)
     }
 
+    /// This icon as the window and taskbar show it: its art for while music plays, if it has
+    /// any and `playing`.
+    pub fn shown(&self, playing: bool) -> Self {
+        match self.playing {
+            Some(ico) if playing => Self { ico, ..*self },
+            _ => *self,
+        }
+    }
+
+    pub fn has_playing_art(&self) -> bool {
+        self.playing.is_some()
+    }
+
     /// The icon whose badge is at `url`.
     pub fn by_badge_url(url: &str) -> Option<&'static Self> {
         ALL.iter().find(|v| url.strip_prefix(BADGE_BASE).and_then(|f| f.strip_suffix(".png")) == Some(v.id))
@@ -70,6 +87,12 @@ impl Variant {
             .min_by_key(|(w, _)| *w)
             .or_else(|| entries.iter().max_by_key(|(w, _)| *w))
             .map_or(&[][..], |(_, png)| *png)
+    }
+
+    pub fn paint_at(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
+        let png = self.png(px);
+        egui::Image::from_bytes(format!("bytes://app-icon/{}-{}.png", self.id, png.len()), png).paint_at(ui, rect);
     }
 
     /// Pixels at `size` px, for the window and tray icons.
@@ -114,11 +137,51 @@ pub fn save(data_dir: &Path, id: &str) {
 }
 
 /// Show `v` on the window: its title bar (small icon) and taskbar button (big icon).
-/// egui's icon command only sets the small one, so the taskbar kept the old icon.
-#[cfg_attr(not(windows), allow(unused_variables))]
+/// egui's icon command only sets the small one, so the taskbar kept the old icon. On a Mac,
+/// the Dock's icon, which egui's command can't change once the app is running.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
 pub fn set_window_icon(v: &Variant) {
     #[cfg(windows)]
     window::set(v);
+    #[cfg(target_os = "macos")]
+    dock::set(v);
+}
+
+#[cfg(target_os = "macos")]
+mod dock {
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage};
+    use objc2_foundation::NSSize;
+
+    /// The running app's Dock icon, as eframe sets it at launch. Not from a PNG, which can
+    /// load the wrong libpng on some macOS versions (egui#7155).
+    pub fn set(v: &super::Variant) {
+        let (Some(mtm), Some(img)) = (MainThreadMarker::new(), v.rgba(256)) else { return };
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        // SAFETY: no planes, so the rep allocates its own w×h RGBA rows, which are filled below.
+        let Some(rep) = (unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(), std::ptr::null_mut(), w as isize, h as isize, 8, 4, true, false, NSDeviceRGBColorSpace, (w * 4) as isize, 32,
+            )
+        }) else {
+            return;
+        };
+        let data = rep.bitmapData();
+        if data.is_null() {
+            return;
+        }
+        // SAFETY: the rep's buffer is w×h×4 bytes, as asked for, and only written here.
+        let out = unsafe { std::slice::from_raw_parts_mut(data, w * h * 4) };
+        // AppKit's bitmaps have their colors premultiplied by alpha.
+        for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(img.pixels()) {
+            let times_alpha = |c: u8| ((u16::from(c) * u16::from(p[3]) + 127) / 255) as u8;
+            *o = [times_alpha(p[0]), times_alpha(p[1]), times_alpha(p[2]), p[3]];
+        }
+        let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w as f64, h as f64));
+        image.addRepresentation(&rep);
+        // SAFETY: an image, on the main thread.
+        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+    }
 }
 
 /// The main window's handle, from `main`.
@@ -717,7 +780,8 @@ mod tests {
 
     #[test]
     fn every_icon_has_every_size() {
-        for v in ALL {
+        // Art for while music plays included.
+        for v in ALL.iter().flat_map(|v| [*v, v.shown(true)]) {
             let sizes: Vec<u32> = ico_entries(v.ico).iter().map(|(w, _)| *w).collect();
             assert!(sizes.contains(&16) && sizes.contains(&32) && sizes.contains(&256), "{}: {sizes:?}", v.id);
             for size in [16, 24, 32, 56, 256] {
@@ -735,5 +799,14 @@ mod tests {
         assert_eq!(w(v.png(50)), 64);
         assert_eq!(w(v.png(300)), 256);
         assert_eq!(get("nonsense").id, CLASSIC);
+    }
+
+    #[test]
+    fn art_for_while_playing_shows_only_then() {
+        for v in ALL {
+            assert_eq!(v.shown(false).png(32), v.png(32), "{}", v.id);
+            assert_eq!(v.shown(true).png(32) != v.png(32), v.has_playing_art(), "{}", v.id);
+        }
+        assert!(get(CLASSIC).has_playing_art());
     }
 }

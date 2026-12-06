@@ -60,6 +60,15 @@ pub struct Track {
     /// as the song YouTube Music matched it to, and the like is the video's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stands_for: Option<String>,
+    /// The first credited artist's name, where the credit is kept whole as shown ("Diplo
+    /// & DJ Fresh": a song kept in the library, or handed over) and its link doesn't name
+    /// them: what Go to Artist looks up without an id. It counts only while the credit
+    /// starts with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_artist: Option<String>,
+    /// One of the account's uploads, which has no artist page on YouTube Music to find.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upload: bool,
 }
 
 impl Track {
@@ -73,8 +82,39 @@ impl Track {
         self.video || self.music_video
     }
 
+    /// The first credited artist's id, if they're linked: never a later one's ("DJ Fresh &
+    /// Diplo" with only Diplo linked is no id, not Diplo's).
     pub fn first_artist_id(&self) -> Option<&str> {
-        self.artists.iter().find_map(|a| a.id.as_deref())
+        self.artists.first()?.id.as_deref()
+    }
+
+    /// The first credited artist's name, where it's known: the one kept beside a whole
+    /// credit while the credit starts with it, else the first link's of a credit read with
+    /// its links (its names are each one artist's). A credit kept without either, split at
+    /// its commas, doesn't say.
+    pub fn first_artist_name(&self) -> Option<&str> {
+        let kept = self.first_artist.as_deref().filter(|f| ytm_core::library_db::credit_starts_with(&self.artist_line(), f));
+        kept.or_else(|| self.artists.iter().any(|a| a.id.is_some()).then(|| self.artists[0].name.as_str()))
+    }
+
+    /// One of the account's uploads: marked so where it was read, or with its artist or
+    /// album linked to an uploads page. The library keeps it as one, and it has no YouTube
+    /// Music artist page to find.
+    pub fn is_upload(&self) -> bool {
+        self.upload || self.artists.iter().chain(&self.album).filter_map(|l| l.id.as_deref()).any(crate::ytm::uploaded)
+    }
+
+    /// One of the account's uploads as far as the app knows: by this track (`is_upload`), or
+    /// by its video, read as an upload elsewhere and still deletable as one, though this copy
+    /// of it (a playlist's row) has no uploads pages' links.
+    pub fn known_upload(&self) -> bool {
+        self.is_upload() || crate::ytm::upload_entity(&self.id).is_some()
+    }
+
+    /// One of the account's uploads, or a file here: neither has a YouTube Music artist page
+    /// to look for by name.
+    pub fn uploaded_or_local(&self) -> bool {
+        self.known_upload() || !crate::jam::is_video_id(&self.id)
     }
 }
 
@@ -138,6 +178,53 @@ fn square_crop(opts: &str) -> bool {
     parts.iter().any(|p| p.strip_prefix('s').is_some_and(|n| n.parse::<u32>().is_ok())) || matches!((num('w'), num('h')), (Some(w), Some(h)) if w == h)
 }
 
+/// A release card's subtitle in the order a cut-off end loses least: its kind, its year,
+/// then the rest, its artists ("Album • 2025 • Charli XCX", where YouTube Music writes
+/// "Album • Charli XCX • 2025" and a long name hid the year). On an artist's page `own`,
+/// their name, goes, and so does the kind when `heading`, the shelf's, is that kind's one
+/// word ("2025" under Albums; "Single • 2025" under Singles & EPs, which holds two kinds).
+/// The first part is the kind unless it's a year or an artist the card links.
+pub fn release_subtitle(subtitle: &str, links: &[Link], own: Option<&str>, heading: Option<&str>) -> String {
+    let fold = |s: &str| s.to_lowercase();
+    let is_own = |s: &str| own.is_some_and(|o| fold(o) == fold(s));
+    let year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = subtitle.split(" • ").map(str::trim).filter(|s| !s.is_empty()).collect();
+    let kind = parts.first().copied().filter(|&k| !year(k) && !is_own(k) && !links.iter().any(|l| l.name == k));
+    let said = |k: &str| heading.map(str::trim).is_some_and(|h| !h.contains(char::is_whitespace) && fold(h).starts_with(&fold(k)));
+    let rest = &parts[usize::from(kind.is_some())..];
+    let years = rest.iter().copied().filter(|&p| year(p));
+    let others = rest.iter().copied().filter(|&p| !year(p) && !is_own(p));
+    kind.filter(|&k| !said(k)).into_iter().chain(years).chain(others).collect::<Vec<_>>().join(" • ")
+}
+
+#[cfg(test)]
+mod release_subtitle_tests {
+    use super::{Link, release_subtitle};
+
+    #[test]
+    fn a_release_subtitle_keeps_its_year_and_drops_what_its_place_says() {
+        let charli = [Link { name: "Charli XCX".into(), id: Some("UCI4YNnmHjXFaaKvfdmpWvJQ".into()) }];
+        let sub = |s: &str, own: Option<&str>, heading: Option<&str>| release_subtitle(s, &charli, own, heading);
+        // Elsewhere: kind, year, then artists, so a cut-off end takes the artist.
+        assert_eq!(sub("Album • Charli XCX • 2025", None, None), "Album • 2025 • Charli XCX");
+        assert_eq!(sub("Album • Charli XCX & Troye Sivan • 2025", None, None), "Album • 2025 • Charli XCX & Troye Sivan");
+        assert_eq!(sub("Album • Charli XCX", None, None), "Album • Charli XCX");
+        assert_eq!(sub("Charli XCX • 2025", None, None), "2025 • Charli XCX");
+        assert_eq!(sub("Album • 2025 • Charli XCX", None, None), "Album • 2025 • Charli XCX", "as it is already");
+        // On their page: not their name, nor the kind its heading names alone.
+        assert_eq!(sub("Album • Charli XCX • 2025", Some("Charli XCX"), Some("Albums")), "2025");
+        assert_eq!(sub("Single • Charli xcx • 2026", Some("Charli XCX"), Some("Singles")), "2026");
+        assert_eq!(sub("Single • Charli XCX • 2026", Some("Charli XCX"), Some("Singles & EPs")), "Single • 2026");
+        assert_eq!(sub("EP • Charli XCX • 2023", Some("Charli XCX"), Some("Singles & EPs")), "EP • 2023");
+        assert_eq!(sub("Álbum • Charli XCX • 2025", Some("Charli XCX"), Some("Álbumes")), "2025", "in another language");
+        assert_eq!(sub("Album • Charli XCX & Troye Sivan • 2025", Some("Charli XCX"), Some("Albums")), "2025 • Charli XCX & Troye Sivan");
+        // Applied twice, the same.
+        let once = sub("Single • Charli XCX • 2026", Some("Charli XCX"), Some("Singles & EPs"));
+        assert_eq!(sub(&once, None, None), once);
+        assert_eq!(sub("2026", None, None), "2026");
+    }
+}
+
 #[cfg(test)]
 mod sized_tests {
     use super::{sized, ytimg_max};
@@ -167,6 +254,20 @@ pub enum Target {
     Album(String),
     Playlist(String),
     Artist(String),
+    SmartSeries(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum CoverKind {
+    #[default]
+    Image,
+    Mosaic(Vec<String>),
+}
+
+impl CoverKind {
+    fn is_image(&self) -> bool {
+        matches!(self, Self::Image)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -174,6 +275,8 @@ pub struct Card {
     pub title: String,
     pub subtitle: String,
     pub thumbs: Vec<Thumb>,
+    #[serde(default, skip_serializing_if = "CoverKind::is_image")]
+    pub cover_kind: CoverKind,
     pub target: Target,
     /// Artists are shown as circles.
     pub round: bool,
