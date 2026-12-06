@@ -704,6 +704,24 @@ pub fn chip_at_least(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Re
     resp
 }
 
+/// A tab as its name alone, as tall as a [`chip`] so the two share a row: for the quieter
+/// tabs after a row of chips, and the views under one. The one that's on is underlined.
+pub fn text_tab(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(13.5), Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x, crate::preset::active().app.chip_look.height), Sense::click());
+    let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
+    focus_ring(ui, &resp, rect.expand2(vec2(6.0, 0.0)), 6.0);
+    let at = rect.center() - text.size() / 2.0;
+    let under = at.y + text.size().y + 4.0;
+    if s > 0.0 {
+        ui.painter().hline(at.x..=at.x + text.size().x, under, egui::Stroke::new(2.0, theme::with_alpha(theme::text(), s)));
+    }
+    ui.painter().galley(at, text, theme::lerp_color(theme::text_dim(), theme::text(), h.max(s)));
+    resp
+}
+
 /// A selectable chip in the app's own look, whatever the theme. Now playing's tabs, always
 /// drawn dark.
 pub fn default_chip(ui: &mut Ui, label: &str, selected: bool) -> Response {

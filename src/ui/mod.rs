@@ -132,10 +132,12 @@ pub enum LibTab {
 }
 
 impl LibTab {
-    pub(super) const ALL: [Self; 10] = [
-        Self::Playlists, Self::Saved, Self::Songs, Self::ToSort, Self::Albums, Self::Artists,
-        Self::Podcasts, Self::History, Self::Uploads, Self::Downloads,
-    ];
+    /// The kinds of music the library keeps, its main tabs: Songs stands for its views.
+    pub(super) const KINDS: [Self; 5] = [Self::Playlists, Self::Saved, Self::Albums, Self::Artists, Self::Podcasts];
+    /// Songs' views: all that's saved, the liked ones, and those of them still to sort.
+    pub(super) const SONG_VIEWS: [Self; 3] = [Self::Saved, Self::Songs, Self::ToSort];
+    /// Where songs have been rather than a kind of them: quieter, after the main tabs.
+    pub(super) const PLACES: [Self; 3] = [Self::History, Self::Uploads, Self::Downloads];
 
     pub(super) fn label(self) -> &'static str {
         match self {

@@ -1880,24 +1880,71 @@ fn smart_series(app: &mut App, ui: &mut Ui, id: &str) {
     library_cards(ui, &cards, &order, None, &mut app.actions);
 }
 
+/// Where Library › Songs was last, for its tab to open again: the session's.
+fn song_view_id() -> egui::Id {
+    egui::Id::unique("library-song-view")
+}
+
+/// Library's tabs: the kinds of music it keeps as chips, then where songs have been, by
+/// name alone. The tab picked, and the row they took (None where they wrapped onto more).
+fn library_tabs(app: &App, ui: &mut Ui, tab: LibTab) -> (Option<LibTab>, Option<Rect>) {
+    let mut picked = None;
+    let song_view = LibTab::SONG_VIEWS.contains(&tab);
+    let last_view = ui.ctx().data(|d| d.get_temp::<LibTab>(song_view_id())).unwrap_or(LibTab::Saved);
+    let chips = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        for t in LibTab::KINDS.into_iter().filter(|t| app.show_podcasts || *t != LibTab::Podcasts) {
+            let songs = t == LibTab::Saved;
+            if chip(ui, t.label(), if songs { song_view } else { tab == t }).clicked() {
+                // Songs opens the view it was last on; on one already, that one again.
+                picked = Some(if !songs { t } else if song_view { tab } else { last_view });
+            }
+        }
+        // A short line between the two sorts of tab.
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.x = 18.0;
+        let (line, _) = ui.allocate_exact_size(vec2(1.0, crate::preset::active().app.chip_look.height), Sense::hover());
+        ui.painter().vline(line.center().x, line.center().y - 9.0..=line.center().y + 9.0, egui::Stroke::new(1.0, theme::glass(0.14)));
+        for t in LibTab::PLACES {
+            if widgets::text_tab(ui, t.label(), tab == t).clicked() {
+                picked = Some(t);
+            }
+        }
+        ui.min_rect()
+    });
+    let used = chips.inner;
+    let one_row = used.height() <= crate::preset::active().app.chip_look.height + 1.0;
+    (picked, one_row.then(|| Rect::from_min_max(pos2(used.right(), used.top()), pos2(ui.max_rect().right(), used.bottom()))))
+}
+
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     page_title(ui, tr!("nav-library"));
     ui.add_space(12.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let podcasts = app.show_podcasts;
-        for t in LibTab::ALL.into_iter().filter(|t| podcasts || *t != LibTab::Podcasts) {
-            if chip(ui, t.label(), tab == t).clicked() {
-                // Tabs swap in place (no history entry); the current one refreshes.
-                if tab == t {
-                    app.refresh();
-                } else {
-                    app.page = Page::Library(t);
-                    app.page_loaded();
+    let (mut picked, beside) = library_tabs(app, ui, tab);
+    // The grid's buttons go beside the tabs where the row has room for them, else under it.
+    let tools_w = SORT_W + if tab == LibTab::Playlists { widgets::pill_width(ui, crate::tr!("ui-new-playlist"), None) + 10.0 } else { 0.0 };
+    let beside = beside.filter(|r| r.width() >= tools_w + 24.0);
+    if LibTab::SONG_VIEWS.contains(&tab) {
+        ui.ctx().data_mut(|d| d.insert_temp(song_view_id(), tab));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            for (t, name) in LibTab::SONG_VIEWS.into_iter().zip([tr!("nav-songs-saved"), tr!("nav-songs-liked"), tr!("suggest-to-sort")]) {
+                if widgets::text_tab(ui, name, tab == t).clicked() {
+                    picked = Some(t);
                 }
             }
+        });
+    }
+    if let Some(t) = picked {
+        // Tabs swap in place (no history entry); the current one refreshes.
+        if tab == t {
+            app.refresh();
+        } else {
+            app.page = Page::Library(t);
+            app.page_loaded();
         }
-    });
+    }
     ui.add_space(12.0);
     // Downloads and smart playlists are on this computer.
     let local_playlists = !app.logged_in && tab == LibTab::Playlists && !app.smart_ui.playlists.is_empty();
@@ -2066,15 +2113,30 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 LibTab::Songs | LibTab::Saved | LibTab::ToSort | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
             };
             let page = &app.page;
-            ui.horizontal(|ui| {
+            let (find, acts) = (&mut app.find, &mut app.actions);
+            let mut new_playlist = |ui: &mut Ui| {
                 if tab == LibTab::Playlists && pill(ui, crate::tr!("ui-new-playlist"), None, false).clicked() {
-                    app.actions.push(Action::NewPlaylist(Vec::new()));
+                    acts.push(Action::NewPlaylist(Vec::new()));
                 }
+            };
+            if let Some(row) = beside {
+                // Pills are a little taller than the tabs they share the row with.
+                let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(row.expand2(vec2(0.0, 4.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                tools.spacing_mut().item_spacing.x = 10.0;
+                new_playlist(&mut tools);
                 if !cards.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| sort_pill(ui, &mut app.find, page));
+                    sort_pill(&mut tools, find, page);
                 }
-            });
-            ui.add_space(14.0);
+                ui.add_space(4.0);
+            } else {
+                ui.horizontal(|ui| {
+                    new_playlist(ui);
+                    if !cards.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| sort_pill(ui, find, page));
+                    }
+                });
+                ui.add_space(14.0);
+            }
             let pinned = (tab == LibTab::Playlists).then_some(app.pinned.as_slice());
             let order = super::collections::pinned_first(pinned.unwrap_or_default(), cards, app.find.cards(page, cards));
             library_cards(ui, cards, &order, pinned, &mut app.actions);
