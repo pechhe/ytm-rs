@@ -10,7 +10,7 @@ use super::arrive;
 use super::widgets::{self, RowOpts, card, chip, h_scroll, named, paint_cover, pill, shelf_arrows, shelf_header, track_row};
 use super::find::{ListFind, Sort};
 use super::row_drag::{self, RowDrag};
-use super::{Action, App, LibTab, Page, Selection};
+use super::{Action, App, LibTab, Page, Selection, queue};
 use crate::backend::{ArtistReleaseLoad, PlaylistSort, SearchResults, SearchSection, compact};
 use crate::model::{Card, ShelfKind, Target, Track};
 use crate::theme::{self, icon};
@@ -294,7 +294,8 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         }
     });
     if let Some(i) = picked {
-        acts.push(Action::Open(Target::Song(Track::clone(tracks[i]))));
+        let t = Track::clone(tracks[i]);
+        acts.push(queue::row_click(ui.input(|i| i.modifiers.command), &t, Action::Open(Target::Song(t.clone()))));
     }
     reached_end
 }
@@ -311,8 +312,10 @@ struct ListCtx<'a> {
     own: bool,
 }
 
-/// A long song list; only the rows on screen are built. Clicking one plays `tracks` from it,
-/// or picks it while selecting: Ctrl-click picks one song, Shift-click a run of them.
+/// A long song list; only the rows on screen are built. Clicking one plays `tracks` from it
+/// (asking first while songs are queued, see `queue::pick_does`), and ⌘-click (Ctrl-click
+/// elsewhere) adds it to the queue. Shift-click starts selecting; while selecting, a click
+/// or ⌘-click picks one song, Shift-click a run of them.
 #[allow(clippy::too_many_arguments)]
 fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], show_album: bool, number: impl Fn(usize, &Track) -> Option<usize>, cx: ListCtx, acts: &mut Vec<Action>) {
     let ListCtx { sel, find, drag, movable, page, own } = cx;
@@ -343,22 +346,22 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
                 ..rows.opts(liked, t, number(i, t), show_album)
             };
             if arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
-                if selecting || mods.command || mods.shift {
+                if selecting || mods.shift {
                     // A run of picks is of the rows on show, in their order on screen.
                     sel.pick(page, i, mods.shift, shown.as_deref());
                 } else if let Some(s) = shown.as_ref().filter(|_| reordered || find.searching(page)) {
                     // What's on show plays, in its order. (Hidden explicit songs alone: the queue
                     // leaves those out.)
-                    acts.push(Action::PlayFound(s.iter().map(|&r| tracks[r].clone()).collect(), k));
+                    acts.push(queue::row_click(mods.command, t, Action::PlayFound(s.iter().map(|&r| tracks[r].clone()).collect(), k)));
                 } else {
-                    acts.push(Action::Play(tracks.to_vec(), i));
+                    acts.push(queue::row_click(mods.command, t, Action::Play(tracks.to_vec(), i)));
                 }
             }
         });
     });
     if !movable {
         row_drag::carry(ui, drag, drag_list);
-    } else if let Some(d) = row_drag::feedback(ui, drag, drag_list, row_drag::Rows { top, first: 0, lowest: 0, end: n, accent: rows.accent, spaced: None }) {
+    } else if let Some(d) = row_drag::feedback(ui, drag, drag_list, row_drag::Rows { top, first: 0, lowest: 0, end: n, accent: rows.accent, spaced: [None; 2] }) {
         // Past the last row on show is the end of the whole list.
         let whole = |r: usize| shown.as_ref().map_or(r, |s| s.get(r).copied().unwrap_or(tracks.len()));
         acts.push(Action::PlaylistMove { from: whole(d.from), gap: whole(d.gap), id: d.id });
@@ -482,7 +485,9 @@ fn saved_sort_pill(ui: &mut Ui, find: &mut ListFind, page: &Page, id: &str, save
 /// A list page's "Select" button: turns select mode on and off.
 fn select_pill(ui: &mut Ui, sel: &mut Selection, page: &Page) {
     let on = sel.on(page);
-    if pill(ui, if on { crate::tr!("ui-done") } else { crate::tr!("ui-select") }, Some(icon::LIST_CHECKS), false).clicked() {
+    let resp = pill(ui, if on { crate::tr!("ui-done") } else { crate::tr!("ui-select") }, Some(icon::LIST_CHECKS), false);
+    let resp = if on { resp } else { resp.on_hover_text(crate::tr!("ui-select-tip", key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" })) };
+    if resp.clicked() {
         if on { sel.clear() } else { sel.start(page) }
     }
 }
@@ -905,7 +910,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                     row_drag::grip(ui, drag, ids("songs"), i, t);
                     let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, false) };
                     if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
-                        acts.push(play(t));
+                        acts.push(queue::row_click(ui.input(|i| i.modifiers.command), t, play(t)));
                     }
                 });
             }
@@ -940,7 +945,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 row_drag::grip(ui, drag, ids("videos"), i, t);
                 let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, false) };
                 if track_row(ui, t, &o, acts).clicked() {
-                    acts.push(play(t));
+                    acts.push(queue::row_click(ui.input(|i| i.modifiers.command), t, play(t)));
                 }
             });
         }
@@ -959,7 +964,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 row_drag::grip(ui, drag, ids("more"), i, t);
                 let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, true) };
                 if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
-                    acts.push(play(t));
+                    acts.push(queue::row_click(ui.input(|i| i.modifiers.command), t, play(t)));
                 }
             });
         }
@@ -978,10 +983,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
                 if track_row(ui, t, &o, acts).clicked() {
                     // An episode plays alone: a radio from it would queue songs after it.
-                    acts.push(match play(t) {
+                    let alone = match play(t) {
                         Action::Open(Target::Song(t)) => Action::Play(vec![t], 0),
                         other => other,
-                    });
+                    };
+                    acts.push(queue::row_click(ui.input(|i| i.modifiers.command), t, alone));
                 }
             });
         }
@@ -1060,7 +1066,7 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
             row_drag::grip(ui, drag, list, i, t);
             let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, section == SearchSection::Songs) };
             if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
-                acts.push(search_play(t, pick, &current));
+                acts.push(queue::row_click(ui.input(|i| i.modifiers.command), t, search_play(t, pick, &current)));
             }
         });
     }
@@ -1597,7 +1603,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         row_drag::grip(ui, drag, list, i, t);
                         let o = RowOpts { plays_col: false, ..rows.opts(&app.liked, t, None, true) };
                         if track_row(ui, t, &o, acts).clicked() {
-                            acts.push(Action::Play(top.clone(), i));
+                            acts.push(queue::row_click(ui.input(|i| i.modifiers.command), t, Action::Play(top.clone(), i)));
                         }
                     });
                 }
@@ -1609,7 +1615,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 row_drag::grip(ui, drag, list, i, t);
                 let o = RowOpts { plays_col, ..rows.opts(&app.liked, t, None, true) };
                 if track_row(ui, t, &o, acts).clicked() {
-                    acts.push(Action::Play(top.clone(), i));
+                    acts.push(queue::row_click(ui.input(|i| i.modifiers.command), t, Action::Play(top.clone(), i)));
                 }
             });
         }
@@ -4242,6 +4248,8 @@ fn settings_shortcuts(ui: &mut Ui) {
             (tr!("settings-zoom-in-out"), &[tr!("settings-ctrl"), "+ / −"]),
             (tr!("settings-shortcut-zoom-reset"), &[tr!("settings-ctrl"), "0"]),
             (tr!("settings-shortcut-leave"), &[tr!("settings-esc")]),
+            (tr!("settings-shortcut-click-queue"), &[tr!("settings-ctrl"), tr!("settings-click")]),
+            (tr!("settings-shortcut-click-select"), &[tr!("settings-shift"), tr!("settings-click")]),
         ];
         for (i, (what, combo)) in keys.iter().enumerate() {
             if !filter_show(ui, &format!("{what} {}", combo.join(" "))) {

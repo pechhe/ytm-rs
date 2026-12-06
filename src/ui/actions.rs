@@ -107,6 +107,15 @@ impl App {
             Action::Play(tracks, i) | Action::PlayFound(tracks, i) if tracks.get(i).is_some_and(|t| self.playing_song().is(&t.id)) && self.resume_at.is_none() => {
                 self.toggle()
             }
+            Action::Pick(t, play) => match super::queue::pick_does(self.queue.has_queued(), self.playing_song().is(&t.id)) {
+                super::queue::PickDoes::Ask => self.queue_choice = Some((t, play)),
+                super::queue::PickDoes::Play => self.apply(*play),
+            },
+            Action::PickChoice(choice) => {
+                if let Some((t, play)) = self.queue_choice.take() {
+                    self.apply(choice.action(t, play));
+                }
+            }
             Action::PlayFound(tracks, i) => {
                 self.queue_source = self.page_source();
                 self.play_list(tracks, i);
@@ -215,8 +224,7 @@ impl App {
                     return;
                 }
                 self.drop_pending_play();
-                self.queue.index = Some(i);
-                self.queue.drop_explicit();
+                self.queue.jump(i);
                 self.picked = true;
                 self.play_current();
             }

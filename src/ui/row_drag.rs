@@ -47,26 +47,33 @@ pub struct Rows {
     pub lowest: usize,
     pub end: usize,
     pub accent: egui::Color32,
-    /// Rows past row `.0` sit `.1` lower (the queue's space under the song playing).
-    pub spaced: Option<(usize, f32)>,
+    /// Rows past row `.0` sit `.1` lower, for each space, in order (the queue's under the
+    /// song playing and above what's next from the list).
+    pub spaced: [Option<(usize, f32)>; 2],
 }
 
 impl Rows {
     /// The gap between rows nearest to `y`.
     fn gap_at(&self, y: f32, h: f32) -> usize {
-        let y = match self.spaced {
-            Some((after, px)) => {
-                let edge = self.top + (after + 1).saturating_sub(self.first) as f32 * h;
-                if y > edge + px { y - px } else { y.min(edge) }
+        // `y` as it would be without the spaces above it; in one, its top edge.
+        let mut shift = 0.0;
+        let mut at = y;
+        for (after, px) in self.spaced.into_iter().flatten() {
+            let edge = self.top + (after + 1).saturating_sub(self.first) as f32 * h + shift;
+            if y > edge + px {
+                shift += px;
+                at = y - shift;
+            } else {
+                at = y.min(edge) - shift;
+                break;
             }
-            None => y,
-        };
-        self.first + gap_at(y, self.top, h, self.lowest.saturating_sub(self.first), self.end.saturating_sub(self.first))
+        }
+        self.first + gap_at(at, self.top, h, self.lowest.saturating_sub(self.first), self.end.saturating_sub(self.first))
     }
 
     /// Where the line for gap `g` goes.
     fn gap_y(&self, g: usize, h: f32, spacing: f32) -> f32 {
-        let extra = self.spaced.filter(|&(after, _)| g > after).map_or(0.0, |(_, px)| px);
+        let extra: f32 = self.spaced.into_iter().flatten().filter(|&(after, _)| g > after).map(|(_, px)| px).sum();
         self.top + (g - self.first) as f32 * h + extra - spacing / 2.0
     }
 }
@@ -360,7 +367,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 self.held = false;
                 if let Some(rect) = self.inbox {
-                    let rows = Rows { top: rect.top(), first: 0, lowest: 0, end: 5, accent: egui::Color32::RED, spaced: None };
+                    let rows = Rows { top: rect.top(), first: 0, lowest: 0, end: 5, accent: egui::Color32::RED, spaced: [None; 2] };
                     let (drag, received) = (&mut self.drag, &mut self.received);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         ui.set_clip_rect(rect);
@@ -396,7 +403,7 @@ mod tests {
                         carry(ui, drag, id);
                         return None;
                     }
-                    let rows = Rows { top, first: 0, lowest: self.lowest, end: songs.len(), accent: egui::Color32::RED, spaced: None };
+                    let rows = Rows { top, first: 0, lowest: self.lowest, end: songs.len(), accent: egui::Color32::RED, spaced: [None; 2] };
                     feedback(ui, drag, id, rows)
                 });
                 self.offset = area.state.clamped_offset().y;
@@ -731,7 +738,7 @@ mod tests {
 
     #[test]
     fn rows_below_the_space_count_from_past_it() {
-        let rows = Rows { top: 100.0, first: 0, lowest: 0, end: 10, accent: egui::Color32::RED, spaced: Some((2, 30.0)) };
+        let rows = Rows { top: 100.0, first: 0, lowest: 0, end: 10, accent: egui::Color32::RED, spaced: [Some((2, 30.0)), None] };
         // Above the space, as without it.
         assert_eq!(rows.gap_at(100.0 + 1.6 * 50.0, 50.0), 2);
         // In the space: the gap under row 2.
@@ -742,6 +749,23 @@ mod tests {
         // The line for a gap under the space is drawn past it.
         assert_eq!(rows.gap_y(2, 50.0, 0.0), 200.0);
         assert_eq!(rows.gap_y(4, 50.0, 0.0), 330.0);
+    }
+
+    /// The queue's two headings: \"Next in queue\" under the song playing (row 2), \"Next
+    /// from\" under the last song queued (row 4).
+    #[test]
+    fn rows_below_two_spaces_count_from_past_both() {
+        let rows = Rows { top: 100.0, first: 0, lowest: 0, end: 10, accent: egui::Color32::RED, spaced: [Some((2, 30.0)), Some((4, 20.0))] };
+        assert_eq!(rows.gap_at(100.0 + 1.6 * 50.0, 50.0), 2);
+        // Between the spaces: the rows 30 lower.
+        assert_eq!(rows.gap_at(100.0 + 3.6 * 50.0 + 30.0, 50.0), 4);
+        // In the second space: the gap under row 4.
+        assert_eq!(rows.gap_at(100.0 + 5.0 * 50.0 + 30.0 + 10.0, 50.0), 5);
+        // Past both: 50 lower.
+        assert_eq!(rows.gap_at(100.0 + 6.4 * 50.0 + 50.0, 50.0), 6);
+        assert_eq!(rows.gap_at(100.0 + 6.6 * 50.0 + 50.0, 50.0), 7);
+        assert_eq!(rows.gap_y(4, 50.0, 0.0), 330.0);
+        assert_eq!(rows.gap_y(6, 50.0, 0.0), 450.0);
     }
 
     #[test]

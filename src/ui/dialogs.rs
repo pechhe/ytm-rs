@@ -83,7 +83,13 @@ impl DownloadConfirmations {
 impl App {
     pub(super) fn draw_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog.is_none() {
-            if !self.download_confirmations.is_empty() {
+            if let Some((track, _)) = &self.queue_choice {
+                match queue_choice_dialog(ctx, &track.title, self.accent_color()) {
+                    Some(Some(choice)) => self.actions.push(Action::PickChoice(choice)),
+                    Some(None) => self.queue_choice = None,
+                    None => {}
+                }
+            } else if !self.download_confirmations.is_empty() {
                 self.draw_download_confirmation(ctx);
             } else if self.backup_prompt == BackupPrompt::Open {
                 if self.backup_stream {
@@ -710,6 +716,71 @@ fn song_info_dialog(ui: &mut Ui, track: &Track, credits: &SongCredits) -> bool {
     }
     ui.add_space(24.0);
     done_button(ui)
+}
+
+/// A song clicked in a list while songs wait in "Next in queue": add it to the queue (the
+/// answer offered first, and Return's), play it next, or play it now. Some(Some(answer)),
+/// Some(None) cancelled, None still open.
+fn queue_choice_dialog(ctx: &egui::Context, title: &str, accent: Color32) -> Option<Option<super::queue::Choice>> {
+    use super::queue::Choice;
+    let id = egui::Id::unique("queue-choice");
+    widgets::modal_extras(ctx, id);
+    let mut answer = None;
+    let modal = egui::Modal::new(id).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
+        ui.set_width(420.0_f32.min(ctx.content_rect().width() - 48.0));
+        egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.label(egui::RichText::new(crate::tr!("queue-choice-title")).font(theme::bold(22.0)).color(theme::text()));
+            ui.add_space(10.0);
+            let body = crate::tr!("queue-choice-body", title = title);
+            ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
+            ui.add_space(16.0);
+            let choices = [
+                (Choice::AddToQueue, theme::icon::LIST_MUSIC, crate::tr!("ui-add-queue"), crate::tr!("queue-choice-add-desc")),
+                (Choice::PlayNext, theme::icon::SKIP_FORWARD, crate::tr!("player-play-next"), crate::tr!("queue-choice-next-desc")),
+                (Choice::PlayNow, theme::icon::PLAY, crate::tr!("queue-choice-now"), crate::tr!("queue-choice-now-desc")),
+            ];
+            for (k, (choice, glyph, label, desc)) in choices.into_iter().enumerate() {
+                if choice_row(ui, glyph, label, desc, k == 0, accent) {
+                    answer = Some(Some(choice));
+                }
+                ui.add_space(4.0);
+            }
+            ui.add_space(18.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::pill(ui, crate::tr!("ui-cancel"), None, false).clicked() {
+                    answer = Some(None);
+                }
+            });
+        });
+    });
+    if answer.is_none() {
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            answer = Some(Some(Choice::AddToQueue));
+        } else if modal.should_close() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            answer = Some(None);
+        }
+    }
+    answer
+}
+
+/// One answer in the queue question: its icon, what it is and what it does; the first
+/// (`default`) in the accent.
+fn choice_row(ui: &mut Ui, glyph: char, label: &str, desc: &str, default: bool, accent: Color32) -> bool {
+    use egui::{Sense, pos2, vec2};
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+    let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    let fill = if default { theme::with_alpha(accent, 0.16 + 0.08 * h) } else { theme::glass(0.04 + 0.06 * h) };
+    ui.painter().rect_filled(rect, 12.0, fill);
+    let art = egui::Rect::from_center_size(pos2(rect.left() + 28.0, rect.center().y), vec2(36.0, 36.0));
+    ui.painter().rect_filled(art, 10.0, if default { accent } else { theme::glass_panel(0.1) });
+    widgets::icon_at(ui, art.center(), glyph, 17.0, if default { theme::on_fill(accent) } else { theme::text() });
+    let x = art.right() + 14.0;
+    let w = rect.right() - 12.0 - x;
+    widgets::text_at(ui, pos2(x, rect.center().y - 18.0), label, theme::semibold(14.0), theme::text(), w);
+    widgets::text_at(ui, pos2(x, rect.center().y + 1.0), desc, theme::regular(12.5), theme::text_dim(), w);
+    resp.clicked()
 }
 
 /// A lone right-aligned Done for a dialog whose changes apply as they're made.

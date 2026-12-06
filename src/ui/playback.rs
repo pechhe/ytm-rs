@@ -280,6 +280,7 @@ impl App {
         }
         self.queue.adopt(s.queue, s.index, s.unshuffled);
         self.queue.restore_mixed(s.mixed);
+        self.queue.restore_manual(s.manual);
         let shown = s.playing_as.clone().unwrap_or_else(|| track.clone());
         self.playing_as = s.playing_as.map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         let dur = shown.duration.map_or(s.duration_ms, |d| d as u64 * 1000);
@@ -397,6 +398,7 @@ impl App {
             index,
             unshuffled: self.queue.saved_order(),
             mixed: self.queue.saved_mixed(),
+            manual: self.queue.saved_manual(),
             position_ms: self.audio.status.position().as_millis() as u64,
             duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
             listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
@@ -680,10 +682,12 @@ impl App {
     /// Reorder upcoming tracks in the play queue for smooth harmonic + BPM DJ transitions.
     pub(super) fn dj_reorder_queue(&mut self) {
         let Some(cur) = self.queue.index else { return };
-        if cur + 2 >= self.queue.entries.len() {
+        // "Next in queue" plays in the order it was queued: only what's next from the list moves.
+        let from = self.queue.manual_range().end.max(cur + 1);
+        if from + 1 >= self.queue.entries.len() {
             return;
         }
-        let upcoming: Vec<_> = self.queue.entries.drain((cur + 1)..).collect();
+        let upcoming: Vec<_> = self.queue.entries.drain(from..).collect();
         let all_recs = self.library_db.all_tracks().unwrap_or_default();
         let by_id: std::collections::HashMap<&str, &crate::library_db::TrackRecord> = all_recs.iter().map(|r| (r.video_id.as_str(), r)).collect();
         let mut synth: Vec<crate::library_db::TrackRecord> = upcoming
