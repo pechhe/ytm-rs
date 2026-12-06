@@ -31,6 +31,10 @@ public struct TrackRecordDTO: Codable, Identifiable, Hashable {
     /// The first credited artist's name, to find them by without `artist_id`: the credit
     /// ("Diplo & DJ Fresh") can name several, and only a later one be linked.
     public var first_artist: String? = nil
+    /// How energetic and how bass-heavy the song sounds, 0...1, once it's been analyzed
+    /// for DJ mixing.
+    public var energy: Float? = nil
+    public var bass: Float? = nil
 
     public func toInput() -> TrackInputDTO {
         TrackInputDTO(

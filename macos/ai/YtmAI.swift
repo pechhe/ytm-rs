@@ -139,7 +139,7 @@ struct Rule {
     @Guide(.anyOf([
         "LikedDate", "LovedDate", "LikeLevel", "PlayCount", "RecentPlays", "SkipCount", "SkipRate", "LastPlayed",
         "FirstPlayed", "Playlist", "Source", "AlbumRating", "Artist", "Album", "Title", "Bpm", "MusicalKey",
-        "ReleaseYear", "DurationSecs",
+        "Energy", "Bass", "ReleaseYear", "DurationSecs",
     ]))
     var field: String
     @Guide(.anyOf([
@@ -198,7 +198,7 @@ struct Recipe {
     var groups: [Group]
     @Guide(.anyOf([
         "LikedDate", "LovedDate", "PlayCount", "RecentPlays", "SkipRate", "LastPlayed", "FirstPlayed", "Title",
-        "Artist", "AlbumRating", "Bpm", "DurationSecs", "ReleaseYear", "Shuffle",
+        "Artist", "AlbumRating", "Bpm", "Energy", "Bass", "DurationSecs", "ReleaseYear", "Shuffle",
     ]))
     var sortBy: String
     var sortDescending: Bool

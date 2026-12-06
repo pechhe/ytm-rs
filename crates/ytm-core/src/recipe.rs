@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::library_db::TrackRecord;
 use crate::series::{SmartSeries, WindowUnit, YearRule};
-use crate::smart_playlist::{ANY_PLAYLIST, Evaluator, Group, Library, LikeLevel, Node, Output, Refresh, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, Source, Span};
+use crate::smart_playlist::{ANY_PLAYLIST, Evaluator, Group, Library, LikeLevel, Node, Output, Refresh, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, SoundLevel, Source, Span};
 #[cfg(test)]
 use crate::smart_playlist::evaluate;
 
@@ -100,6 +100,18 @@ fn parse_enum<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(s.trim().to_owned())).ok()
 }
 
+/// A sound level as the model might put it.
+fn sound_level(word: &str) -> Option<SoundLevel> {
+    let w = word.trim().to_lowercase().replace([' ', '_'], "-");
+    let w = w.trim_end_matches("-energy").trim_start_matches("bass-");
+    SoundLevel::from_key(w).or(match w {
+        "light" | "calm" | "chill" | "soft" | "quiet" => Some(SoundLevel::Low),
+        "mid" | "moderate" => Some(SoundLevel::Medium),
+        "heavy" | "strong" | "intense" | "driving" => Some(SoundLevel::High),
+        _ => None,
+    })
+}
+
 /// Words for "any of my playlists" as the model might put them.
 fn means_any_playlist(value: &str) -> bool {
     let v = value.trim().to_lowercase();
@@ -108,7 +120,8 @@ fn means_any_playlist(value: &str) -> bool {
 
 impl RecipeRule {
     /// The rule, if it names a field and an operator that field takes. Values are kept
-    /// as written, except: a like level's is cleaned to the keys the engine reads; a
+    /// as written, except: a like level's and a sound level's are cleaned to the keys the
+    /// engine reads ("bass-heavy" is high); a
     /// count with a unit becomes a stretch of time ("6 months"); a period and a source
     /// become their keys; and "any" playlist the engine's.
     pub fn to_rule(&self) -> Option<Rule> {
@@ -130,6 +143,13 @@ impl RecipeRule {
                     return None;
                 }
                 (LikeLevel::value(&levels), String::new())
+            }
+            (RuleField::Energy | RuleField::Bass, _) => {
+                let levels: Vec<SoundLevel> = self.value.split(',').filter_map(sound_level).collect();
+                if levels.is_empty() {
+                    return None;
+                }
+                (SoundLevel::value(&levels), String::new())
             }
             (_, RuleOp::InLastDays | RuleOp::NotInLastDays) => (span(&self.value), String::new()),
             (_, RuleOp::InThis) => (WindowUnit::from_key(&self.value).or(unit)?.key().to_owned(), String::new()),
@@ -469,6 +489,7 @@ InThis (unit: this week, month or year), Between (value, value2: YYYY-MM-DD), Af
 PlayCount, SkipCount, ReleaseYear, Bpm, DurationSecs take GreaterOrEqual, LessOrEqual, Equals, Between. SkipRate (percent of plays skipped) and AlbumRating (stars 1-5) the same. \
 RecentPlays is plays in the last value2 units: value the count to compare. Artist, Album, Title take Contains, NotContains, Equals. \
 LikeLevel takes IsAnyOf, value a comma list of not_liked, liked, loved (liked songs: \"liked,loved\"). MusicalKey takes Equals or HarmonicCompatible. \
+Energy and Bass (from the songs' sound) take IsAnyOf, value a comma list of low, medium, high: \"high energy\" is Energy high, \"bass-heavy\" Bass high. \
 Playlist takes IsIn or IsNotIn, value a playlist's name, or \"any\" for any of mine. Source takes IsIn or IsNotIn, value spotify, upload or radio, value2 the Spotify playlist or station, else empty.\n\
 Any rule can be negated. Rules sit in group 0 (the top, its matchAll) or a numbered group. Example: \"liked in the last 3 months and either loved or played 5+ times\" is \
 top matchAll true; LikedDate InLastDays 3 months group 0; LikeLevel IsAnyOf loved group 1; PlayCount GreaterOrEqual 5 group 1; groups [matchAll false, parent 0]. \
@@ -608,6 +629,8 @@ mod tests {
             album_id: None,
             artist_id: None,
             first_artist: None,
+            energy: None,
+            bass: None,
         }
     }
 
@@ -840,6 +863,34 @@ mod tests {
         assert_eq!(kept, [("PLgym".to_owned(), "Gym".to_owned()), ("sp-loved".to_owned(), "Loved".to_owned())]);
         let v: serde_json::Value = serde_json::from_str(&answer_tool("topMatches", r#"{"kind":"playlist","term":"g"}"#, &lib, 0)).unwrap();
         assert_eq!(v["matches"][0]["name"], "Gym");
+    }
+
+    #[test]
+    fn a_high_energy_bass_heavy_warm_up_set() {
+        // As the model might answer "liked, 122-128 BPM, high energy, bass-heavy, most energetic last".
+        let json = r#"{"name":"Warm-up","matchAll":true,"rules":[
+            {"field":"LikeLevel","op":"IsAnyOf","value":"liked, loved"},
+            {"field":"Bpm","op":"Between","value":"122","value2":"128"},
+            {"field":"Energy","op":"IsAnyOf","value":"High"},
+            {"field":"Bass","op":"IsAnyOf","value":"bass-heavy"},
+            {"field":"Energy","op":"GreaterOrEqual","value":"80"},
+            {"field":"Bass","op":"IsAnyOf","value":"booming"}],
+            "sortBy":"Energy","sortDescending":false}"#;
+        let r: Recipe = serde_json::from_str(json).unwrap();
+        let Ok(Built::Playlist(p)) = r.grounded("liked, 122-128 BPM, high energy, bass-heavy", &Library::default()).build("sp-1", 0) else { panic!() };
+        // An operator the field doesn't take, or a level that isn't one, is dropped.
+        assert_eq!(p.rules, [
+            Node::Rule(Rule::new(RuleField::LikeLevel, RuleOp::IsAnyOf, "liked,loved", "")),
+            Node::Rule(Rule::new(RuleField::Bpm, RuleOp::Between, "122", "128")),
+            Node::Rule(Rule::new(RuleField::Energy, RuleOp::IsAnyOf, "high", "")),
+            Node::Rule(Rule::new(RuleField::Bass, RuleOp::IsAnyOf, "high", "")),
+        ]);
+        assert_eq!(p.sort_by, SortBy::Energy);
+        let level = |field: &str, value: &str| RecipeRule { field: field.into(), op: "IsAnyOf".into(), value: value.into(), ..Default::default() }.to_rule().map(|r| r.value);
+        assert_eq!(level("Energy", "medium, high energy").as_deref(), Some("medium,high"));
+        assert_eq!(level("Energy", "chill").as_deref(), Some("low"));
+        assert_eq!(level("Bass", ""), None);
+        assert!(instructions(0).contains("Energy and Bass"));
     }
 
     #[test]

@@ -63,6 +63,13 @@ pub struct TrackRecord {
     /// linked (recorded from this version on).
     #[serde(default)]
     pub first_artist: Option<String>,
+    /// How energetic the song sounds, 0..1, from its mixing analysis
+    /// (`dj::TrackAnalysis::energy_level`); none until it's analysed.
+    #[serde(default)]
+    pub energy: Option<f32>,
+    /// How bass-heavy it sounds, 0..1 (`dj::TrackAnalysis::bass_level`).
+    #[serde(default)]
+    pub bass: Option<f32>,
 }
 
 /// Platform-independent track input for upserting/recording plays, skips, and likes.
@@ -493,6 +500,11 @@ impl LibraryDb {
         if !has_column("tracks", "first_artist")? {
             tx.execute_batch("ALTER TABLE tracks ADD COLUMN first_artist TEXT;")?;
         }
+        for column in ["energy", "bass"] {
+            if !has_column("tracks", column)? {
+                tx.execute_batch(&format!("ALTER TABLE tracks ADD COLUMN {column} REAL;"))?;
+            }
+        }
         if !has_column("smart_playlists", "output_json")? {
             tx.execute_batch("ALTER TABLE smart_playlists ADD COLUMN output_json TEXT;")?;
         }
@@ -551,6 +563,10 @@ impl LibraryDb {
             Self::validate_smart_graph(&tx)?;
         }
         Self::init_dj(&tx)?;
+        // Songs analysed before their sound levels were kept on their rows.
+        if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('sound_levels_v1')", [])? != 0 {
+            Self::backfill_sound_levels(&tx)?;
+        }
         tx.commit()?;
         crate::suggest::migrate(&conn)?;
         Ok(Arc::new(Self { conn: Mutex::new(conn) }))
@@ -889,7 +905,8 @@ impl LibraryDb {
             "SELECT video_id, title, artist, album, duration_secs, art_url, is_upload,
                     liked_at, first_seen_at, play_count, skip_count, last_played_at,
                     release_year, bpm, musical_key, beat_offset_ms, outro_cue_ms,
-                    intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id, first_artist
+                    intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id, first_artist,
+                    energy, bass
              FROM tracks",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -919,6 +936,8 @@ impl LibraryDb {
                 album_id: r.get(22)?,
                 artist_id: r.get(23)?,
                 first_artist: r.get(24)?,
+                energy: r.get::<_, Option<f64>>(25)?.map(|v| v as f32),
+                bass: r.get::<_, Option<f64>>(26)?.map(|v| v as f32),
             })
             .map(|mut t| {
                 // An older build may have changed the credit since.
@@ -2034,8 +2053,9 @@ impl LibraryDb {
                         video_id, title, artist, album, duration_secs, art_url,
                         is_upload, liked_at, first_seen_at, play_count, skip_count,
                         last_played_at, release_year, bpm, musical_key, beat_offset_ms,
-                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id, first_artist
-                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
+                        outro_cue_ms, intro_cue_ms, source, spotify_uri, loved_at, first_played_at, album_id, artist_id, first_artist,
+                        energy, bass
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
                     ON CONFLICT(video_id) DO UPDATE SET
                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
                         artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
@@ -2062,6 +2082,8 @@ impl LibraryDb {
                         beat_offset_ms = COALESCE(tracks.beat_offset_ms, excluded.beat_offset_ms),
                         outro_cue_ms = COALESCE(tracks.outro_cue_ms, excluded.outro_cue_ms),
                         intro_cue_ms = COALESCE(tracks.intro_cue_ms, excluded.intro_cue_ms),
+                        energy = COALESCE(tracks.energy, excluded.energy),
+                        bass = COALESCE(tracks.bass, excluded.bass),
                         spotify_uri = COALESCE(tracks.spotify_uri, excluded.spotify_uri),
                         loved_at = CASE
                             WHEN tracks.loved_at IS NOT NULL AND excluded.loved_at IS NOT NULL
@@ -2103,6 +2125,8 @@ impl LibraryDb {
                         t.album_id,
                         t.artist_id,
                         Self::first_artist_after(&tx, &t.video_id, &t.artist, t.first_artist.as_deref())?,
+                        t.energy.map(f64::from),
+                        t.bass.map(f64::from),
                     ],
                 )?;
                 merged += 1;
@@ -2195,7 +2219,8 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// Keeps a song's analysis, and its BPM, key and cues on its row (for smart playlists).
+    /// Keeps a song's analysis, and its BPM, key, cues and sound levels on its row (for
+    /// smart playlists).
     pub fn save_track_analysis(&self, video_id: &str, a: &crate::dj::TrackAnalysis) -> Result<()> {
         let json = serde_json::to_string(a)?;
         {
@@ -2205,8 +2230,33 @@ impl LibraryDb {
                  ON CONFLICT(video_id) DO UPDATE SET version = excluded.version, analysis_json = excluded.analysis_json, analyzed_at = excluded.analyzed_at",
                 params![video_id, a.version, json, now_unix()],
             )?;
+            Self::save_sound_levels(&conn, video_id, a)?;
         }
         self.save_dj_analysis(video_id, &a.summary())
+    }
+
+    fn save_sound_levels(conn: &Connection, video_id: &str, a: &crate::dj::TrackAnalysis) -> Result<()> {
+        conn.execute(
+            "UPDATE tracks SET energy = ?2, bass = ?3 WHERE video_id = ?1",
+            params![video_id, a.energy_level().map(f64::from), a.bass_level().map(f64::from)],
+        )?;
+        Ok(())
+    }
+
+    /// Sound levels for songs whose kept analysis came before them. One that no longer
+    /// reads is left without, rather than stopping the library opening.
+    fn backfill_sound_levels(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare(
+            "SELECT a.video_id, a.analysis_json FROM dj_track_analysis a JOIN tracks t USING(video_id)
+             WHERE t.energy IS NULL OR t.bass IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (video_id, json) in rows {
+            if let Ok(a) = serde_json::from_str::<crate::dj::TrackAnalysis>(&json) {
+                Self::save_sound_levels(conn, &video_id, &a)?;
+            }
+        }
+        Ok(())
     }
 
     /// A song's analysis, if one of the current version is kept.
@@ -3178,6 +3228,46 @@ mod tests {
         import(&["2025-07-04T18:30:00.100Z", "2025-07-04T18:30:00.2Z", "2025-07-04T18:30:00.1Z"]);
         import(&["2025-07-04T18:30:00.2+00:00"]);
         assert_eq!(db.library(at).unwrap().plays["v1"], [at; 3]);
+    }
+
+    #[test]
+    fn analysed_songs_keep_their_sound_levels_and_older_analyses_get_them() {
+        use crate::dj::analysis::tests::{four_to_the_floor, pad};
+        let club = four_to_the_floor(1.0, [0.8, 0.2, 0.05]);
+        let ambient = pad(0.05, [0.05, 0.4, 0.3]);
+        let db = LibraryDb::open_in_memory().unwrap();
+        for id in ["club", "ambient", "corrupt", "unanalysed"] {
+            db.upsert_track(&TrackInput { video_id: id.into(), title: id.into(), ..Default::default() }, None).unwrap();
+        }
+        let levels = |db: &LibraryDb| -> std::collections::HashMap<String, (Option<f32>, Option<f32>)> {
+            db.all_tracks().unwrap().into_iter().map(|t| (t.video_id, (t.energy, t.bass))).collect()
+        };
+        db.save_track_analysis("club", &club).unwrap();
+        assert_eq!(levels(&db)["club"], (club.energy_level(), club.bass_level()));
+        assert!(club.energy_level().unwrap() >= 0.65 && club.bass_level().unwrap() >= 0.65);
+
+        // A library from before the levels were kept: no columns, analyses kept already,
+        // one of which no longer reads.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("ALTER TABLE tracks DROP COLUMN energy; ALTER TABLE tracks DROP COLUMN bass;
+                DELETE FROM library_migrations WHERE name = 'sound_levels_v1';").unwrap();
+            let keep = |id: &str, json: &str| conn.execute("INSERT OR REPLACE INTO dj_track_analysis VALUES (?1, 2, ?2, 0)", params![id, json]).unwrap();
+            keep("ambient", &serde_json::to_string(&ambient).unwrap());
+            keep("corrupt", "{\"version\":2,\"bass\":\"zz");
+        }
+        let db = LibraryDb::init(Arc::try_unwrap(db).ok().unwrap().conn.into_inner().unwrap()).unwrap();
+        let after = levels(&db);
+        assert_eq!(after["club"], (club.energy_level(), club.bass_level()));
+        assert_eq!(after["ambient"], (ambient.energy_level(), ambient.bass_level()));
+        assert!(ambient.energy_level().unwrap() < 0.35 && ambient.bass_level().unwrap() < 0.35);
+        assert_eq!(after["corrupt"], (None, None));
+        assert_eq!(after["unanalysed"], (None, None));
+
+        // They go to the other device with the rest of the song.
+        let other = LibraryDb::open_in_memory().unwrap();
+        other.merge_sync_snapshot(&db.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(levels(&other)["club"], (club.energy_level(), club.bass_level()));
     }
 
     #[test]
