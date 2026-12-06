@@ -207,6 +207,81 @@ fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
     id
 }
 
+/// The sign-in window's macOS menu bar. Without one WKWebView takes no Command shortcuts:
+/// it hands them to the main menu, so Command-V couldn't paste an email, password or code.
+#[cfg(target_os = "macos")]
+mod menu {
+    use objc2::runtime::Sel;
+    use objc2::{MainThreadOnly, sel};
+    use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+    use objc2_foundation::{MainThreadMarker, NSString};
+
+    /// A menu item that sends `action` to whatever has focus, on Command-`key`
+    /// (Shift-Command-`key` with `shift`).
+    pub(super) struct Item {
+        pub title: &'static str,
+        pub action: Sel,
+        pub key: &'static str,
+        pub shift: bool,
+    }
+
+    fn item(title: &'static str, action: Sel, key: &'static str, shift: bool) -> Option<Item> {
+        Some(Item { title, action, key, shift })
+    }
+
+    /// Each menu's title and items; `None` is a separator. Quit and Close both close the
+    /// window, so the event loop sees `CloseRequested` and reports "cancelled": the
+    /// application's own `terminate:` would end the process before it says anything.
+    pub(super) fn menus() -> [(&'static str, Vec<Option<Item>>); 3] {
+        [
+            // macOS shows the app's name for the first menu, whatever its title.
+            ("", vec![item(crate::tr!("login-menu-hide"), sel!(hide:), "h", false), None, item(crate::tr!("login-menu-quit"), sel!(performClose:), "q", false)]),
+            (
+                crate::tr!("login-menu-edit"),
+                vec![
+                    item(crate::tr!("login-menu-undo"), sel!(undo:), "z", false),
+                    item(crate::tr!("login-menu-redo"), sel!(redo:), "z", true),
+                    None,
+                    item(crate::tr!("login-menu-cut"), sel!(cut:), "x", false),
+                    item(crate::tr!("login-menu-copy"), sel!(copy:), "c", false),
+                    item(crate::tr!("login-menu-paste"), sel!(paste:), "v", false),
+                    item(crate::tr!("login-menu-select-all"), sel!(selectAll:), "a", false),
+                ],
+            ),
+            (
+                crate::tr!("login-menu-window"),
+                vec![item(crate::tr!("login-menu-minimize"), sel!(performMiniaturize:), "m", false), item(crate::tr!("login-menu-close"), sel!(performClose:), "w", false)],
+            ),
+        ]
+    }
+
+    /// Make `menus` the application's main menu. Called once the app has finished
+    /// launching, as AppKit expects; tao never sets a main menu of its own.
+    pub(super) fn install(mtm: MainThreadMarker) {
+        let bar = NSMenu::new(mtm);
+        for (title, items) in menus() {
+            let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+            for entry in items {
+                let Some(i) = entry else {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                    continue;
+                };
+                // SAFETY: each action is a standard responder message with no target, so
+                // AppKit sends it only to a responder in focus that implements it.
+                let mi = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(i.title), Some(i.action), &NSString::from_str(i.key)) };
+                if i.shift {
+                    mi.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+                }
+                menu.addItem(&mi);
+            }
+            let top = NSMenuItem::new(mtm);
+            top.setSubmenu(Some(&menu));
+            bar.addItem(&top);
+        }
+        NSApplication::sharedApplication(mtm).setMainMenu(Some(&bar));
+    }
+}
+
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
 
@@ -247,6 +322,8 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     event_loop.run_return(|event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
+            #[cfg(target_os = "macos")]
+            Event::NewEvents(tao::event::StartCause::Init) => menu::install(objc2_foundation::MainThreadMarker::new().expect("tao runs on the main thread")),
             Event::UserEvent(()) => match cookies_for(&webview, site.home()) {
                 Ok(cookies) => {
                     // Landing there while signed out also fires this; only a signed-in
@@ -284,5 +361,40 @@ mod tests {
         assert!(!domain_matches("music.youtube.com", "accounts.google.com"));
         assert!(!domain_matches("music.youtube.com", "tube.com"));
         assert!(!domain_matches("evilyoutube.com", ".youtube.com"));
+    }
+
+    /// The menu's actions, shortcuts and titles, from `menus()` (no AppKit objects, so
+    /// this runs off the main thread).
+    #[cfg(target_os = "macos")]
+    fn shortcuts(menu: usize) -> Vec<Option<(&'static str, &'static str, &'static str, bool)>> {
+        super::menu::menus()[menu].1.iter().map(|e| e.as_ref().map(|i| (i.title, i.action.name().to_str().unwrap(), i.key, i.shift))).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn edit_menu_has_the_standard_shortcuts() {
+        let menus = super::menu::menus();
+        assert_eq!(menus[1].0, "Edit");
+        assert_eq!(
+            shortcuts(1),
+            [
+                Some(("Undo", "undo:", "z", false)),
+                Some(("Redo", "redo:", "z", true)),
+                None,
+                Some(("Cut", "cut:", "x", false)),
+                Some(("Copy", "copy:", "c", false)),
+                Some(("Paste", "paste:", "v", false)),
+                Some(("Select All", "selectAll:", "a", false)),
+            ]
+        );
+    }
+
+    /// Quit and Close close the window (which reports "cancelled") rather than ending the
+    /// process, which would leave the app with no answer.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quit_and_close_close_the_window() {
+        assert_eq!(shortcuts(0), [Some(("Hide", "hide:", "h", false)), None, Some(("Quit", "performClose:", "q", false))]);
+        assert_eq!(shortcuts(2), [Some(("Minimize", "performMiniaturize:", "m", false)), Some(("Close", "performClose:", "w", false))]);
     }
 }
