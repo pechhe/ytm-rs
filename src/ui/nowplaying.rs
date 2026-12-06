@@ -345,9 +345,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     // it. A music video keeps its own: it's the only way from its song back to the video.
     // A song standing in for a liked video is that video's too, as a music video is.
     let songs_only = app.play_songs && !app.show_video && track.stands_for.is_none();
-    if look.now_playing.show_video_switch && !app.jam.active() && (track.has_video() || (!songs_only && (app.playing_as().is_some() || app.song_video().is_some()))) {
-        song_video_switch(app, ui, header);
-    }
+    let switch = look.now_playing.show_video_switch && !app.jam.active() && (track.has_video() || (!songs_only && (app.playing_as().is_some() || app.song_video().is_some())));
     // Its actions (like, download, share…) are for what's heard: a song version
     // standing in for the music video.
     let heard = app.playing_track().cloned().unwrap_or_else(|| track.clone());
@@ -356,6 +354,9 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     // notch is the page's again (the account button): they don't come back to the header
     // meanwhile.
     if super::titlebar::notch_shown(ui.ctx()) {
+        if switch {
+            song_video_switch(app, ui, header);
+        }
         if app.np_open {
             notch_header(app, ui, &heard, lyrics_menu, no_lyrics, video_mode);
         }
@@ -374,32 +375,23 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
             app.set_fullscreen(ui.ctx(), false);
         }
     }
+    let mut buttons_left = header.right();
     hui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 0.0));
-        let menu_right = ui.cursor().right();
         options_menu(app, ui, &heard, lyrics_menu, false);
-        // Just the ⋯ menu until the pointer comes near it; then Lyrics, Up next and full
-        // screen slide out to its left, and stay while one of them has keyboard focus.
-        // Their full width and whether one has focus, from the last frame they showed.
-        let id = egui::Id::unique("np-header-extras-state");
-        let (full_w, focused) = ui.ctx().data(|d| d.get_temp::<(f32, bool)>(id)).unwrap_or((220.0, false));
-        // Around the ⋯ button and where they'll show, a little below the header too.
-        let near = Rect::from_min_max(pos2(ui.cursor().right() - full_w - 48.0, header.top()), pos2(menu_right + 24.0, header.bottom() + 24.0));
-        let hovered = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| near.contains(p));
-        let t = theme::anim_bool(ui.ctx(), "np-header-extras", hovered || focused, 0.2);
-        if t <= 0.0 {
-            ui.ctx().data_mut(|d| d.insert_temp(id, (full_w, false)));
-            return;
-        }
         ui.add_space(8.0);
-        let (w, focused) = header_extras(app, ui, full_w, t, t, false, no_lyrics, video_mode);
-        ui.ctx().data_mut(|d| d.insert_temp(id, (w, focused)));
+        header_extras(app, ui, false, no_lyrics, video_mode);
+        buttons_left = ui.cursor().right();
     });
+    if switch {
+        // In the middle of the header, or as near it as the buttons at the right leave room.
+        let x = header.center().x.min(buttons_left - 12.0 - 85.0);
+        song_video_switch(app, ui, Rect::from_center_size(pos2(x, header.center().y), header.size()));
+    }
 }
 
-/// Now playing's buttons in the notches: the close arrow in its own at the top left, the
-/// ⋯ menu in the window buttons', and Lyrics, Up next and full screen sliding out beside
-/// it when the pointer comes near.
+/// Now playing's buttons in the notches: the close arrow in its own at the top left, and
+/// in the window buttons' the ⋯ menu with Lyrics, Up next and full screen beside it.
 fn notch_header(app: &mut App, ui: &mut Ui, heard: &crate::model::Track, lyrics_menu: bool, no_lyrics: bool, video_mode: bool) {
     use super::titlebar::{NOTCH_BUTTON, Side, notch_button, notch_ui};
     // Now playing's first pass only measures it and draws nothing: the notch would show
@@ -412,50 +404,24 @@ fn notch_header(app: &mut App, ui: &mut Ui, heard: &crate::model::Track, lyrics_
     {
         app.np_open = false;
     }
-    // Their full width, whether one has focus, and where the pointer brings them out, as
-    // they were last frame.
-    let state_id = egui::Id::unique("np-notch-extras");
-    let (full_w, focused, near, menu_open, shown) = ui.ctx().data(|d| d.get_temp::<(f32, bool, Rect, bool, f32)>(state_id)).unwrap_or((220.0, false, Rect::NOTHING, false, 0.0));
-    let hovered = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| near.contains(p));
-    let want = hovered || focused || menu_open;
-    // The notch makes room first and they fade in once it has; going, they fade out
-    // first and then it closes up. Nothing shows half cut off by its edge.
-    let t = theme::anim_bool(ui.ctx(), "np-notch-extras", want || shown > 0.0, 0.16);
-    let shown = theme::anim_bool(ui.ctx(), "np-notch-extras-shown", want && t >= 1.0, 0.12);
-    // The ⋯ button, a gap, and as much room as the notch has made for them.
+    // The notch is asked for room before they're laid out: as wide as they were last frame.
+    let width_id = egui::Id::unique("np-notch-extras");
+    let extras_w = ui.ctx().data(|d| d.get_temp::<f32>(width_id)).unwrap_or(220.0);
     const GAP: f32 = 6.0;
-    let shown_w = if t > 0.0 { GAP + full_w * t } else { 0.0 };
-    let Some(mut n) = notch_ui(ui, Side::End, NOTCH_BUTTON.x + shown_w) else { return };
-    let slot = n.max_rect();
+    let Some(mut n) = notch_ui(ui, Side::End, NOTCH_BUTTON.x + GAP + extras_w) else { return };
     // Its actions (like, download, share…) are for what's heard: a song version standing
     // in for the music video.
-    let open = options_menu(app, &mut n, heard, lyrics_menu, true);
-    // Around the ⋯ button and all of them, out or not, and a little below the notch.
-    let near = Rect::from_min_max(pos2(slot.right() - NOTCH_BUTTON.x - GAP - full_w - 16.0, slot.top() - 3.0), pos2(slot.right() + 4.0, slot.bottom() + 24.0));
-    let (full_w, focused) = if t > 0.0 {
-        n.add_space(GAP);
-        header_extras(app, &mut n, full_w, t, shown, true, no_lyrics, video_mode)
-    } else {
-        (full_w, false)
-    };
-    ui.ctx().data_mut(|d| d.insert_temp(state_id, (full_w, focused, near, open, shown)));
+    options_menu(app, &mut n, heard, lyrics_menu, true);
+    n.add_space(GAP);
+    let extras_w = header_extras(app, &mut n, true, no_lyrics, video_mode);
+    ui.ctx().data_mut(|d| d.insert_temp(width_id, extras_w));
 }
 
-/// Lyrics, Up next (and Comments) and full screen, sliding out `t` of their `full_w`
-/// to the left of the ⋯ menu, `alpha` seen: `compact` in the window buttons' notch.
-/// Their full width now, and whether one has keyboard focus.
-#[allow(clippy::too_many_arguments)]
-fn header_extras(app: &mut App, ui: &mut Ui, full_w: f32, t: f32, alpha: f32, compact: bool, no_lyrics: bool, video_mode: bool) -> (f32, bool) {
-    let h = if compact { super::titlebar::NOTCH_BUTTON.y } else { ui.max_rect().height() };
-    let (slot, _) = ui.allocate_exact_size(vec2(full_w * t, h), Sense::hover());
-    let mut eui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(pos2(slot.right() - full_w, slot.top()), slot.max))
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    eui.set_clip_rect(slot.intersect(ui.clip_rect()));
-    eui.multiply_opacity(alpha);
-    let ui = &mut eui;
+/// Lyrics, Up next, Related (and Comments) and full screen, left of the ⋯ menu:
+/// `compact` in the window buttons' notch. Always out: brought out only by the pointer
+/// coming near, they were easy never to find. The room they took.
+fn header_extras(app: &mut App, ui: &mut Ui, compact: bool, no_lyrics: bool, video_mode: bool) -> f32 {
+    let from = ui.cursor().right();
     if compact {
         ui.spacing_mut().item_spacing.x = 4.0;
     }
@@ -467,7 +433,6 @@ fn header_extras(app: &mut App, ui: &mut Ui, full_w: f32, t: f32, alpha: f32, co
         app.set_fullscreen(ui.ctx(), fs);
     }
     ui.add_space(if compact { 2.0 } else { 8.0 });
-    let mut focused = fs_btn.has_focus();
     // Clicking the active chip again turns it off, leaving just the artwork. These look
     // the same in every theme.
     // Comments, rightmost of the three (right to left: drawn first), with Settings ›
@@ -475,16 +440,13 @@ fn header_extras(app: &mut App, ui: &mut Ui, full_w: f32, t: f32, alpha: f32, co
     if !app.show_comments && app.np_tab == NpTab::Comments {
         app.np_tab = NpTab::Art;
     }
-    let com = app.show_comments.then(|| chip(ui, crate::tr!("player-comments"), app.np_tab == NpTab::Comments));
-    if com.as_ref().is_some_and(|c| c.clicked()) {
+    if app.show_comments && chip(ui, crate::tr!("player-comments"), app.np_tab == NpTab::Comments).clicked() {
         app.np_tab = if app.np_tab == NpTab::Comments { NpTab::Art } else { NpTab::Comments };
     }
-    let rel = chip(ui, crate::tr!("player-related"), app.np_tab == NpTab::Related);
-    if rel.clicked() {
+    if chip(ui, crate::tr!("player-related"), app.np_tab == NpTab::Related).clicked() {
         app.np_tab = if app.np_tab == NpTab::Related { NpTab::Art } else { NpTab::Related };
     }
-    let up = chip(ui, crate::tr!("ui-up-next"), app.np_tab == NpTab::UpNext);
-    if up.clicked() {
+    if chip(ui, crate::tr!("ui-up-next"), app.np_tab == NpTab::UpNext).clicked() {
         app.np_tab = if app.np_tab == NpTab::UpNext { NpTab::Art } else { NpTab::UpNext };
     }
     // A song without lyrics: the chip is off and does nothing, but the choice stays
@@ -499,8 +461,7 @@ fn header_extras(app: &mut App, ui: &mut Ui, full_w: f32, t: f32, alpha: f32, co
     if lyr.inner.clicked() {
         app.np_tab = if app.np_tab == NpTab::Lyrics { NpTab::Art } else { NpTab::Lyrics };
     }
-    focused |= up.has_focus() || rel.has_focus() || lyr.inner.has_focus() || com.is_some_and(|c| c.has_focus());
-    (ui.min_rect().width(), focused)
+    from - lyr.response.rect.left()
 }
 
 /// Where now playing's side panel is in sliding in or out.
@@ -2362,8 +2323,8 @@ fn sync_label(k: SyncKind) -> &'static str {
 /// Now playing's one options button, right of the chips: the song's actions, and with
 /// lyrics showing, the source picker, translation and romanization toggles, and this
 /// song's timing offset among them, so the header stays clean until you want them. A
-/// round button, or one that fits the window buttons' notch (`compact`). Whether it's open.
-fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics: bool, compact: bool) -> bool {
+/// round button, or one that fits the window buttons' notch (`compact`).
+fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics: bool, compact: bool) {
     let size = if compact { super::titlebar::NOTCH_BUTTON } else { vec2(34.0, 34.0) };
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = named(resp, crate::tr!("ui-options")).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2399,7 +2360,6 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
         }
         widgets::song_actions_rest(ui, track, None, &mut app.actions);
     });
-    open
 }
 
 /// The song's first actions as icons, for what's heard: its like goes to the song version
