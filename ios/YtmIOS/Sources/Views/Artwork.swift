@@ -23,16 +23,6 @@ enum Artwork {
 
     /// Now Playing's cover, in pixels.
     static let nowPlayingPx = 900
-
-    /// The picture an address is of, whatever size it asks for: the address up to the
-    /// size `sized` puts on it.
-    static func picture(_ url: URL) -> String {
-        let string = url.absoluteString
-        guard string.contains("googleusercontent.com") || string.contains("ggpht.com"),
-              let eq = string.lastIndex(of: "=")
-        else { return string }
-        return String(string[..<eq])
-    }
 }
 
 /// Downloaded covers, kept in memory and cropped square, each fetched once however many
@@ -46,8 +36,7 @@ final class ArtworkLoader {
     private let images = NSCache<NSURL, UIImage>()
     private var loading: [URL: Task<UIImage?, Never>] = [:]
     private let colors = NSCache<NSURL, UIColor>()
-    /// The sizes each picture was fetched at (`Artwork.picture`), for `standIn`.
-    private var sizes: [String: Set<URL>] = [:]
+    private var sizes = ArtworkSizes()
 
     init() {
         // Decoded pixels, not downloads: a 900 px Now Playing cover is about 3 MB.
@@ -68,12 +57,8 @@ final class ArtworkLoader {
     /// The same picture at another size, the largest still held: what a row or the player
     /// already shows, to draw at once while the size asked for loads.
     func standIn(for url: URL) -> UIImage? {
-        let picture = Artwork.picture(url)
-        guard let fetched = sizes[picture] else { return nil }
-        let held = fetched.compactMap { other in other == url ? nil : cached(other).map { (other, $0) } }
-        // Forget the ones the cache has let go.
-        sizes[picture] = Set(held.map(\.0)).union(fetched.contains(url) ? [url] : [])
-        return held.map(\.1).max { $0.size.width * $0.scale < $1.size.width * $1.scale }
+        let held = sizes.others(of: url) { cached($0) != nil }.compactMap(cached)
+        return held.max { $0.size.width * $0.scale < $1.size.width * $1.scale }
     }
 
     /// Now Playing's cover and backdrop colour for `art`, fetched while its song is in the
@@ -98,7 +83,7 @@ final class ArtworkLoader {
         loading[url] = nil
         if let image {
             images.setObject(image, forKey: url as NSURL, cost: Self.cost(image))
-            sizes[Artwork.picture(url), default: []].insert(url)
+            sizes.fetched(url) { cached($0) != nil }
         }
         return image
     }
