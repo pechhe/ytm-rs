@@ -181,7 +181,7 @@ struct SmartPlaylistEditorSheet: View {
     @State var draft: SmartPlaylistDTO
     let onSave: (SmartPlaylistDTO) -> Void
 
-    private let fields = ["LikedDate", "PlayCount", "SkipCount", "LastPlayed", "Artist", "Album", "Title", "Bpm", "MusicalKey", "ReleaseYear", "DurationSecs", "IsUpload"]
+    private let fields = ["LikedDate", "PlayCount", "SkipCount", "LastPlayed", "Artist", "Album", "Title", "Bpm", "MusicalKey", "Energy", "Bass", "ReleaseYear", "DurationSecs", "IsUpload"]
     private let ops = ["InLastDays", "NotInLastDays", "Between", "After", "Before", "IsSet", "IsNotSet", "GreaterOrEqual", "LessOrEqual", "Equals", "Contains", "NotContains", "HarmonicCompatible", "IsTrue", "IsFalse"]
 
     init(playlist: SmartPlaylistDTO, onSave: @escaping (SmartPlaylistDTO) -> Void) {
@@ -205,13 +205,28 @@ struct SmartPlaylistEditorSheet: View {
                                     if !fields.contains(rule.wrappedValue.field) { Text(rule.wrappedValue.field).tag(rule.wrappedValue.field) }
                                     ForEach(fields, id: \.self) { Text($0).tag($0) }
                                 }
-                                Picker("Operator", selection: rule.op) {
-                                    if !ops.contains(rule.wrappedValue.op) { Text(rule.wrappedValue.op).tag(rule.wrappedValue.op) }
-                                    ForEach(ops, id: \.self) { Text($0).tag($0) }
+                                .onChange(of: rule.wrappedValue.field) { old, new in
+                                    // Sound levels take their own operator and values.
+                                    if SoundLevelPicker.fields.contains(new) {
+                                        rule.wrappedValue.op = "IsAnyOf"
+                                        rule.wrappedValue.value = "high"
+                                        rule.wrappedValue.value2 = ""
+                                    } else if SoundLevelPicker.fields.contains(old) {
+                                        rule.wrappedValue.op = "Equals"
+                                        rule.wrappedValue.value = ""
+                                    }
                                 }
-                                TextField("Value (e.g. 30, 2025-06-01, 120, 8A)", text: rule.value)
-                                if rule.wrappedValue.op == "Between" {
-                                    TextField("End value (e.g. 2025-08-31, 132)", text: rule.value2)
+                                if SoundLevelPicker.fields.contains(rule.wrappedValue.field) {
+                                    SoundLevelPicker(field: rule.wrappedValue.field, value: rule.value)
+                                } else {
+                                    Picker("Operator", selection: rule.op) {
+                                        if !ops.contains(rule.wrappedValue.op) { Text(rule.wrappedValue.op).tag(rule.wrappedValue.op) }
+                                        ForEach(ops, id: \.self) { Text($0).tag($0) }
+                                    }
+                                    TextField("Value (e.g. 30, 2025-06-01, 120, 8A)", text: rule.value)
+                                    if rule.wrappedValue.op == "Between" {
+                                        TextField("End value (e.g. 2025-08-31, 132)", text: rule.value2)
+                                    }
                                 }
                             }
                         } else if let group = draft.rules[idx].group {
@@ -242,6 +257,53 @@ struct SmartPlaylistEditorSheet: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// An Energy or Bass rule's levels (ytm-core's `SoundLevel`): any of low, medium and
+/// high, at least one.
+struct SoundLevelPicker: View {
+    static let fields: Set<String> = ["Energy", "Bass"]
+    private static let levels = ["low", "medium", "high"]
+    let field: String
+    @Binding var value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                ForEach(Self.levels, id: \.self) { level in
+                    Toggle(label(level), isOn: chosen(level))
+                        .toggleStyle(.button)
+                }
+            }
+            Text("From the song’s sound, once it’s been analyzed for DJ mixing. Songs not yet analyzed don’t match.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var selected: [String] {
+        value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter(Self.levels.contains)
+    }
+
+    private func chosen(_ level: String) -> Binding<Bool> {
+        Binding {
+            selected.contains(level)
+        } set: { on in
+            let set = selected.filter { $0 != level } + (on ? [level] : [])
+            guard !set.isEmpty else { return }
+            value = Self.levels.filter(set.contains).joined(separator: ",")
+        }
+    }
+
+    private func label(_ level: String) -> LocalizedStringKey {
+        switch (field, level) {
+        case ("Bass", "low"): return "Light"
+        case ("Bass", "high"): return "Heavy"
+        case (_, "low"): return "Low"
+        case (_, "high"): return "High"
+        default: return "Medium"
         }
     }
 }

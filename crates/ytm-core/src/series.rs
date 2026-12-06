@@ -363,6 +363,8 @@ mod tests {
             album_id: None,
             artist_id: None,
             first_artist: None,
+            energy: None,
+            bass: None,
         }
     }
 

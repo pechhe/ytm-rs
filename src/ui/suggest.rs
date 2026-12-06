@@ -358,6 +358,8 @@ fn track_of(l: &Liked) -> Track {
         album_id: None,
         artist_id: None,
         first_artist: None,
+        energy: None,
+        bass: None,
     };
     let mut t = record.to_track();
     if t.thumbs.is_empty() {

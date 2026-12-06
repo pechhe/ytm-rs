@@ -19,6 +19,15 @@ pub const ENV_HZ: f32 = 50.0;
 /// The vocal estimate is coarser: ten a second.
 pub const VOCAL_HZ: f32 = 10.0;
 
+/// How energetic a song is (`energy_level`) goes from its rises in level, a second, as a
+/// share of its level: from about this in a still song (held pads, a slow piano) to this
+/// in a driving one (a kick, hats and stabs on every beat). Measured on real songs.
+const STILL_RISE: f32 = 2.5;
+const DRIVING_RISE: f32 = 8.5;
+/// And from its loudness (RMS, dB of full scale): a quiet song's to a loud master's.
+const QUIET_DB: f32 = -28.0;
+const LOUD_DB: f32 = -6.0;
+
 /// Bass is up to here (Hz); mids up to `MID_TOP`; highs above.
 const BASS_TOP: f32 = 150.0;
 const MID_TOP: f32 = 2_500.0;
@@ -122,18 +131,76 @@ impl TrackAnalysis {
         env[a..b].iter().map(|&v| v as f32).sum::<f32>() / (b - a) as f32 / 255.0
     }
 
-    /// The share of the energy from `from` to `to` that's bass (0..1).
-    pub fn bass_share(&self, from: f64, to: f64) -> f32 {
+    /// Band `k`'s amplitude (bass, mid, high) at envelope frame `i`, comparable between bands.
+    fn amp(&self, k: usize, i: usize) -> f32 {
+        let env = [&self.bass, &self.mid, &self.high][k];
+        env.get(i).copied().unwrap_or(0) as f32 / 255.0 * self.band_ref[k]
+    }
+
+    /// The share of the energy from `from` to `to` that's bass (0..1); none where there's
+    /// no sound.
+    fn bass_fraction(&self, from: f64, to: f64) -> Option<f32> {
         let (a, b) = env_range(self.bass.len(), from, to, ENV_HZ);
         let mut e = [0.0f32; 3];
         for i in a..b {
-            for (k, env) in [&self.bass, &self.mid, &self.high].into_iter().enumerate() {
-                let amp = env.get(i).copied().unwrap_or(0) as f32 / 255.0 * self.band_ref[k];
-                e[k] += amp * amp;
+            for (k, e) in e.iter_mut().enumerate() {
+                *e += self.amp(k, i).powi(2);
             }
         }
         let total = e.iter().sum::<f32>();
-        if total <= 1e-12 { 0.0 } else { e[0] / total }
+        // Also none for a kept analysis whose references aren't numbers.
+        (total > 1e-12 && total.is_finite()).then(|| (e[0] / total).clamp(0.0, 1.0))
+    }
+
+    /// The share of the energy from `from` to `to` that's bass (0..1).
+    pub fn bass_share(&self, from: f64, to: f64) -> f32 {
+        self.bass_fraction(from, to).unwrap_or(0.0)
+    }
+
+    /// How bass-heavy the song is, 0..1: the share of its body's energy that's bass. Most
+    /// club tracks, hip-hop and dubstep come to 0.65 or more; acoustic songs, solo piano
+    /// and strings under 0.35. None when the body is silent (or there's no analysis to go on).
+    pub fn bass_level(&self) -> Option<f32> {
+        let (from, to) = self.body();
+        self.bass_fraction(from, to)
+    }
+
+    /// How energetic the song is, 0..1, through its body: mostly how driving it is (how
+    /// sharply and often its levels rise, as drums and stabs do and held pads don't), and
+    /// partly how loud. Ambient, solo piano and ballads come out low (under 0.35), driving
+    /// club tracks high (0.65 or more). None when the body is silent.
+    pub fn energy_level(&self) -> Option<f32> {
+        let (from, to) = self.body();
+        let (a, b) = env_range(self.bass.len(), from, to, ENV_HZ);
+        let (mut power, mut level, mut rise) = (0.0f32, 0.0f32, 0.0f32);
+        for i in a..b {
+            for k in 0..3 {
+                let x = self.amp(k, i);
+                power += x * x;
+                level += x;
+                if i > a {
+                    rise += (x - self.amp(k, i - 1)).max(0.0);
+                }
+            }
+        }
+        if !(level > 1e-9 && level.is_finite()) {
+            return None;
+        }
+        // A band's power is half its share of the signal's mean square (see `BandFrames`).
+        let rms_db = 10.0 * (2.0 * power / (b - a) as f32).log10();
+        let loud = ((rms_db - QUIET_DB) / (LOUD_DB - QUIET_DB)).clamp(0.0, 1.0);
+        let drive = ((rise / level * ENV_HZ - STILL_RISE) / (DRIVING_RISE - STILL_RISE)).clamp(0.0, 1.0);
+        let energy = 0.65 * drive + 0.35 * loud;
+        energy.is_finite().then_some(energy)
+    }
+
+    /// Where the song's full body is (ms): from its intro's end to its outro, at least 8
+    /// bars; all of its music if that finds nothing.
+    fn body(&self) -> (f64, f64) {
+        let from = self.intro_end_ms as f64;
+        let to = (self.outro_start_ms as f64).max(from + self.bar_ms() * 8.0);
+        let (a, b) = env_range(self.bass.len(), from, to, ENV_HZ);
+        if b > a { (from, to) } else { (self.music_start_ms as f64, self.music_end_ms as f64) }
     }
 
     /// How likely someone sings from `from` to `to` (ms), 0..1.
@@ -1244,6 +1311,125 @@ pub(crate) mod tests {
                 from += beat * CONFIDENCE_SECTION_BEATS;
             }
             println!("{path}: {:.2} BPM, confidence {:.2}; sections (ms off/clarity): {}", a.bpm, a.grid_confidence, secs.join(" "));
+        }
+    }
+
+    /// A made-up analysis of `secs` seconds whose whole length is its body: each band's
+    /// level (0..1) at each frame from `level(band, s)`, against band references `refs`.
+    pub(crate) fn sounding(secs: f32, refs: [f32; 3], level: impl Fn(usize, f32) -> f32) -> TrackAnalysis {
+        let n = (secs * ENV_HZ) as usize;
+        let env = |k: usize| (0..n).map(|i| (level(k, i as f32 / ENV_HZ).clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+        TrackAnalysis {
+            version: ANALYSIS_VERSION,
+            duration_ms: secs * 1000.0,
+            bpm: 120.0,
+            anchor_ms: 0.0,
+            key: "8A".into(),
+            bass: env(0),
+            mid: env(1),
+            high: env(2),
+            band_ref: refs,
+            vocal: vec![0; (secs * VOCAL_HZ) as usize],
+            phrases: Vec::new(),
+            phrase_change: Vec::new(),
+            music_start_ms: 0.0,
+            music_end_ms: secs * 1000.0,
+            intro_end_ms: 0.0,
+            outro_start_ms: secs * 1000.0,
+            grid_confidence: 1.0,
+        }
+    }
+
+    /// A kick (lows), and a stab (mids) and a hat (highs) between, at 120 BPM, as loud as `gain`.
+    pub(crate) fn four_to_the_floor(gain: f32, refs: [f32; 3]) -> TrackAnalysis {
+        sounding(60.0, refs.map(|r| r * gain), |band, s| {
+            let beat = (s * 2.0).fract();
+            match band {
+                0 => (-beat * 12.0).exp(),
+                1 => 0.15 + 0.85 * (-((beat + 0.5).fract()) * 10.0).exp(),
+                _ => (-((beat + 0.5).fract()) * 20.0).exp(),
+            }
+        })
+    }
+
+    /// Held tones swelling over eight seconds.
+    pub(crate) fn pad(gain: f32, refs: [f32; 3]) -> TrackAnalysis {
+        sounding(60.0, refs.map(|r| r * gain), |_, s| 0.6 + 0.3 * (s * PI / 4.0).sin())
+    }
+
+    #[test]
+    fn driving_loud_songs_have_energy_and_still_quiet_ones_dont() {
+        let refs = [0.5, 0.3, 0.1];
+        let club = four_to_the_floor(1.0, refs).energy_level().unwrap();
+        let ambient = pad(0.05, refs).energy_level().unwrap();
+        assert!(club >= 0.65, "club {club}");
+        assert!(ambient < 0.35, "ambient {ambient}");
+        // Loudness counts for some of it, but a still song played loud is no club track,
+        // nor a driving one played quietly an ambient one.
+        let loud_pad = pad(1.0, refs).energy_level().unwrap();
+        let quiet_club = four_to_the_floor(0.05, refs).energy_level().unwrap();
+        assert!(ambient < loud_pad && loud_pad < 0.65, "loud pad {loud_pad}");
+        assert!(quiet_club < club && quiet_club >= 0.35, "quiet club {quiet_club}");
+        assert!((0.0..=1.0).contains(&club));
+    }
+
+    #[test]
+    fn bass_level_is_the_bodys_share_of_bass() {
+        let heavy = four_to_the_floor(1.0, [0.8, 0.2, 0.05]).bass_level().unwrap();
+        let bright = four_to_the_floor(1.0, [0.05, 0.4, 0.3]).bass_level().unwrap();
+        assert!(heavy >= 0.65, "heavy {heavy}");
+        assert!(bright < 0.35, "bright {bright}");
+        // Only the body counts: a bass-heavy intro doesn't make a bright song bass-heavy.
+        let mut intro = sounding(60.0, [0.8, 0.2, 0.05], |band, s| if (band == 0) == (s < 20.0) { 1.0 } else { 0.0 });
+        intro.intro_end_ms = 20_000.0;
+        assert!(intro.bass_level().unwrap() < 0.05);
+    }
+
+    #[test]
+    fn silence_and_broken_analyses_have_no_sound_levels() {
+        let silent = sounding(60.0, [0.5, 0.3, 0.1], |_, _| 0.0);
+        assert_eq!((silent.energy_level(), silent.bass_level()), (None, None));
+        let empty = sounding(0.0, [0.5, 0.3, 0.1], |_, _| 1.0);
+        assert_eq!((empty.energy_level(), empty.bass_level()), (None, None));
+        let nan = four_to_the_floor(1.0, [f32::NAN, 0.3, 0.1]);
+        assert_eq!((nan.energy_level(), nan.bass_level()), (None, None));
+        // A body past the end of the envelopes: all the music instead.
+        let mut off = four_to_the_floor(1.0, [0.5, 0.3, 0.1]);
+        off.intro_end_ms = 90_000.0;
+        off.outro_start_ms = 95_000.0;
+        assert!(off.energy_level().is_some_and(|e| e >= 0.65));
+    }
+
+    #[test]
+    fn analysed_audio_gets_sound_levels() {
+        let sr = 44_100;
+        let club = analyze(&synth_track(124.0, sr, 0.37, 24, 55.0), sr);
+        // A soft chord held for a minute, swelling slowly.
+        let pad: Vec<f32> = (0..sr as usize * 60)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let swell = 0.5 + 0.5 * (t * PI / 8.0).sin().abs();
+                0.02 * swell * [440.0f32, 554.4, 659.3].iter().map(|f| (2.0 * PI * f * t).sin()).sum::<f32>()
+            })
+            .collect();
+        let pad = analyze(&pad, sr);
+        // Its kick is sharp, but it's sparse and unmastered beside a real club track.
+        let (e, b) = (club.energy_level().unwrap(), club.bass_level().unwrap());
+        assert!(e >= 0.35 && b >= 0.65, "club: energy {e}, bass {b}");
+        let (e, b) = (pad.energy_level().unwrap(), pad.bass_level().unwrap());
+        assert!(e < 0.35 && b < 0.35, "pad: energy {e}, bass {b}");
+    }
+
+    /// Each song's energy and bass levels: `YTM_DJ_RAW` is a comma-separated list of mono
+    /// 44.1 kHz f32le files. What the levels' scales were set by.
+    #[test]
+    #[ignore]
+    fn sound_levels_of_files() {
+        for path in std::env::var("YTM_DJ_RAW").expect("set YTM_DJ_RAW").split(',') {
+            let bytes = std::fs::read(path).unwrap();
+            let pcm: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let a = analyze(&pcm, 44_100);
+            println!("{path}: energy {:.2?}, bass {:.2?}", a.energy_level(), a.bass_level());
         }
     }
 

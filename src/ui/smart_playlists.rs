@@ -16,7 +16,7 @@ use crate::backend::Req;
 use crate::library_db::{TrackRecord, TrackRecordExt, now_unix};
 use crate::model::{Card, CoverKind, Target, Track};
 use crate::smart_playlist::{
-    ANY_PLAYLIST, Evaluator, Group, Library, LikeLevel, Node, Refresh, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, Source, Span, definition_revision, dependency_cycle, format_date,
+    ANY_PLAYLIST, Evaluator, Group, Library, LikeLevel, Node, Refresh, Rule, RuleField, RuleOp, SmartPlaylist, SortBy, SoundLevel, Source, Span, definition_revision, dependency_cycle, format_date,
 };
 use crate::theme::{self, icon};
 use ytm_core::recipe::{Built, Recipe};
@@ -837,6 +837,8 @@ fn field_label(value: RuleField) -> &'static str {
         RuleField::ReleaseYear => crate::tr!("smart-field-release-year"),
         RuleField::Bpm => crate::tr!("smart-field-bpm"),
         RuleField::MusicalKey => crate::tr!("smart-field-musical-key"),
+        RuleField::Energy => crate::tr!("smart-field-energy"),
+        RuleField::Bass => crate::tr!("smart-field-bass"),
         RuleField::IsUpload => crate::tr!("smart-field-is-upload"),
     }
 }
@@ -891,6 +893,8 @@ fn sort_label(value: SortBy) -> &'static str {
         SortBy::AlbumRating => crate::tr!("smart-field-album-rating"),
         SortBy::Shuffle => crate::tr!("smart-sort-shuffle"),
         SortBy::Bpm => crate::tr!("smart-field-bpm"),
+        SortBy::Energy => crate::tr!("smart-field-energy"),
+        SortBy::Bass => crate::tr!("smart-field-bass"),
         SortBy::DurationSecs => crate::tr!("smart-sort-duration-secs"),
         SortBy::ReleaseYear => crate::tr!("smart-field-release-year"),
     }
@@ -1018,6 +1022,10 @@ fn rule_row(ui: &mut Ui, rule: &mut Rule, choices: &Choices) {
     });
     if rule.field == RuleField::LikeLevel {
         like_levels(ui, rule);
+        return;
+    }
+    if matches!(rule.field, RuleField::Energy | RuleField::Bass) {
+        sound_levels(ui, rule);
         return;
     }
     let ops = rule.field.allowed_ops();
@@ -1227,6 +1235,34 @@ fn like_levels(ui: &mut Ui, rule: &mut Rule) {
         set = vec![LikeLevel::Liked, LikeLevel::Loved];
     }
     rule.value = LikeLevel::value(&set);
+}
+
+/// An Energy or Bass rule's levels: any of low, medium and high, at least one.
+fn sound_levels(ui: &mut Ui, rule: &mut Rule) {
+    rule.op = RuleOp::IsAnyOf;
+    let mut set = SoundLevel::set(&rule.value);
+    for level in SoundLevel::ALL {
+        let label = match (rule.field, level) {
+            (RuleField::Bass, SoundLevel::Low) => crate::tr!("smart-bass-low"),
+            (RuleField::Bass, SoundLevel::Medium) => crate::tr!("smart-bass-medium"),
+            (RuleField::Bass, SoundLevel::High) => crate::tr!("smart-bass-high"),
+            (_, SoundLevel::Low) => crate::tr!("smart-sound-low"),
+            (_, SoundLevel::Medium) => crate::tr!("smart-sound-medium"),
+            (_, SoundLevel::High) => crate::tr!("smart-sound-high"),
+        };
+        let on = set.contains(&level);
+        if widgets::chip(ui, label, on).on_hover_text(crate::tr!("smart-sound-hint")).clicked() {
+            if !on {
+                set.push(level);
+            } else if set.len() > 1 {
+                set.retain(|l| *l != level);
+            }
+        }
+    }
+    if set.is_empty() {
+        set = vec![SoundLevel::High];
+    }
+    rule.value = SoundLevel::value(&set);
 }
 
 /// Save what's being edited: a playlist, or a series (made again, its windows added or

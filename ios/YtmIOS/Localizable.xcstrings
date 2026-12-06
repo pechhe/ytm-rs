@@ -151,6 +151,7 @@
     "Forget %@?": {},
     "Forget This Mac": {},
     "Folders": {},
+    "From the song’s sound, once it’s been analyzed for DJ mixing. Songs not yet analyzed don’t match.": {},
     "Go back": {},
     "Go back as far as the tape holds of %@": {},
     "Go back to the start of %@": {},
@@ -158,6 +159,8 @@
     "Go live": {},
     "Heard at %@ on %@": {},
     "Heard on the radio": {},
+    "Heavy": {},
+    "High": {},
     "Imported %lld liked timestamps": {
       "localizations": {
         "en": {
@@ -204,8 +207,11 @@
     },
     "Infinite Mixtapes": {},
     "Layout": {},
+    "Light": {},
     "Listen to the mix": {},
+    "Low": {},
     "Make playlist": {},
+    "Medium": {},
     "No episodes found.": {},
     "NTS": {},
     "NTS has no tracklist for this episode.": {},

@@ -144,6 +144,10 @@ pub enum RuleField {
     ReleaseYear,
     Bpm,
     MusicalKey,
+    /// How energetic the song sounds: `value` a comma-separated set of [`SoundLevel::key`]s.
+    Energy,
+    /// How bass-heavy it sounds, the same way.
+    Bass,
     /// Superseded by [`RuleField::Source`]'s "upload"; still read in saved rules.
     IsUpload,
 }
@@ -174,6 +178,8 @@ impl RuleField {
         RuleField::Title,
         RuleField::Bpm,
         RuleField::MusicalKey,
+        RuleField::Energy,
+        RuleField::Bass,
         RuleField::ReleaseYear,
         RuleField::DurationSecs,
     ];
@@ -219,7 +225,7 @@ impl RuleField {
                 RuleOp::HarmonicCompatible,
             ],
             Self::IsUpload => &[RuleOp::IsTrue, RuleOp::IsFalse],
-            Self::LikeLevel => &[RuleOp::IsAnyOf],
+            Self::LikeLevel | Self::Energy | Self::Bass => &[RuleOp::IsAnyOf],
         }
     }
 
@@ -257,6 +263,7 @@ impl RuleField {
             Self::ReleaseYear => ("2020", ""),
             Self::Bpm => ("120", "135"),
             Self::MusicalKey => ("8A", ""),
+            Self::Energy | Self::Bass => ("high", ""),
             Self::IsUpload | Self::Title | Self::Artist | Self::Album => ("", ""),
         };
         Rule::new(self, op, value, value2)
@@ -283,7 +290,7 @@ pub enum RuleOp {
     HarmonicCompatible,
     IsTrue,
     IsFalse,
-    /// The value is one of a comma-separated set (Like Level).
+    /// The value is one of a comma-separated set (Like Level, Energy, Bass).
     IsAnyOf,
     /// In a playlist, or from a source.
     IsIn,
@@ -467,6 +474,54 @@ impl LikeLevel {
     }
 }
 
+/// How much of something a song's sound has (its energy, its bass), from its mixing
+/// analysis' 0..1 score: low under 0.35, high from 0.65, medium between. A song not yet
+/// analysed has none, so matches no level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SoundLevel {
+    Low,
+    Medium,
+    High,
+}
+
+impl SoundLevel {
+    pub const ALL: [SoundLevel; 3] = [SoundLevel::Low, SoundLevel::Medium, SoundLevel::High];
+    /// Where medium and high start.
+    pub const MEDIUM_FROM: f32 = 0.35;
+    pub const HIGH_FROM: f32 = 0.65;
+
+    pub fn of(score: Option<f32>) -> Option<Self> {
+        match score? {
+            s if s.is_nan() => None,
+            s if s >= Self::HIGH_FROM => Some(Self::High),
+            s if s >= Self::MEDIUM_FROM => Some(Self::Medium),
+            _ => Some(Self::Low),
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.key().eq_ignore_ascii_case(key.trim()))
+    }
+
+    /// The levels a rule's value names.
+    pub fn set(value: &str) -> Vec<Self> {
+        value.split(',').filter_map(Self::from_key).collect()
+    }
+
+    /// A rule value naming exactly `levels`, low to high.
+    pub fn value(levels: &[Self]) -> String {
+        Self::ALL.into_iter().filter(|l| levels.contains(l)).map(Self::key).collect::<Vec<_>>().join(",")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortBy {
     LikedDate,
@@ -483,6 +538,8 @@ pub enum SortBy {
     Album,
     AlbumRating,
     Bpm,
+    Energy,
+    Bass,
     DurationSecs,
     ReleaseYear,
     /// A random order that stays the same all day.
@@ -504,6 +561,8 @@ impl SortBy {
         SortBy::Album,
         SortBy::AlbumRating,
         SortBy::Bpm,
+        SortBy::Energy,
+        SortBy::Bass,
         SortBy::DurationSecs,
         SortBy::ReleaseYear,
         SortBy::Shuffle,
@@ -837,6 +896,8 @@ impl<'a> Ctx<'a> {
             RuleField::DurationSecs => matches_number(track.duration_secs.map(|d| d as f64), rule),
             RuleField::ReleaseYear => matches_number(track.release_year.map(|y| y as f64), rule),
             RuleField::Bpm => matches_number(track.bpm.map(|b| b as f64), rule),
+            RuleField::Energy => SoundLevel::of(track.energy).is_some_and(|l| SoundLevel::set(&rule.value).contains(&l)),
+            RuleField::Bass => SoundLevel::of(track.bass).is_some_and(|l| SoundLevel::set(&rule.value).contains(&l)),
             RuleField::Title => matches_text(&track.title, rule),
             RuleField::Artist => matches_text(&track.artist, rule),
             RuleField::Album => matches_text(track.album.as_deref().unwrap_or(""), rule),
@@ -923,6 +984,8 @@ fn sort(p: &SmartPlaylist, list: &mut [TrackRecord], ctx: &Ctx) {
             SortBy::FirstPlayed => ts(t.first_played_at),
             SortBy::AlbumRating => ctx.album_stars(t).map(f64::from),
             SortBy::Bpm => Some(f64::from(t.bpm.unwrap_or(0.0))),
+            SortBy::Energy => t.energy.map(f64::from),
+            SortBy::Bass => t.bass.map(f64::from),
             SortBy::DurationSecs => t.duration_secs.map(f64::from),
             SortBy::ReleaseYear => t.release_year.map(f64::from),
             SortBy::Title | SortBy::Artist | SortBy::Album | SortBy::Shuffle => None,
@@ -1142,6 +1205,8 @@ mod tests {
             album_id: None,
             artist_id: None,
             first_artist: None,
+            energy: None,
+            bass: None,
         }
     }
 
@@ -1220,6 +1285,41 @@ mod tests {
         assert_eq!(ids(LikeLevel::LIKED_OR_LOVED), ["liked", "loved"]);
         assert_eq!(ids("not_liked"), ["none"]);
         assert_eq!(LikeLevel::value(&[LikeLevel::Loved, LikeLevel::Liked]), "liked,loved");
+    }
+
+    #[test]
+    fn sound_rules_pick_levels_and_never_match_unanalysed_songs() {
+        let sounding = |id: &str, energy: Option<f32>, bass: Option<f32>| TrackRecord { energy, bass, ..track(id) };
+        let lib = Library::of_tracks(vec![
+            sounding("ambient", Some(0.1), Some(0.05)),
+            sounding("groove", Some(0.5), Some(0.7)),
+            sounding("peak", Some(0.92), Some(0.65)),
+            sounding("edge", Some(0.35), Some(0.3499)),
+            sounding("unanalysed", None, None),
+        ]);
+        let p = |field, value: &str| playlist("t", true, vec![rule(field, RuleOp::IsAnyOf, value)]);
+        assert_eq!(ids(&p(RuleField::Energy, "high"), &lib, 0), ["peak"]);
+        assert_eq!(ids(&p(RuleField::Energy, "medium,high"), &lib, 0), ["edge", "groove", "peak"]);
+        assert_eq!(ids(&p(RuleField::Energy, "low"), &lib, 0), ["ambient"]);
+        // Bass-heavy: from 0.65 on.
+        assert_eq!(ids(&p(RuleField::Bass, "high"), &lib, 0), ["groove", "peak"]);
+        assert_eq!(ids(&p(RuleField::Bass, "low"), &lib, 0), ["ambient", "edge"]);
+        // No level, nor an unknown one, matches anything.
+        assert!(ids(&p(RuleField::Energy, ""), &lib, 0).is_empty());
+        assert!(ids(&p(RuleField::Energy, "loud"), &lib, 0).is_empty());
+        assert_eq!(RuleField::Energy.default_rule(), Rule::new(RuleField::Energy, RuleOp::IsAnyOf, "high", ""));
+        assert_eq!(SoundLevel::value(&[SoundLevel::High, SoundLevel::Low]), "low,high");
+        assert_eq!(SoundLevel::of(Some(f32::NAN)), None);
+        // The most energetic first, or the least bass.
+        let mut set = playlist("t", true, vec![rule(RuleField::Energy, RuleOp::IsAnyOf, "medium,high")]);
+        set.sort_by = SortBy::Energy;
+        set.sort_desc = true;
+        assert_eq!(ids(&set, &lib, 0), ["peak", "groove", "edge"]);
+        set.sort_by = SortBy::Bass;
+        set.sort_desc = false;
+        assert_eq!(ids(&set, &lib, 0), ["edge", "peak", "groove"]);
+        let saved: SmartPlaylist = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(saved, set);
     }
 
     #[test]
