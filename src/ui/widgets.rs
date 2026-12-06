@@ -728,12 +728,19 @@ pub fn text_tab(ui: &mut Ui, label: &str, count: Option<usize>, selected: bool) 
     resp
 }
 
+/// The room a [`default_chip`] takes, to tell beforehand whether a row of them fits.
+pub fn default_chip_width(ui: &Ui, label: &str) -> f32 {
+    ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(13.5), Color32::PLACEHOLDER).size().x + DEFAULT_CHIP_PAD
+}
+
+const DEFAULT_CHIP_PAD: f32 = 28.0;
+
 /// A selectable chip in the app's own look, whatever the theme. Now playing's tabs, always
 /// drawn dark.
 pub fn default_chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let look = crate::preset::get(crate::preset::DEFAULT_ID);
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(13.5), Color32::PLACEHOLDER);
-    let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x + 28.0, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x + DEFAULT_CHIP_PAD, 34.0), Sense::click());
     let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
