@@ -270,15 +270,6 @@ impl Queue {
         self.manual_range().len().min(SAVED_AFTER.saturating_sub(1))
     }
 
-    /// A restored session's "Next in queue" (`saved_manual`).
-    pub fn restore_manual(&mut self, n: usize) {
-        self.manual = n;
-        let r = self.manual_range();
-        self.manual = r.len();
-        for e in &mut self.entries[r] {
-            e.queued = true;
-        }
-    }
 
     pub fn shuffled(&self) -> bool {
         self.unshuffled.is_some()
@@ -380,16 +371,32 @@ impl Queue {
     }
 
     /// Take up a queue from elsewhere (last session, another device), at `index`, which
-    /// the caller has checked is one of `tracks`.
+    /// the caller has checked is one of `tracks`, the `manual` songs after it its "Next in
+    /// queue" (a saved session's `saved_manual`; none from elsewhere).
     /// `unshuffled`: shuffled, the order to go back to (see `saved_order`).
-    pub fn adopt(&mut self, tracks: Vec<Track>, index: usize, unshuffled: Option<Vec<String>>) {
+    pub fn adopt(&mut self, tracks: Vec<Track>, index: usize, unshuffled: Option<Vec<String>>, manual: usize) {
         self.entries = tracks.into_iter().map(Entry::from).collect();
         self.elsewhere.clear();
         self.index = Some(index);
         self.forget_manual();
+        self.manual = manual;
+        let r = self.manual_range();
+        self.manual = r.len();
+        for e in &mut self.entries[r.clone()] {
+            e.queued = true;
+        }
+        // Queued songs joined after the list started, unless the list has them too.
+        for i in r.clone() {
+            let id = &self.entries[i].track.id;
+            if !self.entries.iter().enumerate().any(|(j, e)| !r.contains(&j) && e.track.id == *id) {
+                self.elsewhere.insert(id.clone());
+            }
+        }
         self.fill = None;
         self.unshuffled = unshuffled;
         self.mixed.clear();
+        // Marked first, so the hidden songs taken out leave the rest of "Next in queue" as it
+        // was and none of the list's join it.
         self.drop_explicit();
     }
 
@@ -648,6 +655,18 @@ impl Queue {
         Some(self.left(before))
     }
 
+    /// "Next in queue" goes, the song playing and what's next from its list staying: the
+    /// queue before, for Undo. `None` when nothing is queued.
+    pub fn clear_manual(&mut self) -> Option<Saved> {
+        if !self.has_queued() {
+            return None;
+        }
+        let before = self.save();
+        self.take_manual();
+        self.next_at = 0;
+        Some(self.left(before))
+    }
+
     /// The queue as it was before a change, if nothing has changed it since: `None`
     /// (and nothing changes) otherwise. True when playback was waiting at the end for more
     /// and now has a next song to go on to.
@@ -717,6 +736,10 @@ impl Queue {
             // "Next in queue" out of the way, the gap counted without it.
             let r = self.manual_range();
             let gap = if gap >= r.end { gap - r.len() } else { gap.min(r.start) };
+            // Let go among its own "Next in queue": it stays where it is.
+            if gap == from || gap == from + 1 {
+                return false;
+            }
             let kept = self.take_manual();
             self.move_entry(from, gap);
             self.put_manual(kept);
@@ -1303,12 +1326,75 @@ mod tests {
         let (saved, i) = q.saved().unwrap();
         let manual = q.saved_manual();
         let mut back = Queue::new(Repeat::Off);
-        back.adopt(saved, i, None);
-        back.restore_manual(manual);
+        back.adopt(saved, i, None, manual);
         assert_eq!(parts(&back), (Some("a"), vec!["q1"], vec!["b", "c"]));
+        // The queued song joined after the list started.
         back.advance();
+        assert!(back.plays_elsewhere());
         assert!(back.back());
         assert_eq!(parts(&back), (Some("a"), vec!["q1"], vec!["b", "c"]));
+        assert!(!back.plays_elsewhere());
+    }
+
+    /// With explicit songs hidden, a restored "Next in queue" loses its explicit songs
+    /// without taking any of the list's in their place.
+    #[test]
+    fn a_restart_hiding_explicit_songs_keeps_the_list_out_of_next_in_queue() {
+        let mut q = queue(&["a", "b", "c"], 0, Repeat::Off);
+        q.enqueue(Track { explicit: true, ..track("x") });
+        q.enqueue(track("q1"));
+        let (saved, i) = q.saved().unwrap();
+        let manual = q.saved_manual();
+        assert_eq!(manual, 2);
+        let mut back = Queue::new(Repeat::Off);
+        back.hide_explicit = true;
+        back.adopt(saved, i, None, manual);
+        assert_eq!(parts(&back), (Some("a"), vec!["q1"], vec!["b", "c"]));
+        back.advance();
+        assert!(back.plays_elsewhere());
+        back.advance();
+        assert!(!back.plays_elsewhere(), "the list's song counts as queued");
+    }
+
+    /// Clear on "Next in queue" takes only its songs: the song playing and what's next from
+    /// the list stay, and Undo brings them back.
+    #[test]
+    fn clearing_next_in_queue_keeps_the_rest() {
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        assert!(q.clear_manual().is_none(), "nothing queued to clear");
+        q.enqueue(track("q1"));
+        q.play_next(track("n1"));
+        let saved = q.clear_manual().unwrap();
+        assert_eq!(parts(&q), (Some("b"), vec![], vec!["c"]));
+        assert_eq!(ids(&q), ["a", "b", "c"]);
+        assert!(!q.has_queued());
+        // Play next starts at the top again.
+        q.play_next(track("n2"));
+        q.play_next(track("n3"));
+        assert_eq!(parts(&q).1, ["n2", "n3"]);
+        // Undo only onto the queue the clear left.
+        assert!(q.restore(saved, |_| false).is_none());
+        let saved = q.clear_manual().unwrap();
+        assert_eq!(q.restore(saved, |_| false), Some(false));
+        assert_eq!(parts(&q), (Some("b"), vec!["n2", "n3"], vec!["c"]));
+        // Where Play next goes came back too.
+        q.play_next(track("n4"));
+        assert_eq!(parts(&q).1, ["n2", "n3", "n4"]);
+    }
+
+    /// The song playing let go among its own "Next in queue" stays where it was.
+    #[test]
+    fn the_song_playing_dropped_in_next_in_queue_moves_nothing() {
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        q.enqueue(track("q1"));
+        q.enqueue(track("q2"));
+        for gap in 2..=4 {
+            assert!(!q.move_track(1, gap), "gap {gap}");
+        }
+        assert_eq!(parts(&q), (Some("b"), vec!["q1", "q2"], vec!["c"]));
+        // Past it, it moves, taking "Next in queue" with it.
+        assert!(q.move_track(1, 5));
+        assert_eq!(parts(&q), (Some("b"), vec!["q1", "q2"], vec![]));
     }
 
     /// The Mac's queue and the iPhone's (`ytm_core::queue::Queue`) through the same steps:
@@ -1390,6 +1476,15 @@ mod tests {
         mac.jump(start + 2);
         core.jump_to_manual(2);
         same(&mac, &core, "jumping into next in queue");
+
+        let saved = mac.clear_manual().unwrap();
+        core.clear_manual();
+        same(&mac, &core, "clearing next in queue");
+        // Undo on the Mac; the iPhone queues the same songs again.
+        assert!(mac.restore(saved, |_| false).is_some());
+        let back: Vec<&str> = parts(&mac).1;
+        core.add_to_queue(inputs(&back));
+        same(&mac, &core, "undoing the clear");
 
         let other = ["t0", "t1", "t2"];
         mac.replace(tracks(&other), 1, None);
@@ -1877,7 +1972,7 @@ mod tests {
         assert_eq!(order, kept);
 
         let mut back = Queue::new(Repeat::Off);
-        back.adopt(saved, i, Some(order));
+        back.adopt(saved, i, Some(order), 0);
         assert!(back.shuffled());
         back.toggle_shuffle();
         assert_eq!(ids(&back), kept);
@@ -1895,7 +1990,7 @@ mod tests {
         assert_eq!(mixed, ["r1", "r2"]);
 
         let mut back = Queue::new(Repeat::Off);
-        back.adopt(saved, i, order);
+        back.adopt(saved, i, order, 0);
         back.restore_mixed(mixed);
         assert!(back.is_mixed("r1"));
         // Shuffle off: they go, rather than all landing after the song playing.

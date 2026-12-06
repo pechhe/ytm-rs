@@ -278,9 +278,8 @@ impl App {
         if self.hide_explicit && track.explicit {
             return;
         }
-        self.queue.adopt(s.queue, s.index, s.unshuffled);
+        self.queue.adopt(s.queue, s.index, s.unshuffled, s.manual);
         self.queue.restore_mixed(s.mixed);
-        self.queue.restore_manual(s.manual);
         let shown = s.playing_as.clone().unwrap_or_else(|| track.clone());
         self.playing_as = s.playing_as.map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         let dur = shown.duration.map_or(s.duration_ms, |d| d as u64 * 1000);
@@ -321,7 +320,7 @@ impl App {
         log::info!("picking up {} from another device ({} in its queue)", track.id, q.tracks.len());
         self.note_where_left();
         self.left_from = None;
-        self.queue.adopt(q.tracks, q.index, None);
+        self.queue.adopt(q.tracks, q.index, None, 0);
         self.ended = false;
         // Not a new play: an old song version mustn't come back with its video.
         self.playing_as = None;

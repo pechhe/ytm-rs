@@ -120,6 +120,7 @@ impl App {
                 self.queue_source = self.page_source();
                 self.play_list(tracks, i);
             }
+            Action::PlayOfflinePlaylist(tracks, picked) => self.play_offline_playlist(tracks, picked),
             Action::PlayOffline(tracks, i) => {
                 self.queue_source = None;
                 self.play_offline_list(tracks, i);
@@ -215,6 +216,9 @@ impl App {
                 self.toast(crate::tr!("status-added-queue"));
                 if start {
                     self.play_current();
+                } else {
+                    // With "Next in queue" empty before, it's the song to fetch ahead.
+                    self.prefetch_next();
                 }
             }
             Action::Go(p) => self.go(p),
@@ -237,6 +241,12 @@ impl App {
             Action::QueueClear => {
                 if let Some(saved) = self.queue.clear() {
                     self.toast_undo(crate::tr!("status-cleared-queue"), Undo::Queue(saved));
+                }
+            }
+            Action::QueueClearManual => {
+                if let Some(saved) = self.queue.clear_manual() {
+                    self.toast_undo(crate::tr!("status-cleared-next-in-queue"), Undo::Queue(saved));
+                    self.prefetch_next();
                 }
             }
             Action::Undo => self.undo(),
@@ -620,7 +630,7 @@ impl App {
         self.toast(if next { crate::tr!("status-playing-next") } else { crate::tr!("status-added-queue") });
         if start {
             self.play_current();
-        } else if next {
+        } else {
             self.prefetch_next();
         }
     }

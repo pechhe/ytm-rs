@@ -856,7 +856,7 @@ mod tests {
         let saved = serde_json::to_string(&saved).unwrap();
         assert_eq!(saved, serde_json::to_string(&[song]).unwrap());
 
-        queue.adopt(serde_json::from_str(&saved).unwrap(), index, None);
+        queue.adopt(serde_json::from_str(&saved).unwrap(), index, None, 0);
         assert!(queue.current_entry().unwrap().jam.is_none());
         assert!(queue.replace(liked.clone(), 0, None));
         assert!(queue.current_entry().unwrap().jam.is_none());

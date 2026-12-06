@@ -66,6 +66,57 @@ final class QueueUITests: XCTestCase {
         XCTAssert(reveal(after, in: list) && nextFrom.frame.minY < after.frame.minY, "Next from isn't the rest of the list")
     }
 
+    /// Clear empties "Next in queue" and leaves "Next from" as it was.
+    func testClearEmptiesNextInQueueAndKeepsNextFrom() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", "playlist", "-YtmDemoQueued", "YES",
+                               "-YtmShell", "tabs"]
+        app.launch()
+        XCTAssert(app.staticTexts["Latch (feat. Sam Smith)"].firstMatch.waitForExistence(timeout: 15), "Late Night Drives didn't open")
+        let list = openQueue(app)
+        XCTAssert(list.staticTexts["Glue"].firstMatch.exists, "nothing queued to clear")
+        let clear = list.buttons["Clear"].firstMatch
+        XCTAssert(clear.waitForExistence(timeout: 5), "no Clear on Next in queue")
+        keep("Next in queue, with Clear")
+        clear.tap()
+
+        // The list now, found by what's left in it.
+        XCTAssert(app.staticTexts["Next in queue"].waitForNonExistence(timeout: 5), "Next in queue is still there")
+        let after = app.collectionViews.containing(.staticText, identifier: "Next from: Late Night Drives").firstMatch
+        XCTAssert(after.waitForExistence(timeout: 5), "Next from went with it")
+        // Glue and Blinding Lights are Late Night Drives' too: only those copies, in Next from, are left.
+        let nextFrom = after.staticTexts["Next from: Late Night Drives"]
+        for title in ["Glue", "Blinding Lights"] {
+            let above = after.staticTexts.matching(identifier: title).allElementsBoundByIndex.filter { $0.frame.minY < nextFrom.frame.minY }
+            XCTAssert(above.isEmpty, "\(title) is still queued")
+        }
+        XCTAssert(after.staticTexts["Let It Happen"].exists, "the song playing changed")
+        XCTAssert(reveal(after.staticTexts["Latch (feat. Sam Smith)"].firstMatch, in: after), "Next from lost its songs")
+        keep("Next in queue cleared, Next from kept")
+    }
+
+    /// A question tapped away is forgotten: a song that plays at once afterwards doesn't
+    /// bring it back.
+    func testQuestionTappedAwayIsForgotten() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", "playlist", "-YtmDemoQueued", "YES",
+                               "-YtmShell", "tabs"]
+        app.launch()
+        let latch = app.staticTexts["Latch (feat. Sam Smith)"].firstMatch
+        XCTAssert(latch.waitForExistence(timeout: 15), "Late Night Drives didn't open")
+        latch.tap()
+        let question = app.staticTexts["You have songs queued"]
+        XCTAssert(question.waitForExistence(timeout: 5), "no question with songs queued")
+        // Tapped away, not answered.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+        XCTAssert(question.waitForNonExistence(timeout: 5), "the question didn't go")
+
+        // The song playing, tapped: it plays on, and nothing is asked.
+        app.staticTexts["Let It Happen"].firstMatch.tap()
+        XCTAssertFalse(question.waitForExistence(timeout: 3), "the question tapped away came back")
+        XCTAssert(playing("Let It Happen", in: app), "the song playing changed")
+    }
+
     /// The bar's player shows `title`.
     private func playing(_ title: String, in app: XCUIApplication) -> Bool {
         let player = app.otherElements["Player"]

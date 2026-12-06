@@ -1974,8 +1974,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     // Not `hovered`: the queue's drag grip counts as dragged from the press, which would hide
     // the × before the click lands. The queue leaves it out once a drag has really started.
-    // Elsewhere, on hover, Add to queue takes the duration's place the same way.
-    let quick_queue = !o.in_queue && !o.pick && o.selected.is_none() && !o.current && pointer_on(&base) && ui.ctx().dragged_id().is_none();
+    // Elsewhere, on hover, Add to queue takes the duration's place: `hovered`, which (unlike
+    // `dragged_id`) stays through the press on a list's grip, so its click lands.
+    let quick_queue = !o.in_queue && !o.pick && o.selected.is_none() && !o.current && hovered;
     if quick_queue {
         let slot = Rect::from_center_size(pos2(right - 14.0, cy), Vec2::splat(28.0));
         let label = crate::tr!("ui-add-queue");

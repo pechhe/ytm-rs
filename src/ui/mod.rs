@@ -269,6 +269,9 @@ pub enum Action {
     /// the list comes in.
     PlayFound(Vec<Track>, usize),
     PlayOffline(Vec<Track>, usize),
+    /// A kept playlist's songs, from the one picked (else its first that plays), once
+    /// they're checked to be downloaded: then `PlayOffline`.
+    PlayOfflinePlaylist(Vec<Track>, Option<usize>),
     /// A page's Shuffle button: its songs shuffled, with shuffle on.
     Shuffle(Vec<Track>),
     PlayCollection(Target, bool),
@@ -290,6 +293,8 @@ pub enum Action {
     QueueRemove(usize),
     /// Everything in the queue but the song playing goes.
     QueueClear,
+    /// "Next in queue" goes; the song playing and "Next from" stay.
+    QueueClearManual,
     /// Take back what the toast up now says was done.
     Undo,
     /// A song to come dragged to the gap between songs (see `Queue::move_track`), if the

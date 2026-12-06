@@ -3375,8 +3375,13 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
             let r = Rect::from_min_size(pos2(left, y), vec2(ui.max_rect().right() - left, SECTION_HEADING_H));
             if ui.is_rect_visible(r) {
                 let font = theme::semibold(13.0);
+                // "Next in queue" has its own Clear, at its right end: only its songs go.
+                let clear_w = match heading {
+                    Heading::Queue => clear_next_in_queue(ui, r.with_max_x(r.right() - q.side_pad), acts),
+                    Heading::From => 0.0,
+                };
                 let at = pos2(r.left(), r.center().y - ui.fonts_mut(|f| f.row_height(&font)) / 2.0);
-                let shown = text_at(ui, at, &text, font, theme::text_dim(), r.width() - 8.0);
+                let shown = text_at(ui, at, &text, font, theme::text_dim(), r.width() - 8.0 - clear_w);
                 ui.interact(shown, ui.scope_id().with(("queue-heading", k)), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
             }
         }
@@ -3393,6 +3398,24 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     if let Some(pair) = dj_pick {
         app.dj_open_panel(Some(pair));
     }
+}
+
+/// A dim Clear at the right end of the "Next in queue" heading in `rect`, brighter on
+/// hover: its songs go, the song playing and "Next from" staying. How wide it is, with a gap.
+fn clear_next_in_queue(ui: &mut Ui, rect: Rect, acts: &mut Vec<Action>) -> f32 {
+    let font = theme::semibold(13.0);
+    let label = crate::tr!("queue-clear");
+    let size = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), theme::text_dim()).size();
+    let area = Align2::RIGHT_CENTER.anchor_size(pos2(rect.right() - 2.0, rect.center().y), size);
+    let name = crate::tr!("queue-clear-next-in-queue");
+    let link = named(ui.interact(area.expand(4.0), ui.scope_id().with("queue-clear-manual"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if link.hovered() { theme::text() } else { theme::text_dim() };
+    widgets::focus_ring(ui, &link, area.expand(4.0), 6.0);
+    ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, label, font, color);
+    if link.clicked() {
+        acts.push(Action::QueueClearManual);
+    }
+    size.x + 16.0
 }
 
 // ------------------------------------------------------------------ toast

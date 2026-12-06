@@ -27,7 +27,7 @@ In every layout Now Playing grows out of the player (a tap, or in the compact ba
 
 ## Queue
 
-The queue is the Mac's: `DjAudioEngine` plays what the shared model (`ytm_core::queue::Queue`, through `YtmQueue` in `YtmCoreBridge.swift`) holds. After the song playing come "Next in queue", the songs added by hand (Add to queue at its end; Play next at its top, stacking in the order picked until the song changes), then "Next from" the list playing, which shuffle and DJ mixing's harmonic reorder rearrange and a new list replaces. A song tapped in a list while songs wait in Next in queue asks first: Add to queue, Play next, or Play now (which keeps them next); a list's Play and Shuffle play at once, keeping them too. `ios/UITests/QueueUITests.swift` checks the question and both parts, on any simulator.
+The queue is the Mac's: `DjAudioEngine` plays what the shared model (`ytm_core::queue::Queue`, through `YtmQueue` in `YtmCoreBridge.swift`) holds. After the song playing come "Next in queue", the songs added by hand (Add to queue at its end; Play next at its top, stacking in the order picked until the song changes), then "Next from" the list playing, which shuffle and DJ mixing's harmonic reorder rearrange and a new list replaces. A song tapped in a list while songs wait in Next in queue asks first: Add to queue, Play next, or Play now (which keeps them next); a list's Play and Shuffle play at once, keeping them too. Clear on the Next in queue heading empties it, leaving the song playing and Next from; a swipe on a queue row takes it out. `ios/UITests/QueueUITests.swift` checks the question (and that one tapped away is forgotten), both parts, and Clear, on any simulator.
 
 ## Radio engine
 

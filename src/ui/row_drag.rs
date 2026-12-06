@@ -334,6 +334,10 @@ mod tests {
         row: f32,
         offset: f32,
         clicked: Vec<usize>,
+        /// Songs a row's Add to queue button queued.
+        enqueued: Vec<String>,
+        /// Where the rows end on the right.
+        right: f32,
         dropped: Vec<Dropped>,
         /// Rows can change order; otherwise they're only carried out of the list.
         reorder: bool,
@@ -351,7 +355,7 @@ mod tests {
         fn new(n: usize) -> Self {
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx, "", &[]);
-            let mut list = Self { ctx, songs: (0..n).map(song).collect(), drag: None, lowest: 0, shown: true, time: 0.0, at: Pos2::ZERO, top: 0.0, row: 0.0, offset: 0.0, clicked: vec![], dropped: vec![], reorder: true, target: None, held: false, landed: vec![], inbox: None, received: vec![] };
+            let mut list = Self { ctx, songs: (0..n).map(song).collect(), drag: None, lowest: 0, shown: true, time: 0.0, at: Pos2::ZERO, top: 0.0, row: 0.0, offset: 0.0, clicked: vec![], enqueued: vec![], right: 0.0, dropped: vec![], reorder: true, target: None, held: false, landed: vec![], inbox: None, received: vec![] };
             list.frame(vec![]);
             list.frame(vec![]);
             list
@@ -392,13 +396,20 @@ mod tests {
                     self.row = row_height(ui);
                     let mut acts = Vec::new();
                     let (songs, drag, clicked) = (&self.songs, &mut self.drag, &mut self.clicked);
+                    let mut right = 0.0;
                     visible_rows(ui, songs.len(), |ui, i| {
+                        right = ui.max_rect().right();
                         grip(ui, drag, id, i, &songs[i]);
                         let o = RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: egui::Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None, in_queue: false };
                         if track_row(ui, &songs[i], &o, &mut acts).clicked() {
                             clicked.push(i);
                         }
                     });
+                    self.right = right;
+                    self.enqueued.extend(acts.into_iter().filter_map(|a| match a {
+                        crate::ui::Action::Enqueue(t) => Some(t.id),
+                        _ => None,
+                    }));
                     if !self.reorder {
                         carry(ui, drag, id);
                         return None;
@@ -542,6 +553,27 @@ mod tests {
         assert!(l.drag.is_none());
         let [d] = l.dropped.as_slice() else { panic!("{} drops", l.dropped.len()) };
         assert_eq!((d.from, d.gap, d.id.as_str()), (1, 5, "song1"));
+    }
+
+    /// The hover Add to queue button sits over the row's drag grip, which egui counts as
+    /// dragged from the press: the button stays through the press, and its click queues the
+    /// song without playing it.
+    #[test]
+    fn the_hover_add_to_queue_button_takes_its_click() {
+        let mut l = List::new(40);
+        l.move_to(l.on_row(3, 300.0));
+        l.frame(vec![]);
+        let pad = crate::preset::active().app.row_look.pad;
+        let at = pos2(l.right - 41.0 - pad - 14.0, l.on_row(3, 0.0).y);
+        l.move_to(at);
+        l.frame(vec![]);
+        l.button(true);
+        l.frame(vec![]);
+        l.button(false);
+        l.frame(vec![]);
+        assert_eq!(l.enqueued, ["song3"]);
+        assert!(l.clicked.is_empty(), "the row played too: {:?}", l.clicked);
+        assert!(l.drag.is_none());
     }
 
     #[test]

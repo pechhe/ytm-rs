@@ -341,23 +341,25 @@ struct ArtistPage: View {
         play(songs, at: 0, context: context)
     }
 
-    private func play(_ songs: [TrackInputDTO], at index: Int, context: String, pick: Bool = false) {
+    @discardableResult
+    private func play(_ songs: [TrackInputDTO], at index: Int, context: String, pick: Bool = false) -> PendingPick? {
         ArtistPage.play(songs, at: index, context: context, pick: pick, store: store, player: player)
     }
 
     /// Plays songs from YouTube Music, kept in the store as a search result's are; a song
-    /// tapped in the list (`pick`) asks first while songs are queued.
-    static func play(_ songs: [TrackInputDTO], at index: Int, context: String, pick: Bool = false, store: YtmCoreStore, player: DjAudioEngine) {
-        guard !songs.isEmpty else { return }
+    /// tapped in the list (`pick`) asks first while songs are queued: the question, returned.
+    @discardableResult
+    static func play(_ songs: [TrackInputDTO], at index: Int, context: String, pick: Bool = false, store: YtmCoreStore, player: DjAudioEngine) -> PendingPick? {
+        guard !songs.isEmpty else { return nil }
         store.upsertTracks(songs)
         let byId = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
         let records = songs.compactMap { byId[$0.video_id] }
         let start = songs.indices.contains(index) ? records.firstIndex { $0.video_id == songs[index].video_id } ?? 0 : 0
         if pick {
-            player.pick(records, startAt: start, context: .named(context))
-        } else {
-            player.playList(records, startAt: start, context: .named(context))
+            return player.pick(records, startAt: start, context: .named(context))
         }
+        player.playList(records, startAt: start, context: .named(context))
+        return nil
     }
 }
 

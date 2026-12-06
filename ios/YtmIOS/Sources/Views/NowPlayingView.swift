@@ -584,7 +584,7 @@ struct DjSheet: View {
 
 /// What's playing and what's next: "Next in queue" (songs queued by hand), then "Next
 /// from" the list playing, as on the Mac. A tap plays that song, dropping the ones before
-/// it in its part.
+/// it in its part; a swipe takes it out, and Clear empties "Next in queue".
 struct QueueSheet: View {
     @EnvironmentObject private var player: DjAudioEngine
 
@@ -597,10 +597,21 @@ struct QueueSheet: View {
                     }
                 }
                 if !player.upNext.isEmpty {
-                    Section("Next in queue") {
+                    Section {
                         ForEach(Array(player.upNext.enumerated()), id: \.element.id) { i, item in
                             SongRow(track: item.track, origin: item.origin)
-                                .songRowActions(item.track.toInput(), from: item.origin) { player.jump(toQueued: i) }
+                                .songRowActions(item.track.toInput(), from: item.origin, remove: { player.remove(queued: i) }) {
+                                    player.jump(toQueued: i)
+                                    return nil
+                                }
+                        }
+                    } header: {
+                        HStack {
+                            Text("Next in queue")
+                            Spacer()
+                            Button("Clear") { player.clearManual() }
+                                .font(.subheadline)
+                                .textCase(nil)
                         }
                     }
                 }
@@ -608,7 +619,10 @@ struct QueueSheet: View {
                     Section {
                         ForEach(Array(player.nextFrom.enumerated()), id: \.element.id) { i, item in
                             SongRow(track: item.track, origin: item.origin)
-                                .songRowActions(item.track.toInput(), from: item.origin) { player.jump(toNextFrom: i) }
+                                .songRowActions(item.track.toInput(), from: item.origin, remove: { player.remove(nextFrom: i) }) {
+                                    player.jump(toNextFrom: i)
+                                    return nil
+                                }
                         }
                     } header: {
                         if let name = player.contextName {

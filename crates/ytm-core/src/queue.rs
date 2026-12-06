@@ -550,7 +550,21 @@ impl Queue {
         self.current_context_index = Some(start_index);
         self.last_context_index = Some(start_index);
         self.play_next_cursor = 0;
-        self.populate_auto_from_context(start_index + 1);
+        if self.shuffle {
+            // Shuffled, the picked track plays first and every other track of the
+            // context (those before it too) is shuffled behind it.
+            self.auto.clear();
+            self.auto_indices.clear();
+            for (idx, track) in self.context_tracks.iter().enumerate() {
+                if idx != start_index {
+                    self.auto.push(track.clone());
+                    self.auto_indices.push(Some(idx));
+                }
+            }
+            self.shuffle_auto();
+        } else {
+            self.populate_auto_from_context(start_index + 1);
+        }
     }
 
     /// Advance when the current song finishes playing.
@@ -704,8 +718,12 @@ impl Queue {
                     }
                 } else {
                     // Context track list was dropped from the 5-context cache:
-                    // keep current auto and current context label together.
+                    // keep current auto and current context label together, with the
+                    // displaced track back at the front so `next` returns to it.
                     self.current_context_index = None;
+                    if let Some(cur) = displaced_auto {
+                        self.push_auto_front(cur, displaced_ctx_idx);
+                    }
                 }
             }
             None => {
@@ -1319,6 +1337,42 @@ mod tests {
         assert_eq!(auto_sorted, vec!["1", "2", "3", "4", "5", "6", "7", "8"]);
     }
 
+    /// Shuffled, a track picked partway down a context plays first with every other
+    /// track of the context shuffled behind it, those before it too.
+    #[test]
+    fn shuffled_start_partway_keeps_every_other_context_track() {
+        let all = ["0", "1", "2", "3", "4", "5"];
+        for start in [2, all.len() - 1] {
+            let mut expected: Vec<&str> = all.iter().copied().filter(|&id| id != all[start]).collect();
+            expected.sort();
+            for now in [false, true] {
+                let mut q = Queue::with_seed(7);
+                if now {
+                    q.add_to_queue(tracks(&["m1"]));
+                }
+                q.set_shuffle(true);
+                if now {
+                    assert!(q.play_now(playlist_ctx("pl", "Shuffled"), tracks(&all), start));
+                    assert_eq!(ids(q.manual()), vec!["m1"]);
+                } else {
+                    assert_eq!(
+                        q.play_from_context(playlist_ctx("pl", "Shuffled"), tracks(&all), start),
+                        PlayFromContextOutcome::Played
+                    );
+                }
+                assert_eq!(q.current().map(|t| t.video_id.as_str()), Some(all[start]));
+                let mut auto = ids(q.auto());
+                assert_eq!(auto.len(), all.len() - 1, "start {start}, play_now {now}");
+                auto.sort();
+                assert_eq!(auto, expected, "start {start}, play_now {now}");
+            }
+        }
+        // Unshuffled, only the tracks after the picked one follow.
+        let mut q = Queue::with_seed(7);
+        q.play_from_context(playlist_ctx("pl", "Plain"), tracks(&all), 2);
+        assert_eq!(ids(q.auto()), vec!["3", "4", "5"]);
+    }
+
     #[test]
     fn repeat_one_replays_on_advance_but_next_skips() {
         let mut q = Queue::new();
@@ -1677,10 +1731,15 @@ mod tests {
             assert_eq!(ids(q.auto()), vec![format!("t{i}_2")]);
         }
 
-        // Stepping back to c1 (dropped): current becomes t1_1, while auto and label stay on Ctx 2.
+        // Stepping back to c1 (dropped): current becomes t1_1, while auto and label stay on
+        // Ctx 2, the displaced t2_1 back at the front of auto.
         assert_eq!(q.previous().map(|t| t.video_id.as_str()), Some("t1_1"));
         assert_eq!(q.context_name(), Some("Ctx 2"));
+        assert_eq!(ids(q.auto()), vec!["t2_1", "t2_2"]);
+        // Next returns to the displaced track, then carries on through Ctx 2.
+        assert_eq!(q.next().map(|t| t.video_id.as_str()), Some("t2_1"));
         assert_eq!(ids(q.auto()), vec!["t2_2"]);
+        assert_eq!(q.next().map(|t| t.video_id.as_str()), Some("t2_2"));
 
         // Verify LRU refresh: re-playing an older kept context keeps it alive over newer-but-unused ones.
         let mut lru = Queue::new();

@@ -53,9 +53,8 @@ struct SearchView: View {
                             SongRow(song: item)
                                 .songRowActions(item) {
                                     store.upsertTrack(item, liked: nil)
-                                    if let rec = store.tracks.first(where: { $0.video_id == item.video_id }) {
-                                        player.pick([rec], startAt: 0, context: .search(query))
-                                    }
+                                    guard let rec = store.tracks.first(where: { $0.video_id == item.video_id }) else { return nil }
+                                    return player.pick([rec], startAt: 0, context: .search(query))
                                 }
                         }
                     }

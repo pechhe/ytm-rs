@@ -30,7 +30,8 @@ public struct QueueItem: Identifiable {
 }
 
 /// A song picked from a list while songs wait in "Next in queue": what it should do is
-/// asked first (`DjAudioEngine.resolve(_:_:)`), as on the Mac.
+/// asked first (`DjAudioEngine.resolve(_:_:)`), as on the Mac. The row asking holds it,
+/// so a question let go of (tapped away, its row gone) is forgotten with it.
 public struct PendingPick: Identifiable {
     public let id = UUID()
     public let item: QueueItem
@@ -74,9 +75,6 @@ public final class DjAudioEngine: ObservableObject {
     @Published public private(set) var repeatMode: RepeatMode = .off
     /// Whether "Next from" plays in a random order ("Next in queue" keeps its own).
     @Published public private(set) var shuffleEnabled = false
-    /// A song picked while songs were queued, waiting for Add to queue, Play next or Play now.
-    public private(set) var pendingPick: PendingPick?
-
     private let core = YtmQueue()
     /// Each song given to the queue, by id: the model holds what plays it; this, the rest
     /// (its library record, the playlist entry it was picked from).
@@ -234,16 +232,20 @@ public final class DjAudioEngine: ObservableObject {
         carriedStart = nil
     }
 
-    public func pick(_ tracks: [TrackRecordDTO], startAt index: Int, context: QueueContextDTO) {
+    @discardableResult
+    public func pick(_ tracks: [TrackRecordDTO], startAt index: Int, context: QueueContextDTO) -> PendingPick? {
         pick(tracks.map { QueueItem($0) }, startAt: index, context: context)
     }
 
     /// A song tapped in a list: plays it from there, unless songs wait in "Next in queue":
-    /// then nothing plays until `resolve(_:_:)` says what it should do (`pendingPick`).
-    public func pick(_ items: [QueueItem], startAt index: Int, context: QueueContextDTO) {
-        guard items.indices.contains(index) else { return }
+    /// then nothing plays, and what's returned is the question for `resolve(_:_:)`, which the
+    /// row asking keeps.
+    @discardableResult
+    public func pick(_ items: [QueueItem], startAt index: Int, context: QueueContextDTO) -> PendingPick? {
+        guard items.indices.contains(index) else { return nil }
         if items[index].track.video_id == currentTrack?.video_id {
-            return playList(items, startAt: index, context: context)
+            playList(items, startAt: index, context: context)
+            return nil
         }
         remember(items)
         switch core.playFromContext(context, items.map { $0.track.toInput() }, at: index) {
@@ -251,24 +253,20 @@ public final class DjAudioEngine: ObservableObject {
             sync(fresh: items)
             startCurrentTrack()
         case .needsChoice:
-            pendingPick = PendingPick(item: items[index], items: items, index: index, context: context)
+            return PendingPick(item: items[index], items: items, index: index, context: context)
         case .refused:
             break
         }
+        return nil
     }
 
     /// Does what was answered for `pick`, a song picked while songs were queued.
     public func resolve(_ pick: PendingPick, _ choice: PickChoice) {
-        pendingPick = nil
         switch choice {
         case .addToQueue: addToQueue(pick.item.track, from: pick.item.origin)
         case .playNext: playNext(pick.item.track, from: pick.item.origin)
         case .playNow: playList(pick.items, startAt: pick.index, context: pick.context)
         }
-    }
-
-    public func cancelPick() {
-        pendingPick = nil
     }
 
     /// Puts `track` at the top of "Next in queue", after any other Play next since the
@@ -317,10 +315,12 @@ public final class DjAudioEngine: ObservableObject {
 
     /// Reads the queue back from the model. Each song keeps the entry it had (its id, so
     /// lists animate, and the playlist entry it's from); `fresh` are the ones just given,
-    /// matched after those (before, when they went in at the top: `freshFirst`).
+    /// matched after those (before, when they went in at the top: `freshFirst`). The song
+    /// playing, still playing, keeps its own whatever went in: Play next on it queues a copy.
     private func sync(fresh: [QueueItem] = [], freshFirst: Bool = false) {
         guard let snapshot = core.snapshot else { return }
-        let held = [currentItem].compactMap { $0 } + upNext + nextFrom
+        let stays = currentItem.flatMap { $0.track.video_id == snapshot.current?.video_id ? $0 : nil }
+        let held = (stays == nil ? [currentItem].compactMap { $0 } : []) + upNext + nextFrom
         var pool = Dictionary(grouping: freshFirst ? fresh + held : held + fresh, by: \.track.video_id)
         func item(_ track: TrackInputDTO) -> QueueItem {
             if let first = pool[track.video_id]?.first {
@@ -329,7 +329,7 @@ public final class DjAudioEngine: ObservableObject {
             }
             return QueueItem(record(track), from: known[track.video_id]?.origin)
         }
-        currentItem = snapshot.current.map(item)
+        currentItem = stays ?? snapshot.current.map(item)
         upNext = snapshot.manual.map(item)
         nextFrom = snapshot.auto.map(item)
         contextName = snapshot.context_name.flatMap { $0.isEmpty ? nil : $0 }
@@ -361,6 +361,29 @@ public final class DjAudioEngine: ObservableObject {
         startCurrentTrack()
     }
     #endif
+
+    /// Empties "Next in queue"; the song playing and "Next from" stay.
+    public func clearManual() {
+        core.clearManual()
+        sync()
+        recomputeTransitionPlan()
+    }
+
+    /// Takes the song at `index` out of "Next in queue".
+    public func remove(queued index: Int) {
+        guard upNext.indices.contains(index) else { return }
+        core.removeManual(index)
+        sync()
+        recomputeTransitionPlan()
+    }
+
+    /// Takes the song at `index` out of "Next from".
+    public func remove(nextFrom index: Int) {
+        guard nextFrom.indices.contains(index) else { return }
+        core.removeAuto(index)
+        sync()
+        recomputeTransitionPlan()
+    }
 
     /// Plays the song at `index` in "Next in queue", the ones before it dropped.
     public func jump(toQueued index: Int) {
