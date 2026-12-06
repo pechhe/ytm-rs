@@ -13,7 +13,8 @@ struct NowPlayingView: View {
     @Environment(\.dismiss) private var dismiss
 
     private static let defaultBackdrop = UIColor(red: 0.28, green: 0.2, blue: 0.24, alpha: 1)
-    @State private var backdrop = NowPlayingView.defaultBackdrop
+    /// The cover's colour once worked out; the last song's until the next one's is.
+    @State private var worked: UIColor?
     @State private var showMenu = false
     @State private var showDj = false
     /// The show's picture on the radio, once it's there to see.
@@ -34,14 +35,22 @@ struct NowPlayingView: View {
                 local
             }
         }
+        // A grabber, as on a sheet: it drags down, back into the player.
+        .overlay(alignment: .top) {
+            Capsule()
+                .fill(.white.opacity(0.4))
+                .frame(width: 36, height: 5)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+        }
         .devicePicker()
         .environment(\.colorScheme, .dark)
         .task(id: player.currentTrack?.art_url) {
             let art = player.currentTrack?.art_url
-            let color = await Artwork.url(art, px: 600).asyncFlatMap { await ArtworkLoader.shared.backdropColor($0) }
+            let color = await Artwork.url(art, px: Artwork.nowPlayingPx).asyncFlatMap { await ArtworkLoader.shared.backdropColor($0) }
             // A colour worked out after the song changed is the last song's.
             guard !Task.isCancelled, player.currentTrack?.art_url == art else { return }
-            backdrop = color ?? Self.defaultBackdrop
+            worked = color ?? Self.defaultBackdrop
         }
         .sheet(isPresented: $showMenu, onDismiss: openPendingArtist) {
             if let item = player.currentItem {
@@ -79,9 +88,18 @@ struct NowPlayingView: View {
         #endif
     }
 
+    /// The cover's colour, there from the first frame: fetched while the song was in the
+    /// player (`NowPlayingPrefetch`), or the colour of the cover the player shows.
+    private var backdrop: UIColor {
+        worked
+            ?? Artwork.url(player.currentTrack?.art_url, px: Artwork.nowPlayingPx).flatMap { ArtworkLoader.shared.backdropColorNow($0) }
+            ?? Self.defaultBackdrop
+    }
+
     /// This iPhone's player: its song, its station or nothing.
     private var local: some View {
-        ZStack {
+        let backdrop = backdrop
+        return ZStack {
             Self.gradient(radio.isThePlayer(over: player) ? Self.radioBackdrop : backdrop)
                 .id(radio.isThePlayer(over: player) ? "radio" : backdrop.description)
                 .transition(.opacity)
@@ -238,7 +256,7 @@ struct NowPlayingView: View {
     /// The cover, as big a square as the screen leaves room for: it's laid out before the
     /// gaps, which then share what's left.
     private func cover(_ track: TrackRecordDTO) -> some View {
-        ArtworkImage(url: Artwork.url(track.art_url, px: 900), placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note")
+        ArtworkImage(url: Artwork.url(track.art_url, px: Artwork.nowPlayingPx), placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note")
             .aspectRatio(1, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .shadow(color: .black.opacity(0.35), radius: 18, y: 10)

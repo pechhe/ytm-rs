@@ -482,8 +482,10 @@ struct ShowPicture: View {
 
     var body: some View {
         ZStack {
-            if let loaded, loaded.url == url {
-                Image(uiImage: loaded.image).resizable().scaledToFill().transition(.opacity)
+            // Held already (the player shows it, as Now Playing opens out of it): there
+            // from the first frame.
+            if let image = loaded?.url == url ? loaded?.image : ArtworkLoader.shared.cached(url) {
+                Image(uiImage: image).resizable().scaledToFill().transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

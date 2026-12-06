@@ -246,6 +246,7 @@ public final class RadioModel: ObservableObject {
                 }
             }
         } catch {
+            // A refused audio session says why in words (`PlaybackSession.Refused`).
             health = .failed(error.localizedDescription)
         }
     }

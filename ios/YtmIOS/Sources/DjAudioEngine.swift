@@ -129,11 +129,43 @@ public final class DjAudioEngine: ObservableObject {
         self.client = client
     }
 
+    /// Takes the audio session for music. While the system refuses it, the player says why
+    /// in words, and play asks again; once it's given, that's cleared.
     private func acquireAudio() -> Bool {
-        do { try PlaybackSession.shared.activate(.music); return true }
-        catch {
+        do {
+            #if DEBUG
+            if Demo.audioBusy, !demoRefused {
+                demoRefused = true
+                throw PlaybackSession.Refused(NSError(domain: NSOSStatusErrorDomain, code: AVAudioSession.ErrorCode.insufficientPriority.rawValue))
+            }
+            #endif
+            try PlaybackSession.shared.activate(.music)
+            playbackError = nil
+            return true
+        } catch {
+            // `PlaybackSession.Refused`, which says why in words.
             playbackError = error.localizedDescription
             return false
+        }
+    }
+
+    #if DEBUG
+    /// `-YtmDemoAudioBusy YES`: the first time the session is asked for, it's refused.
+    private var demoRefused = false
+    #endif
+
+    /// Why the song's audio couldn't be found, for the player, after its title.
+    static func problem(loading error: Error) -> String {
+        if let error = error as? YTMError, let reason = error.errorDescription {
+            return String(localized: "Couldn't play this song: \(reason)")
+        }
+        switch (error as? URLError)?.code {
+        case .notConnectedToInternet?, .networkConnectionLost?, .dataNotAllowed?, .internationalRoamingOff?:
+            return String(localized: "You're offline. Tap play to try again.")
+        case .some:
+            return String(localized: "Couldn't reach YouTube Music. Tap play to try again.")
+        case nil:
+            return String(localized: "Couldn't play this song. Tap play to try again.")
         }
     }
 
@@ -432,7 +464,18 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     private func startCurrentTrack() {
-        guard let track = currentTrack, acquireAudio() else { return }
+        guard let track = currentTrack else { return }
+        guard acquireAudio() else {
+            // The song picked shows, paused, with why; play starts it then. What played
+            // before stops, and its reports no longer count.
+            fadingToken = nil
+            activePlayer?.pause()
+            playToken += 1
+            isPlaying = false
+            positionSecs = 0
+            durationSecs = Double(track.duration_secs ?? 0)
+            return
+        }
         playToken += 1
         playbackInstance += 1
         let token = playToken
@@ -480,7 +523,7 @@ public final class DjAudioEngine: ObservableObject {
                 guard token == playToken else { return }
                 lookupToken = nil
                 // Shown under the song's title, which it needn't repeat.
-                playbackError = String(localized: "Couldn't play this song: \(error.localizedDescription)")
+                playbackError = Self.problem(loading: error)
                 isPlaying = false
             }
         }

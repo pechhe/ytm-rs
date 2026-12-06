@@ -131,7 +131,7 @@ struct RemoteArtwork: View {
         } else if let size {
             ArtworkView(url: state.track?.artwork_url, placeholder: "music.note", size: size, corner: corner)
         } else {
-            ArtworkImage(url: Artwork.url(state.track?.artwork_url, px: 900), placeholder: "music.note")
+            ArtworkImage(url: Artwork.url(state.track?.artwork_url, px: Artwork.nowPlayingPx), placeholder: "music.note")
                 .aspectRatio(1, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
                 .frame(maxWidth: .infinity)

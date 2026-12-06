@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import MediaPlayer
+import OSLog
 
 /// Music and radio share the process-wide system session and remote commands.
 /// Switching owners does not deactivate the session or let an old player publish
@@ -84,11 +85,41 @@ final class PlaybackSession: ObservableObject {
         }
     }
 
+    /// The system wouldn't give the audio session. Its description is why, in words for
+    /// the player: the system's own text names an error code, not a reason.
+    struct Refused: LocalizedError {
+        let code: Int
+
+        init(_ error: Error) { code = (error as NSError).code }
+
+        var errorDescription: String? {
+            switch AVAudioSession.ErrorCode(rawValue: code) {
+            case .insufficientPriority?, .cannotInterruptOthers?:
+                String(localized: "Another app is using audio. Tap play to try again.")
+            case .siriIsRecording?:
+                String(localized: "Siri is listening. Tap play to try again.")
+            case .cannotStartPlaying?:
+                String(localized: "Audio can't start in the background. Tap play to try again.")
+            default:
+                String(localized: "Couldn't start audio. Tap play to try again.")
+            }
+        }
+    }
+
+    private static let log = Logger(subsystem: "com.henrypetch.ytmrs", category: "playback")
+
+    /// Takes the audio session for music or the radio, or throws `Refused`.
     func activate(_ next: Owner) throws {
-        // Playback already routes to AirPlay and Bluetooth speakers. Those options are only
-        // valid for playAndRecord: on a phone, asking for them here fails with OSStatus -50.
-        try session.setCategory(.playback, mode: .default)
-        try session.setActive(true)
+        do {
+            // Playback already routes to AirPlay and Bluetooth speakers. Those options are only
+            // valid for playAndRecord: on a phone, asking for them here fails with OSStatus -50.
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+        } catch {
+            // The code itself, for Console: the player shows only what it means.
+            Self.log.error("The audio session was refused: \(error as NSError, privacy: .public)")
+            throw Refused(error)
+        }
         if owner != next {
             let previous = current
             owner = next
