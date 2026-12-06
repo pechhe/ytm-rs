@@ -258,12 +258,20 @@ pub(super) fn queue_float_layer() -> egui::LayerId {
 /// User intents collected while drawing; applied after the frame's UI pass.
 pub enum Action {
     Play(Vec<Track>, usize),
+    /// A song in a list clicked: `.1` plays it, unless songs wait in "Next in queue": then
+    /// Add to queue, Play next or Play now is asked (see `queue::pick_does`).
+    Pick(Track, Box<Action>),
+    /// The answer to that question.
+    PickChoice(queue::Choice),
     /// Play a captured song, handing off from the live station first.
     PlayRadioCapture(Track),
     /// The songs a list was narrowed to: they stay the whole queue, however much more of
     /// the list comes in.
     PlayFound(Vec<Track>, usize),
     PlayOffline(Vec<Track>, usize),
+    /// A kept playlist's songs, from the one picked (else its first that plays), once
+    /// they're checked to be downloaded: then `PlayOffline`.
+    PlayOfflinePlaylist(Vec<Track>, Option<usize>),
     /// A page's Shuffle button: its songs shuffled, with shuffle on.
     Shuffle(Vec<Track>),
     PlayCollection(Target, bool),
@@ -285,6 +293,8 @@ pub enum Action {
     QueueRemove(usize),
     /// Everything in the queue but the song playing goes.
     QueueClear,
+    /// "Next in queue" goes; the song playing and "Next from" stay.
+    QueueClearManual,
     /// Take back what the toast up now says was done.
     Undo,
     /// A song to come dragged to the gap between songs (see `Queue::move_track`), if the
@@ -427,8 +437,9 @@ enum BackupPrompt {
     Dismissed,
 }
 
-/// Songs picked in a list for a batch action: Ctrl-click toggles one, Shift-click a range,
-/// or the Select button makes every click pick.
+/// Songs picked in a list for a batch action: Shift-click (or the Select button) starts
+/// picking; then a click or ⌘-click toggles one, Shift-click a range. (Outside it, ⌘-click
+/// adds a song to the queue.)
 #[derive(Default)]
 pub struct Selection {
     /// The page the picks belong to; on any other page there are none.
@@ -1072,6 +1083,9 @@ pub struct App {
     sidebar_collapsed: bool,
     actions: Vec<Action>,
     dialog: Option<Dialog>,
+    /// A song clicked while songs were queued, and what playing it would do: waiting for
+    /// Add to queue, Play next or Play now.
+    queue_choice: Option<(Track, Box<Action>)>,
     download_confirmations: dialogs::DownloadConfirmations,
     share_pending: Option<String>,
     smoke: Option<String>,
@@ -1508,6 +1522,7 @@ impl App {
             undo: None,
             actions: Vec::new(),
             dialog: None,
+            queue_choice: None,
             download_confirmations: Default::default(),
             share_pending: None,
             smoke: None,
@@ -3055,6 +3070,13 @@ struct Session {
     /// Shuffled: the songs Smart shuffle mixed in, which shuffle going off takes out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mixed: Vec<String>,
+    /// How many songs after the current one are "Next in queue".
+    #[serde(default, skip_serializing_if = "is_zero")]
+    manual: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// When the sleep timer pauses: at a moment (the audio thread pauses then, see

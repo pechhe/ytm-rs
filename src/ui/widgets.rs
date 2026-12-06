@@ -1709,6 +1709,8 @@ pub struct RowOpts {
     pub remove: Option<usize>,
     /// The row's index in the queue: on hover, an × takes the duration's place to take it out.
     pub queue_remove: Option<usize>,
+    /// A row of the queue itself, which has no Add to queue button.
+    pub in_queue: bool,
 }
 
 
@@ -1721,30 +1723,38 @@ pub fn row_height(ui: &Ui) -> f32 {
 /// of the same height. `row(ui, i)` draws row `i`, under an id of its own so its hover
 /// and menu state don't jump to another song as the list scrolls.
 pub fn visible_rows(ui: &mut Ui, n: usize, row: impl FnMut(&mut Ui, usize)) {
-    visible_rows_gap(ui, n, 0, 0.0, row);
+    visible_rows_gaps(ui, n, &[], row);
 }
 
-/// `visible_rows`, with `gap` of space under row `after`.
-pub fn visible_rows_gap(ui: &mut Ui, n: usize, after: usize, gap: f32, mut row: impl FnMut(&mut Ui, usize)) {
+/// `visible_rows`, with space under some rows: `(after, px)`, `px` of it under row `after`.
+pub fn visible_rows_gaps(ui: &mut Ui, n: usize, gaps: &[(usize, f32)], mut row: impl FnMut(&mut Ui, usize)) {
     let h = row_height(ui);
     let top = ui.cursor().top();
     let clip = ui.clip_rect();
-    let gap = if after < n { gap } else { 0.0 };
-    // Rows past `after` sit `gap` lower.
-    let below = (after + 1) as f32;
-    let f = (clip.top() - top) / h;
-    let first = if f < below { f.floor() } else { ((clip.top() - top - gap) / h).floor().max(below) };
-    let first = (first.max(0.0) as usize).min(n);
-    let last = ((((clip.bottom() - top) / h).ceil().max(0.0)) as usize + 1).clamp(first, n);
-    // The gap is in what's skipped once its row is.
-    ui.add_space(first as f32 * h + if first > after { gap } else { 0.0 });
+    // The space above row `i`, and where its top is.
+    let above = |i: usize| -> f32 { gaps.iter().filter(|&&(after, _)| after < i && after < n).map(|&(_, px)| px).sum() };
+    let y = |i: usize| i as f32 * h + above(i);
+    // The first row with `past` false, `past` being true for some first rows and then never.
+    let first_not = |past: &dyn Fn(usize) -> bool| {
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if past(mid) { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    };
+    // The first row reaching into sight, and one past the last.
+    let first = first_not(&|i| y(i) + h <= clip.top() - top);
+    let last = (first_not(&|i| y(i) < clip.bottom() - top) + 1).clamp(first, n);
+    ui.add_space(y(first));
     for i in first..last {
         ui.push_id(i, |ui| row(ui, i));
-        if i == after && gap > 0.0 {
+        let gap: f32 = gaps.iter().filter(|&&(after, _)| after == i).map(|&(_, px)| px).sum();
+        if gap > 0.0 {
             ui.add_space(gap);
         }
     }
-    ui.add_space((n - last) as f32 * h + if last <= after { gap } else { 0.0 });
+    ui.add_space(y(n) - y(last));
 }
 
 /// Song row: cover (or index), title, artists, album, duration. Click plays.
@@ -1964,7 +1974,24 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     // Not `hovered`: the queue's drag grip counts as dragged from the press, which would hide
     // the × before the click lands. The queue leaves it out once a drag has really started.
+    // Elsewhere, on hover, Add to queue takes the duration's place: `hovered`, which (unlike
+    // `dragged_id`) stays through the press on a list's grip, so its click lands.
+    let quick_queue = !o.in_queue && !o.pick && o.selected.is_none() && !o.current && hovered;
+    if quick_queue {
+        let slot = Rect::from_center_size(pos2(right - 14.0, cy), Vec2::splat(28.0));
+        let label = crate::tr!("ui-add-queue");
+        let b = named(ui.interact(slot, base.id.with("enqueue"), Sense::click()), label).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if b.hovered() {
+            ui.painter().circle_filled(slot.center(), 14.0, theme::glass(0.16));
+        }
+        icon_at(ui, slot.center(), icon::LIST_MUSIC, 15.0, if b.hovered() { theme::text() } else { theme::text_dim() });
+        focus_ring(ui, &b, slot, 14.0);
+        if b.on_hover_text(label).clicked() {
+            acts.push(Action::Enqueue(t.clone()));
+        }
+    }
     match o.queue_remove.filter(|_| pointer_on(&base)) {
+        _ if quick_queue => {}
         Some(i) => {
             let x = Rect::from_center_size(pos2(right - 14.0, cy), Vec2::splat(28.0));
             let xr = named(ui.interact(x, base.id.with("rm"), Sense::click()), crate::tr!("ui-remove-queue")).on_hover_cursor(egui::CursorIcon::PointingHand);

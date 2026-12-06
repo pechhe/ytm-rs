@@ -111,7 +111,7 @@ struct LibraryView: View {
                         ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
                             SongRow(track: track)
                                 .songRowActions(track.toInput()) {
-                                    player.playList(tracks, startAt: idx, context: String(localized: "Library"))
+                                    player.pick(tracks, startAt: idx, context: .library)
                                 }
                         }
                     }
@@ -292,14 +292,14 @@ struct PlaylistDetailView: View {
             } else {
                 Section {
                     PlayShuffleButtons {
-                        player.playList(items, startAt: 0, context: title)
+                        player.playList(items, startAt: 0, context: .playlist(playlistId, name: title))
                     } shuffle: {
-                        player.playList(items.shuffled(), startAt: 0, context: title)
+                        player.playList(items.shuffled(), startAt: 0, context: .playlist(playlistId, name: title))
                     }
                     ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                         SongRow(track: item.track, origin: item.origin)
                             .songRowActions(item.track.toInput(), from: item.origin) {
-                                player.playList(items, startAt: idx, context: title)
+                                player.pick(items, startAt: idx, context: .playlist(playlistId, name: title))
                             }
                     }
                 } footer: {

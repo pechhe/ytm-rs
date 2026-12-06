@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct YtmCoreHandle YtmCoreHandle;
 typedef struct YtmDjFilterHandle YtmDjFilterHandle;
+typedef struct YtmQueueHandle YtmQueueHandle;
 
 void ytm_core_free_string(char *ptr);
 
@@ -215,6 +216,58 @@ bool ytm_core_radio_save_capture_json(const YtmCoreHandle *handle, const char *b
 char *ytm_core_radio_capture_near_json(const YtmCoreHandle *handle, const char *station, const char *title,
                                        const char *artist, int64_t at_ms, int64_t within_ms);
 bool ytm_core_radio_remove_capture(const YtmCoreHandle *handle, const char *id);
+
+/* Queue model (shared desktop / iOS playback queue) */
+YtmQueueHandle *ytm_core_queue_new(void);
+YtmQueueHandle *ytm_core_queue_from_json(const char *state_json);
+void ytm_core_queue_free(YtmQueueHandle *handle);
+char *ytm_core_queue_export_json(const YtmQueueHandle *handle);
+bool ytm_core_queue_import_json(YtmQueueHandle *handle, const char *state_json);
+
+char *ytm_core_queue_snapshot_json(const YtmQueueHandle *handle);
+char *ytm_core_queue_peek_next_json(const YtmQueueHandle *handle);
+bool ytm_core_queue_needs_choice(const YtmQueueHandle *handle);
+
+bool ytm_core_queue_add_to_queue_json(YtmQueueHandle *handle, const char *tracks_json);
+bool ytm_core_queue_play_next_json(YtmQueueHandle *handle, const char *tracks_json);
+/* Returns 0 = played, 1 = needs_choice (manual non-empty), 2 = empty, -1 = error (including out-of-range start_index). */
+int32_t ytm_core_queue_play_from_context_json(
+    YtmQueueHandle *handle,
+    const char *context_json,
+    const char *tracks_json,
+    size_t start_index
+);
+bool ytm_core_queue_play_now_json(
+    YtmQueueHandle *handle,
+    const char *context_json,
+    const char *tracks_json,
+    size_t start_index
+);
+bool ytm_core_queue_append_to_context_json(
+    YtmQueueHandle *handle,
+    const char *context_id,
+    const char *tracks_json
+);
+
+char *ytm_core_queue_advance_json(YtmQueueHandle *handle);
+char *ytm_core_queue_next_json(YtmQueueHandle *handle);
+char *ytm_core_queue_previous_json(YtmQueueHandle *handle);
+
+bool ytm_core_queue_set_shuffle(YtmQueueHandle *handle, bool enabled);
+bool ytm_core_queue_toggle_shuffle(YtmQueueHandle *handle);
+/* repeat: 0 = off, 1 = all, 2 = one */
+bool ytm_core_queue_set_repeat(YtmQueueHandle *handle, uint8_t repeat);
+uint8_t ytm_core_queue_cycle_repeat(YtmQueueHandle *handle);
+
+bool ytm_core_queue_remove_manual(YtmQueueHandle *handle, size_t index);
+bool ytm_core_queue_remove_auto(YtmQueueHandle *handle, size_t index);
+bool ytm_core_queue_move_manual(YtmQueueHandle *handle, size_t from_index, size_t to_index);
+bool ytm_core_queue_move_auto_to_manual(YtmQueueHandle *handle, size_t auto_index, size_t manual_index);
+bool ytm_core_queue_clear_manual(YtmQueueHandle *handle);
+char *ytm_core_queue_jump_to_manual_json(YtmQueueHandle *handle, size_t index);
+char *ytm_core_queue_jump_to_auto_json(YtmQueueHandle *handle, size_t index);
+/* order_json: a JSON array of indices into `auto`, each once (DJ mixing's harmonic order). */
+bool ytm_core_queue_reorder_auto_json(YtmQueueHandle *handle, const char *order_json);
 
 #ifdef __cplusplus
 }

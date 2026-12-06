@@ -8,6 +8,7 @@ status-added-queue = Added to queue
 status-keeping-awake = Playing music
 status-removed-queue = Removed from queue
 status-cleared-queue = Queue cleared
+status-cleared-next-in-queue = Next in queue cleared
 status-removed-playlist = Removed from playlist
 status-not-added-duplicates =
     { $count ->

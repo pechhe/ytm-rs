@@ -214,15 +214,19 @@ enum Demo {
             byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: "PLdemo1", entry: entry)) }
         }
         if !idle {
-            player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"), context: "Late Night Drives")
-            if audioBusy { player.jump(to: player.currentIndex ?? 0) }
+            // `-YtmDemoQueued YES`: two songs queued by hand, in "Next in queue".
+            let queued = UserDefaults.standard.bool(forKey: "YtmDemoQueued")
+                ? ids.suffix(2).compactMap { byId[$0].map { QueueItem($0) } } : []
+            player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"),
+                                 context: .playlist("PLdemo1", name: "Late Night Drives"), queued: queued)
+            if audioBusy { player.startDemoSong() }
         }
         if broken, !radio {
             let wontLoad = TrackInputDTO(video_id: "zzzzzzzzzzz", title: "Won't Load", artist: "Sample", album: nil,
                                          duration_secs: 200, art_url: inputs[0].art_url, is_upload: false)
             store.upsertTracks([wontLoad])
             if let track = store.tracks.first(where: { $0.video_id == wontLoad.video_id }) {
-                player.playList([track], startAt: 0, context: "Late Night Drives")
+                player.playList([track], startAt: 0, context: .playlist("PLdemo1", name: "Late Night Drives"))
             }
         }
         client.showDemoSearch(Array(inputs.reversed().prefix(5)))

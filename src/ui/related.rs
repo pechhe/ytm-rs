@@ -129,7 +129,8 @@ pub fn panel(app: &mut App, ui: &mut Ui, now: f64) {
                 ui.add_space(12.0);
             });
             if let Some(t) = picked {
-                app.actions.push(Action::Open(Target::Song(t)));
+                let command = ui.input(|i| i.modifiers.command);
+                app.actions.push(super::queue::row_click(command, &t, Action::Open(Target::Song(t.clone()))));
             }
         }
     }

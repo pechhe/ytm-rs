@@ -38,6 +38,18 @@ impl App {
     /// of thing it is, its name, and where it opens.
     pub(super) fn playing_from(&self) -> Option<(&'static str, String, Target)> {
         let source = self.queue_source.as_ref().filter(|_| !self.queue.plays_elsewhere())?;
+        let (label, name) = self.source_named(source)?;
+        Some((label, name, source.clone()))
+    }
+
+    /// The name of the list the queue was started from, for its "Next from" heading: a
+    /// song added by hand may be playing.
+    pub(super) fn next_from(&self) -> Option<String> {
+        self.source_named(self.queue_source.as_ref()?).map(|(_, name)| name)
+    }
+
+    /// What kind of thing `source` is, and its name.
+    fn source_named(&self, source: &Target) -> Option<(&'static str, String)> {
         let current = self.current();
         // Played straight from its card: the name came with its songs.
         let played = || self.played_title.as_ref().filter(|(t, _)| t == source).map(|(_, n)| n.clone());
@@ -71,7 +83,7 @@ impl App {
             }
             Target::Song(_) | Target::SmartSeries(_) => return None,
         };
-        (!name.trim().is_empty()).then(|| (label, name, source.clone()))
+        (!name.trim().is_empty()).then_some((label, name))
     }
 
     /// Load an album or playlist, unless a load of it is under way. `changed`: if one is,

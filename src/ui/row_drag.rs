@@ -47,26 +47,33 @@ pub struct Rows {
     pub lowest: usize,
     pub end: usize,
     pub accent: egui::Color32,
-    /// Rows past row `.0` sit `.1` lower (the queue's space under the song playing).
-    pub spaced: Option<(usize, f32)>,
+    /// Rows past row `.0` sit `.1` lower, for each space, in order (the queue's under the
+    /// song playing and above what's next from the list).
+    pub spaced: [Option<(usize, f32)>; 2],
 }
 
 impl Rows {
     /// The gap between rows nearest to `y`.
     fn gap_at(&self, y: f32, h: f32) -> usize {
-        let y = match self.spaced {
-            Some((after, px)) => {
-                let edge = self.top + (after + 1).saturating_sub(self.first) as f32 * h;
-                if y > edge + px { y - px } else { y.min(edge) }
+        // `y` as it would be without the spaces above it; in one, its top edge.
+        let mut shift = 0.0;
+        let mut at = y;
+        for (after, px) in self.spaced.into_iter().flatten() {
+            let edge = self.top + (after + 1).saturating_sub(self.first) as f32 * h + shift;
+            if y > edge + px {
+                shift += px;
+                at = y - shift;
+            } else {
+                at = y.min(edge) - shift;
+                break;
             }
-            None => y,
-        };
-        self.first + gap_at(y, self.top, h, self.lowest.saturating_sub(self.first), self.end.saturating_sub(self.first))
+        }
+        self.first + gap_at(at, self.top, h, self.lowest.saturating_sub(self.first), self.end.saturating_sub(self.first))
     }
 
     /// Where the line for gap `g` goes.
     fn gap_y(&self, g: usize, h: f32, spacing: f32) -> f32 {
-        let extra = self.spaced.filter(|&(after, _)| g > after).map_or(0.0, |(_, px)| px);
+        let extra: f32 = self.spaced.into_iter().flatten().filter(|&(after, _)| g > after).map(|(_, px)| px).sum();
         self.top + (g - self.first) as f32 * h + extra - spacing / 2.0
     }
 }
@@ -327,6 +334,10 @@ mod tests {
         row: f32,
         offset: f32,
         clicked: Vec<usize>,
+        /// Songs a row's Add to queue button queued.
+        enqueued: Vec<String>,
+        /// Where the rows end on the right.
+        right: f32,
         dropped: Vec<Dropped>,
         /// Rows can change order; otherwise they're only carried out of the list.
         reorder: bool,
@@ -344,7 +355,7 @@ mod tests {
         fn new(n: usize) -> Self {
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx, "", &[]);
-            let mut list = Self { ctx, songs: (0..n).map(song).collect(), drag: None, lowest: 0, shown: true, time: 0.0, at: Pos2::ZERO, top: 0.0, row: 0.0, offset: 0.0, clicked: vec![], dropped: vec![], reorder: true, target: None, held: false, landed: vec![], inbox: None, received: vec![] };
+            let mut list = Self { ctx, songs: (0..n).map(song).collect(), drag: None, lowest: 0, shown: true, time: 0.0, at: Pos2::ZERO, top: 0.0, row: 0.0, offset: 0.0, clicked: vec![], enqueued: vec![], right: 0.0, dropped: vec![], reorder: true, target: None, held: false, landed: vec![], inbox: None, received: vec![] };
             list.frame(vec![]);
             list.frame(vec![]);
             list
@@ -360,7 +371,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 self.held = false;
                 if let Some(rect) = self.inbox {
-                    let rows = Rows { top: rect.top(), first: 0, lowest: 0, end: 5, accent: egui::Color32::RED, spaced: None };
+                    let rows = Rows { top: rect.top(), first: 0, lowest: 0, end: 5, accent: egui::Color32::RED, spaced: [None; 2] };
                     let (drag, received) = (&mut self.drag, &mut self.received);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         ui.set_clip_rect(rect);
@@ -385,18 +396,25 @@ mod tests {
                     self.row = row_height(ui);
                     let mut acts = Vec::new();
                     let (songs, drag, clicked) = (&self.songs, &mut self.drag, &mut self.clicked);
+                    let mut right = 0.0;
                     visible_rows(ui, songs.len(), |ui, i| {
+                        right = ui.max_rect().right();
                         grip(ui, drag, id, i, &songs[i]);
-                        let o = RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: egui::Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None };
+                        let o = RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: egui::Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None, in_queue: false };
                         if track_row(ui, &songs[i], &o, &mut acts).clicked() {
                             clicked.push(i);
                         }
                     });
+                    self.right = right;
+                    self.enqueued.extend(acts.into_iter().filter_map(|a| match a {
+                        crate::ui::Action::Enqueue(t) => Some(t.id),
+                        _ => None,
+                    }));
                     if !self.reorder {
                         carry(ui, drag, id);
                         return None;
                     }
-                    let rows = Rows { top, first: 0, lowest: self.lowest, end: songs.len(), accent: egui::Color32::RED, spaced: None };
+                    let rows = Rows { top, first: 0, lowest: self.lowest, end: songs.len(), accent: egui::Color32::RED, spaced: [None; 2] };
                     feedback(ui, drag, id, rows)
                 });
                 self.offset = area.state.clamped_offset().y;
@@ -535,6 +553,27 @@ mod tests {
         assert!(l.drag.is_none());
         let [d] = l.dropped.as_slice() else { panic!("{} drops", l.dropped.len()) };
         assert_eq!((d.from, d.gap, d.id.as_str()), (1, 5, "song1"));
+    }
+
+    /// The hover Add to queue button sits over the row's drag grip, which egui counts as
+    /// dragged from the press: the button stays through the press, and its click queues the
+    /// song without playing it.
+    #[test]
+    fn the_hover_add_to_queue_button_takes_its_click() {
+        let mut l = List::new(40);
+        l.move_to(l.on_row(3, 300.0));
+        l.frame(vec![]);
+        let pad = crate::preset::active().app.row_look.pad;
+        let at = pos2(l.right - 41.0 - pad - 14.0, l.on_row(3, 0.0).y);
+        l.move_to(at);
+        l.frame(vec![]);
+        l.button(true);
+        l.frame(vec![]);
+        l.button(false);
+        l.frame(vec![]);
+        assert_eq!(l.enqueued, ["song3"]);
+        assert!(l.clicked.is_empty(), "the row played too: {:?}", l.clicked);
+        assert!(l.drag.is_none());
     }
 
     #[test]
@@ -731,7 +770,7 @@ mod tests {
 
     #[test]
     fn rows_below_the_space_count_from_past_it() {
-        let rows = Rows { top: 100.0, first: 0, lowest: 0, end: 10, accent: egui::Color32::RED, spaced: Some((2, 30.0)) };
+        let rows = Rows { top: 100.0, first: 0, lowest: 0, end: 10, accent: egui::Color32::RED, spaced: [Some((2, 30.0)), None] };
         // Above the space, as without it.
         assert_eq!(rows.gap_at(100.0 + 1.6 * 50.0, 50.0), 2);
         // In the space: the gap under row 2.
@@ -742,6 +781,23 @@ mod tests {
         // The line for a gap under the space is drawn past it.
         assert_eq!(rows.gap_y(2, 50.0, 0.0), 200.0);
         assert_eq!(rows.gap_y(4, 50.0, 0.0), 330.0);
+    }
+
+    /// The queue's two headings: \"Next in queue\" under the song playing (row 2), \"Next
+    /// from\" under the last song queued (row 4).
+    #[test]
+    fn rows_below_two_spaces_count_from_past_both() {
+        let rows = Rows { top: 100.0, first: 0, lowest: 0, end: 10, accent: egui::Color32::RED, spaced: [Some((2, 30.0)), Some((4, 20.0))] };
+        assert_eq!(rows.gap_at(100.0 + 1.6 * 50.0, 50.0), 2);
+        // Between the spaces: the rows 30 lower.
+        assert_eq!(rows.gap_at(100.0 + 3.6 * 50.0 + 30.0, 50.0), 4);
+        // In the second space: the gap under row 4.
+        assert_eq!(rows.gap_at(100.0 + 5.0 * 50.0 + 30.0 + 10.0, 50.0), 5);
+        // Past both: 50 lower.
+        assert_eq!(rows.gap_at(100.0 + 6.4 * 50.0 + 50.0, 50.0), 6);
+        assert_eq!(rows.gap_at(100.0 + 6.6 * 50.0 + 50.0, 50.0), 7);
+        assert_eq!(rows.gap_y(4, 50.0, 0.0), 330.0);
+        assert_eq!(rows.gap_y(6, 50.0, 0.0), 450.0);
     }
 
     #[test]

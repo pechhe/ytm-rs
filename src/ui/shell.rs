@@ -3263,6 +3263,34 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
 }
 
+/// How tall the queue's "Next in queue" and "Next from" headings are.
+const SECTION_HEADING_H: f32 = 30.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Heading {
+    /// "Next in queue": the songs added by hand.
+    Queue,
+    /// "Next from" the list it was played from.
+    From,
+}
+
+/// The queue's headings, each with the row it goes under: "Next in queue" when songs were
+/// added by hand (`manual`, of `n` songs), "Next from" when the list has more to come.
+/// None with nothing playing.
+fn section_headings(has_current: bool, current: usize, manual: std::ops::Range<usize>, n: usize) -> Vec<(usize, Heading)> {
+    if !has_current {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !manual.is_empty() {
+        out.push((current, Heading::Queue));
+    }
+    if manual.end.max(current + 1) < n {
+        out.push((manual.end.max(current + 1) - 1, Heading::From));
+    }
+    out
+}
+
 /// The whole queue, scrolled to the current song when it changes: the songs already
 /// played are above it. Shared by the drawer and now playing.
 pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
@@ -3293,6 +3321,10 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     // Mixing: the line between two songs to come opens their transition.
     let dj_gaps = app.dj_on() && !app.jam.guest();
     let mut dj_pick = None;
+    // What's to come in its two parts, each under its heading: "Next in queue", the songs
+    // added by hand, then "Next from" the list (or autoplay).
+    let manual = app.queue.manual_range();
+    let from_name = app.next_from().map(|name| crate::tr!("queue-next-from", name = name.as_str())).unwrap_or_else(|| crate::tr!("queue-next-up").to_owned());
     area.show(ui, |ui| {
         let accent = app.accent_color();
         let (queue_state, liked, acts, has_current, drag) = (&app.queue, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag);
@@ -3301,10 +3333,14 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
         // queue, and songs dragged in from other lists land where they're let go; in a jam,
         // by the host.
         let (list, movable) = (egui::Id::unique(("queue", salt)), !app.jam.guest());
-        let gap = if has_current { q.current_gap } else { 0.0 };
-        // The songs below the current one are `gap` lower.
+        let current_gap = if has_current { q.current_gap } else { 0.0 };
+        let headings = section_headings(has_current, start, manual.clone(), queue.len());
+        let gaps: Vec<(usize, f32)> = headings.iter().enumerate().map(|(k, (after, _))| (*after, if k == 0 { current_gap } else { 0.0 } + SECTION_HEADING_H)).collect();
+        let gaps = if headings.is_empty() && current_gap > 0.0 { vec![(start, current_gap)] } else { gaps };
+        // The songs below the current one are lower by the spaces above them.
         let top = ui.cursor().top();
-        widgets::visible_rows_gap(ui, queue.len(), start, gap, |ui, i| {
+        let h = widgets::row_height(ui);
+        widgets::visible_rows_gaps(ui, queue.len(), &gaps, |ui, i| {
             let entry = &queue[i];
             let t = &entry.track;
             let current = i == start && has_current;
@@ -3317,7 +3353,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
                 Some(name) => Some(crate::tr!("player-added-by", name = name)),
                 None => queue_state.is_mixed(&t.id).then(|| crate::tr!("settings-smart-shuffle").to_owned()),
             };
-            let o = widgets::RowOpts { current, added, queue_remove, ..rows.opts(liked, t, None, false) };
+            let o = widgets::RowOpts { current, added, queue_remove, in_queue: true, ..rows.opts(liked, t, None, false) };
             let row = widgets::track_row(ui, t, &o, acts);
             if row.clicked() {
                 // The playing row pauses/resumes instead of doing nothing.
@@ -3327,7 +3363,30 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
                 dj_pick = Some((t.clone(), queue[i + 1].track.clone()));
             }
         });
-        let rows = row_drag::Rows { top, first: 0, lowest: 0, end: queue.len(), accent, spaced: (gap > 0.0).then_some((start, gap)) };
+        // The headings, in the spaces left for them.
+        let left = ui.max_rect().left() + q.side_pad;
+        for (k, (after, heading)) in headings.iter().enumerate() {
+            let above: f32 = gaps.iter().take(k).map(|(_, px)| px).sum();
+            let y = top + (after + 1) as f32 * h + above + if k == 0 { current_gap } else { 0.0 };
+            let text = match heading {
+                Heading::Queue => crate::tr!("queue-next-in-queue").to_owned(),
+                Heading::From => from_name.clone(),
+            };
+            let r = Rect::from_min_size(pos2(left, y), vec2(ui.max_rect().right() - left, SECTION_HEADING_H));
+            if ui.is_rect_visible(r) {
+                let font = theme::semibold(13.0);
+                // "Next in queue" has its own Clear, at its right end: only its songs go.
+                let clear_w = match heading {
+                    Heading::Queue => clear_next_in_queue(ui, r.with_max_x(r.right() - q.side_pad), acts),
+                    Heading::From => 0.0,
+                };
+                let at = pos2(r.left(), r.center().y - ui.fonts_mut(|f| f.row_height(&font)) / 2.0);
+                let shown = text_at(ui, at, &text, font, theme::text_dim(), r.width() - 8.0 - clear_w);
+                ui.interact(shown, ui.scope_id().with(("queue-heading", k)), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+            }
+        }
+        let spaced = [gaps.first().copied(), gaps.get(1).copied()];
+        let rows = row_drag::Rows { top, first: 0, lowest: 0, end: queue.len(), accent, spaced };
         if let Some(d) = row_drag::feedback(ui, drag, list, rows) {
             acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id, entry: d.entry });
         }
@@ -3339,6 +3398,24 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     if let Some(pair) = dj_pick {
         app.dj_open_panel(Some(pair));
     }
+}
+
+/// A dim Clear at the right end of the "Next in queue" heading in `rect`, brighter on
+/// hover: its songs go, the song playing and "Next from" staying. How wide it is, with a gap.
+fn clear_next_in_queue(ui: &mut Ui, rect: Rect, acts: &mut Vec<Action>) -> f32 {
+    let font = theme::semibold(13.0);
+    let label = crate::tr!("queue-clear");
+    let size = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), theme::text_dim()).size();
+    let area = Align2::RIGHT_CENTER.anchor_size(pos2(rect.right() - 2.0, rect.center().y), size);
+    let name = crate::tr!("queue-clear-next-in-queue");
+    let link = named(ui.interact(area.expand(4.0), ui.scope_id().with("queue-clear-manual"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if link.hovered() { theme::text() } else { theme::text_dim() };
+    widgets::focus_ring(ui, &link, area.expand(4.0), 6.0);
+    ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, label, font, color);
+    if link.clicked() {
+        acts.push(Action::QueueClearManual);
+    }
+    size.x + 16.0
 }
 
 // ------------------------------------------------------------------ toast

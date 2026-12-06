@@ -677,7 +677,8 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, now: f64) {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
             let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
             if widgets::track_row(&mut row, track, &rows.opts(&liked, track, None, true), &mut app.actions).clicked() {
-                app.actions.push(Action::Play(tracks.clone(), i));
+                let command = ui.input(|i| i.modifiers.command);
+                app.actions.push(super::queue::row_click(command, track, Action::Play(tracks.clone(), i)));
             }
             // Under the song's name, past its cover.
             let line = egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, rect.bottom() - 48.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0));

@@ -51,6 +51,18 @@ public struct TrackRecordDTO: Codable, Identifiable, Hashable {
     }
 }
 
+extension TrackRecordDTO {
+    /// A song the queue holds that the library doesn't: what the queue knows of it.
+    init(queued input: TrackInputDTO) {
+        self.init(video_id: input.video_id, title: input.title, artist: input.artist, album: input.album,
+                  duration_secs: input.duration_secs, art_url: input.art_url, is_upload: input.is_upload,
+                  liked_at: nil, first_seen_at: 0, play_count: 0, skip_count: 0, last_played_at: nil,
+                  release_year: nil, bpm: nil, musical_key: nil, beat_offset_ms: nil, outro_cue_ms: nil,
+                  intro_cue_ms: nil, source: "queue", spotify_uri: nil, artist_id: input.artist_id,
+                  first_artist: input.first_artist)
+    }
+}
+
 public struct TrackInputDTO: Codable, Hashable {
     public let video_id: String
     public let title: String
@@ -517,4 +529,129 @@ public final class YtmCoreStore: ObservableObject {
         }
         return count
     }
+}
+
+// MARK: - Shared playback queue (`ytm_core::queue::Queue`, as the Mac's queue keeps it)
+
+/// The list a song was played from: its name heads "Next from" in the queue.
+public struct QueueContextDTO: Codable, Hashable {
+    public enum Kind: String, Codable {
+        case playlist, album, smart_playlist, radio, liked, search, other
+    }
+
+    public let id: String
+    public let name: String
+    public let kind: Kind
+
+    public init(id: String, name: String, kind: Kind) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+    }
+
+    public static func playlist(_ id: String, name: String) -> Self { .init(id: id, name: name, kind: id == "LM" ? .liked : .playlist) }
+    public static func smartPlaylist(_ id: String, name: String) -> Self { .init(id: "smart:\(id)", name: name, kind: .smart_playlist) }
+    public static var library: Self { .init(id: "library", name: String(localized: "Library"), kind: .other) }
+    public static var radio: Self { .init(id: "radio", name: String(localized: "Radio"), kind: .radio) }
+    /// Search results: no list to name, so the queue says "Next up".
+    public static func search(_ query: String) -> Self { .init(id: "search:\(query)", name: "", kind: .search) }
+    /// A list known only by its name: an artist's songs, a station, what another device played.
+    public static func named(_ name: String) -> Self { .init(id: "named:\(name)", name: name, kind: .other) }
+}
+
+/// What the queue holds, as the shared model reports it.
+struct QueueSnapshotDTO: Decodable {
+    let current: TrackInputDTO?
+    /// "Next in queue": songs queued by hand, in their order.
+    let manual: [TrackInputDTO]
+    /// "Next from": the rest of the list playing.
+    let auto: [TrackInputDTO]
+    let context_name: String?
+    let shuffle: Bool
+    let needs_choice: Bool
+}
+
+/// What a song picked from a list did.
+enum QueuePlayOutcome {
+    case played
+    /// Songs wait in "Next in queue": Add to queue, Play next or Play now is to be asked.
+    case needsChoice
+    case refused
+}
+
+/// The shared queue model: the iPhone's queue is the Mac's, step for step.
+@MainActor
+final class YtmQueue {
+    private let raw: OpaquePointer?
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    init() {
+        raw = ytm_core_queue_new()
+    }
+
+    deinit {
+        if let raw { ytm_core_queue_free(raw) }
+    }
+
+    private func json<T: Encodable>(_ value: T, _ body: (UnsafePointer<CChar>) -> Bool) -> Bool {
+        guard let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) else { return false }
+        return text.withCString(body)
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ ptr: UnsafeMutablePointer<CChar>?) -> T? {
+        guard let ptr else { return nil }
+        defer { ytm_core_free_string(ptr) }
+        return try? decoder.decode(type, from: Data(String(cString: ptr).utf8))
+    }
+
+    var snapshot: QueueSnapshotDTO? { decode(QueueSnapshotDTO.self, ytm_core_queue_snapshot_json(raw)) }
+    /// The song moving on plays next (under repeat one, the current song).
+    var peekNext: TrackInputDTO? { decode(TrackInputDTO.self, ytm_core_queue_peek_next_json(raw)) }
+
+    func addToQueue(_ tracks: [TrackInputDTO]) {
+        _ = json(tracks) { ytm_core_queue_add_to_queue_json(raw, $0) }
+    }
+
+    func playNext(_ tracks: [TrackInputDTO]) {
+        _ = json(tracks) { ytm_core_queue_play_next_json(raw, $0) }
+    }
+
+    /// Plays `tracks[index]` from `context`, unless songs are queued by hand: then nothing
+    /// changes, and the outcome says to ask.
+    func playFromContext(_ context: QueueContextDTO, _ tracks: [TrackInputDTO], at index: Int) -> QueuePlayOutcome {
+        var result: Int32 = -1
+        _ = json(context) { ctx in
+            json(tracks) { list in
+                result = ytm_core_queue_play_from_context_json(raw, ctx, list, index)
+                return true
+            }
+        }
+        switch result {
+        case 0: return .played
+        case 1: return .needsChoice
+        default: return .refused
+        }
+    }
+
+    /// Plays `tracks[index]` from `context` now, "Next in queue" kept after it.
+    @discardableResult
+    func playNow(_ context: QueueContextDTO, _ tracks: [TrackInputDTO], at index: Int) -> Bool {
+        json(context) { ctx in json(tracks) { list in ytm_core_queue_play_now_json(raw, ctx, list, index) } }
+    }
+
+    /// Skips to the next song (past repeat one); false when there's none.
+    func next() -> Bool { decode(TrackInputDTO.self, ytm_core_queue_next_json(raw)) != nil }
+    /// Back to the song before; false when there's none.
+    func previous() -> Bool { decode(TrackInputDTO.self, ytm_core_queue_previous_json(raw)) != nil }
+    func jumpToManual(_ index: Int) -> Bool { decode(TrackInputDTO.self, ytm_core_queue_jump_to_manual_json(raw, index)) != nil }
+    func jumpToAuto(_ index: Int) -> Bool { decode(TrackInputDTO.self, ytm_core_queue_jump_to_auto_json(raw, index)) != nil }
+    func removeManual(_ index: Int) { _ = ytm_core_queue_remove_manual(raw, index) }
+    func removeAuto(_ index: Int) { _ = ytm_core_queue_remove_auto(raw, index) }
+    func clearManual() { _ = ytm_core_queue_clear_manual(raw) }
+    func setShuffle(_ on: Bool) { _ = ytm_core_queue_set_shuffle(raw, on) }
+    /// 0 off, 1 all, 2 one.
+    func setRepeat(_ mode: UInt8) { _ = ytm_core_queue_set_repeat(raw, mode) }
+    /// "Next from" in `order` (indices into it, each once); "Next in queue" stays.
+    func reorderAuto(_ order: [Int]) -> Bool { json(order) { ytm_core_queue_reorder_auto_json(raw, $0) } }
 }

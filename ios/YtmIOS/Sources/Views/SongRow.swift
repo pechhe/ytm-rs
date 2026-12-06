@@ -88,10 +88,11 @@ struct PlayingBars: View {
 }
 
 extension View {
-    /// A song row's tap to play, its swipes to queue, and its long-press menu with a
-    /// bigger look at the song.
-    func songRowActions(_ song: TrackInputDTO, from origin: PlaylistOrigin? = nil, play: @escaping () -> Void) -> some View {
-        modifier(SongRowActions(song: song, origin: origin, play: play))
+    /// A song row's tap to play, its swipes to queue (or, given `remove`, to take it out
+    /// of the queue it's in), and its long-press menu with a bigger look at the song.
+    /// `play` returns the question to ask when the song waits on one (`DjAudioEngine.pick`).
+    func songRowActions(_ song: TrackInputDTO, from origin: PlaylistOrigin? = nil, remove: (() -> Void)? = nil, play: @escaping () -> PendingPick?) -> some View {
+        modifier(SongRowActions(song: song, origin: origin, remove: remove, play: play))
     }
 }
 
@@ -101,25 +102,51 @@ private struct SongRowActions: ViewModifier {
     @EnvironmentObject private var player: DjAudioEngine
     let song: TrackInputDTO
     let origin: PlaylistOrigin?
-    let play: () -> Void
+    let remove: (() -> Void)?
+    let play: () -> PendingPick?
+
+    /// This row's song was picked while songs were queued: what it should do is asked here,
+    /// and forgotten once the question goes, however it goes.
+    @State private var pending: PendingPick?
 
     func body(content: Content) -> some View {
         let actions = SongActions.groups(for: song, from: origin, store: store, client: client, player: player).flatMap { $0 }
         content
             .contentShape(Rectangle())
-            .onTapGesture(perform: play)
-            .accessibilityAction(named: "Play", play)
+            .onTapGesture(perform: pick)
+            .accessibilityAction(named: "Play", pick)
+            .confirmationDialog("You have songs queued", isPresented: asking, titleVisibility: .visible, presenting: pending) { pending in
+                Button("Add to queue") { player.resolve(pending, .addToQueue) }
+                Button("Play next") { player.resolve(pending, .playNext) }
+                Button("Play now") { player.resolve(pending, .playNow) }
+                Button("Cancel", role: .cancel) {}
+            } message: { pending in
+                Text("What should “\(pending.item.track.title)” do?")
+            }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 swipe(actions.first { $0.id == "next" }, tint: .indigo)
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                swipe(actions.first { $0.id == "queue" }, tint: .orange)
+                if let remove {
+                    Button(role: .destructive, action: remove) { Label("Remove from queue", systemImage: "trash") }
+                } else {
+                    swipe(actions.first { $0.id == "queue" }, tint: .orange)
+                }
             }
             .contextMenu {
                 SongMenuItems(track: song, origin: origin)
             } preview: {
                 SongPreview(song: song)
             }
+    }
+
+    private var asking: Binding<Bool> {
+        Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })
+    }
+
+    /// Plays the song, or asks what it should do while songs are queued.
+    private func pick() {
+        pending = play()
     }
 
     @ViewBuilder

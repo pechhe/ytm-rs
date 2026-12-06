@@ -134,6 +134,15 @@ impl App {
         }
     }
 
+    /// Play a kept playlist's `tracks` (from `picked`, else its first that plays) once
+    /// they're checked to be here.
+    pub(super) fn play_offline_playlist(&mut self, tracks: Vec<Track>, picked: Option<usize>) {
+        let (allow_song, clean) = (self.allows_song_versions(), self.hide_explicit);
+        self.drop_pending_play();
+        let ready = self.backend.check_offline_playlist(tracks, picked, allow_song, clean);
+        self.offline_play_pending = Some(PendingPlay { generation: self.generation, allow_song, clean, guest: self.jam.guest(), ready });
+    }
+
     pub(super) fn poll_offline_play(&mut self) {
         let Some(pending) = &self.offline_play_pending else { return };
         if self.page != Page::Library(LibTab::Downloads)
@@ -225,7 +234,10 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rows: &Rows) -> bool {
     let can_play = !checking && tracks.iter().any(|t| is_available(t));
     let play_label = if checking { crate::tr!("ui-loading") } else { crate::tr!("ui-play") };
     let play_all = ui.add_enabled_ui(can_play, |ui| pill(ui, play_label, Some(icon::PLAY), true).clicked()).inner;
-    let mut picked = None;
+    let all = || tracks.iter().map(|&t| t.clone()).collect::<Vec<Track>>();
+    if play_all {
+        app.actions.push(Action::PlayOfflinePlaylist(all(), None));
+    }
     ui.add_space(12.0);
     if tracks.is_empty() {
         ui.label(crate::tr!("nav-empty"));
@@ -238,15 +250,11 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rows: &Rows) -> bool {
             opts.added = Some(crate::tr!("nav-offline-track-missing").to_owned());
         }
         if ui.add_enabled_ui(available, |ui| widgets::track_row(ui, track, &opts, &mut app.actions)).inner.clicked() {
-            picked = Some(i);
+            // As in any other list: ⌘ queues it, and with songs queued what it does is asked.
+            let command = ui.input(|i| i.modifiers.command);
+            app.actions.push(super::queue::row_click(command, track, Action::PlayOfflinePlaylist(all(), Some(i))));
         }
     });
-    if play_all || picked.is_some() {
-        let tracks = tracks.into_iter().cloned().collect();
-        app.drop_pending_play();
-        let ready = app.backend.check_offline_playlist(tracks, picked, allow_song, clean);
-        app.offline_play_pending = Some(PendingPlay { generation: app.generation, allow_song, clean, guest: app.jam.guest(), ready });
-    }
     true
 }
 

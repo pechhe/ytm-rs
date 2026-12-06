@@ -533,6 +533,9 @@ settings-zoom-in-out = Zoom in / out
 settings-shortcut-zoom-reset = Zoom back to 100%
 settings-shortcut-leave = Leave full screen, now playing or selecting
 settings-esc = Esc
+settings-click = Click
+settings-shortcut-click-queue = Add a song in a list to the queue
+settings-shortcut-click-select = Start selecting songs in a list
 
 ## Updates
 

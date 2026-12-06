@@ -315,7 +315,7 @@ struct RadioSongs: DynamicProperty {
         }
         if store.tracks.first(where: { $0.video_id == song.video_id }) == nil { store.upsertTrack(song) }
         guard let rec = store.tracks.first(where: { $0.video_id == song.video_id }) else { return }
-        player.playList([rec], startAt: 0, context: String(localized: "Radio"))
+        player.playList([rec], startAt: 0, context: .radio)
     }
 
     /// The capture's main action: its song, or Search for one YouTube Music didn't match.

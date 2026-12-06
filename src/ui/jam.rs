@@ -452,18 +452,12 @@ fn host_request(app: &mut App, from: String, name: String, cmd: Cmd) {
         Cmd::Add { track } => {
             app.toast(crate::tr!("jam-guest-added", name = name.as_str(), title = track.title.as_str()));
             let entry = Entry::new(track, Some(QueueEntry::new(from, Some(name))));
-            let Some(i) = app.queue.index else {
-                app.queue.enqueue(entry);
+            // At the end of "Next in queue", after the other songs people added, ahead of
+            // autoplay; By listener then puts it in its turn.
+            if app.queue.enqueue(entry) {
                 app.play_current();
                 return;
-            };
-            // After the current song and the other songs people added, ahead of autoplay. In
-            // By listener at the end, after their other songs, for the turns to place it.
-            let mut at = if app.jam.order == Order::ByListener { app.queue.entries.len() } else { i + 1 };
-            while app.queue.entries.get(at).is_some_and(|e| e.jam.as_ref().is_some_and(|j| j.by.is_some())) {
-                at += 1;
             }
-            app.queue.insert_at(at, entry);
             app.prefetch_next();
             reorder(app);
         }
@@ -485,8 +479,7 @@ fn host_request(app: &mut App, from: String, name: String, cmd: Cmd) {
         Cmd::Seek { pos } => app.apply(Action::Seek(pos as f32 / 1000.0)),
         Cmd::Jump { index } => {
             if let Some(i) = jump_target(app.jam.sent_from, index, app.queue.entries.len()) {
-                app.queue.index = Some(i);
-                app.queue.drop_explicit();
+                app.queue.jump(i);
                 app.play_current();
             }
         }
@@ -519,9 +512,13 @@ pub fn set_order(app: &mut App, order: Order) {
 /// Host: the songs after the current one shuffled, once, the player's Shuffle off as for
 /// By listener. New songs then go in as added (By listener would only put its turns back).
 pub fn shuffle_once(app: &mut App) {
+    // "Next in queue" and what's next from the list each shuffled in its own place.
+    let manual = app.queue.manual_range();
     let from = app.queue.index.map_or(0, |i| i + 1).min(app.queue.entries.len());
     let (done, rest) = app.queue.entries.split_at_mut(from);
-    super::shuffle(rest, done, |e| &e.track);
+    let (queued, listed) = rest.split_at_mut(manual.len());
+    super::shuffle(queued, done, |e| &e.track);
+    super::shuffle(listed, done, |e| &e.track);
     app.queue.clear_shuffle();
     app.jam.order = Order::Added;
     app.jam.next = None;
@@ -542,15 +539,19 @@ pub fn reorder(app: &mut App) {
     } else {
         s.next = None;
     }
-    let Some(rest) = q.entries.get(from..) else { return };
+    // Turns are for "Next in queue", the songs people added; what's next from the list
+    // (and autoplay) follows it.
+    let end = q.manual_range().end.max(from);
+    let Some(rest) = q.entries.get(from..end) else { return };
     let owners: Vec<Option<&str>> = rest.iter().map(|e| e.jam.as_ref().map(|j| j.owner.as_str())).collect();
     let listeners: Vec<&str> = s.members.iter().map(|m| m.id.as_str()).collect();
     let order = by_listener(&owners, &listeners, after);
     if order.iter().enumerate().all(|(i, &j)| i == j) {
         return;
     }
-    let mut rest: Vec<Option<_>> = q.entries.drain(from..).map(Some).collect();
-    q.entries.extend(order.into_iter().filter_map(|j| rest[j].take()));
+    let mut rest: Vec<Option<_>> = q.entries.drain(from..end).map(Some).collect();
+    let turns: Vec<Entry> = order.into_iter().filter_map(|j| rest[j].take()).collect();
+    q.entries.splice(from..from, turns);
     app.prefetch_next();
 }
 
@@ -654,6 +655,7 @@ fn apply_state(app: &mut App, state: RoomState, at: Instant) {
     app.queue.fill = None;
     // The host's queue, in the host's order.
     app.queue.clear_shuffle();
+    app.queue.forget_manual();
     app.play_pending = None;
     app.queue_pending.clear();
     if state.queue.is_empty() {
@@ -799,12 +801,14 @@ pub fn guest_action(app: &mut App, a: Action) -> Option<Action> {
             }
         }
         Action::PlayRadioCapture(t) => play_song(app, t),
+        // The host's queue is the room's: a song clicked is asked for as it would play.
+        Action::Pick(_, play) => return guest_action(app, *play),
         Action::Open(Target::Song(t)) | Action::Radio(t) | Action::Mix(t, _) | Action::Enqueue(t) => request(app, Cmd::Add { track: t }),
         Action::PlayNext(t) => request(app, Cmd::Next { track: t }),
         Action::PlayCollection(..) | Action::QueueCollection(..) | Action::Shuffle(_) => app.toast(crate::tr!("jam-add-one")),
         Action::QueueJump(i) => request(app, Cmd::Jump { index: i }),
         Action::QueueRemove(_) => app.toast(crate::tr!("jam-host-only-queue")),
-        Action::QueueClear => app.toast(crate::tr!("jam-host-only-queue")),
+        Action::QueueClear | Action::QueueClearManual => app.toast(crate::tr!("jam-host-only-queue")),
         Action::QueueMove { .. } => app.toast(crate::tr!("jam-host-only-queue")),
         Action::Seek(secs) => request(app, Cmd::Seek { pos: (secs.max(0.0) * 1000.0) as u64 }),
         Action::TogglePlay => request(app, Cmd::Toggle),

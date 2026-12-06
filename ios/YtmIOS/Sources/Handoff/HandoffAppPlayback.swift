@@ -51,7 +51,7 @@ final class HandoffAppPlayback: HandoffPlayback {
             state.radio = HandoffRadio(station_id: station.url, station_name: station.name, live: radio.isLive,
                                        logo: HandoffRadio.fetchable(station.logo),
                                        behind_ms: radio.isLive || behind == 0 ? nil : behind)
-        } else if let index = player.currentIndex, let track = player.currentTrack {
+        } else if let track = player.currentTrack {
             key = [2, player.playbackInstance]
             state.idle = false
             state.playing = player.isPlaying
@@ -60,8 +60,8 @@ final class HandoffAppPlayback: HandoffPlayback {
             state.position_ms = UInt64(max(0, player.positionSecs) * 1_000)
             state.track = HandoffQueue.sent(track)
             // The model trims this to what fits in a frame.
-            state.upcoming = player.queue.dropFirst(index + 1).prefix(200).map { HandoffQueue.sent($0.track) }
-            state.current_index = UInt32(index)
+            state.upcoming = player.upcoming.prefix(200).map { HandoffQueue.sent($0.track) }
+            state.current_index = 0
             state.context_name = player.contextName
             state.repeat = switch player.repeatMode {
             case .off: "off"
@@ -113,7 +113,8 @@ final class HandoffAppPlayback: HandoffPlayback {
             player.djMixEnabled = snapshot.dj_mode
             let wanted = player.repeatMode(named: snapshot.repeat)
             while player.repeatMode != wanted { player.cycleRepeat() }
-            player.playList(items, startAt: 0, context: snapshot.context_name, from: from, paused: !snapshot.playing)
+            let context = QueueContextDTO(id: "handoff", name: snapshot.context_name ?? "", kind: .other)
+            player.playList(items, startAt: 0, context: context, from: from, paused: !snapshot.playing)
         } else {
             return nil
         }
