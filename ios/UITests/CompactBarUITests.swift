@@ -59,6 +59,93 @@ final class CompactBarUITests: XCTestCase {
         check(player, live, "on Smart Playlists")
     }
 
+    /// With nothing playing, the tabs stay open beside Search, as the system's tab bar,
+    /// across the bar: no circle for them and no gap where the player would be. Picking
+    /// one, scrolling or leaving them alone keeps them open; a song started folds them into
+    /// their circle beside the player.
+    func testNothingPlayingKeepsTheTabsOpen() throws {
+        let app = XCUIApplication()
+        // Late Night Drives open, nothing queued; left alone, the tabs would close in 1 s.
+        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", "playlist", "-YtmDemoIdle", "YES",
+                               "-YtmShell", "tabs", "-YtmBarIdle", "1"]
+        app.launch()
+        let window = app.windows.firstMatch.frame
+        let choices = app.otherElements["Tab choices"]
+        let search = app.buttons["Search"]
+        let player = app.otherElements["Player"]
+        XCTAssert(choices.waitForExistence(timeout: 15), "the tabs aren't open with nothing playing")
+        XCTAssertFalse(app.buttons["Tabs"].exists, "the tabs' circle shows with nothing playing")
+        XCTAssertFalse(player.exists, "a player shows with nothing playing")
+        let idleSearch = search.frame
+
+        // From the bar's edge to Search, all three whole, in line with Search, and no
+        // higher than the room lists keep under the bar (83 pt). The tabs' frame is
+        // inside their 4 pt padding.
+        let shown = try choices.snapshot()
+        let pill = shown.frame.insetBy(dx: -4, dy: -4)
+        XCTAssertEqual(pill.minX, 28, accuracy: 0.5, "the tabs don't start at the bar's edge")
+        XCTAssertEqual(search.frame.maxX, window.maxX - 28, accuracy: 0.5, "Search isn't at the bar's end")
+        XCTAssertEqual(search.frame.minX - pill.maxX, 14, accuracy: 0.5, "a gap between the tabs and Search")
+        XCTAssertEqual(pill.midY, search.frame.midY, accuracy: 0.5, "the tabs aren't in line with Search")
+        XCTAssertGreaterThanOrEqual(pill.minY, window.maxY - 83 - 0.5, "the tabs reach above the lists' clearance")
+        let buttons = Dictionary(buttons(in: shown).map { ($0.label, $0.frame) }, uniquingKeysWith: { a, _ in a })
+        XCTAssertEqual(Set(buttons.keys), ["Radio", "Library", "Smart"])
+        for (name, frame) in buttons {
+            XCTAssert(shown.frame.contains(frame), "\(name) spills out of the tabs")
+        }
+
+        // Left alone past the idle time, still open.
+        let song = app.staticTexts["Latch (feat. Sam Smith)"].firstMatch
+        XCTAssert(song.waitForExistence(timeout: 10), "Late Night Drives didn't open")
+        XCTAssertFalse(choices.waitForNonExistence(timeout: 3), "the tabs close left alone with nothing playing")
+        // Scrolled, still open.
+        app.swipeUp()
+        app.swipeDown()
+        XCTAssert(choices.exists, "the tabs close on a scroll with nothing playing")
+
+        // A song started: the tabs fold into their circle, the player beside it.
+        song.tap()
+        XCTAssert(player.waitForExistence(timeout: 10), "no player once a song starts")
+        XCTAssert(choices.waitForNonExistence(timeout: 3), "the tabs stay open once a song starts")
+        let tabs = app.buttons["Tabs"]
+        XCTAssert(tabs.waitForExistence(timeout: 3), "no tabs' circle once a song starts")
+        XCTAssertEqual(tabs.label, "Library")
+        XCTAssertEqual(search.frame, idleSearch, "Search moves as the tabs fold")
+        for circle in [tabs, search] {
+            XCTAssertEqual(circle.frame.midY, player.frame.midY, accuracy: 0.5, "\(circle.label) isn't in line with the player")
+        }
+        XCTAssertLessThan(tabs.frame.maxX, player.frame.minX, "the tabs' circle overlaps the player")
+        XCTAssertLessThan(player.frame.maxX, search.frame.minX, "the player overlaps Search")
+    }
+
+    /// While something plays, the tabs' circle opens them in place of the player; picking
+    /// one closes them on it, and so does a scroll.
+    func testTabsOpenFromTheirCircleAndCloseOnAPickOrAScroll() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", "library", "-YtmShell", "tabs", "-YtmBarIdle", "60"]
+        app.launch()
+        let tabs = app.buttons["Tabs"]
+        let player = app.otherElements["Player"]
+        let choices = app.otherElements["Tab choices"]
+        XCTAssert(player.waitForExistence(timeout: 15), "no player in the bar")
+        XCTAssert(tabs.exists && app.buttons["Search"].exists, "the circles aren't either side of the player")
+        XCTAssertFalse(choices.exists, "the tabs are open while something plays")
+
+        tabs.tap()
+        XCTAssert(choices.waitForExistence(timeout: 3), "the tabs don't open")
+        XCTAssertFalse(player.exists, "the player shows beside the open tabs")
+        choices.buttons["Smart"].tap()
+        XCTAssert(choices.waitForNonExistence(timeout: 3), "the tabs stay open after a pick")
+        XCTAssert(player.waitForExistence(timeout: 3), "the player isn't back after a pick")
+        XCTAssertEqual(tabs.label, "Smart")
+
+        tabs.tap()
+        XCTAssert(choices.waitForExistence(timeout: 3), "the tabs don't open again")
+        app.navigationBars["Smart Playlists"].swipeUp()
+        XCTAssert(choices.waitForNonExistence(timeout: 3), "the tabs stay open after a scroll")
+        XCTAssert(player.waitForExistence(timeout: 3), "the player isn't back after a scroll")
+    }
+
     /// The tabs, opened and left alone, close again by themselves, on what was showing.
     func testTabsCloseLeftAlone() throws {
         let app = XCUIApplication()

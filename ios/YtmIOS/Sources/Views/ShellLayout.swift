@@ -45,8 +45,9 @@ struct BarMetrics {
     static let spacing: CGFloat = 14
     /// The room lists keep under the bar, from the screen's bottom: the system tab bar's.
     static let clearance: CGFloat = 83
-    /// The tabs' row, open in place of the tabs' circle and the player: the system's tab
-    /// bar's height, on the same middle line.
+    /// The tabs' row, open in place of the tabs' circle and the player (and, with nothing
+    /// playing, always): the system's tab bar's height, on the same middle line, so its top
+    /// is `clearance` from the screen's bottom.
     static let chooserHeight: CGFloat = 62
     /// The title (semibold) and the line under it at the default text size, scaling as
     /// subheadline and footnote do. Measured against the design reference's minimized
