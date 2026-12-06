@@ -107,7 +107,7 @@ fn run(stop: &AtomicBool, tx: &Tx) -> Result<(), Problem> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
-    let rate = super::signature::SAMPLE_RATE;
+    let rate = super::SAMPLE_RATE;
     // Not installed (pulseaudio-utils; libpulse on Arch).
     let mut child = Command::new("parec")
         .args(["--device=@DEFAULT_MONITOR@", "--raw", "--format=float32le", "--channels=1", "--latency-msec=50", "--client-name=ytm-rs"])
