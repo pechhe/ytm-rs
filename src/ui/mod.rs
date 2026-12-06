@@ -132,10 +132,12 @@ pub enum LibTab {
 }
 
 impl LibTab {
-    pub(super) const ALL: [Self; 10] = [
-        Self::Playlists, Self::Saved, Self::Songs, Self::ToSort, Self::Albums, Self::Artists,
-        Self::Podcasts, Self::History, Self::Uploads, Self::Downloads,
-    ];
+    /// The kinds of music the library keeps, its main tabs: Songs stands for its views.
+    pub(super) const KINDS: [Self; 5] = [Self::Playlists, Self::Saved, Self::Albums, Self::Artists, Self::Podcasts];
+    /// Songs' views: all that's saved, the liked ones, and those of them still to sort.
+    pub(super) const SONG_VIEWS: [Self; 3] = [Self::Saved, Self::Songs, Self::ToSort];
+    /// Where songs have been rather than a kind of them: quieter, after the main tabs.
+    pub(super) const PLACES: [Self; 3] = [Self::History, Self::Uploads, Self::Downloads];
 
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -3383,6 +3385,21 @@ mod start_page_tests {
         assert_eq!(start_page(&Page::Explore, false, false), Page::Explore);
         assert_eq!(start_page(&lib(LibTab::Podcasts), true, false), Page::Home);
         assert_eq!(start_page(&lib(LibTab::Podcasts), true, true), lib(LibTab::Podcasts));
+    }
+
+    #[test]
+    fn every_library_tab_has_a_place_among_its_tabs() {
+        use LibTab::*;
+        for tab in [Playlists, Saved, Songs, Albums, Artists, Podcasts, History, Uploads, ToSort, Downloads] {
+            // A tab added to the library has to be added to the list above too.
+            match tab {
+                Playlists | Saved | Songs | Albums | Artists | Podcasts | History | Uploads | ToSort | Downloads => {}
+            }
+            let places = [LibTab::KINDS.contains(&tab), LibTab::SONG_VIEWS.contains(&tab) && tab != Saved, LibTab::PLACES.contains(&tab)];
+            assert_eq!(places.iter().filter(|p| **p).count(), 1, "{tab:?}");
+        }
+        // Songs' chip stands for its views: it is the first of them.
+        assert_eq!(LibTab::SONG_VIEWS[0], Saved);
     }
 }
 

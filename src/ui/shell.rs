@@ -2084,10 +2084,116 @@ fn transport_extent(chrome: &crate::preset::Chrome, tight: bool) -> f32 {
         + (18.0 * chrome.icon_scale.clamp(0.75, 1.5) * chrome.transport_scale.clamp(0.75, 1.5) + 16.0) / 2.0
 }
 
-fn right_button_count(edit_transition: bool, tempo: bool) -> f32 {
-    // Now playing, mini player, queue, DJ, lyrics, output (on macOS, Devices: the paired
-    // iPhone, in the same slot) and Listen together; then the optional buttons.
-    (7 + u8::from(edit_transition) + u8::from(tempo)) as f32
+fn right_button_count(modes: u8, tempo: bool) -> f32 {
+    // Now playing, More, output (on macOS, Devices: the paired iPhone, in the same slot),
+    // queue and lyrics; then one for each mode that's on (DJ mixing, a jam) and the
+    // optional speed button.
+    (5 + modes + u8::from(tempo)) as f32
+}
+
+/// Past its icon, the room a name takes on one of the bar's right-hand buttons.
+const BAR_NAME_PAD: f32 = 8.0;
+/// The room for the line between the named buttons and the icons after them.
+const BAR_RULE_W: f32 = 9.0;
+/// The room for the cross on a mode that a click turns off.
+const BAR_MODE_CLOSE_W: f32 = 16.0;
+
+fn bar_name_font() -> egui::FontId {
+    theme::semibold(13.0)
+}
+
+fn bar_name_w(ui: &Ui, name: &str) -> f32 {
+    ui.painter().layout_no_wrap(name.to_owned(), bar_name_font(), Color32::PLACEHOLDER).size().x + BAR_NAME_PAD
+}
+
+/// The song bar's right-hand buttons, laid from its right edge leftward: `x` is where the
+/// next one ends.
+struct RightButtons {
+    x: f32,
+    cy: f32,
+    step: f32,
+    size: f32,
+    rest: f32,
+    accent: Color32,
+    dot_floor: f32,
+}
+
+impl RightButtons {
+    /// The next slot, `extra` wider than an icon's.
+    fn slot(&mut self, extra: f32) -> Rect {
+        let right = self.x - self.step / 2.0 + 2.0 + self.size / 2.0 + 8.0;
+        self.x -= self.step + extra;
+        Rect::from_min_max(pos2(right - self.size - 16.0 - extra, self.cy - self.size / 2.0 - 8.0), pos2(right, self.cy + self.size / 2.0 + 8.0))
+    }
+
+    fn dot(&self, ui: &Ui, x: f32) {
+        ui.painter().circle_filled(pos2(x, (self.cy + self.size / 2.0 + 11.0).min(self.dot_floor)), 2.0, self.accent);
+    }
+
+    /// An icon alone, lit with a dot under it when `active`.
+    fn icon(&mut self, ui: &mut Ui, glyph: char, name: &str, active: bool) -> egui::Response {
+        let r = self.slot(0.0);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        child.multiply_opacity(self.rest);
+        let resp = icon_button(&mut child, glyph, self.size, name, active);
+        if active {
+            self.dot(ui, r.center().x);
+        }
+        resp
+    }
+
+    /// An icon with what it opens named beside it (`label`), where the bar has the room.
+    fn named(&mut self, ui: &mut Ui, glyph: char, label: Option<&str>, name: &str, active: bool) -> egui::Response {
+        let Some(label) = label else { return self.icon(ui, glyph, name, active) };
+        let r = self.slot(bar_name_w(ui, label));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        child.multiply_opacity(self.rest);
+        let resp = named(child.allocate_rect(r, Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+        let c = &crate::preset::active().app.controls;
+        if h > 0.0 {
+            child.painter().rect_filled(r, r.height() / 2.0, theme::glass(0.10 * h));
+        }
+        widgets::focus_ring(&child, &resp, r, r.height() / 2.0);
+        let color = if active { theme::text() } else { theme::lerp_color(theme::with_alpha(theme::text_dim(), c.idle_alpha.clamp(0.5, 1.0)), theme::text(), h) };
+        let icon_x = r.left() + r.height() / 2.0;
+        icon_at(&child, pos2(icon_x, self.cy), glyph, self.size, color);
+        child.painter().text(pos2(icon_x + self.size / 2.0 + 5.0, self.cy), Align2::LEFT_CENTER, label, bar_name_font(), color);
+        if active {
+            self.dot(ui, r.center().x);
+        }
+        resp
+    }
+
+    /// A mode that's on, tinted in the accent: its icon alone, or with its name (`label`)
+    /// where the bar has the room, and a cross when a click turns it off (`closes`).
+    fn mode(&mut self, ui: &mut Ui, glyph: char, label: Option<&str>, name: &str, closes: bool) -> egui::Response {
+        let extra = label.map_or(0.0, |l| bar_name_w(ui, l) + if closes { BAR_MODE_CLOSE_W } else { 0.0 });
+        let r = self.slot(extra).shrink2(vec2(0.0, 2.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        child.multiply_opacity(self.rest);
+        let resp = named(child.allocate_rect(r, Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+        child.painter().rect_filled(r, r.height() / 2.0, theme::with_alpha(self.accent, 0.22 + 0.10 * h));
+        widgets::focus_ring(&child, &resp, r, r.height() / 2.0);
+        let size = self.size - 2.0;
+        let icon_x = if label.is_some() { r.left() + r.height() / 2.0 + 2.0 } else { r.center().x };
+        icon_at(&child, pos2(icon_x, self.cy), glyph, size, theme::text());
+        if let Some(label) = label {
+            child.painter().text(pos2(icon_x + size / 2.0 + 5.0, self.cy), Align2::LEFT_CENTER, label, bar_name_font(), theme::text());
+            if closes {
+                icon_at(&child, pos2(r.right() - 15.0, self.cy), icon::X, 12.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
+            }
+        }
+        resp
+    }
+
+    /// The line between the named buttons and the icons after them.
+    fn rule(&mut self, ui: &Ui) {
+        self.x -= BAR_RULE_W;
+        let x = self.x + BAR_RULE_W / 2.0 + 2.0;
+        ui.painter().vline(x, self.cy - 10.0..=self.cy + 10.0, egui::Stroke::new(1.0, theme::glass(0.14 * self.rest)));
+    }
 }
 
 /// Listen together's name on its button: how many are listening, while a session is on.
@@ -2111,21 +2217,6 @@ pub(super) fn jam_button(app: &mut App, ui: &mut Ui, at: Pos2, dot_floor: f32) {
     if resp.clicked() {
         app.actions.push(Action::Go(Page::Jam));
     }
-}
-
-/// Whether DJ mixing's Edit transition, while it's on, has a button of its own beside DJ:
-/// not on the narrowest bars, where the buttons would otherwise squeeze to their least.
-/// It's the first to go, as a right-click on DJ opens it too.
-fn edit_button_fits(chrome: &crate::preset::Chrome, grid: &BarGrid, tempo: bool) -> bool {
-    let count = right_button_count(true, tempo);
-    // Where the song ends when it's in the middle: at the longest, with Dislike.
-    let song_end = if grid.song_middle {
-        let (_, title, room) = song_bar_place(chrome, grid, 2_000.0, true, count);
-        title + song_title_width(grid, room) + 116.0
-    } else {
-        0.0
-    };
-    song_bar_room(chrome, grid, count, song_end, 0.0).right_step > MIN_RIGHT_BUTTON_STEP
 }
 
 /// The time's widths in the song bar: its click target's, the widest it gets, wherever it
@@ -2527,14 +2618,28 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         (plain, album)
     });
     let dj_on = app.dj_on();
-    let edit_transition = dj_on || app.dj.panel.is_some();
-    let edit_button = edit_transition && edit_button_fits(chrome, &grid, app.tempo_on);
-    let right_count = right_button_count(edit_button, app.tempo_on);
-    let place = |text: f32| {
-        let (art, title, room) = song_bar_place(chrome, &grid, text, show_dislike, right_count);
+    let jam_on = app.jam.active();
+    let icons = right_button_count(u8::from(dj_on) + u8::from(jam_on), app.tempo_on);
+    let place = |text: f32, count: f32| {
+        let (art, title, room) = song_bar_place(chrome, &grid, text, show_dislike, count);
         let song_end = if song_middle && track.is_some() { title + text.min(title_w(room)).max(10.0) + song_tail } else { 0.0 };
-        (art, title, room, song_bar_room(chrome, &grid, right_count, song_end, time.room))
+        (art, title, room, song_bar_room(chrome, &grid, count, song_end, time.room))
     };
+    // Lyrics and Queue are named, and so are the modes that are on, only in room that's
+    // free: where the names would fold the volume, hide the time, squeeze the buttons or
+    // move the song, the icons stand alone. The modes' names go first.
+    let jam_name = jam_label(app);
+    let names_w = bar_name_w(ui, crate::tr!("settings-lyrics")) + bar_name_w(ui, crate::tr!("ui-queue")) + BAR_RULE_W;
+    let modes_w = if dj_on { bar_name_w(ui, crate::tr!("dj-mixing")) + BAR_MODE_CLOSE_W } else { 0.0 } + if jam_on { bar_name_w(ui, &jam_name) } else { 0.0 };
+    let bare = place(plain_text, icons);
+    let free = |extra: f32| {
+        let named = place(plain_text, icons + extra / RIGHT_BUTTON_STEP);
+        named.3.right_step >= RIGHT_BUTTON_STEP && named.3 == bare.3 && (!song_middle || (named.0, named.1, named.2) == (bare.0, bare.1, bare.2))
+    };
+    let (names, mode_names) = if free(names_w + modes_w) { (true, true) } else { (free(names_w), false) };
+    let named_w = if names { names_w } else { 0.0 } + if mode_names { modes_w } else { 0.0 };
+    let right_count = icons + named_w / RIGHT_BUTTON_STEP;
+    let place = |text: f32| place(text, right_count);
     // The album only takes room that's free: never the volume slider's or the time's.
     let plain = place(plain_text);
     let album = place(album_text);
@@ -2812,56 +2917,44 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         widgets::time_toggle(ui, hit, at, g, time_c, &mut app.time_left);
     }
 
-    // Right: time, volume, lyrics, queue, expand
-    let mut rx = row.right();
+    // Right: time, volume, the modes that are on, lyrics, queue, output, More, now playing
     let size = (18.0 * bar_scale).min(right_step - 16.0);
-    let button_rect = |x| Rect::from_center_size(pos2(x - right_step / 2.0 + 2.0, cy), Vec2::splat(size + 16.0));
-    let mut right_btn = |ui: &mut Ui, glyph: char, name: &str, active: bool| -> egui::Response {
-        let r = button_rect(rx);
-        rx -= right_step;
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-        child.multiply_opacity(bar_rest);
-        let resp = icon_button(&mut child, glyph, size, name, active);
-        if active {
-            ui.painter().circle_filled(pos2(r.center().x, (cy + size / 2.0 + 11.0).min(dot_floor)), 2.0, accent);
-        }
-        resp
-    };
-    // Right to left: now playing keeps the corner (as in YouTube Music), the mini player next to it.
-    if right_btn(ui, if app.np_open { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, crate::tr!("ui-now-playing"), app.np_open).clicked() {
+    let mut right = RightButtons { x: row.right(), cy, step: right_step, size, rest: bar_rest, accent, dot_floor };
+    // Right to left: now playing keeps the corner (as in YouTube Music).
+    if right.icon(ui, if app.np_open { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, crate::tr!("ui-now-playing"), app.np_open).clicked() {
         app.actions.push(Action::OpenNowPlaying(!app.np_open));
     }
-    if right_btn(ui, icon::PICTURE_IN_PICTURE, crate::tr!("ui-mini-shortcut"), false).clicked() {
-        app.actions.push(Action::Mini(true));
+    // What's used now and then goes in a menu: Listen together, DJ mixing and the mini player.
+    let more = right.icon(ui, ' ', crate::tr!("ui-more-options"), false);
+    let dots = if more.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more)) { theme::text() } else { theme::with_alpha(theme::text_dim(), bar_rest) };
+    for dx in [-5.5, 0.0, 5.5] {
+        ui.painter().circle_filled(more.rect.center() + vec2(dx, 0.0), 1.7 * size / 18.0, dots);
     }
-    if right_btn(ui, icon::LIST_MUSIC, &crate::tr!("player-with-shortcut", action = crate::tr!("ui-queue"), key = "Q"), app.queue_shown()).clicked() {
-        app.toggle_queue();
-    }
-    // DJ mixing: a click turns it on for the session, or off (whichever turned it on);
-    // a right-click opens Edit transition. While it's on, Edit transition has a button
-    // of its own beside it.
-    let dj_btn = right_btn(ui, icon::DISC_3, app.dj_tip(), dj_on);
-    if dj_btn.clicked() {
-        app.dj_click();
-    }
-    if dj_btn.secondary_clicked() {
-        app.dj_open_panel(None);
-    }
-    if edit_button {
-        let open = app.dj_panel_shown();
-        let edit = right_btn(ui, ' ', crate::tr!("dj-edit-transition"), open);
-        super::dj::edit_glyph(ui, &edit, size, open);
-        if edit.clicked() {
+    widgets::menu_popup(&more).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]).show(|ui| {
+        widgets::menu_body(ui, 230.0);
+        if widgets::menu_action(ui, Some(icon::USERS), &jam_name) {
+            app.actions.push(Action::Go(Page::Jam));
+        }
+        // Mixing goes on for the session, or off (whichever turned it on).
+        // A right-click on it opens Edit transition, as one on its button in the bar does.
+        let mixing = ui.scope(|ui| if dj_on { widgets::menu_choice(ui, crate::tr!("dj-mixing"), true) } else { widgets::menu_action(ui, Some(icon::DISC_3), crate::tr!("dj-mixing")) });
+        if mixing.inner {
+            app.dj_click();
+        }
+        if ui.rect_contains_pointer(mixing.response.rect) && ui.input(|i| i.pointer.secondary_clicked()) {
+            app.dj_open_panel(None);
+            ui.close();
+        }
+        if widgets::menu_action(ui, Some(icon::SETTINGS), crate::tr!("dj-edit-transition")) {
             app.dj_toggle_panel();
         }
-    }
-    // Not lit for a song without lyrics: now playing shows its artwork instead.
-    let lyrics_on = app.np_open && app.np_tab == NpTab::Lyrics && !app.no_lyrics();
-    if right_btn(ui, icon::MIC_VOCAL, crate::tr!("settings-lyrics"), lyrics_on).clicked() {
-        app.toggle_lyrics();
-    }
+        widgets::menu_divider(ui);
+        if widgets::menu_action(ui, Some(icon::PICTURE_IN_PICTURE), crate::tr!("ui-mini-shortcut")) {
+            app.actions.push(Action::Mini(true));
+        }
+    });
     if cfg!(target_os = "macos") {
-        let button = right_btn(ui, icon::MONITOR_SPEAKER, crate::tr!("handoff-devices"), super::handoff::devices_online(app));
+        let button = right.icon(ui, icon::MONITOR_SPEAKER, crate::tr!("handoff-devices"), super::handoff::devices_online(app));
         super::handoff::devices_menu(app, &button);
     } else {
         // Where the music plays: the speaker is lit only while playback goes to it.
@@ -2881,17 +2974,51 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
                 RemoteState::Idle => crate::tr!("settings-play-on-picked", name = to).to_owned(),
             }
         };
-        let out = right_btn(ui, kind.map_or(icon::MONITOR_SPEAKER, crate::destination::Kind::icon), &name, lit);
+        let out = right.icon(ui, kind.map_or(icon::MONITOR_SPEAKER, crate::destination::Kind::icon), &name, lit);
         let popup = widgets::menu_popup(&out).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
         super::pages::play_on_menu(app, out.clicked(), popup, 320.0);
     }
-    if right_btn(ui, icon::USERS, &jam_label(app), app.jam.active()).clicked() {
-        app.actions.push(Action::Go(Page::Jam));
+    if names {
+        right.rule(ui);
+    }
+    // The two panels a song has, named where there's room.
+    if right.named(ui, icon::LIST_MUSIC, names.then_some(crate::tr!("ui-queue")), &crate::tr!("player-with-shortcut", action = crate::tr!("ui-queue"), key = "Q"), app.queue_shown()).clicked() {
+        app.toggle_queue();
+    }
+    // Not lit for a song without lyrics: now playing shows its artwork instead.
+    let lyrics_on = app.np_open && app.np_tab == NpTab::Lyrics && !app.no_lyrics();
+    if right.named(ui, icon::MIC_VOCAL, names.then_some(crate::tr!("settings-lyrics")), crate::tr!("settings-lyrics"), lyrics_on).clicked() {
+        app.toggle_lyrics();
     }
     if app.tempo_on {
-        tempo_button(app, ui, button_rect(rx), size, bar_rest, accent, dot_floor);
-        rx -= right_step;
+        tempo_button(app, ui, right.slot(0.0), size, bar_rest, accent, dot_floor);
     }
+    // A mode that's on says so here, and a click on it does what its tip says. DJ mixing:
+    // off for the session (whichever turned it on); a right-click opens Edit transition.
+    if dj_on {
+        let dj = right.mode(ui, icon::DISC_3, mode_names.then_some(crate::tr!("dj-mixing")), app.dj_tip(), true);
+        if dj.clicked() {
+            app.dj_click();
+        }
+        if dj.secondary_clicked() {
+            app.dj_open_panel(None);
+        }
+    }
+    // A jam: how many are listening. Leaving one isn't a single click (the host's ends it
+    // for everyone): the chip opens the way out, and the way to its page.
+    if jam_on {
+        let jam = right.mode(ui, icon::USERS, mode_names.then_some(jam_name.as_str()), &jam_name, false);
+        widgets::menu_popup(&jam).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]).show(|ui| {
+            widgets::menu_body(ui, 210.0);
+            if widgets::menu_action(ui, Some(icon::USERS), crate::tr!("nav-listen-together")) {
+                app.actions.push(Action::Go(Page::Jam));
+            }
+            if widgets::menu_action(ui, Some(icon::LOG_OUT), if app.jam.is_host() { crate::tr!("jam-end") } else { crate::tr!("jam-leave") }) {
+                super::jam::leave(app);
+            }
+        });
+    }
+    let rx = right.x;
     // Every button drawn (Devices, on macOS, in the output's slot) is one the budget made room for.
     debug_assert!((row.right() - rx - right_step * right_count).abs() < 0.5, "song bar drew buttons right_button_count doesn't budget for");
     // Volume: a slider beside its icon, or in a narrow window the icon alone with the
@@ -3380,7 +3507,7 @@ mod tests {
 
     #[test]
     fn song_bar_controls_clear_each_other_in_every_theme() {
-        use super::{bar_grid, edit_button_fits, right_button_count, song_bar_place, song_bar_room, song_title_width, transport_extent, COMPACT_VOLUME_ROOM, FULL_VOLUME_ROOM};
+        use super::{bar_grid, right_button_count, song_bar_place, song_bar_room, song_title_width, transport_extent, COMPACT_VOLUME_ROOM, FULL_VOLUME_ROOM};
         use egui::{Pos2, Rect, vec2};
         for theme in crate::preset::all() {
             let chrome = &theme.chrome;
@@ -3394,19 +3521,15 @@ mod tests {
                     window
                 };
                 let grid = bar_grid(chrome, Rect::from_min_size(Pos2::ZERO, vec2(width, chrome.bar_height)));
-                for edit in [false, true] {
+                // None on, or both: DJ mixing and a jam.
+                for modes in [0, 2] {
                     for tempo in [false, true] {
                         for dislike in [false, true] {
-                            let at = format!("{} at {window} px (Edit: {edit}, speed: {tempo}, Dislike: {dislike})", theme.id);
-                            // Edit transition's own button folds away on the narrowest bars;
-                            // Listen together never does.
-                            let edit_shown = edit && edit_button_fits(chrome, &grid, tempo);
-                            if window >= 900.0 {
-                                assert_eq!(edit_shown, edit, "{at}: Edit transition folded away");
-                            }
-                            let count = right_button_count(edit_shown, tempo);
-                            // Now playing, mini player, queue, DJ, lyrics, output and Listen together.
-                            assert_eq!(count, 7.0 + if edit_shown { 1.0 } else { 0.0 } + if tempo { 1.0 } else { 0.0 }, "{at}: Listen together has its slot");
+                            let at = format!("{} at {window} px (modes on: {modes}, speed: {tempo}, Dislike: {dislike})", theme.id);
+                            // Without their names, which only take room that's free.
+                            let count = right_button_count(modes, tempo);
+                            // Now playing, More, output, queue and lyrics.
+                            assert_eq!(count, 5.0 + f32::from(modes) + if tempo { 1.0 } else { 0.0 }, "{at}: a mode that's on has its slot");
                             let tail = if dislike { 116.0 } else { 80.0 };
                             let (art, title, room) = song_bar_place(chrome, &grid, 2_000.0, dislike, count);
                             let middle_end = if grid.song_middle { title + song_title_width(&grid, room) + tail } else { 0.0 };

@@ -25,9 +25,6 @@ const VOLUME: Color32 = Color32::from_rgb(98, 178, 245);
 const EQ: Color32 = Color32::from_rgb(242, 201, 76);
 const FILTER: Color32 = Color32::from_rgb(226, 140, 240);
 
-/// Lucide's audio-lines (ISC): the player bar's Edit transition button.
-const AUDIO_LINES: &str = "M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3";
-
 /// Bars heard either side of a transition in its preview.
 const PREVIEW_BARS: f64 = 2.0;
 
@@ -388,16 +385,6 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
         app.audio.set_dj_armed(armed);
         app.dj.armed = key;
     }
-}
-
-// ------------------------------------------------------------------ player bar
-
-/// Draws the Edit transition button's icon over a button drawn without one.
-pub(super) fn edit_glyph(ui: &Ui, resp: &egui::Response, size: f32, active: bool) {
-    let c = &crate::preset::active().app.controls;
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-    let color = if active { theme::text() } else { theme::lerp_color(theme::with_alpha(theme::text_dim(), c.idle_alpha.clamp(0.5, 1.0)), theme::text(), h) };
-    super::vector::lucide(ui, AUDIO_LINES, resp.rect.center(), size, color);
 }
 
 // ------------------------------------------------------------------ Up next
