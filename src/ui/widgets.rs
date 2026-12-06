@@ -706,17 +706,23 @@ pub fn chip_at_least(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Re
 
 /// A tab as its name alone, as tall as a [`chip`] so the two share a row: for the quieter
 /// tabs after a row of chips, and the views under one. The one that's on is underlined.
-pub fn text_tab(ui: &mut Ui, label: &str, selected: bool) -> Response {
+/// `count` is how many things wait in it, said after the name.
+pub fn text_tab(ui: &mut Ui, label: &str, count: Option<usize>, selected: bool) -> Response {
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(13.5), Color32::PLACEHOLDER);
-    let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x, crate::preset::active().app.chip_look.height), Sense::click());
-    let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let count = count.map(|n| ui.painter().layout_no_wrap(n.to_string(), theme::regular(12.5), theme::text_faint()));
+    let w = text.size().x + count.as_ref().map_or(0.0, |c| 6.0 + c.size().x);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, crate::preset::active().app.chip_look.height), Sense::click());
+    let name = count.as_ref().map_or_else(|| label.to_owned(), |c| format!("{label} ({})", c.text()));
+    let resp = named(resp, &name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
     focus_ring(ui, &resp, rect.expand2(vec2(6.0, 0.0)), 6.0);
-    let at = rect.center() - text.size() / 2.0;
-    let under = at.y + text.size().y + 4.0;
+    let at = pos2(rect.left(), rect.center().y - text.size().y / 2.0);
     if s > 0.0 {
-        ui.painter().hline(at.x..=at.x + text.size().x, under, egui::Stroke::new(2.0, theme::with_alpha(theme::text(), s)));
+        ui.painter().hline(at.x..=at.x + text.size().x, at.y + text.size().y + 4.0, egui::Stroke::new(2.0, theme::with_alpha(theme::text(), s)));
+    }
+    if let Some(c) = count {
+        ui.painter().galley(pos2(at.x + text.size().x + 6.0, rect.center().y - c.size().y / 2.0 + 0.5), c, Color32::PLACEHOLDER);
     }
     ui.painter().galley(at, text, theme::lerp_color(theme::text_dim(), theme::text(), h.max(s)));
     resp

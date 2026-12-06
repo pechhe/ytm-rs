@@ -1265,13 +1265,18 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 ui.label(RichText::new(kind.to_uppercase()).font(theme::semibold(12.0)).color(theme::text_dim()));
                 ui.label(RichText::new(&c.title).font(theme::weighted(look.app.header_title_weight, look.app.header_title_px)).color(theme::text()));
                 ui.add_space(2.0);
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-                widgets::linked_text(ui, r.min, &c.byline(), &c.artists, theme::regular(15.0), theme::text_dim(), r.width(), acts);
+                // How many songs is said once: with how long they run once that's known,
+                // and until then with whose it is.
                 let total: u32 = tracks.iter().filter_map(|t| t.duration).sum();
+                let by = if total > 0 { c.subtitle.clone() } else { c.byline() };
+                if !by.is_empty() {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                    widgets::linked_text(ui, r.min, &by, &c.artists, theme::regular(15.0), theme::text_dim(), r.width(), acts);
+                }
                 if total > 0 {
-                    ui.label(
-                        RichText::new(format!("{} • {}", c.item_count(tracks.len() as u64), tr!("transfer-minutes", count = total / 60))).font(theme::regular(13.5)).color(theme::text_faint()),
-                    );
+                    // All of a list still arriving, as YouTube Music counts it.
+                    let count = c.count.filter(|_| !o.complete).map_or(tracks.len() as u64, |n| n.max(tracks.len() as u64));
+                    ui.label(RichText::new(format!("{} • {}", c.item_count(count), tr!("transfer-minutes", count = total / 60))).font(theme::regular(13.5)).color(theme::text_faint()));
                 }
                 if let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty()) {
                     ui.add_space(6.0);
@@ -1284,28 +1289,15 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 }
             });
             ui.add_space(16.0);
-            // The most these buttons take (Save to library's the widest); below that, the
-            // find box takes a line of its own.
-            const BUTTONS_W: f32 = 820.0;
-            let tools_w = super::find::BOX_W + if is_album { 0.0 } else { SORT_W };
-            let beside = full >= BUTTONS_W + tools_w;
             let page = &app.page;
             let (selection, find) = (&mut app.selection, &mut app.find);
             ui.horizontal(|ui| {
-                let width = if beside { full - tools_w - 16.0 } else { full };
-                ui.allocate_ui_with_layout(vec2(width, 38.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                ui.allocate_ui_with_layout(vec2(full, 38.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                     let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
                     play_pill(ui, acts, &target, tracks, find, page);
                     if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && !tracks.is_empty() {
                         acts.push(Action::Shuffle(tracks.clone()));
-                    }
-                    if let Some(first) = tracks.first()
-                        && pill(ui, crate::tr!("ui-radio"), Some(icon::RADIO), false).clicked() {
-                            acts.push(radio(first, &c.mix));
-                        }
-                    if !tracks.is_empty() {
-                        select_pill(ui, selection, page);
                     }
                     // Liked Music and Episodes for later are the account's own lists: they can't be
                     // saved, removed, edited or deleted.
@@ -1344,18 +1336,34 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         // A whole list goes as it is; a partial one is fetched in full by the backend.
                         acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
                     }
-                    if let Some(on) = dj
-                        && pill(ui, crate::tr!("dj-playlist-switch"), Some(icon::DISC_3), on).on_hover_text(crate::tr!("dj-playlist-switch-tip")).clicked()
-                    {
-                        acts.push(Action::DjPlaylist(id.to_owned(), !on));
+                    // On, it says so here and a click turns it off; it's turned on from the menu.
+                    if dj == Some(true) && pill(ui, crate::tr!("dj-playlist-switch"), Some(icon::DISC_3), true).on_hover_text(crate::tr!("dj-playlist-switch-tip")).clicked() {
+                        acts.push(Action::DjPlaylist(id.to_owned(), false));
                     }
                     // Only your own playlists can be edited or deleted (mixes and others' playlists can't).
                     let own = app.logged_in && !auto && !is_album && c.owned;
                     // Songs added to it from here are liked too, unless this is off.
                     let more = widgets::more_pill(ui, crate::tr!("ui-more-options"));
                     widgets::menu_popup(&more).show(|ui| {
-                        widgets::menu_body(ui, 190.0);
+                        widgets::menu_body(ui, 210.0);
+                        if let Some(first) = tracks.first()
+                            && widgets::menu_action(ui, Some(icon::RADIO), crate::tr!("player-start-radio"))
+                        {
+                            acts.push(radio(first, &c.mix));
+                        }
                         if !tracks.is_empty() {
+                            let on = selection.on(page);
+                            if widgets::menu_action(ui, Some(icon::LIST_CHECKS), if on { crate::tr!("ui-done-selecting") } else { crate::tr!("ui-select-songs") }) {
+                                if on { selection.clear() } else { selection.start(page) }
+                            }
+                        }
+                        if let Some(on) = dj
+                            && widgets::menu_action(ui, Some(if on { icon::CHECK } else { icon::DISC_3 }), crate::tr!("dj-playlist-mix"))
+                        {
+                            acts.push(Action::DjPlaylist(id.to_owned(), !on));
+                        }
+                        if !tracks.is_empty() {
+                            widgets::menu_divider(ui);
                             if widgets::menu_action(ui, Some(icon::SKIP_FORWARD), crate::tr!("player-play-next")) {
                                 acts.push(Action::QueueCollection(target.clone(), true));
                             }
@@ -1383,14 +1391,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         }
                     });
                 });
-                if beside {
-                    find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, true);
-                }
             });
-            if !beside {
-                ui.add_space(10.0);
-                find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, false);
-            }
             // Songs added to your own playlist from here are liked too, unless this is off.
             if app.logged_in && !matches!(id, "LM" | "SE") && !is_album && c.owned {
                 ui.add_space(10.0);
@@ -1417,7 +1418,10 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             }
         });
     });
-    ui.add_space(26.0);
+    ui.add_space(20.0);
+    // Sort and Find, over the list they act on.
+    find_tools(ui, &mut app.find, &mut app.selection, &app.page, tracks, &c.sorts, busy, sorting, acts, true);
+    ui.add_space(8.0);
     let number = |i: usize, t: &Track| is_album.then(|| t.track_nr.map_or(i + 1, |n| n as usize));
     let own = app.logged_in && c.owned && !is_album;
     // Only with all of it here and no load that would bring the old order back.
@@ -1906,7 +1910,7 @@ fn library_tabs(app: &App, ui: &mut Ui, tab: LibTab) -> (Option<LibTab>, Option<
         let (line, _) = ui.allocate_exact_size(vec2(1.0, crate::preset::active().app.chip_look.height), Sense::hover());
         ui.painter().vline(line.center().x, line.center().y - 9.0..=line.center().y + 9.0, egui::Stroke::new(1.0, theme::glass(0.14)));
         for t in LibTab::PLACES {
-            if widgets::text_tab(ui, t.label(), tab == t).clicked() {
+            if widgets::text_tab(ui, t.label(), None, tab == t).clicked() {
                 picked = Some(t);
             }
         }
@@ -1929,8 +1933,11 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
+            // How many liked songs still wait for a playlist: what To sort is for.
+            let waiting = app.to_sort_count(now);
             for (t, name) in LibTab::SONG_VIEWS.into_iter().zip([tr!("nav-songs-saved"), tr!("nav-songs-liked"), tr!("suggest-to-sort")]) {
-                if widgets::text_tab(ui, name, tab == t).clicked() {
+                let count = waiting.filter(|n| *n > 0 && t == LibTab::ToSort);
+                if widgets::text_tab(ui, name, count, tab == t).clicked() {
                     picked = Some(t);
                 }
             }

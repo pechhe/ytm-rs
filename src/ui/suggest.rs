@@ -499,6 +499,11 @@ impl App {
         let (liked, suggest) = (&self.liked, &self.suggest);
         suggest.rows.as_deref().unwrap_or_default().iter().filter(|r| liked.contains(&r.track.id) && !suggest.gone(&r.track.id, now)).collect()
     }
+
+    /// How many songs wait to be sorted, for Library's tab; None with no playlists to sort into.
+    pub(super) fn to_sort_count(&mut self, now: f64) -> Option<usize> {
+        (!self.suggest.targets.is_empty()).then(|| self.rows_to_sort(now).len())
+    }
 }
 
 /// Each frame: expire the offer, and refresh the targets once at launch plus one retry
