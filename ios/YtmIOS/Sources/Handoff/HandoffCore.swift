@@ -60,9 +60,16 @@ struct HandoffRadio: Codable, Equatable {
     /// The station's logo's address, if the sender has one. Optional on the wire: an older
     /// peer neither sends nor reads it.
     var logo: String? = nil
+    /// How far behind live the sender plays, in ms as of the State's `sent_at_ms`, while it
+    /// isn't live and knows. Optional on the wire, as `logo`. Read it through `behindLive`.
+    var behind_ms: UInt64? = nil
 
     /// `logo`, if it's one to fetch.
     var logoURL: String? { Self.fetchable(logo) }
+
+    /// How far behind live, if it isn't live and the sender said: as the core's
+    /// `Radio::behind_live`, never with `live`, and never nothing at all.
+    var behindLive: UInt64? { live ? nil : behind_ms.flatMap { $0 > 0 ? $0 : nil } }
 
     /// A logo's address, if it's one to fetch and send: a web address of at most 2048
     /// bytes, as the core's `handoff::logo_url`. The core leaves any other out of what it
@@ -94,11 +101,19 @@ struct HandoffState: Codable, Equatable {
                      dj_mode: false, radio: nil, idle: true)
     }
 
-    /// The core's own extrapolation: a playing song moves on, live radio and paused media don't.
+    /// The core's own extrapolation: a playing song moves on, radio (which has no position)
+    /// and paused media don't.
     func position(at nowMs: UInt64) -> UInt64 {
-        let moving = playing && !idle && radio?.live != true
+        let moving = playing && !idle && radio == nil
         let position = position_ms + (moving ? nowMs.subtractingClamped(sent_at_ms) : 0)
         return duration_ms == 0 ? position : min(position, duration_ms)
+    }
+
+    /// How far behind live the station is at `nowMs`, as the core's `State::behind_at`:
+    /// playing, it keeps its distance; paused, live moves on without it.
+    func behind(at nowMs: UInt64) -> UInt64? {
+        guard let behind = radio?.behindLive else { return nil }
+        return playing ? behind : behind + nowMs.subtractingClamped(sent_at_ms)
     }
 }
 

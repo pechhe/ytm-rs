@@ -139,9 +139,21 @@ pub struct Radio {
     /// as too big, whichever device fills it in.
     #[serde(default, skip_serializing_if = "unsendable")]
     pub logo: Option<String>,
+    /// How far behind live the sender plays, in ms, as `sent_at_ms` stamps it, while it
+    /// isn't live and knows. Added after logos: an older peer neither sends nor reads it,
+    /// and one sent without it reads as none. Read it through [`Self::behind_live`]: live,
+    /// it means nothing, and the core leaves it out of what it sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind_ms: Option<u64>,
 }
 
 impl Radio {
+    /// How far behind live, if it isn't live and the sender said: never with `live`, and
+    /// never nothing at all.
+    pub fn behind_live(&self) -> Option<u64> {
+        self.behind_ms.filter(|ms| !self.live && *ms > 0)
+    }
+
     /// [`Self::logo`], if it's one to fetch.
     pub fn logo_url(&self) -> Option<&str> {
         logo_url(self.logo.as_deref())
@@ -187,9 +199,10 @@ pub struct State {
 }
 
 impl State {
+    /// Where a song is at `now_ms`: a playing one moves on, radio (which has no position)
+    /// and paused media don't.
     pub fn position_at(&self, now_ms: u64) -> u64 {
-        let elapsed = if self.playing && !self.idle && !self.radio.as_ref().is_some_and(|r| r.live)
-        {
+        let elapsed = if self.playing && !self.idle && self.radio.is_none() {
             now_ms.saturating_sub(self.sent_at_ms)
         } else {
             0
@@ -200,6 +213,13 @@ impl State {
         } else {
             position.min(self.duration_ms)
         }
+    }
+
+    /// How far behind live the radio is at `now_ms` ([`Radio::behind_live`]): playing, it
+    /// keeps its distance; paused, live moves on without it.
+    pub fn behind_at(&self, now_ms: u64) -> Option<u64> {
+        let behind = self.radio.as_ref()?.behind_live()?;
+        Some(if self.playing { behind } else { behind.saturating_add(now_ms.saturating_sub(self.sent_at_ms)) })
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -272,7 +292,7 @@ mod wire {
 
     #[test]
     fn a_stations_logo_goes_across_only_when_theres_one() {
-        let mut radio = Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true, logo: None };
+        let mut radio = Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true, logo: None, behind_ms: None };
         assert!(serde_json::to_value(&radio).unwrap().get("logo").is_none(), "as an older peer sends it");
         radio.logo = Some("https://kiosk.example/logo.png".into());
         let sent = serde_json::to_string(&radio).unwrap();
@@ -290,6 +310,57 @@ mod wire {
         for odd in ["file:///etc/hosts", "javascript:alert(1)", ""] {
             assert_eq!(Radio { logo: Some(odd.into()), ..got.clone() }.logo_url(), None, "{odd}");
         }
+    }
+
+    /// How far behind live a station plays goes across while it isn't live, and comes back;
+    /// a peer from before it, sending or reading, reads the rest as before.
+    #[test]
+    fn how_far_behind_live_goes_across_and_older_peers_read_the_rest() {
+        let behind = Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: false, logo: None, behind_ms: Some(95_000) };
+        let sent = serde_json::to_string(&behind).unwrap();
+        assert!(sent.contains("\"behind_ms\":95000"), "{sent}");
+        let got: Radio = serde_json::from_str(&sent).unwrap();
+        assert_eq!((got.live, got.behind_live()), (false, Some(95_000)));
+        // Live, or not known: not sent, as an older peer sends it.
+        let live = Radio { live: true, behind_ms: None, ..behind.clone() };
+        assert!(serde_json::to_value(&live).unwrap().get("behind_ms").is_none());
+        // From an older peer, without it: none, the station read.
+        let old: State = serde_json::from_value(radio_state(serde_json::json!({"station_id": "https://stream.example/live", "station_name": "Kiosk", "live": false}))).unwrap();
+        assert_eq!(old.radio.as_ref().map(|r| (r.live, r.behind_ms)), Some((false, None)));
+        assert_eq!(old.behind_at(u64::MAX), None);
+        // An older peer's Radio ignores it.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Old {
+            station_id: String,
+            station_name: String,
+            live: bool,
+        }
+        assert!(serde_json::from_str::<Old>(&sent).is_ok());
+        // Live with a distance, or behind by nothing, says nothing.
+        assert_eq!(Radio { live: true, ..behind.clone() }.behind_live(), None);
+        assert_eq!(Radio { behind_ms: Some(0), ..behind }.behind_live(), None);
+    }
+
+    /// A station behind live keeps its distance while it plays, and falls further behind
+    /// while paused; radio has no position to move on, live or not.
+    #[test]
+    fn a_station_keeps_its_distance_from_live_while_playing() {
+        let mut state = radio_station(false, Some(30_000));
+        assert_eq!((state.behind_at(100), state.behind_at(60_100)), (Some(30_000), Some(30_000)));
+        assert_eq!(state.position_at(60_100), 0);
+        state.playing = false;
+        assert_eq!(state.behind_at(60_100), Some(90_000));
+        assert_eq!(radio_station(true, None).behind_at(60_100), None);
+    }
+
+    fn radio_station(live: bool, behind_ms: Option<u64>) -> State {
+        let mut state = tests::state();
+        state.track = None;
+        state.duration_ms = 0;
+        state.position_ms = 0;
+        state.radio = Some(Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live, logo: None, behind_ms });
+        state
     }
 
     /// The current song's and the queue's artist ids go across and come back; one that
@@ -369,7 +440,7 @@ mod wire {
         let mut state = tests::state();
         state.track = None;
         state.upcoming.clear();
-        state.radio = Some(Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true, logo: Some(huge) });
+        state.radio = Some(Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live: true, logo: Some(huge), behind_ms: None });
         let json = serde_json::to_value(&state).unwrap();
         assert!(json["radio"].get("logo").is_none(), "left out");
         assert_eq!(json["radio"]["station_name"], "Kiosk");

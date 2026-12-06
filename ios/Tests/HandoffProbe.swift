@@ -285,6 +285,7 @@ enum Probe {
         await artistIDsGoBothWays()
         await firstArtistsGoBothWays()
         oldSongsWithoutArtistIDsRead()
+        await distanceFromLiveGoesBothWays()
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
     }
@@ -915,6 +916,59 @@ enum Probe {
         let withName = try? JSONEncoder().encode(HandoffTrack(video_id: "v1", title: "T", artists: ["A & B"], album: nil, artwork_url: nil, duration_ms: 0, first_artist: "A"))
         check(withName.flatMap { try? JSONDecoder().decode(OldTrack.self, from: $0) }?.artists == ["A & B"], "an older peer reads a song with a first artist, its credit as is")
         check(none.map { !String(decoding: $0, as: UTF8.self).contains("first_artist") } == true, "no first artist, no field")
+    }
+
+    static func station(live: Bool, behindMs: UInt64?, playing: Bool = true) -> HandoffState {
+        var state = HandoffState.idle(HandoffDevice(id: "", name: "", kind: "iphone"))
+        state.idle = false
+        state.playing = playing
+        state.radio = HandoffRadio(station_id: "https://stream.example/live", station_name: "Kiosk", live: live, behind_ms: behindMs)
+        return state
+    }
+
+    /// How far behind live a station plays goes across both ways, and only a jump in it is
+    /// sent again: not the wobble as its audio comes in. One from an older peer, without
+    /// it, reads as plain radio.
+    static func distanceFromLiveGoesBothWays() async {
+        let playback = FakePlayback(station(live: false, behindMs: 95_000))
+        let (model, links, _, mac) = await pair(playback)
+        mac.drain(links)
+        check(mac.peer?.radio?.live == false && mac.peer?.radio?.behind_ms == 95_000,
+              "behind live: the Mac reads how far (\(String(describing: mac.peer?.radio)))")
+        playback.state = station(live: false, behindMs: 96_200)
+        model.publishLocal()
+        await settle(model)
+        check(!mac.drain(links).contains("state"), "behind live: a wobble isn't sent again")
+        playback.state = station(live: false, behindMs: 30_000)
+        model.publishLocal()
+        await settle(model)
+        mac.drain(links)
+        check(mac.peer?.radio?.behind_ms == 30_000, "behind live: a rewind is")
+        playback.state = station(live: true, behindMs: 4_000)
+        model.publishLocal()
+        await settle(model)
+        mac.drain(links)
+        check(mac.peer?.radio?.live == true && mac.peer?.radio?.behind_ms == nil, "behind live: live goes as live, without a distance")
+
+        var macStation = station(live: false, behindMs: 125_000)
+        macStation.device = mac.device
+        macStation.sent_at_ms = HandoffClock.nowMs()
+        for frame in mac.apply(HandoffEvent.localState(macStation, generation: mac.generation)).frames { model.receive(frame, via: .lan) }
+        await settle(model)
+        check(model.remote?.radio?.behindLive == 125_000, "behind live: the iPhone reads the Mac's")
+        var paused = macStation
+        paused.playing = false
+        paused.sent_at_ms = 1_000
+        check(macStation.behind(at: macStation.sent_at_ms + 60_000) == 125_000 && paused.behind(at: 61_000) == 185_000,
+              "behind live: playing keeps its distance, paused falls further behind")
+
+        let old = Data(#"{"station_id":"https://stream.example/live","station_name":"Kiosk","live":false}"#.utf8)
+        let read = try? JSONDecoder().decode(HandoffRadio.self, from: old)
+        check(read != nil && read?.behind_ms == nil && read?.behindLive == nil, "behind live: an older peer's station reads without it")
+        let none = try? JSONEncoder().encode(HandoffRadio(station_id: "s", station_name: "K", live: true))
+        check(none.map { !String(decoding: $0, as: UTF8.self).contains("behind_ms") } == true, "behind live: none, no field")
+        check(HandoffRadio(station_id: "s", station_name: "K", live: true, behind_ms: 5_000).behindLive == nil,
+              "behind live: live says nothing of a distance")
     }
 
     static func queueWithNullsFitsInAFrame() async {

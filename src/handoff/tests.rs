@@ -423,3 +423,35 @@ fn only_a_flushed_accepted_confirms_the_pairing() {
         assert_eq!(mac.peer().is_some(), flushed);
     }
 }
+
+/// A State goes out again when it changed, not because a song moved on or a station kept
+/// its distance from live: a seek, a rewind or going live does.
+#[test]
+fn a_station_goes_out_again_when_its_distance_from_live_jumps_not_as_it_wobbles() {
+    let station = |live, behind_ms, playing| State {
+        device: Device { id: "mac".into(), name: "Mac".into(), kind: DeviceKind::Mac },
+        playing,
+        position_ms: 0,
+        sent_at_ms: 1_000,
+        duration_ms: 0,
+        track: None,
+        upcoming: Vec::new(),
+        current_index: None,
+        context_name: None,
+        repeat: Default::default(),
+        shuffle: false,
+        dj_mode: false,
+        radio: Some(ytm_core::handoff::Radio { station_id: "https://stream.example/live".into(), station_name: "Kiosk".into(), live, logo: None, behind_ms }),
+        idle: false,
+    };
+    let sent = station(false, Some(30_000), true);
+    assert!(!moved(&sent, &station(false, Some(31_500), true), 4_000), "it wobbles");
+    assert!(moved(&sent, &station(false, Some(60_000), true), 4_000), "rewound");
+    assert!(moved(&sent, &station(true, None, true), 4_000), "live");
+    assert!(moved(&station(true, None, true), &sent, 4_000), "back from live");
+    assert!(!moved(&station(true, None, true), &station(true, None, true), 4_000));
+    // Paused, it falls behind as live goes on: that's as sent.
+    let paused = station(false, Some(30_000), false);
+    assert!(!moved(&paused, &station(false, Some(33_000), false), 4_000));
+    assert!(moved(&paused, &station(false, Some(30_000), false), 9_000), "went back while paused");
+}

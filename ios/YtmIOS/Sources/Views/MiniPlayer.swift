@@ -423,7 +423,7 @@ struct PlayerProgress: View {
                 }
             } else {
                 Text(verbatim: state.radioMark ?? state.subtitle)
-                    .font(.caption2)
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

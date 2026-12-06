@@ -332,6 +332,12 @@ impl Session {
     fn current_snapshot(&self, now_ms: u64) -> Option<State> {
         let mut state = self.local_state.clone()?;
         state.position_ms = state.position_at(now_ms);
+        // Re-stamped below: a paused station has fallen further behind by now. Live, it
+        // says nothing (`Radio::behind_live`), so a frame never says both.
+        let behind = state.behind_at(now_ms);
+        if let Some(radio) = &mut state.radio {
+            radio.behind_ms = behind;
+        }
         state.sent_at_ms = now_ms;
         Some(state)
     }
@@ -575,6 +581,48 @@ mod tests {
                 .unwrap()
                 .effects
                 .is_empty()
+        );
+    }
+
+    /// What goes out says how far behind live only while the station isn't live, and a
+    /// paused one's distance, sent again later, is how far behind it has fallen by then.
+    #[test]
+    fn a_stations_distance_from_live_goes_out_as_it_stands() {
+        let (a, _) = paired();
+        let mut source = Session::new(mac(), &a).unwrap();
+        let station = |live, behind_ms| State {
+            track: None,
+            duration_ms: 0,
+            position_ms: 0,
+            radio: Some(crate::handoff::Radio {
+                station_id: "https://stream.example/live".into(),
+                station_name: "Kiosk".into(),
+                live,
+                logo: None,
+                behind_ms,
+            }),
+            ..state()
+        };
+        let sent = |update: Update| match update.outbound.into_iter().next() {
+            Some(Message::State(s)) => s.radio.unwrap().behind_ms,
+            other => panic!("expected a State, got {other:?}"),
+        };
+        let live = source
+            .apply(local_state(station(true, Some(4_000)), 1), 100)
+            .unwrap();
+        assert_eq!(sent(live), None);
+        let behind = source
+            .apply(local_state(station(false, Some(30_000)), 1), 200)
+            .unwrap();
+        assert_eq!(sent(behind), Some(30_000));
+        let paused = State {
+            playing: false,
+            ..station(false, Some(30_000))
+        };
+        source.apply(local_state(paused, 1), 300).unwrap();
+        assert_eq!(
+            sent(source.apply(Event::Tick, 10_300).unwrap()),
+            Some(40_000)
         );
     }
 

@@ -46,8 +46,11 @@ final class HandoffAppPlayback: HandoffPlayback {
             // it has given up with nothing left to play (Retry), so a Mac that plays on keeps
             // the controls.
             state.playing = radio.isRendering && !radio.needsRetry
+            // Behind live, how far: what this iPhone's own bar shows.
+            let behind = UInt64(max(0, radio.behindLive * 1_000))
             state.radio = HandoffRadio(station_id: station.url, station_name: station.name, live: radio.isLive,
-                                       logo: HandoffRadio.fetchable(station.logo))
+                                       logo: HandoffRadio.fetchable(station.logo),
+                                       behind_ms: radio.isLive || behind == 0 ? nil : behind)
         } else if let index = player.currentIndex, let track = player.currentTrack {
             key = [2, player.playbackInstance]
             state.idle = false
