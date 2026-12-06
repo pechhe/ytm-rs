@@ -189,6 +189,23 @@ public final class DjDeckFilterHandle {
 
 // MARK: - Shared SQLite + Smart Playlists + DJ Store
 
+/// A smart playlist's row in Library: how many songs it matches, and the distinct covers
+/// among them, in order, four at most (its mosaic).
+public struct SmartPlaylistPreview: Hashable, Sendable {
+    public let count: Int
+    public let covers: [String]
+
+    nonisolated init(_ matches: [TrackRecordDTO]) {
+        count = matches.count
+        var covers: [String] = []
+        for url in matches.lazy.compactMap(\.art_url) where !covers.contains(url) {
+            covers.append(url)
+            if covers.count == 4 { break }
+        }
+        self.covers = covers
+    }
+}
+
 @MainActor
 public final class YtmCoreStore: ObservableObject {
     private var handle: OpaquePointer?
@@ -207,6 +224,13 @@ public final class YtmCoreStore: ObservableObject {
     /// The latest working-out of `albumSections`: an earlier one that ends later is dropped.
     private var albumSectionsRound = 0
     @Published private(set) var radioImportRevision = 0
+    /// Each smart playlist's row, by its id: worked out off the main thread when songs,
+    /// smart playlists or the account change, so Library only reads them.
+    @Published public private(set) var smartPlaylistPreviews: [String: SmartPlaylistPreview] = [:]
+    /// The latest working-out of `smartPlaylistPreviews`: an earlier one that ends later is dropped.
+    private var smartPreviewsRound = 0
+    /// The account the previews are worked out for (`YTMClient.smartPlaylistAccountScope`).
+    private var smartPlaylistScope: String?
 
     public init(directory: URL? = nil) {
         let dir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -340,6 +364,38 @@ public final class YtmCoreStore: ObservableObject {
         smartPlaylists = fetchSmartPlaylists()
         folders = fetchFolders()
         refreshAlbums()
+        refreshSmartPlaylistPreviews()
+    }
+
+    // MARK: - Smart playlist previews
+
+    /// The account signed in, by its smart playlist scope: its songs are the ones the
+    /// previews count, as a smart playlist's page does.
+    public func setSmartPlaylistAccountScope(_ scope: String?) {
+        guard scope != smartPlaylistScope else { return }
+        smartPlaylistScope = scope
+        refreshSmartPlaylistPreviews()
+    }
+
+    private func refreshSmartPlaylistPreviews() {
+        let playlists = smartPlaylists.compactMap { sp in encodeJSON(sp).map { (id: sp.id, json: $0) } }
+        let scope = smartPlaylistScope
+        smartPreviewsRound += 1
+        let round = smartPreviewsRound
+        Task {
+            let previews = await offMain { handle in
+                var out: [String: SmartPlaylistPreview] = [:]
+                for playlist in playlists {
+                    let ptr = playlist.json.withCString { json in
+                        if let scope { return scope.withCString { ytm_core_evaluate_smart_playlist_json(handle, json, false, $0) } }
+                        return ytm_core_evaluate_smart_playlist_json(handle, json, false, nil)
+                    }
+                    out[playlist.id] = SmartPlaylistPreview(Self.decodeCore([TrackRecordDTO].self, ptr) ?? [])
+                }
+                return out
+            }
+            if round == smartPreviewsRound, let previews { smartPlaylistPreviews = previews }
+        }
     }
 
     // MARK: - Album lists

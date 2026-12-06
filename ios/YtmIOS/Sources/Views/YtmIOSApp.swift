@@ -31,6 +31,10 @@ struct YtmIOSApp: App {
                     if phase == .active, old != .active { alerts.reschedule() }
                     if phase == .background { RadioAlerts.scheduleBackgroundRefresh() }
                 }
+                // Library's smart playlist rows count the account's songs, as their pages do.
+                .onChange(of: client.smartPlaylistAccountScope, initial: true) { _, scope in
+                    store.setSmartPlaylistAccountScope(scope)
+                }
                 .onAppear {
                     player.bind(store: store, client: client)
                     if Self.libraryDirectory == nil { store.removeRadioFixtures() }
@@ -108,7 +112,7 @@ enum Fixtures {
 
 /// Screenshot runs, without signing in or playing audio: `-YtmDemo YES` fills the fixtures
 /// library with real songs' covers and opens Now Playing; `-YtmDemoTrack N` picks the song,
-/// `-YtmDemoPanel library|playlist|albums|albumlist|albumeditor|smart|search|settings|radio|menu|dj|queue` what's open,
+/// `-YtmDemoPanel home|library|playlist|smart|albums|albumlist|albumeditor|search|settings|radio|menu|dj|queue` what's open,
 /// and `-YtmDemoRadio YES` tunes in the first station too, which plays over the song;
 /// `-YtmDemoCapture YES` switches "What's this song?" on, and `-YtmDemoRewind YES` goes back
 /// 30 s once 40 s are held; `-YtmDemoScrub YES` instead, from 40 s in, pauses, plays, goes
@@ -172,7 +176,7 @@ enum Demo {
     static var area: Area? {
         guard isOn else { return nil }
         switch panel {
-        case "smart": return .smart
+        case "home": return .home
         case "search": return .search
         case "radio": return .radio
         default: return .library
@@ -230,12 +234,84 @@ enum Demo {
             }
         }
         client.showDemoSearch(Array(inputs.reversed().prefix(5)))
+        seedHome(client: client, inputs: inputs)
         store.upsertSmartPlaylist(SmartPlaylistDTO(
             id: "smart-demo", name: "Loved Lately", match_all: true,
             rules: [SmartRuleNodeDTO(SmartRuleDTO(field: "PlayCount", op: "GreaterOrEqual", value: "0"))],
             sort_by: "Title", sort_desc: false, limit: 100, ytm_mirror_playlist_id: nil, created_at: 0, updated_at: 0
         ))
         seedAlbums(store: store)
+    }
+
+    /// Home as YouTube Music fills it for an account (`-YtmDemoPanel home`): mood chips,
+    /// Listen again's songs, release, playlist and artist, Quick picks' songs, and mixes.
+    @MainActor private static func seedHome(client: YTMClient, inputs: [TrackInputDTO]) {
+        let tracks = inputs.map { t in
+            YtmTrack(videoId: t.video_id, title: t.title, artist: t.artist, album: t.album, durationSecs: t.duration_secs,
+                     artURL: t.art_url, setVideoId: nil)
+        }
+        func big(_ url: String?) -> String? { url.map { Artwork.sized($0, px: 544) } }
+        func card(_ track: YtmTrack) -> YtmHomeCard {
+            YtmHomeCard(title: track.title, subtitle: "Song • \(track.artist)", artURL: big(track.artURL), target: .song(track),
+                        artist: track.artist, artistId: nil)
+        }
+        let titles = ["Relax", "Energize", "Party", "Focus", "Feel good", "Workout"]
+        // As YouTube Music sends them: a selected chip's params are the ones that clear it.
+        func chips(selected: String?) -> [YtmHomeChip] {
+            titles.map { title in
+                let params = "demo-\(title.lowercased())"
+                return YtmHomeChip(title: title, params: params == selected ? nil : params, selected: params == selected)
+            }
+        }
+        let listenAgain: [YtmHomeCard] = [
+            card(tracks[0]),
+            YtmHomeCard(title: tracks[2].album ?? "", subtitle: "Single • \(tracks[2].artist) • 2000", artURL: big(tracks[2].artURL),
+                        target: .album(browseId: "MPREb_demo2", playlistId: nil), artist: tracks[2].artist, artistId: nil),
+            YtmHomeCard(title: tracks[4].artist, subtitle: "Artist", artURL: big(tracks[4].artURL), target: .artist("UCdemoKaytranada"),
+                        artist: nil, artistId: nil),
+            YtmHomeCard(title: "Late Night Drives", subtitle: "Playlist • Henry", artURL: big(tracks[0].artURL), target: .playlist("PLdemo1"),
+                        artist: nil, artistId: nil),
+            card(tracks[5]),
+            card(tracks[6]),
+        ]
+        let mixes: [YtmHomeCard] = [
+            YtmHomeCard(title: "Warm-up", subtitle: "Playlist • Henry • 5 songs", artURL: big(tracks[4].artURL), target: .playlist("PLdemo2"),
+                        artist: nil, artistId: nil),
+            YtmHomeCard(title: "Liked Music", subtitle: "Auto playlist", artURL: big(tracks[1].artURL), target: .playlist("LM"),
+                        artist: nil, artistId: nil),
+            YtmHomeCard(title: "Late Night Drives", subtitle: "Playlist • Henry • 8 songs", artURL: big(tracks[7].artURL), target: .playlist("PLdemo1"),
+                        artist: nil, artistId: nil),
+        ]
+        let shelves = [
+            YtmHomeShelf(id: "listen-again", title: "Listen again", strapline: "HENRY", kind: .cards(listenAgain)),
+            YtmHomeShelf(id: "quick-picks", title: "Quick picks", strapline: nil, kind: .songs(tracks, rows: 4)),
+            YtmHomeShelf(id: "mixes", title: "Your playlists", strapline: nil, kind: .cards(mixes)),
+        ]
+        // Read as YouTube Music's pages are, after a moment: more shelves after the first
+        // page; Focus has none; Party fails the first time it's asked for (Try Again then
+        // brings it); Relax comes quickly and Energize slowly, so one tapped before the other
+        // is an earlier load ending first.
+        var partyAsked = false
+        client.showDemoHome { params, continuation in
+            let wait: Duration = params == "demo-energize" ? .seconds(3) : params == "demo-relax" ? .seconds(1) : .milliseconds(400)
+            try await Task.sleep(for: wait)
+            if continuation != nil {
+                return YtmHomePage(chips: [], shelves: [
+                    YtmHomeShelf(id: "mixed-for-you", title: "Mixed for you", strapline: nil, kind: .cards(mixes.reversed())),
+                ], continuation: nil)
+            }
+            switch params {
+            case nil:
+                return YtmHomePage(chips: chips(selected: nil), shelves: shelves, continuation: "demo-more")
+            case "demo-focus":
+                return YtmHomePage(chips: chips(selected: params), shelves: [], continuation: nil)
+            case "demo-party" where !partyAsked:
+                partyAsked = true
+                throw URLError(.notConnectedToInternet)
+            default:
+                return YtmHomePage(chips: chips(selected: params), shelves: Array(shelves.reversed()), continuation: nil)
+            }
+        }
     }
 
     /// The songs' albums saved over the last year, with stars and genres as a Mac sync

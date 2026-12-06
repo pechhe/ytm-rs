@@ -378,7 +378,7 @@ public final class YTMAPI: @unchecked Sendable {
     /// The songs of a playlist (`LM`: Liked Music), in order, and whether it's the
     /// account's own (its page has the editable header), so songs can come out of it.
     public func playlistTracks(_ id: String) async throws -> (tracks: [YtmTrack], own: Bool) {
-        let (first, rows) = try await browsePages("VL" + id)
+        let (first, rows) = try await browsePages(Self.playlistPage(id))
         let own = Self.dig(first, ["contents", "twoColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents", 0, "musicEditablePlaylistDetailHeaderRenderer"]) != nil
         return (Self.tracks(in: rows), own)
     }
@@ -888,4 +888,220 @@ extension YTMAPI {
 
 extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+// MARK: - Home (`src/ytm.rs`: `home`, `home_more`, `parse_home`, `shelf`, `two_row`)
+
+/// One of Home's mood chips ("Relax", "Energize"). Tapped, Home loads with its `params`:
+/// a selected chip's are the ones that clear it (its deselect command's), as on the Mac.
+public struct YtmHomeChip: Identifiable, Hashable, Sendable {
+    public var id: String { title }
+    public let title: String
+    public let params: String?
+    public let selected: Bool
+}
+
+/// What a Home card opens.
+public enum YtmHomeTarget: Hashable, Sendable {
+    /// A song shown as a card: it plays.
+    case song(YtmTrack)
+    /// A release's page (`MPREb_…`), with the playlist it plays from when the card says.
+    case album(browseId: String, playlistId: String?)
+    /// A playlist, by its own id: never the page's `VL…`.
+    case playlist(String)
+    /// An artist's page (`UC…`).
+    case artist(String)
+}
+
+/// A square card in a Home shelf (round for an artist).
+public struct YtmHomeCard: Identifiable, Hashable, Sendable {
+    public var id: String {
+        switch target {
+        case let .song(t): "song:\(t.videoId)"
+        case let .album(id, _): "album:\(id)"
+        case let .playlist(id): "playlist:\(id)"
+        case let .artist(id): "artist:\(id)"
+        }
+    }
+    public let title: String
+    /// Its line, as YouTube Music writes it ("Album • Tame Impala • 2015").
+    public let subtitle: String
+    public let artURL: String?
+    public let target: YtmHomeTarget
+    /// The first artist the line credits, and their page when it's linked.
+    public let artist: String?
+    public let artistId: String?
+
+    public var round: Bool { if case .artist = target { true } else { false } }
+}
+
+/// One of Home's shelves: cards in a row, or songs in columns (Quick picks).
+public struct YtmHomeShelf: Identifiable, Hashable, Sendable {
+    public enum Kind: Hashable, Sendable {
+        case cards([YtmHomeCard])
+        /// Songs laid out `rows` to a column.
+        case songs([YtmTrack], rows: Int)
+    }
+
+    /// Its title and first item, so a shelf a later page repeats is told apart from a new one.
+    public let id: String
+    public let title: String
+    /// The small line over the title (the account's name over Listen again).
+    public let strapline: String?
+    public let kind: Kind
+}
+
+/// A page of Home: chips (the first page only), shelves, and the token for more.
+public struct YtmHomePage: Hashable, Sendable {
+    public let chips: [YtmHomeChip]
+    public let shelves: [YtmHomeShelf]
+    public let continuation: String?
+}
+
+extension YtmTrack: Sendable {}
+
+extension YTMAPI {
+    /// Home (`FEmusic_home`), filtered by a chip's `params`; or, given `continuation`, its
+    /// next shelves.
+    public func home(params: String? = nil, continuation: String? = nil) async throws -> YtmHomePage {
+        if let continuation {
+            return Self.homePage(try await call("browse", ["continuation": continuation]))
+        }
+        var body: [String: Any] = ["browseId": "FEmusic_home"]
+        if let params { body["params"] = params }
+        return Self.homePage(try await call("browse", body))
+    }
+
+    /// The page a playlist's songs are read from: `VL` and its id, once, whichever was given.
+    static func playlistPage(_ id: String) -> String {
+        id.hasPrefix("VL") ? id : "VL" + id
+    }
+
+    /// A Home response, first page or continuation. As the Mac reads it: no Podcasts chip
+    /// (podcasts aren't played here), and no videos, nor a shelf left empty without them.
+    static func homePage(_ json: [String: Any]) -> YtmHomePage {
+        if let more = dig(json, ["continuationContents", "sectionListContinuation"]) as? [String: Any] {
+            return YtmHomePage(chips: [], shelves: homeShelves(more["contents"]), continuation: homeContinuation(more))
+        }
+        let section = (dig(json, ["contents", "singleColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer"]) as? [String: Any]) ?? [:]
+        let chips = ((dig(section, ["header", "chipCloudRenderer", "chips"]) as? [[String: Any]]) ?? []).compactMap { chip -> YtmHomeChip? in
+            guard let c = chip["chipCloudChipRenderer"] as? [String: Any], !isPodcastsChip(c) else { return nil }
+            let title = runsText(c["text"])
+            guard !title.isEmpty else { return nil }
+            let selected = c["isSelected"] as? Bool ?? false
+            // A selected chip's own endpoint selects it again; deselected, the feed is Home's own.
+            let endpoint = selected ? c["onDeselectedCommand"] : c["navigationEndpoint"]
+            return YtmHomeChip(title: title, params: dig(endpoint, ["browseEndpoint", "params"]) as? String, selected: selected)
+        }
+        return YtmHomePage(chips: chips, shelves: homeShelves(section["contents"]), continuation: homeContinuation(section))
+    }
+
+    /// Home's Podcasts chip: by its title in English, and in any language by what it selects
+    /// (`ggNC`, then 8 characters a chip; `SgQIDBAD` is chip 12, Podcasts, selected).
+    private static func isPodcastsChip(_ c: [String: Any]) -> Bool {
+        if runsText(c["text"]) == "Podcasts" { return true }
+        guard let params = dig(c, ["navigationEndpoint", "browseEndpoint", "params"]) as? String, params.hasPrefix("ggNC") else { return false }
+        let entries = Array(params.dropFirst(4))
+        return stride(from: 0, to: entries.count, by: 8).contains { String(entries[$0..<min($0 + 8, entries.count)]) == "SgQIDBAD" }
+    }
+
+    private static func homeContinuation(_ section: [String: Any]) -> String? {
+        dig(section, ["continuations", 0, "nextContinuationData", "continuation"]) as? String
+    }
+
+    private static func homeShelves(_ contents: Any?) -> [YtmHomeShelf] {
+        ((contents as? [[String: Any]]) ?? []).compactMap { homeShelf($0["musicCarouselShelfRenderer"] as? [String: Any]) }
+    }
+
+    private static func homeShelf(_ r: [String: Any]?) -> YtmHomeShelf? {
+        guard let r else { return nil }
+        let header = dig(r, ["header", "musicCarouselShelfBasicHeaderRenderer"])
+        let title = runsText(dig(header, ["title"]))
+        guard !title.isEmpty else { return nil }
+        let strapline = runsText(dig(header, ["strapline"])).nilIfEmpty
+        let items = ((r["contents"] as? [[String: Any]]) ?? []).filter { !isVideo($0) }
+        if items.contains(where: { $0["musicResponsiveListItemRenderer"] != nil }) {
+            let songs = items.compactMap { ($0["musicResponsiveListItemRenderer"] as? [String: Any]).flatMap(homeSong) }
+            guard let first = songs.first else { return nil }
+            let rows = (r["numItemsPerColumn"] as? String).flatMap(Int.init) ?? (r["numItemsPerColumn"] as? Int) ?? 4
+            return YtmHomeShelf(id: "\(title)|\(first.videoId)", title: title, strapline: strapline, kind: .songs(songs, rows: max(1, rows)))
+        }
+        let cards = items.compactMap { ($0["musicTwoRowItemRenderer"] as? [String: Any]).flatMap(homeCard) }
+        guard let first = cards.first else { return nil }
+        return YtmHomeShelf(id: "\(title)|\(first.id)", title: title, strapline: strapline, kind: .cards(cards))
+    }
+
+    /// A video of any kind (an official music video, a channel's upload), not a song: only
+    /// where the item itself plays, since a playlist card can hold its first video's type.
+    private static func isVideo(_ item: [String: Any]) -> Bool {
+        let two = item["musicTwoRowItemRenderer"], row = item["musicResponsiveListItemRenderer"]
+        let own: [Any?] = [dig(two, ["navigationEndpoint"]), dig(row, ["overlay"]), dig(row, ["flexColumns", 0]), item["navigationEndpoint"]]
+        let videoTypes: Set<String> = ["MUSIC_VIDEO_TYPE_OMV", "MUSIC_VIDEO_TYPE_UGC", "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"]
+        return own.lazy.compactMap { $0.flatMap(firstVideoType) }.first.map(videoTypes.contains) ?? false
+    }
+
+    private static func firstVideoType(_ node: Any) -> String? {
+        if let d = node as? [String: Any] {
+            if let t = d["musicVideoType"] as? String { return t }
+            return d.values.lazy.compactMap(firstVideoType).first
+        }
+        if let a = node as? [Any] { return a.lazy.compactMap(firstVideoType).first }
+        return nil
+    }
+
+    /// A song row on Home: the artists in the second column (then " • " and plays), the
+    /// album in the third, as a link. Artists without links are read as any row's are.
+    static func homeSong(_ item: [String: Any]) -> YtmTrack? {
+        guard let t = track(item) else { return nil }
+        let cols = ((item["flexColumns"] as? [[String: Any]]) ?? []).map {
+            (dig($0, ["musicResponsiveListItemFlexColumnRenderer", "text", "runs"]) as? [[String: Any]]) ?? []
+        }
+        let byline = cols.count > 1 ? cols[1] : []
+        let credit = credit(in: byline)
+        // Unlinked, the credit is the line as a row reads it: every artist, without "Song".
+        let artist = credit.names.isEmpty ? t.artist : credit.names.joined(separator: ", ")
+        let album = cols.dropFirst().joined().first { browse($0)?.type == "MUSIC_PAGE_TYPE_ALBUM" }?["text"] as? String
+        return YtmTrack(videoId: t.videoId, title: t.title, artist: artist, album: album, durationSecs: t.durationSecs, artURL: t.artURL,
+                        setVideoId: nil, artistId: credit.artistId, firstArtist: credit.names.first)
+    }
+
+    /// A card on Home: a song, a release, a playlist or an artist; anything else is left out.
+    static func homeCard(_ r: [String: Any]) -> YtmHomeCard? {
+        let title = runsText(r["title"])
+        guard !title.isEmpty else { return nil }
+        let subtitle = runsText(r["subtitle"])
+        let byline = (dig(r, ["subtitle", "runs"]) as? [[String: Any]]) ?? []
+        let credit = credit(in: byline)
+        let art = thumbs(r["thumbnailRenderer"]).last?["url"] as? String
+        let nav = r["navigationEndpoint"]
+        let target: YtmHomeTarget
+        if let videoId = dig(nav, ["watchEndpoint", "videoId"]) as? String {
+            // "Song • Artist" or the artists alone: the line without the kind.
+            let artist = credit.names.isEmpty
+                ? subtitle.components(separatedBy: " • ").first { !["Song", "Video", "Episode"].contains($0) } ?? ""
+                : credit.names.joined(separator: ", ")
+            target = .song(YtmTrack(videoId: videoId, title: title, artist: artist, album: nil, durationSecs: nil, artURL: art,
+                                    setVideoId: nil, artistId: credit.artistId, firstArtist: credit.names.first))
+        } else if let list = dig(nav, ["watchPlaylistEndpoint", "playlistId"]) as? String {
+            target = .playlist(list.hasPrefix("VL") ? String(list.dropFirst(2)) : list)
+        } else if let page = browse(r) {
+            switch page.type {
+            case "MUSIC_PAGE_TYPE_ALBUM", "MUSIC_PAGE_TYPE_AUDIOBOOK":
+                let plays = dig(r, ["thumbnailOverlay", "musicItemThumbnailOverlayRenderer", "content", "musicPlayButtonRenderer",
+                                    "playNavigationEndpoint", "watchPlaylistEndpoint", "playlistId"]) as? String
+                target = .album(browseId: page.id, playlistId: plays)
+            case "MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL":
+                target = .artist(page.id)
+            case "MUSIC_PAGE_TYPE_LIBRARY_ARTIST":
+                target = .artist(page.id.hasPrefix("MPLA") ? String(page.id.dropFirst(4)) : page.id)
+            case "MUSIC_PAGE_TYPE_PLAYLIST":
+                target = .playlist(page.id.hasPrefix("VL") ? String(page.id.dropFirst(2)) : page.id)
+            default:
+                return nil
+            }
+        } else {
+            return nil
+        }
+        return YtmHomeCard(title: title, subtitle: subtitle, artURL: art, target: target, artist: credit.names.first, artistId: credit.artistId)
+    }
 }
