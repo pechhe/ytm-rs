@@ -249,7 +249,6 @@ radio-shazam-busy = Shazam asked us to wait. Trying again shortly.
 radio-shazam-offline = Can't reach Shazam.
 radio-shazam-no-answer = Shazam didn't answer.
 radio-captured-none = Nothing captured yet. Play a station and turn on What's this song?
-radio-just-identified = Just identified · { $time } · { $station }
 radio-unsure-match = closest YouTube Music match
 radio-remove = Remove
 radio-like = Like
@@ -268,27 +267,20 @@ radio-add = Add
 ## Radio views
 
 radio-view-on-air = On air
-radio-view-stations = Stations
-radio-view-tape = Tape
 radio-view-nts = NTS
 radio-add-url-hint = https://…/stream
-radio-tape-empty = No songs on the tape yet. Turn on What's this song?
 radio-whats-this = What's this song?
 radio-whats-this-tip = Identify each song as it comes on
 radio-identifying = Identifying songs
 radio-listening = Listening to the last 12 seconds…
 radio-heard = Heard on the radio
-radio-result = Heard at { $time } on { $station }
 radio-held = Rewinds as far as { $time } ({ $length } held of 3 hours)
 radio-held-short = { $length } held
 radio-live = Live
-radio-live-at = Live at { $time }
 radio-behind-short = { $time } behind
 radio-behind-at = { $time } behind live, aired at { $at }
 radio-your-stations = Your stations
 radio-search-hint = Search 50,000 stations
-radio-add-stream = Add a stream
-radio-found = Stations found
 radio-not-held = Not recorded yet
 radio-save = Save station
 radio-hours = { $h } h { $m } min
@@ -348,7 +340,6 @@ radio-following = Following
 radio-follow-tip = Get a notification when { $show } is on
 radio-unfollow-tip = Stop notifications for { $show }
 radio-following-title = Following
-radio-following-none = Follow a show from On air to get a notification when it starts.
 radio-following-next = Next: { $when } on { $station }
 # When a followed show is next on, in "Next: …": its day, date and time. $weekday is
 # radio-weekday-short's, $month radio-month-short's, $day the day of the month and $time

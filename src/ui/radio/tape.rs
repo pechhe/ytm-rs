@@ -1,173 +1,97 @@
-//! Tape: the three hours the buffer holds are the page. Songs captured are
-//! pinned on it by their covers at the moment they aired, a press on one goes back to it,
-//! and "What's this song?" pins its answer where playback is. Stations are a row of chips.
+//! The tape: the three hours the buffer holds, drawn straight on the page under the
+//! station on. Songs captured are pinned on it by their covers at the moment they aired,
+//! a press on one goes back to it, and "What's this song?" pins its answer where playback
+//! is. The station's shows run along under it.
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
 
 use super::*;
 
-pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    let accent = app.accent_color();
-    ui.add_space(6.0);
-    station_chips(app, ui, snap);
-    if app.radio_ui.finding {
-        ui.add_space(12.0);
-        super::super::pages::settings_card(ui, |ui| {
-            ui.add_space(12.0);
-            ui.horizontal_top(|ui| {
-                let w = ui.available_width();
-                ui.vertical(|ui| {
-                    ui.set_width(w * 0.58);
-                    search_field(app, ui, w * 0.58 - 112.0);
-                    ui.add_space(6.0);
-                    search_results(app, ui);
-                });
-                ui.add_space(w * 0.06);
-                ui.vertical(|ui| {
-                    ui.set_width(w * 0.36);
-                    ui.label(RichText::new(crate::tr!("radio-add-url")).font(theme::semibold(13.5)).color(theme::text()));
-                    ui.add_space(6.0);
-                    stream_fields(app, ui);
-                });
-            });
-            ui.add_space(12.0);
-        });
-    }
-    ui.add_space(22.0);
-    if snap.station.is_none() {
-        dim(ui, crate::tr!("radio-pick"), 14.0);
-    } else {
-        header(app, ui, snap);
-        ui.add_space(10.0);
-        if let Some(status) = capture_status(snap) {
-            dim(ui, &status, 13.0);
-            ui.add_space(8.0);
-        }
-        tape(app, ui, snap, accent);
-    }
-    if !app.radio_ui.history.rows.is_empty() {
-        ui.add_space(30.0);
-        heading(ui, crate::tr!("radio-heard"));
-        ui.add_space(6.0);
-        capture_list(app, ui, snap, 0);
-    }
+/// A pin's cover.
+const PIN: f32 = 46.0;
+/// From a pin's cover down to the band.
+const STEM: f32 = 18.0;
+/// From one lane of pins up to the next.
+const LANE: f32 = PIN + 26.0;
+/// Above the top lane, clear of what's over the tape.
+const HEADROOM: f32 = 8.0;
+/// The line naming a pin, over the lanes.
+const CARD: f32 = 32.0;
+/// The most room a title, or the artist and time after it, gets in that line.
+const CARD_TEXT: f32 = 190.0;
+/// The band itself, and the clock under it.
+const BAND: f32 = 64.0;
+const AXIS: f32 = 30.0;
+
+/// How many lanes of pins there are, from each pin's place along the tape, oldest first:
+/// a pin too near the one before it in the lower lane goes in the upper.
+fn lanes_used(xs: impl Iterator<Item = f32>) -> usize {
+    let mut last = [f32::MIN; 2];
+    xs.map(|x| lane_of(x, &mut last) + 1).max().unwrap_or(0)
 }
 
-/// A station's chip: its logo (or its tile, where it has none) before its name, the one
-/// on filled like a selected chip.
-fn logo_chip(ui: &mut Ui, station: &Station, on: bool) -> egui::Response {
-    const LOGO: f32 = 20.0;
-    const PAD: f32 = 7.0;
-    let chips = &crate::preset::active().app.chip_look;
-    let weight = if on { chips.selected_weight.unwrap_or(chips.weight) } else { chips.weight };
-    let text = widgets::galley(ui, &station.name, theme::weighted(weight, 13.5), Color32::PLACEHOLDER, f32::INFINITY);
-    let (rect, resp) = ui.allocate_exact_size(vec2(PAD + LOGO + PAD + text.size().x + 14.0, chips.height), Sense::click());
-    let resp = widgets::named(resp, &station.name).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-    let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), on, 0.2);
-    let look = crate::preset::active();
-    let radius = look.app.chip_radius.unwrap_or((look.chrome.radius * 0.55).clamp(4.0, 17.0));
-    let off = theme::glass(chips.fill.unwrap_or(0.09) + chips.hover.unwrap_or(0.06) * h);
-    ui.painter().rect_filled(rect, radius, theme::lerp_color(off, theme::text(), s));
-    widgets::focus_ring(ui, &resp, rect, radius);
-    let logo = Rect::from_min_size(pos2(rect.left() + PAD, rect.center().y - LOGO / 2.0), vec2(LOGO, LOGO));
-    station_art(ui, logo, &station.name, Art::of(station, on));
-    let fg = theme::lerp_color(theme::text(), theme::on_text(), s);
-    ui.painter().galley(pos2(logo.right() + PAD, rect.center().y - text.size().y / 2.0), text, fg);
-    resp
+/// The lane for a pin at `x`: the lower (0) unless the last pin there would touch it.
+fn lane_of(x: f32, last: &mut [f32; 2]) -> usize {
+    let lane = if x - last[0] > PIN + 8.0 { 0 } else { 1 };
+    last[lane] = x;
+    lane
 }
 
-fn station_chips(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    let on_url = snap.station.as_ref().map(|s| s.url.clone());
-    let mut pick = None;
-    let mut remove = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        for s in all_stations(app) {
-            let on = on_url.as_deref() == Some(&s.url);
-            // Its logo before its name, or its tile where it has none.
-            let response = logo_chip(ui, &s, on);
-            if s.added {
-                widgets::right_click_menu(&response).show(|ui| {
-                    widgets::menu_body(ui, 180.0);
-                    if widgets::menu_action(ui, Some(icon::X), crate::tr!("radio-remove")) {
-                        remove = Some(s.url.clone());
-                    }
-                });
-            }
-            if response.clicked() {
-                pick = Some(s);
-            }
-        }
-        ui.add_space(4.0);
-        let open = app.radio_ui.finding;
-        if pill(ui, crate::tr!("radio-find"), Some(if open { icon::X } else { icon::SEARCH }), false).clicked() {
-            app.radio_ui.finding = !open;
-        }
-    });
-    if let Some(url) = remove {
-        remove_station(app, &url);
-    } else if let Some(s) = pick {
-        pick_station(app, snap, s);
-    }
+/// The room over the band for `lanes` of pins, with the line naming a pin over them.
+fn pins_height(lanes: usize) -> f32 {
+    if lanes == 0 { 0.0 } else { CARD + HEADROOM + PIN + (lanes - 1) as f32 * LANE + STEM + 8.0 }
 }
 
-fn header(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-    let art = Rect::from_min_size(rect.min, vec2(64.0, 64.0));
-    let name = station_name(snap);
-    on_air_art(ui, art, snap, shows::heard(snap));
-    let x = art.right() + 18.0;
-    let compact = rect.width() < 655.0;
-    let tw = rect.right() - x - if compact { 0.0 } else { 450.0 };
-    widgets::text_at(ui, pos2(x, rect.top() + 6.0), &name, theme::bold(26.0), theme::text(), tw);
-    widgets::text_at(ui, pos2(x, rect.top() + 40.0), &on_air(snap), theme::regular(14.5), theme::text_dim(), tw);
-    let mut row = if compact {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
-        ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)))
-    } else {
-        ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 450.0, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)))
-    };
-    row.spacing_mut().item_spacing.x = 8.0;
-    ask(app, &mut row, snap);
-    let (label, glyph) = if failed(snap) { (crate::tr!("ui-try-again"), icon::PLAY) } else if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
-    if pill(&mut row, label, Some(glyph), false).clicked() {
-        toggle_pause(app, snap);
-    }
-    if widgets::icon_button(&mut row, icon::X, 16.0, crate::tr!("radio-stop"), false).clicked() {
-        stop(app);
-    }
+/// A pin's cover: over its moment, kept inside the tape at either end.
+fn pin_cover(x: f32, lane: usize, tape: egui::Rangef, band_top: f32) -> Rect {
+    let cx = x.clamp(tape.min + PIN / 2.0, (tape.max - PIN / 2.0).max(tape.min + PIN / 2.0));
+    let top = band_top - 8.0 - STEM - PIN - lane as f32 * LANE;
+    Rect::from_min_size(pos2(cx - PIN / 2.0, top), vec2(PIN, PIN))
 }
 
-fn pin_card(cover: Rect, inner: Rect) -> Rect {
-    let w = inner.width().clamp(0.0, 250.0);
-    let left = (cover.center().x - w / 2.0).clamp(inner.left(), inner.right() - w);
-    Rect::from_min_size(pos2(left, cover.top() - 62.0), vec2(w, 52.0))
+/// The line naming a pin: `width` wide along the tape's `top`, over its cover.
+fn pin_card(cover: Rect, tape: egui::Rangef, top: f32, width: f32) -> Rect {
+    let w = width.min(tape.span());
+    let left = (cover.center().x - w / 2.0).clamp(tape.min, tape.max - w);
+    Rect::from_min_size(pos2(left, top), vec2(w, CARD))
 }
 
+/// Whether the pointer is on a pin, its card, or the way straight up from one to the other:
+/// no wider than the cover, so the pins beside it can still be reached.
 fn over_pin_card(pointer: egui::Pos2, cover: Rect, card: Rect) -> bool {
-    // Bridge the gap without swallowing adjacent covers beside this pin.
     card.contains(pointer) || cover.expand(4.0).contains(pointer)
-        || ((card.bottom()..=cover.top()).contains(&pointer.y) && cover.union(card).x_range().contains(pointer.x))
+        || ((card.bottom()..=cover.top()).contains(&pointer.y) && cover.expand(4.0).x_range().contains(pointer.x))
+}
+
+/// How wide the line naming `c` is: its title, its artist and when it aired, and a button.
+fn card_width(ui: &Ui, c: &RadioCapture) -> f32 {
+    let title = widgets::galley(ui, &c.title, theme::semibold(13.5), Color32::PLACEHOLDER, CARD_TEXT).size().x;
+    let meta = widgets::galley(ui, &card_meta(c), theme::regular(12.5), Color32::PLACEHOLDER, CARD_TEXT).size().x;
+    14.0 + title + 10.0 + meta + 44.0
+}
+
+fn card_meta(c: &RadioCapture) -> String {
+    format!("{}  ·  {}", c.artist, clock(c.heard_at_ms))
 }
 
 /// The tape: three hours to live, what's held of them, the songs on it and where playback is.
-fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
+pub(super) fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     let Some((from, live)) = snap.span else {
         nothing_held(ui, snap);
         return;
     };
     let Some(drawn) = drawn(app, ui, snap) else { return };
     let start = drawn.live - HOLDS_MS;
+    let width = ui.available_width();
+    // Room over the band only for the pins there are, opening as the first one lands.
+    let lanes = lanes_used(app.radio_ui.history.pins(snap).map(|c| width * drawn.hours(c.raw.heard_at_ms)));
+    let pins_h = theme::anim(ui.ctx(), "radio-tape-pins", pins_height(lanes), 0.2);
     // The station's shows get a lane of their own under the clock.
     let show_lane = if shows::on_tape(snap, start, drawn.live) { 34.0 } else { 0.0 };
-    let (panel, _) = ui.allocate_exact_size(vec2(ui.available_width(), 300.0 + show_lane), Sense::hover());
-    widgets::fill_rounded(ui, panel, theme::card_radius().max(14.0), theme::glass_panel(0.04));
-    let inner = panel.shrink2(vec2(24.0, 18.0));
+    let (inner, _) = ui.allocate_exact_size(vec2(width, pins_h + BAND + 8.0 + AXIS + show_lane), Sense::hover());
     // Lanes, top to bottom: pins, the band, the clock, the shows.
-    let pins = Rect::from_min_max(inner.min, pos2(inner.right(), inner.top() + 150.0));
-    let band = Rect::from_min_max(pos2(inner.left(), pins.bottom() + 8.0), pos2(inner.right(), pins.bottom() + 72.0));
-    let axis = Rect::from_min_max(pos2(inner.left(), band.bottom() + 8.0), pos2(inner.right(), inner.bottom() - show_lane));
+    let band = Rect::from_min_max(pos2(inner.left(), inner.top() + pins_h), pos2(inner.right(), inner.top() + pins_h + BAND));
+    let axis = Rect::from_min_max(pos2(inner.left(), band.bottom() + 8.0), pos2(inner.right(), band.bottom() + 8.0 + AXIS));
     let lane = Rect::from_min_max(pos2(inner.left(), axis.bottom() + 4.0), inner.max);
     // The tape's one mapping from a moment to x (`Shown::hours`): three hours back from the
     // steadied live end, so the pins, the playhead, the clock and anything else laid along
@@ -212,7 +136,7 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         p.line_segment([pos2(x, axis.top()), pos2(x, axis.top() + if half { 8.0 } else { 4.0 })], egui::Stroke::new(1.0, theme::glass(if half { 0.35 } else { 0.2 })));
         if half && x < axis.right() - 70.0 {
             let g = widgets::galley(ui, &clock(t), theme::regular(12.0), theme::text_dim(), f32::INFINITY);
-            p.galley(pos2(x - g.size().x / 2.0, axis.top() + 12.0), g, theme::text_dim());
+            p.galley(pos2((x - g.size().x / 2.0).max(axis.left()), axis.top() + 12.0), g, theme::text_dim());
         }
         t += quarter;
     }
@@ -231,34 +155,31 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     }
 
     // Pins: each song's cover on a stem down to the band, staggered where they'd touch.
-    let size = 46.0;
+    // One whose lane is still opening waits for its room.
     let hover = ui.input(|i| i.pointer.hover_pos());
     let result = snap.identified.as_deref();
-    let mut lanes: [f32; 2] = [f32::MIN, f32::MIN];
+    let mut last = [f32::MIN; 2];
     let mut tip = None;
     let mut held_tip = None;
     let hover_id = ui.scope_id().with("tape-hover-pin");
     let last_hover = ui.ctx().data(|d| d.get_temp::<String>(hover_id));
-    let mut shown = app.radio_ui.history.pins(snap).peekable();
-    if shown.peek().is_none() {
-        let g = widgets::galley(ui, crate::tr!("radio-tape-empty"), theme::regular(14.0), theme::text_dim(), pins.width());
-        p.galley(pins.center() - g.size() / 2.0, g, theme::text_dim());
-    }
-    for entry in shown {
+    for entry in app.radio_ui.history.pins(snap) {
         let c = &entry.raw;
         let x = x_of(c.heard_at_ms);
-        let lane = if x - lanes[0] > size + 8.0 { 0 } else { 1 };
-        lanes[lane] = x;
-        let top = pins.bottom() - size - 18.0 - lane as f32 * (size + 26.0);
-        let cover = Rect::from_min_size(pos2(x - size / 2.0, top), vec2(size, size));
-        let card = pin_card(cover, inner);
+        let cover = pin_cover(x, lane_of(x - band.left(), &mut last), band.x_range(), band.top());
+        if cover.top() < inner.top() + CARD {
+            continue;
+        }
         let is_result = result == Some(c.id.as_str());
         let retained = last_hover.as_deref() == Some(&c.id) || (last_hover.is_none() && is_result);
         let over_cover = hover.is_some_and(|p| cover.expand(4.0).contains(p));
-        let over_card = retained && hover.is_some_and(|p| over_pin_card(p, cover, card));
+        // Only the pins that could have a card are measured for one.
+        let card = (retained || over_cover || is_result).then(|| pin_card(cover, band.x_range(), inner.top(), card_width(ui, c)));
+        let over_card = retained && card.zip(hover).is_some_and(|(card, p)| over_pin_card(p, cover, card));
         let near = over_cover || over_card;
-        p.line_segment([pos2(x, cover.bottom()), pos2(x, band.top() + 6.0)], egui::Stroke::new(1.5, if near || is_result { theme::text() } else { theme::glass(0.3) }));
-        p.circle_filled(pos2(x, band.top() + 6.0), 3.0, if near || is_result { theme::text() } else { theme::glass(0.5) });
+        let sx = x.clamp(cover.left() + 4.0, cover.right() - 4.0);
+        p.line_segment([pos2(sx, cover.bottom()), pos2(sx, band.top() + 6.0)], egui::Stroke::new(1.5, if near || is_result { theme::text() } else { theme::glass(0.3) }));
+        p.circle_filled(pos2(sx, band.top() + 6.0), 3.0, if near || is_result { theme::text() } else { theme::glass(0.5) });
         match &entry.track {
             Some(t) => widgets::paint_cover(ui, cover, &t.thumbs, theme::thumb_radius(), 1.0),
             None => {
@@ -276,16 +197,17 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
                 acts.push(Act::GoBack(back));
             }
         }
-        // The open card owns its gap and controls, even if they overlap another pin.
+        // The open card owns its way up and its button, even where they cross another pin.
+        let Some(card) = card else { continue };
         if over_card {
-            held_tip = Some((card, entry));
+            held_tip = Some((card, cover, entry));
         } else if over_cover || (is_result && tip.is_none()) {
-            tip = Some((card, entry, over_cover));
+            tip = Some((card, cover, entry, over_cover));
         }
     }
-    let tip = held_tip.map(|(card, c)| (card, c, true)).or(tip);
+    let tip = held_tip.map(|(card, cover, c)| (card, cover, c, true)).or(tip);
     ui.ctx().data_mut(|d| {
-        if let Some((_, entry, true)) = tip {
+        if let Some((_, _, entry, true)) = tip {
             if last_hover.as_deref() != Some(entry.raw.id.as_str()) {
                 d.insert_temp(hover_id, entry.raw.id.clone());
             }
@@ -297,22 +219,25 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     p.line_segment([pos2(px, band.top() - 4.0), pos2(px, band.bottom() + 4.0)], egui::Stroke::new(2.0, theme::text()));
     let label = if snap.asking { crate::tr!("radio-listening").to_owned() } else { clock(pos) };
     bubble(ui, pos2(px.clamp(inner.left() + 40.0, inner.right() - 40.0), band.center().y + 13.0), &label, theme::text(), theme::on_text());
-    // The song hovered (or just found), named beside its pin, to play or keep.
-    if let Some((card, entry, _)) = tip {
+    // The song hovered (or just found), named in a line over its pin, to play or look for.
+    if let Some((card, cover, entry, _)) = tip {
         let c = &entry.raw;
-        let w = card.width();
-        p.rect_filled(card, 10.0, theme::menu_fill_solid());
-        widgets::text_at(ui, pos2(card.left() + 14.0, card.top() + 8.0), &c.title, theme::semibold(13.5), theme::text(), w - 64.0);
-        widgets::text_at(ui, pos2(card.left() + 14.0, card.top() + 28.0), &format!("{}  ·  {}", c.artist, clock(c.heard_at_ms)), theme::regular(12.0), theme::text_dim(), w - 64.0);
-        let mut b = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(card.right() - 48.0, card.top()), card.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        if cover.top() - card.bottom() > HEADROOM + 1.0 {
+            p.line_segment([pos2(cover.center().x, card.bottom()), pos2(cover.center().x, cover.top() - 2.0)], egui::Stroke::new(1.5, theme::text()));
+        }
+        p.rect_filled(card, card.height() / 2.0, theme::menu_fill_solid());
+        let room = card.width() - 14.0 - 44.0;
+        let title = widgets::text_at(ui, pos2(card.left() + 14.0, card.center().y - 9.0), &c.title, theme::semibold(13.5), theme::text(), room.min(CARD_TEXT));
+        widgets::text_at(ui, pos2(title.right() + 10.0, card.center().y - 8.0), &card_meta(c), theme::regular(12.5), theme::text_dim(), (card.right() - 44.0 - title.right() - 10.0).max(10.0));
+        let mut b = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(card.right() - 38.0, card.top()), card.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
         match &entry.track {
             Some(t) => {
-                if widgets::icon_button(&mut b, icon::PLAY, 16.0, crate::tr!("radio-play-song"), false).clicked() {
+                if widgets::icon_button(&mut b, icon::PLAY, 15.0, crate::tr!("radio-play-song"), false).clicked() {
                     acts.push(Act::play(t));
                 }
             }
             None => {
-                if widgets::icon_button(&mut b, icon::SEARCH, 16.0, crate::tr!("radio-search-song"), false).clicked() {
+                if widgets::icon_button(&mut b, icon::SEARCH, 15.0, crate::tr!("radio-search-song"), false).clicked() {
                     acts.push(Act::Search(format!("{} {}", c.title, c.artist)));
                 }
             }
@@ -322,31 +247,32 @@ fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
         apply(app, a);
     }
 
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if pill(ui, crate::tr!("radio-back-30"), Some(icon::HISTORY), false).clicked() {
-            rewind_30(app, snap);
+    // Under the tape: what it holds (or what song capture is doing) on the left, and on
+    // the right, the end live is at, the ways back to it.
+    ui.add_space(8.0);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    let badge = playback_badge(snap, is_live(app, snap));
+    let behind = badge == Some(PlaybackBadge::Behind);
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    right.spacing_mut().item_spacing.x = 8.0;
+    if behind && pill(&mut right, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), true).clicked() {
+        go_live(app);
+    }
+    shows::start_pill(app, &mut right, snap, pos);
+    if behind {
+        // How far behind, where there's room to say it whole (the bar says it too).
+        let label = behind_label(snap, live - pos, Some(pos));
+        let g = widgets::galley(ui, &label, theme::semibold(13.5), theme::text(), f32::INFINITY);
+        if right.available_width() >= g.size().x + 6.0 {
+            right.add_space(6.0);
+            right.label(RichText::new(label).font(theme::semibold(13.5)).color(theme::text()));
         }
-        shows::start_pill(app, ui, snap, pos);
-        let behind = live - pos;
-        let badge = playback_badge(snap, is_live(app, snap));
-        if badge == Some(PlaybackBadge::Behind) && pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), false).clicked() {
-            go_live(app);
-        }
-        if let Some(badge) = badge {
-            ui.add_space(8.0);
-            let (text, ink) = match badge {
-                PlaybackBadge::Live => (crate::tr!("radio-live").to_owned(), accent),
-                PlaybackBadge::Behind => (behind_label(snap, behind, Some(pos)), theme::text()),
-            };
-            ui.label(RichText::new(text).font(theme::semibold(13.5)).color(ink));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let held = crate::tr!("radio-held", time = clock(from), length = length(live - from));
-            ui.label(RichText::new(held).font(theme::regular(12.5)).color(theme::text_dim()));
-        });
-    });
+    }
+    let note = capture_status(snap).unwrap_or_else(|| crate::tr!("radio-held", time = clock(from), length = length(live - from)));
+    let room = right.min_rect().left() - row.left() - 20.0;
+    if room > 120.0 {
+        widgets::text_at(ui, pos2(row.left(), row.center().y - 8.0), &note, theme::regular(12.5), theme::text_dim(), room);
+    }
 }
 
 #[cfg(test)]
@@ -355,17 +281,38 @@ mod tests {
 
     #[test]
     fn pin_card_hover_includes_the_walk_to_play() {
-        let inner = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 300.0));
-        for x in [inner.left(), inner.center().x, inner.right()] {
-            let cover = Rect::from_center_size(pos2(x, 130.0), vec2(46.0, 46.0));
-            let card = pin_card(cover, inner);
-            let play = card.right_center() - vec2(24.0, 0.0);
-            assert!(over_pin_card(cover.center(), cover, card));
-            assert!(over_pin_card(card.center_bottom().lerp(cover.center_top(), 0.5), cover, card));
-            assert!(over_pin_card(play, cover, card));
-            assert!(!over_pin_card(pos2(play.x, card.top() - 1.0), cover, card));
-            let neighbor = cover.center() + vec2(if x == inner.right() { -54.0 } else { 54.0 }, 0.0);
-            assert!(!over_pin_card(neighbor, cover, card));
+        let tape = egui::Rangef::new(0.0, 800.0);
+        let band_top = pins_height(2);
+        for x in [tape.min, tape.center(), tape.max] {
+            for lane in [0, 1] {
+                let cover = pin_cover(x, lane, tape, band_top);
+                assert!(tape.contains(cover.left()) && tape.contains(cover.right()), "the cover stays on the tape");
+                let card = pin_card(cover, tape, 0.0, 260.0);
+                let play = card.right_center() - vec2(19.0, 0.0);
+                assert!(over_pin_card(cover.center(), cover, card));
+                // Straight up from the cover to the card, then along it to the button.
+                assert!(over_pin_card(pos2(cover.center().x, (card.bottom() + cover.top()) / 2.0), cover, card));
+                assert!(over_pin_card(pos2(cover.center().x, card.center().y), cover, card));
+                assert!(over_pin_card(play, cover, card));
+                assert!(!over_pin_card(pos2(play.x, card.top() - 1.0), cover, card));
+                // The pins beside it, in its own lane and the other, are left to be reached.
+                let side = if x == tape.max { -54.0 } else { 54.0 };
+                assert!(!over_pin_card(cover.center() + vec2(side, 0.0), cover, card));
+                assert!(!over_pin_card(cover.center() + vec2(side, if lane == 0 { -LANE } else { LANE }), cover, card));
+            }
         }
+    }
+
+    #[test]
+    fn the_tape_makes_room_only_for_the_pins_it_has() {
+        assert_eq!(lanes_used(std::iter::empty()), 0);
+        assert_eq!(pins_height(0), 0.0);
+        // Apart, they share the lower lane; touching, the later one goes up.
+        assert_eq!(lanes_used([100.0, 300.0, 500.0].into_iter()), 1);
+        assert_eq!(lanes_used([100.0, 120.0, 500.0].into_iter()), 2);
+        assert!(pins_height(1) < pins_height(2));
+        // The upper lane's cover clears the line naming it.
+        let cover = pin_cover(400.0, 1, egui::Rangef::new(0.0, 800.0), pins_height(2));
+        assert_eq!(cover.top(), CARD + HEADROOM);
     }
 }

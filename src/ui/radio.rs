@@ -1,5 +1,6 @@
-//! Radio's shared state and actions. The three views arrange the same station, buffer,
-//! capture history, and directory search without owning any playback state.
+//! Radio's shared state and actions. On air is the one page of live radio: the station on
+//! and its tape, the stations, and the songs heard; NTS's mixtapes and episodes are the
+//! other. Neither owns any playback state.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -72,7 +73,7 @@ pub struct RadioUi {
     next_view: Option<View>,
     /// NTS's mixtapes and episodes.
     nts: nts::NtsUi,
-    /// The search / add-stream panel is open.
+    /// Finding a station (the search and a stream's address) is open under Your stations.
     finding: bool,
     sample: Option<Sample>,
     pending_capture: Option<PendingCapture>,
@@ -163,8 +164,6 @@ fn in_front(was: bool, song_started: bool, song_playing: bool, station_playing: 
 pub(super) enum View {
     #[default]
     OnAir,
-    Stations,
-    Tape,
     Nts,
 }
 
@@ -203,15 +202,12 @@ pub(super) fn tabs(app: &mut App, ui: &mut Ui) -> View {
         ui.horizontal_wrapped(|ui| {
             heading(ui, crate::tr!("radio-title"));
             ui.add_space(12.0);
-            for (view, label) in [
-                (View::OnAir, crate::tr!("radio-view-on-air")),
-                (View::Stations, crate::tr!("radio-view-stations")),
-                (View::Tape, crate::tr!("radio-view-tape")),
-                (View::Nts, crate::tr!("radio-view-nts")),
-            ] {
+            for (view, label) in [(View::OnAir, crate::tr!("radio-view-on-air")), (View::Nts, crate::tr!("radio-view-nts"))] {
                 if widgets::chip(ui, label, app.radio_ui.view == view).clicked() {
                     app.radio_ui.view = view;
                     app.radio_ui.scrub = None;
+                    // The tabs before this one were drawn for the view it replaces.
+                    ui.ctx().request_repaint();
                 }
             }
         });
@@ -247,8 +243,6 @@ pub(super) fn prepare(app: &mut App, ui: &Ui) -> Snapshot {
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     centered(ui, |ui| match app.radio_ui.view {
         View::OnAir => on_air::page(app, ui, snap),
-        View::Stations => stations::page(app, ui, snap),
-        View::Tape => tape::page(app, ui, snap),
         View::Nts => nts::page(app, ui, snap),
     });
 }
@@ -1310,11 +1304,6 @@ fn has_capture_point(snap: &Snapshot, capture: &RadioCapture, at: i64) -> bool {
     snap.station.as_ref().is_some_and(|s| s.name == capture.station) && snap.holds(at)
 }
 
-fn result_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
-    let id = snap.identified.as_ref()?;
-    app.radio_ui.history.rows.iter().find(|c| &c.raw.id == id)
-}
-
 // ---- Shared drawing ---------------------------------------------------------------------
 
 /// The station's art, at any size, a badge's to the hero's: its logo, once that has loaded
@@ -1580,7 +1569,9 @@ fn search_results(app: &mut App, ui: &mut Ui) {
         Some(Ok(list)) if list.is_empty() => {
             ui.label(RichText::new(crate::tr!("radio-find-none")).font(theme::regular(13.0)).color(theme::text_dim()));
         }
-        Some(Ok(list)) => {
+        // A few at a time, scrolled in place: the stations stay just under them.
+        Some(Ok(list)) => egui::ScrollArea::vertical().id_salt("stations-found").max_height(48.0 * 5.5).min_scrolled_height(48.0 * 5.5).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for s in list.iter().take(25) {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
                 let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
@@ -1600,7 +1591,7 @@ fn search_results(app: &mut App, ui: &mut Ui) {
                     tune_to = Some(s.clone());
                 }
             }
-        }
+        }).inner,
         Some(Err(e)) => {
             ui.label(RichText::new(crate::tr!("radio-find-failed", why = e.as_str())).font(theme::regular(13.0)).color(theme::text_dim()));
         }

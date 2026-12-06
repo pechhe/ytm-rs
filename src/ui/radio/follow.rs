@@ -1,5 +1,5 @@
 //! Following shows: Follow on the show on air and on each show in today's line-up, and
-//! the shows followed on Stations, each with when it's next on. The notifications
+//! the shows followed under it, each with when it's next on. The notifications
 //! themselves are `crate::radio::alerts`'.
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
@@ -95,15 +95,20 @@ pub(in crate::ui) fn month_short(month0: u32) -> String {
 
 const ROW_H: f32 = 56.0;
 
-/// The shows followed, each with when it's next on, and the heads-up setting.
+/// Whether any show is followed.
+pub(super) fn any(app: &App) -> bool {
+    !app.radio.alerts.follows().is_empty()
+}
+
+/// The shows followed, each with when it's next on, and the heads-up setting: nothing
+/// until one is.
 pub(super) fn list(app: &mut App, ui: &mut Ui) {
-    heading(ui, crate::tr!("radio-following-title"));
-    ui.add_space(8.0);
     let follows = app.radio.alerts.follows();
     if follows.is_empty() {
-        dim(ui, crate::tr!("radio-following-none"), 13.5);
         return;
     }
+    heading(ui, crate::tr!("radio-following-title"));
+    ui.add_space(8.0);
     if !crate::radio::alerts::available() {
         dim(ui, crate::tr!("radio-following-unavailable"), 13.0);
         ui.add_space(6.0);

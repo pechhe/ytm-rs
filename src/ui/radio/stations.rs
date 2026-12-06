@@ -1,54 +1,69 @@
-//! Stations: stations first, as a grid of tiles like the rest of the app's shelves,
-//! with search at the top and songs heard as cards below. What's on plays in the player
-//! bar (see `bar`).
+//! Stations: every station to pick from, as a grid of tiles like the rest of the app's
+//! shelves, with finding more (the directory's search, or a stream's own address) behind
+//! one button.
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
 
 use super::*;
 
-pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        let add_w = widgets::pill_width(ui, crate::tr!("radio-add-stream"), Some(icon::LINK));
-        let field_w = (ui.available_width() - add_w - 146.0).clamp(100.0, 340.0);
-        search_row(app, ui, field_w);
-        if pill(ui, crate::tr!("radio-add-stream"), Some(icon::LINK), app.radio_ui.finding).clicked() {
-            app.radio_ui.finding = !app.radio_ui.finding;
-        }
-    });
+/// Your stations, and finding more.
+pub(super) fn section(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    widgets::text_at(ui, pos2(row.left(), row.center().y - 13.0), crate::tr!("radio-your-stations"), theme::bold(20.0), theme::text(), row.width() - 190.0);
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let open = app.radio_ui.finding;
+    if pill(&mut right, crate::tr!("radio-find"), Some(if open { icon::X } else { icon::SEARCH }), open).clicked() {
+        app.radio_ui.finding = !open;
+        // The button was drawn before it was known to be pressed.
+        ui.ctx().request_repaint();
+    }
     if app.radio_ui.finding {
         ui.add_space(10.0);
-        ui.scope(|ui| {
-            ui.set_width(ui.available_width().min(420.0));
-            stream_fields(app, ui);
-        });
+        find(app, ui);
+        ui.add_space(8.0);
     }
-    if app.radio_ui.results.is_some() {
-        ui.add_space(18.0);
-        heading(ui, crate::tr!("radio-found"));
+    ui.add_space(12.0);
+    let all = all_stations(app);
+    tiles(app, ui, snap, &all, false);
+}
+
+/// Finding a station: the directory's search and what it found, beside a stream's own
+/// address to keep.
+fn find(app: &mut App, ui: &mut Ui) {
+    let w = ui.available_width();
+    if w < 620.0 {
+        search_field(app, ui, w - 112.0);
         ui.add_space(6.0);
         search_results(app, ui);
+        ui.add_space(12.0);
+        add_stream(app, ui);
+        return;
     }
-    ui.add_space(22.0);
-    heading(ui, crate::tr!("radio-your-stations"));
-    ui.add_space(12.0);
-    station_grid(app, ui, snap);
-    ui.add_space(28.0);
-    follow::list(app, ui);
-    ui.add_space(28.0);
-    heading(ui, crate::tr!("radio-heard"));
-    ui.add_space(12.0);
-    heard_grid(app, ui, snap);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.vertical(|ui| {
+            ui.set_width(w * 0.58);
+            search_field(app, ui, w * 0.58 - 112.0);
+            ui.add_space(6.0);
+            search_results(app, ui);
+        });
+        ui.add_space(w * 0.06);
+        ui.vertical(|ui| {
+            ui.set_width(w * 0.36);
+            add_stream(app, ui);
+        });
+    });
+}
+
+fn add_stream(app: &mut App, ui: &mut Ui) {
+    ui.label(RichText::new(crate::tr!("radio-add-url")).font(theme::semibold(13.5)).color(theme::text()));
+    ui.add_space(6.0);
+    stream_fields(app, ui);
 }
 
 pub(super) fn grid_cols(w: f32, min: f32, gap: f32) -> (usize, f32) {
     let cols = ((w + gap) / (min + gap)).floor().max(1.0) as usize;
     (cols, (w - gap * (cols as f32 - 1.0)) / cols as f32)
-}
-
-fn station_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    let all = all_stations(app);
-    tiles(app, ui, snap, &all, false);
 }
 
 /// Stations as tiles, each to play (or pause, the one on), and the user's own to remove;
@@ -119,156 +134,3 @@ pub(super) fn tiles(app: &mut App, ui: &mut Ui, snap: &Snapshot, all: &[Station]
     }
 }
 
-fn capture_card_open(track: Option<&Track>, query: impl FnOnce() -> String) -> Action {
-    match track {
-        Some(t) => Action::PlayRadioCapture(t.clone()),
-        None => Action::Go(Page::Search(query())),
-    }
-}
-
-/// Songs heard, using the library card with capture-specific metadata and actions.
-fn heard_grid(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
-    let rows = &app.radio_ui.history.rows;
-    if rows.is_empty() {
-        dim(ui, crate::tr!("radio-captured-none"), 13.5);
-        return;
-    }
-    let gap = 18.0;
-    let (cols, tw) = grid_cols(ui.available_width(), 128.0, gap);
-    let limit = rows.len().min(cols * 2);
-    let mut radio_actions = Vec::new();
-    for row in rows[..limit].chunks(cols) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for entry in row {
-                let c = &entry.raw;
-                let track = entry.track.as_ref();
-                let target = track.cloned().map(crate::model::Target::Song);
-                let subtitle = if track.is_some() && !c.sure {
-                    format!("{} · {}", c.artist, crate::tr!("radio-unsure-match"))
-                } else {
-                    c.artist.clone()
-                };
-                let card = widgets::CardView {
-                    title: &c.title,
-                    subtitle: &subtitle,
-                    thumbs: track.map_or(&[], |t| t.thumbs.as_slice()),
-                    cover_kind: &crate::model::CoverKind::Image,
-                    target: target.as_ref(),
-                    round: false,
-                    links: &[],
-                    album: None,
-                };
-                let caption = if snap.identified.as_deref() == Some(c.id.as_str()) {
-                    crate::tr!("radio-just-identified", time = clock(c.heard_at_ms), station = c.station.as_str())
-                } else {
-                    format!("{}  ·  {}", clock(c.heard_at_ms), c.station)
-                };
-                let query = || format!("{} {}", c.title, c.artist);
-                let open = || capture_card_open(track, query);
-                let mut menu = |ui: &mut Ui| {
-                    let back = go_back_point(c.heard_at_ms);
-                    if has_capture_point(snap, c, back) && widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("radio-go-back")) {
-                        radio_actions.push(Act::GoBack(back));
-                    }
-                    if widgets::menu_action(ui, Some(icon::SEARCH), crate::tr!("radio-search-song")) {
-                        radio_actions.push(Act::Search(query()));
-                    }
-                    if widgets::menu_action(ui, Some(icon::X), crate::tr!("radio-remove")) {
-                        radio_actions.push(Act::Remove(c.id.clone()));
-                    }
-                };
-                let liked = track.is_some_and(|t| app.liked.contains(&t.id));
-                let extras = widgets::CardExtras { caption: Some(&caption), menu: Some(&mut menu), open: Some(&open) };
-                widgets::card_with(ui, card, tw, liked, None, &mut app.actions, extras);
-            }
-        });
-        ui.add_space(16.0);
-    }
-    for action in radio_actions {
-        apply(app, action);
-    }
-    if app.radio_ui.history.rows.len() > limit {
-        capture_list(app, ui, snap, limit);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{CoverKind, Target};
-    use egui::{Event, Modifiers, PointerButton, RawInput};
-
-    fn click_card(ctx: &egui::Context, card: widgets::CardView<'_>, click_icon: bool, open: Option<&dyn Fn() -> Action>) -> Vec<Action> {
-        let mut card_id = egui::Id::NULL;
-        let mut acts = Vec::new();
-        let mut frame = |events| {
-            let raw = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), events, ..Default::default() };
-            ctx.run_ui(raw, |ui| {
-                card_id = ui.next_auto_id();
-                let extras = widgets::CardExtras { open, ..Default::default() };
-                widgets::card_with(ui, card, 150.0, false, None, &mut acts, extras);
-            }).textures_delta.clear();
-            card_id
-        };
-        let id = frame(vec![]);
-        let id = if click_icon { id.with("play") } else { id };
-        let at = ctx.read_response(id).expect("click target").rect.center();
-        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        frame(vec![Event::PointerMoved(at), press(true)]);
-        frame(vec![press(false)]);
-        acts
-    }
-
-    #[test]
-    fn capture_card_play_routes_through_radio_but_pause_toggles_in_place() {
-        let track = Track { id: "identified-song".into(), ..Default::default() };
-        let target = Target::Song(track.clone());
-        let card = widgets::CardView {
-            title: "Song", subtitle: "Artist", thumbs: &[], cover_kind: &CoverKind::Image,
-            target: Some(&target), round: false, links: &[], album: None,
-        };
-        for (playing, overridden) in [(true, true), (false, true), (true, false), (false, false)] {
-            let ctx = egui::Context::default();
-            ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), widgets::NowPlaying {
-                song: widgets::PlayingSong([Some(track.id.clone()), None]), source: None, playing,
-            }));
-            let open = || capture_card_open(Some(&track), || unreachable!());
-            let acts = click_card(&ctx, card, true, overridden.then_some(&open as &dyn Fn() -> Action));
-            if overridden && !playing {
-                assert!(matches!(acts.as_slice(), [Action::PlayRadioCapture(t)] if t == &track), "play icon bypassed radio");
-            } else {
-                assert!(matches!(acts.as_slice(), [Action::TogglePlay]), "icon must toggle without restarting: playing={playing}, overridden={overridden}");
-            }
-        }
-    }
-
-    #[test]
-    fn play_after_a_failed_capture_load_requests_another_load() {
-        let track = Track { id: "unavailable-song".into(), ..Default::default() };
-        let target = Target::Song(track.clone());
-        let card = widgets::CardView {
-            title: "Song", subtitle: "Artist", thumbs: &[], cover_kind: &CoverKind::Image,
-            target: Some(&target), round: false, links: &[], album: None,
-        };
-        let ctx = egui::Context::default();
-        // The failed load leaves the unavailable song in the queue and the station paused.
-        ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), widgets::NowPlaying {
-            song: widgets::PlayingSong([Some(track.id.clone()), None]), source: None, playing: false,
-        }));
-        let open = || capture_card_open(Some(&track), || unreachable!());
-        let acts = click_card(&ctx, card, true, Some(&open));
-        assert!(matches!(acts.as_slice(), [Action::PlayRadioCapture(t)] if t == &track));
-    }
-
-    #[test]
-    fn clicking_an_unmatched_capture_card_opens_search() {
-        let card = widgets::CardView {
-            title: "Song", subtitle: "Artist", thumbs: &[], cover_kind: &CoverKind::Image,
-            target: None, round: false, links: &[], album: None,
-        };
-        let open = || capture_card_open(None, || format!("{} {}", card.title, card.subtitle));
-        let acts = click_card(&egui::Context::default(), card, false, Some(&open));
-        assert!(matches!(acts.as_slice(), [Action::Go(Page::Search(query))] if query == "Song Artist"));
-    }
-}

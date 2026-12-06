@@ -1,5 +1,5 @@
 //! What's on, from the station's schedule: the show being heard and the next under the
-//! station on On air, today's line-up beside the stations, the shows along the tape, and
+//! station on, today's line-up beside the songs heard, the shows along the tape, and
 //! the show on now under each station's name. Stations without a schedule show what they
 //! did before.
 
@@ -60,19 +60,12 @@ fn when(show: &Show) -> String {
     parts.join("  ·  ")
 }
 
-/// The hero's height with the show's lines under its title.
-pub(super) const HERO_MIN: f32 = 193.0;
-
-/// Under the hero's title, for `show`: who and when (at `top`), a line about it, and the
-/// next show.
+/// Under the hero's title, for `show`: who and when (at `top`), and the next show.
 pub(super) fn hero_lines(ui: &Ui, x: f32, top: f32, width: f32, snap: &Snapshot, show: &Show) {
     widgets::text_at(ui, pos2(x, top), &when(show), theme::regular(14.5), theme::text_dim(), width);
-    if let Some(about) = &show.about {
-        widgets::text_at(ui, pos2(x, top + 24.0), about, theme::regular(13.5), theme::text_dim(), width);
-    }
     if let Some(n) = next(snap) {
         let line = crate::tr!("radio-show-next", show = title(n).as_str(), time = clock(n.start_ms));
-        widgets::text_at(ui, pos2(x, top + 46.0), &line, theme::semibold(13.0), theme::text(), width);
+        widgets::text_at(ui, pos2(x, top + 21.0), &line, theme::regular(13.5), theme::text_dim(), width);
     }
 }
 
@@ -169,6 +162,14 @@ pub(super) fn schedule(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: Colo
         schedule_row(app, ui, snap, s, followable, now, accent);
     }
     ui.add_space(18.0);
+}
+
+/// Whether [`schedule`] has anything to show for the station on.
+pub(super) fn has_schedule(snap: &Snapshot) -> bool {
+    snap.station.is_some() && snap.shows.as_ref().is_some_and(|lineup| {
+        let (today, tomorrow) = lineup.rest_of_day(&chrono::Local, now_ms(), SCHEDULE_ROWS, SCHEDULE_LEAST);
+        !today.is_empty() || !tomorrow.is_empty()
+    })
 }
 
 /// One show in the schedule: its start, its picture (the station's own where it has none),
