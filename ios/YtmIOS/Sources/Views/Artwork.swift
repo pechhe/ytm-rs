@@ -20,6 +20,19 @@ enum Artwork {
         guard let string, !string.isEmpty else { return nil }
         return URL(string: sized(string, px: px))
     }
+
+    /// Now Playing's cover, in pixels.
+    static let nowPlayingPx = 900
+
+    /// The picture an address is of, whatever size it asks for: the address up to the
+    /// size `sized` puts on it.
+    static func picture(_ url: URL) -> String {
+        let string = url.absoluteString
+        guard string.contains("googleusercontent.com") || string.contains("ggpht.com"),
+              let eq = string.lastIndex(of: "=")
+        else { return string }
+        return String(string[..<eq])
+    }
 }
 
 /// Downloaded covers, kept in memory and cropped square, each fetched once however many
@@ -33,6 +46,8 @@ final class ArtworkLoader {
     private let images = NSCache<NSURL, UIImage>()
     private var loading: [URL: Task<UIImage?, Never>] = [:]
     private let colors = NSCache<NSURL, UIColor>()
+    /// The sizes each picture was fetched at (`Artwork.picture`), for `standIn`.
+    private var sizes: [String: Set<URL>] = [:]
 
     init() {
         // Decoded pixels, not downloads: a 900 px Now Playing cover is about 3 MB.
@@ -50,6 +65,24 @@ final class ArtworkLoader {
         images.object(forKey: url as NSURL)
     }
 
+    /// The same picture at another size, the largest still held: what a row or the player
+    /// already shows, to draw at once while the size asked for loads.
+    func standIn(for url: URL) -> UIImage? {
+        let picture = Artwork.picture(url)
+        guard let fetched = sizes[picture] else { return nil }
+        let held = fetched.compactMap { other in other == url ? nil : cached(other).map { (other, $0) } }
+        // Forget the ones the cache has let go.
+        sizes[picture] = Set(held.map(\.0)).union(fetched.contains(url) ? [url] : [])
+        return held.map(\.1).max { $0.size.width * $0.scale < $1.size.width * $1.scale }
+    }
+
+    /// Now Playing's cover and backdrop colour for `art`, fetched while its song is in the
+    /// player, so Now Playing opens with both.
+    func prepareNowPlaying(_ art: String?) async {
+        guard let url = Artwork.url(art, px: Artwork.nowPlayingPx) else { return }
+        _ = await backdropColor(url)
+    }
+
     func image(_ url: URL) async -> UIImage? {
         if let hit = cached(url) { return hit }
         if let task = loading[url] { return await task.value }
@@ -63,8 +96,18 @@ final class ArtworkLoader {
         loading[url] = task
         let image = await task.value
         loading[url] = nil
-        if let image { images.setObject(image, forKey: url as NSURL, cost: Self.cost(image)) }
+        if let image {
+            images.setObject(image, forKey: url as NSURL, cost: Self.cost(image))
+            sizes[Artwork.picture(url), default: []].insert(url)
+        }
         return image
+    }
+
+    /// The cover's main colour if it's known already; else, while the cover loads, the
+    /// colour of the same picture at the size already held (`standIn`).
+    func backdropColorNow(_ url: URL) -> UIColor? {
+        if let hit = colors.object(forKey: url as NSURL) { return hit }
+        return standIn(for: url).map(Self.dominantColor)
     }
 
     /// The cover's main colour, toned for white text on top of it.
@@ -169,10 +212,18 @@ struct ArtworkImage: View {
     /// moved on to another cover (a recycled row, the next song) is never drawn.
     @State private var loaded: (url: URL, image: UIImage)?
 
+    /// From the first frame, the cover if it's held already, else the same picture at
+    /// whatever size is (the player's, as Now Playing opens out of it).
+    private var shown: UIImage? {
+        guard let url else { return nil }
+        if let loaded, loaded.url == url { return loaded.image }
+        return ArtworkLoader.shared.cached(url) ?? ArtworkLoader.shared.standIn(for: url)
+    }
+
     var body: some View {
         ZStack {
-            if let loaded, loaded.url == url {
-                Image(uiImage: loaded.image).resizable().scaledToFill()
+            if let image = shown {
+                Image(uiImage: image).resizable().scaledToFill()
             } else {
                 Rectangle().fill(Color.secondary.opacity(0.18))
                     .overlay {

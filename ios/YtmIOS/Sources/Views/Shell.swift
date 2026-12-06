@@ -108,6 +108,7 @@ struct RootView: View {
             .songNotices()
             .artistPages($artistRoute)
             .nowPlaying(isPresented: $showNowPlaying, from: playerSpace)
+            .background { NowPlayingPrefetch() }
             // An older preference is kept as the layout it now means.
             .onAppear {
                 if let storedStyle, ShellStyle(stored: storedStyle).rawValue != storedStyle {
@@ -138,6 +139,19 @@ struct RootView: View {
         case .tabs: CompactShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
         case .card: CardShell(area: $area, query: $query, space: playerSpace) { showNowPlaying = true }
         }
+    }
+}
+
+/// Fetches Now Playing's cover and its backdrop colour while a song is in the player, so
+/// Now Playing opens out of the player with both from its first frame. Apart from the
+/// shell, so the player's ticks redraw nothing else.
+private struct NowPlayingPrefetch: View {
+    @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var handoff: HandoffModel
+
+    var body: some View {
+        let art = handoff.remoteIsThePlayer ? handoff.remote?.track?.artwork_url : player.currentTrack?.art_url
+        Color.clear.task(id: art) { await ArtworkLoader.shared.prepareNowPlaying(art) }
     }
 }
 
@@ -247,10 +261,12 @@ private struct CompactBar: View {
                 } else {
                     tabsButton
                     if let playing {
+                        // Inside its glass: marked after it, the container draws the glass
+                        // and Now Playing finds no player to come out of.
                         BarPlayer(playing: playing, open: open)
+                            .nowPlayingSource(in: space, corner: BarMetrics.height / 2)
                             .glassEffect(.regular.interactive(), in: .capsule)
                             .glassEffectID("player", in: glass)
-                            .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
                     } else {
                         Spacer(minLength: 0)
                     }
@@ -371,8 +387,7 @@ private struct CardShell: View {
             .environment(\.playerClearance, playing == nil ? 0 : cardHeight)
             .safeAreaBar(edge: .bottom) {
                 if let playing {
-                    PlayerCard(playing: playing, expanded: !scrolled, open: open)
-                        .matchedTransitionSource(id: NowPlayingTransition.id, in: space)
+                    PlayerCard(playing: playing, expanded: !scrolled, space: space, open: open)
                         .padding(.horizontal, 16)
                         .padding(.bottom, 6)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
@@ -401,7 +416,7 @@ private struct ClassicShell: View {
                             MiniPlayer(playing: playing)
                                 .contentShape(Rectangle())
                                 .onTapGesture(perform: open)
-                                .nowPlayingSource(in: space)
+                                .nowPlayingSource(in: space, corner: MiniPlayer.height / 2)
                                 .padding(.horizontal, 12)
                                 .padding(.bottom, 6)
                         }

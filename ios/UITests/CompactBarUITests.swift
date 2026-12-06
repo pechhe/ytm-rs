@@ -73,6 +73,33 @@ final class CompactBarUITests: XCTestCase {
         XCTAssertEqual(tabs.label, "Library")
     }
 
+    /// Now Playing opens out of the player, on a tap and on a swipe up, with its Close
+    /// button; closed, or dragged down, the player is back in the bar to open it again.
+    func testNowPlayingOpensFromThePlayerAndClosesBackIntoIt() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", "library", "-YtmShell", "tabs"]
+        app.launch()
+        let player = app.otherElements["Player"]
+        XCTAssert(player.waitForExistence(timeout: 15), "no player in the bar")
+        let close = app.buttons["Close"]
+
+        // The titles, not the play button beside them.
+        player.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)).tap()
+        XCTAssert(close.waitForExistence(timeout: 5), "a tap on the player doesn't open Now Playing")
+        XCTAssert(app.buttons["Song menu"].exists, "Now Playing has no song menu")
+        close.tap()
+        XCTAssert(close.waitForNonExistence(timeout: 5), "Close doesn't close Now Playing")
+        XCTAssert(player.waitForExistence(timeout: 5) && player.isHittable, "the player isn't back in the bar")
+
+        player.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+            .press(forDuration: 0.05, thenDragTo: player.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: -2)))
+        XCTAssert(close.waitForExistence(timeout: 5), "a swipe up on the player doesn't open Now Playing")
+        let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2))
+        top.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)))
+        XCTAssert(close.waitForNonExistence(timeout: 5), "a drag down doesn't close Now Playing")
+        XCTAssert(player.waitForExistence(timeout: 5) && player.isHittable, "the player isn't back in the bar after a drag")
+    }
+
     private func buttons(in snapshot: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
         snapshot.elementType == .button ? [snapshot] : snapshot.children.flatMap { buttons(in: $0) }
     }

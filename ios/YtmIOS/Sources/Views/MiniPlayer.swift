@@ -124,6 +124,8 @@ struct MiniPlayer: View {
     @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
+    /// The art and the room above and below it.
+    static let height: CGFloat = 40 + 2 * 8
 
     var body: some View {
         HStack(spacing: 10) {
@@ -178,6 +180,10 @@ struct BarPlayer: View {
         .frame(height: BarMetrics.height)
         .contentShape(.capsule)
         .onTapGesture(perform: open)
+        // A swipe up opens it too.
+        .simultaneousGesture(DragGesture(minimumDistance: 12).onEnded { drag in
+            if drag.translation.height < -24, abs(drag.translation.width) < -drag.translation.height { open() }
+        })
         // Past this two lines no longer fit the bar's height; holding the titles shows
         // them larger instead.
         .dynamicTypeSize(...BarMetrics.largestText)
@@ -352,6 +358,7 @@ struct PlayerCard: View {
     @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
     let expanded: Bool
+    let space: Namespace.ID
     let open: () -> Void
 
     var body: some View {
@@ -374,6 +381,8 @@ struct PlayerCard: View {
         .padding(.bottom, expanded ? 12 : 7)
         .contentShape(.rect(cornerRadius: 30))
         .onTapGesture(perform: open)
+        // Inside its glass, as the compact bar's player is.
+        .nowPlayingSource(in: space, corner: expanded ? 26 : 30)
         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: expanded ? 26 : 30))
         .accessibilityElement(children: .contain)
         .accessibilityHint("Opens Now Playing")
@@ -454,17 +463,20 @@ enum NowPlayingTransition {
 }
 
 extension View {
-    /// The player Now Playing zooms out of and back into.
+    /// The player Now Playing grows out of and shrinks back into, in the player's own
+    /// shape, nothing drawn behind it.
     @ViewBuilder
-    func nowPlayingSource(in space: Namespace.ID) -> some View {
+    func nowPlayingSource(in space: Namespace.ID, corner: CGFloat) -> some View {
         if #available(iOS 18.0, *) {
-            matchedTransitionSource(id: NowPlayingTransition.id, in: space)
+            matchedTransitionSource(id: NowPlayingTransition.id, in: space) {
+                $0.clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous)).background(.clear)
+            }
         } else {
             self
         }
     }
 
-    /// Now Playing, zooming out of the player and dragged down back into it. Before iOS 18,
+    /// Now Playing, growing out of the player and dragged down back into it. Before iOS 18,
     /// a sheet, which drags down too.
     @ViewBuilder
     func nowPlaying(isPresented: Binding<Bool>, from space: Namespace.ID) -> some View {
