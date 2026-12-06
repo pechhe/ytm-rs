@@ -548,6 +548,7 @@
     "On now": {},
     "Pick the Stations You Like": {},
     "Reading the schedules…": {},
+    "Reading your library's albums…": {},
     "Show Welcome Again": {},
     "Sign In to YouTube Music": {},
     "Sign in, pick stations and follow shows, as when the app first opened.": {},
@@ -581,7 +582,256 @@
     "Opens the artist's page": {},
     "Artists": {},
     "Couldn't subscribe to %@: %@": {},
-    "Couldn't unsubscribe from %@: %@": {}
+    "Couldn't unsubscribe from %@: %@": {},
+    "%@ · %lld": {},
+    "%lld albums": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld album"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld liked songs": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld liked song"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld liked songs"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld periods: %@": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld period: %@"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld periods: %@"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld stars": {},
+    "2020": { "shouldTranslate": false },
+    "3": { "shouldTranslate": false },
+    "Add %lld": {},
+    "Add Albums": {},
+    "Add albums from your library.": {},
+    "Add to Album List": {},
+    "after": {},
+    "Album": {},
+    "Album List %lld": {},
+    "Album List Deleted": {},
+    "Album list · %lld albums": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Album list · %lld album"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Album list · %lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Album Stars": {},
+    "Albums": {},
+    "All Rules": {},
+    "Already in %@": {},
+    "Any Rule": {},
+    "Artist": {},
+    "at least": {},
+    "at most": {},
+    "before": {},
+    "between": {},
+    "By": {},
+    "Choose a start date for the periods.": {},
+    "contains": {},
+    "Couldn’t save this album list.": {},
+    "Custom": {},
+    "Date": {},
+    "Date Saved": {},
+    "Days": {},
+    "Days, or a span like 6 months": {},
+    "Delete Album List": {},
+    "doesn’t contain": {},
+    "Edit Smart Album List": {},
+    "Every %lld": {},
+    "Find by title or artist": {},
+    "First Song Liked": {},
+    "From": {},
+    "Genre": {},
+    "Genres in your library": {},
+    "Groups the albums by when they were saved or first liked: a season, a year, or any stretch you like.": {},
+    "Highest or Newest First": {},
+    "house": { "shouldTranslate": false },
+    "in the last": {},
+    "in this": {},
+    "is": {},
+    "is any of": {},
+    "is not set": {},
+    "is set": {},
+    "jazz, soul, funk": { "shouldTranslate": false },
+    "Liked Songs": {},
+    "Liked Songs on It": {},
+    "Limit": {},
+    "Match": {},
+    "Matches %lld albums": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Matches %lld album"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Matches %lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Month": {},
+    "Months": {},
+    "Names": {},
+    "New Album List": {},
+    "New Smart Album List": {},
+    "No Albums Yet": {},
+    "No more saved albums to add.": {},
+    "No Results": {},
+    "No saved album matches that.": {},
+    "No Saved Albums": {},
+    "No saved albums match these rules yet.": {},
+    "Not": {},
+    "not in the last": {},
+    "on or after": {},
+    "on or before": {},
+    "One Section per Period": {},
+    "Only albums saved in your library match. Genres come from MusicBrainz and Spotify.": {},
+    "Order": {},
+    "Period": {},
+    "Pull to sync Library from YouTube Music.": {},
+    "Rename": {},
+    "Rename Album List": {},
+    "Repeat": {},
+    "Rule group (%lld rules)": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rule group (%lld rule)"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rule group (%lld rules)"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Made on the Mac. Edit it there; it’s kept as it is.": {},
+    "Saved Albums": {},
+    "Season": {},
+    "Smart Album List": {},
+    "Smart album list · %lld albums": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Smart album list · %lld album"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Smart album list · %lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Sort By": {},
+    "Stars": {},
+    "Starting": {},
+    "Condition": {},
+    "This album list was deleted.": {},
+    "Title": {},
+    "To": {},
+    "to": {},
+    "Unit": {},
+    "Week": {},
+    "Weeks": {},
+    "Year": {},
+    "Years": {},
+    "{label} {year}": { "shouldTranslate": false }
   },
   "version": "1.0"
 }

@@ -5,7 +5,7 @@
 //! Designed with zero UI dependencies so it can be shared identically between
 //! desktop ytm-rs and the native iOS app via ytm-core.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +15,7 @@ use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::album_list::{AlbumInput, AlbumLibrary, AlbumList, AlbumListDeletion, AlbumListItem, AlbumListKind, SavedAlbum};
 use crate::series::{self, SmartSeries};
 use crate::smart_playlist::{self, Frozen, Library, Origin, Refresh, SeenPlaylist, SmartPlaylist, Source};
 
@@ -142,6 +143,14 @@ pub struct SyncSnapshot {
     /// Shows followed, and unfollowed (so the unfollow carries over too).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub radio_follows: Vec<crate::radio::follow::Follow>,
+    /// Albums known (saved ones with when), with their genres.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_albums: Vec<SavedAlbum>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub album_lists: Vec<AlbumList>,
+    /// Album lists deleted, and when: an older copy from another device doesn't bring one back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub album_list_deletions: Vec<AlbumListDeletion>,
 }
 
 /// An album's star rating (1-5), by its browse id, with its title and artist for showing
@@ -563,6 +572,7 @@ impl LibraryDb {
             Self::validate_smart_graph(&tx)?;
         }
         Self::init_dj(&tx)?;
+        Self::init_album_lists(&tx)?;
         // Songs analysed before their sound levels were kept on their rows.
         if tx.execute("INSERT OR IGNORE INTO library_migrations VALUES ('sound_levels_v1')", [])? != 0 {
             Self::backfill_sound_levels(&tx)?;
@@ -2022,6 +2032,9 @@ impl LibraryDb {
             radio_captures: self.radio_captures(i64::MAX as usize)?,
             radio_stations: self.radio_stations()?,
             radio_follows: self.radio_follows()?,
+            saved_albums: self.saved_albums()?,
+            album_lists: self.album_lists()?,
+            album_list_deletions: self.album_list_deletions()?,
         })
     }
 
@@ -2149,6 +2162,9 @@ impl LibraryDb {
                     params![r.browse_id, r.title, r.artist, r.stars.clamp(1, 5), r.rated_at],
                 )?;
             }
+        }
+        if !snap.saved_albums.is_empty() || !snap.album_lists.is_empty() || !snap.album_list_deletions.is_empty() {
+            self.merge_albums(&snap.saved_albums, &snap.album_lists, &snap.album_list_deletions)?;
         }
         if !snap.radio_follows.is_empty() {
             let mut conn = self.conn.lock().unwrap();
@@ -2305,6 +2321,400 @@ impl LibraryDb {
             "INSERT OR REPLACE INTO dj_transition (out_id, in_id, spec_json, saved_at) VALUES (?1, ?2, ?3, ?4)",
             params![out_id, in_id, serde_json::to_string(spec)?, now_unix()],
         )?;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ Album lists
+
+/// What a saved album's row is read with, in this order (`album_row`).
+const ALBUM_COLUMNS: &str = "browse_id, title, artist, art_url, year, saved_at, genres_json, genres_fetched_at";
+
+/// Albums known (saved, or put in a list), and album lists with a manual list's albums:
+/// kept in tables of their own.
+impl LibraryDb {
+    fn init_album_lists(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "
+            -- Albums known: saved in the library (saved_at set, when first seen saved), or
+            -- only put in a list or given genres. Genres by source, as JSON.
+            CREATE TABLE IF NOT EXISTS saved_albums (
+                browse_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                art_url TEXT,
+                year INTEGER,
+                saved_at INTEGER,
+                genres_json TEXT,
+                genres_fetched_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS album_lists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                rules_json TEXT NOT NULL DEFAULT '[]',
+                match_mode TEXT NOT NULL DEFAULT 'all',
+                sort_by TEXT NOT NULL,
+                sort_desc INTEGER NOT NULL DEFAULT 1,
+                limit_count INTEGER,
+                series_json TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS album_list_items (
+                list_id TEXT NOT NULL REFERENCES album_lists(id) ON DELETE CASCADE,
+                album_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (list_id, album_id)
+            );
+            -- Lists deleted, and when (UTC seconds): a copy of one changed before then,
+            -- from another device, stays deleted.
+            CREATE TABLE IF NOT EXISTS album_list_deletions (
+                id TEXT PRIMARY KEY,
+                deleted_at INTEGER NOT NULL
+            );
+            ",
+        )?;
+        // Rated albums are known ones: lists can show them without loading them.
+        if conn.execute("INSERT OR IGNORE INTO library_migrations VALUES ('album_lists_v1')", [])? != 0 {
+            conn.execute("INSERT OR IGNORE INTO saved_albums (browse_id, title, artist) SELECT browse_id, title, artist FROM album_ratings", [])?;
+        }
+        Ok(())
+    }
+
+    fn album_row(r: &rusqlite::Row) -> rusqlite::Result<SavedAlbum> {
+        let genres: Option<String> = r.get(6)?;
+        Ok(SavedAlbum {
+            browse_id: r.get(0)?,
+            title: r.get(1)?,
+            artist: r.get(2)?,
+            art_url: r.get(3)?,
+            year: r.get(4)?,
+            saved_at: r.get(5)?,
+            genres: genres.and_then(|g| serde_json::from_str(&g).ok()).unwrap_or_default(),
+            genres_fetched_at: r.get(7)?,
+        })
+    }
+
+    fn read_albums(conn: &Connection) -> Result<Vec<SavedAlbum>> {
+        let mut stmt = conn.prepare(&format!("SELECT {ALBUM_COLUMNS} FROM saved_albums ORDER BY saved_at IS NULL, saved_at DESC, title"))?;
+        Ok(stmt.query_map([], Self::album_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn write_album(conn: &Connection, a: &SavedAlbum) -> Result<()> {
+        let genres = (!a.genres.is_empty()).then(|| serde_json::to_string(&a.genres)).transpose()?;
+        conn.execute(
+            &format!("INSERT OR REPLACE INTO saved_albums ({ALBUM_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+            params![a.browse_id, a.title, a.artist, a.art_url, a.year, a.saved_at, genres, a.genres_fetched_at],
+        )?;
+        Ok(())
+    }
+
+    /// Keep what's known of albums (title, artist, art, year), leaving whether they're
+    /// saved, and their genres, as they are.
+    fn remember_albums_in(conn: &Connection, albums: &[AlbumInput]) -> Result<()> {
+        for a in albums.iter().filter(|a| !a.browse_id.is_empty()) {
+            conn.execute(
+                "INSERT INTO saved_albums (browse_id, title, artist, art_url, year) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(browse_id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE saved_albums.title END,
+                    artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE saved_albums.artist END,
+                    art_url = COALESCE(excluded.art_url, saved_albums.art_url),
+                    year = COALESCE(excluded.year, saved_albums.year)",
+                params![a.browse_id, a.title, a.artist, a.art_url, a.year],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every album known, the saved ones first, newest saved first.
+    pub fn saved_albums(&self) -> Result<Vec<SavedAlbum>> {
+        Self::read_albums(&self.conn.lock().unwrap())
+    }
+
+    pub fn remember_albums(&self, albums: &[AlbumInput]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::remember_albums_in(&tx, albums)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The library's saved albums as just read (newest saved first, as YouTube Music lists
+    /// them): new ones are saved from `now` (a second apart down the list, to keep its
+    /// order), those no longer there are no longer saved. Whether anything changed.
+    pub fn sync_saved_albums(&self, albums: &[AlbumInput], now: i64) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let before = Self::read_albums(&tx)?;
+        Self::remember_albums_in(&tx, albums)?;
+        let listed: HashSet<&str> = albums.iter().map(|a| a.browse_id.as_str()).collect();
+        for (i, a) in albums.iter().enumerate() {
+            tx.execute("UPDATE saved_albums SET saved_at = ?2 WHERE browse_id = ?1 AND saved_at IS NULL", params![a.browse_id, now - i as i64])?;
+        }
+        for gone in before.iter().filter(|a| a.saved_at.is_some() && !listed.contains(a.browse_id.as_str())) {
+            tx.execute("UPDATE saved_albums SET saved_at = NULL WHERE browse_id = ?1", params![gone.browse_id])?;
+        }
+        let changed = Self::read_albums(&tx)? != before;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// What MusicBrainz said of an album's genres (perhaps none), and when it was asked.
+    pub fn set_musicbrainz_genres(&self, browse_id: &str, genres: &[String], at: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let found = tx.query_row(&format!("SELECT {ALBUM_COLUMNS} FROM saved_albums WHERE browse_id = ?1"), params![browse_id], Self::album_row).optional()?;
+        if let Some(mut a) = found {
+            a.genres.musicbrainz = crate::album_list::merge_genres(genres);
+            a.genres_fetched_at = Some(at);
+            Self::write_album(&tx, &a)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// MusicBrainz's answer about an album couldn't be read: it's asked about again in a
+    /// day (`musicbrainz::failed_stamp`), the genres it has kept, and those after it go first.
+    pub fn set_musicbrainz_failed(&self, browse_id: &str, now: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let found = tx.query_row(&format!("SELECT {ALBUM_COLUMNS} FROM saved_albums WHERE browse_id = ?1"), params![browse_id], Self::album_row).optional()?;
+        if let Some(mut a) = found {
+            a.genres_fetched_at = Some(crate::musicbrainz::failed_stamp(&a, now));
+            Self::write_album(&tx, &a)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Genres Spotify gave an album (on import), added to those it had from Spotify.
+    pub fn add_spotify_genres(&self, album: &AlbumInput, genres: &[String]) -> Result<()> {
+        if genres.is_empty() || album.browse_id.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::remember_albums_in(&tx, std::slice::from_ref(album))?;
+        let mut a = tx.query_row(&format!("SELECT {ALBUM_COLUMNS} FROM saved_albums WHERE browse_id = ?1"), params![album.browse_id], Self::album_row)?;
+        a.genres.spotify = crate::album_list::merge_genres(a.genres.spotify.iter().chain(genres));
+        Self::write_album(&tx, &a)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Albums due a MusicBrainz lookup (`musicbrainz::needs_lookup`), saved ones first.
+    pub fn albums_needing_genres(&self, now: i64, limit: usize) -> Result<Vec<SavedAlbum>> {
+        Ok(self.saved_albums()?.into_iter().filter(|a| crate::musicbrainz::needs_lookup(a, now)).take(limit).collect())
+    }
+
+    /// What album lists are made from.
+    pub fn album_library(&self) -> Result<AlbumLibrary> {
+        Ok(AlbumLibrary { albums: self.saved_albums()?, ratings: self.album_ratings()?, tracks: self.all_tracks()? })
+    }
+
+    fn read_album_lists(conn: &Connection) -> Result<Vec<AlbumList>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, rules_json, match_mode, sort_by, sort_desc, limit_count, series_json, created_at, updated_at
+             FROM album_lists ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut items = conn.prepare("SELECT album_id, added_at FROM album_list_items WHERE list_id = ?1 ORDER BY position")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name, kind, rules, mode, sort, sort_desc, limit, series, created_at, updated_at) in rows {
+            let listed = items.query_map(params![id], |r| Ok(AlbumListItem { album_id: r.get(0)?, added_at: r.get(1)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            out.push(AlbumList {
+                kind: if kind == "smart" { AlbumListKind::Smart } else { AlbumListKind::Manual },
+                // A list whose rules a later version wrote, and this one can't read, keeps
+                // none rather than going missing.
+                rules: serde_json::from_str(&rules).unwrap_or_default(),
+                match_all: mode != "any",
+                sort_by: serde_json::from_value(serde_json::Value::String(sort)).unwrap_or_default(),
+                sort_desc,
+                limit: limit.and_then(|l| usize::try_from(l).ok()),
+                series: series.and_then(|s| serde_json::from_str(&s).ok()),
+                items: listed,
+                id,
+                name,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    fn write_album_list(conn: &Connection, list: &AlbumList) -> Result<()> {
+        let sort = serde_json::to_value(list.sort_by)?.as_str().unwrap_or("SavedDate").to_owned();
+        let series = list.series.as_ref().map(serde_json::to_string).transpose()?;
+        // An upsert, not a replace: replacing the row would take its albums with it.
+        conn.execute(
+            "INSERT INTO album_lists (id, name, kind, rules_json, match_mode, sort_by, sort_desc, limit_count, series_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind, rules_json = excluded.rules_json,
+                match_mode = excluded.match_mode, sort_by = excluded.sort_by, sort_desc = excluded.sort_desc,
+                limit_count = excluded.limit_count, series_json = excluded.series_json, created_at = excluded.created_at,
+                updated_at = excluded.updated_at",
+            params![
+                list.id,
+                list.name,
+                if list.is_smart() { "smart" } else { "manual" },
+                serde_json::to_string(&list.rules)?,
+                if list.match_all { "all" } else { "any" },
+                sort,
+                list.sort_desc,
+                list.limit.map(|l| l as i64),
+                series,
+                list.created_at,
+                list.updated_at,
+            ],
+        )?;
+        // Made again, or changed on another device since it was deleted here.
+        conn.execute("DELETE FROM album_list_deletions WHERE id = ?1", params![list.id])?;
+        conn.execute("DELETE FROM album_list_items WHERE list_id = ?1", params![list.id])?;
+        let mut seen = HashSet::new();
+        for (position, item) in list.items.iter().filter(|i| seen.insert(i.album_id.as_str())).enumerate() {
+            conn.execute(
+                "INSERT INTO album_list_items (list_id, album_id, position, added_at) VALUES (?1, ?2, ?3, ?4)",
+                params![list.id, item.album_id, position as i64, item.added_at],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every album list, oldest made first.
+    pub fn album_lists(&self) -> Result<Vec<AlbumList>> {
+        Self::read_album_lists(&self.conn.lock().unwrap())
+    }
+
+    /// Save a list as it is (its albums too, for a manual one). Refused if it isn't one
+    /// that can be saved (`album_list::list_valid`).
+    pub fn save_album_list(&self, list: &AlbumList) -> Result<()> {
+        anyhow::ensure!(crate::album_list::list_valid(list, now_unix()), "album list {} can't be saved as it is", list.id);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::write_album_list(&tx, list)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete a list (its albums go with it), remembering when: later than it was last
+    /// changed, so no copy of it from another device brings it back.
+    pub fn delete_album_list(&self, id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed: Option<i64> = tx.query_row("SELECT updated_at FROM album_lists WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        tx.execute("DELETE FROM album_lists WHERE id = ?1", params![id])?;
+        Self::keep_album_list_deletion(&tx, id, now_unix().max(changed.unwrap_or(0)))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The lists deleted, and when.
+    pub fn album_list_deletions(&self) -> Result<Vec<AlbumListDeletion>> {
+        Self::read_album_list_deletions(&self.conn.lock().unwrap())
+    }
+
+    fn read_album_list_deletions(conn: &Connection) -> Result<Vec<AlbumListDeletion>> {
+        let mut stmt = conn.prepare("SELECT id, deleted_at FROM album_list_deletions ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok(AlbumListDeletion { id: r.get(0)?, deleted_at: r.get(1)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// A deletion, kept as the later of this and one kept already.
+    fn keep_album_list_deletion(conn: &Connection, id: &str, at: i64) -> Result<()> {
+        conn.execute(
+            "INSERT INTO album_list_deletions (id, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+
+    /// Put albums at the end of a manual list, keeping what's known of them so the list
+    /// can show them. Whether any went in (none do if it's gone, or smart).
+    pub fn add_to_album_list(&self, list_id: &str, albums: &[AlbumInput], now: i64) -> Result<bool> {
+        // An album without an id is no album.
+        let albums: Vec<AlbumInput> = albums.iter().filter(|a| !a.browse_id.trim().is_empty()).cloned().collect();
+        if albums.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::remember_albums_in(&tx, &albums)?;
+        let Some(mut list) = Self::read_album_lists(&tx)?.into_iter().find(|l| l.id == list_id && !l.is_smart()) else { return Ok(false) };
+        let ids: Vec<String> = albums.iter().map(|a| a.browse_id.clone()).collect();
+        let added = list.add(&ids, now);
+        if added {
+            Self::write_album_list(&tx, &list)?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Albums and lists from another device: an album's details where this one has none,
+    /// saved since the earlier of the two, genres from both; a list as last changed, or
+    /// deleted if that was later.
+    fn merge_albums(&self, albums: &[SavedAlbum], lists: &[AlbumList], deletions: &[AlbumListDeletion]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let here: HashMap<String, SavedAlbum> = Self::read_albums(&tx)?.into_iter().map(|a| (a.browse_id.clone(), a)).collect();
+        for theirs in albums.iter().filter(|a| !a.browse_id.is_empty()) {
+            let merged = match here.get(&theirs.browse_id) {
+                None => theirs.clone(),
+                Some(mine) => SavedAlbum {
+                    browse_id: mine.browse_id.clone(),
+                    title: if mine.title.is_empty() { theirs.title.clone() } else { mine.title.clone() },
+                    artist: if mine.artist.is_empty() { theirs.artist.clone() } else { mine.artist.clone() },
+                    art_url: mine.art_url.clone().or_else(|| theirs.art_url.clone()),
+                    year: mine.year.or(theirs.year),
+                    saved_at: match (mine.saved_at, theirs.saved_at) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    },
+                    genres: mine.genres.union(&theirs.genres),
+                    genres_fetched_at: mine.genres_fetched_at.max(theirs.genres_fetched_at),
+                },
+            };
+            Self::write_album(&tx, &merged)?;
+        }
+        let existing = Self::read_album_lists(&tx)?;
+        // A deletion there of a list changed here since stays there.
+        for d in deletions {
+            match existing.iter().find(|e| e.id == d.id) {
+                Some(e) if e.updated_at > d.deleted_at => {}
+                _ => {
+                    tx.execute("DELETE FROM album_lists WHERE id = ?1", params![d.id])?;
+                    Self::keep_album_list_deletion(&tx, &d.id, d.deleted_at)?;
+                }
+            }
+        }
+        let deleted: HashMap<String, i64> = Self::read_album_list_deletions(&tx)?.into_iter().map(|d| (d.id, d.deleted_at)).collect();
+        let existing = Self::read_album_lists(&tx)?;
+        for list in lists {
+            let newer = existing.iter().find(|e| e.id == list.id).is_none_or(|e| list.updated_at > e.updated_at);
+            let deleted_since = deleted.get(&list.id).is_some_and(|&at| at >= list.updated_at);
+            if newer && !deleted_since && list.id.starts_with(crate::album_list::ID_PREFIX) {
+                Self::write_album_list(&tx, list)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 }
@@ -3631,5 +4041,166 @@ mod tests {
         assert_eq!(db.radio_stations().unwrap()[0].logo, None, "still to be looked for");
         assert!(db.set_radio_station_logo(&new, "https://a/new.png").unwrap());
         assert_eq!(db.radio_stations().unwrap()[0].logo.as_deref(), Some("https://a/new.png"));
+    }
+
+    fn album(id: &str, title: &str) -> AlbumInput {
+        AlbumInput { browse_id: id.into(), title: title.into(), artist: "Artist".into(), art_url: Some(format!("https://art/{id}")), year: Some(2020) }
+    }
+
+    #[test]
+    fn saved_albums_follow_the_library_and_keep_when_they_were_saved() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        assert!(db.sync_saved_albums(&[album("MPREb_new", "New"), album("MPREb_old", "Old")], 1_000).unwrap());
+        let albums = db.saved_albums().unwrap();
+        let saved: Vec<(&str, Option<i64>)> = albums.iter().map(|a| (a.browse_id.as_str(), a.saved_at)).collect();
+        assert_eq!(saved, [("MPREb_new", Some(1_000)), ("MPREb_old", Some(999))], "the library's order kept");
+        assert!(!db.sync_saved_albums(&[album("MPREb_new", "New"), album("MPREb_old", "Old")], 2_000).unwrap(), "nothing new");
+        // One unsaved, one saved since: the first keeps its details, the new one its date.
+        assert!(db.sync_saved_albums(&[album("MPREb_later", "Later"), album("MPREb_new", "New")], 3_000).unwrap());
+        let albums = db.saved_albums().unwrap();
+        let saved: Vec<(&str, Option<i64>)> = albums.iter().map(|a| (a.browse_id.as_str(), a.saved_at)).collect();
+        assert_eq!(saved, [("MPREb_later", Some(3_000)), ("MPREb_new", Some(1_000)), ("MPREb_old", None)]);
+        assert_eq!(albums[2].art_url.as_deref(), Some("https://art/MPREb_old"));
+    }
+
+    #[test]
+    fn genres_are_kept_by_source_and_lookups_wait_their_turn() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.sync_saved_albums(&[album("MPREb_1", "One"), album("MPREb_2", "Two")], 1_000).unwrap();
+        assert_eq!(db.albums_needing_genres(1_000, 10).unwrap().len(), 2);
+        db.set_musicbrainz_genres("MPREb_1", &["House".into(), "Deep House".into()], 1_000).unwrap();
+        db.set_musicbrainz_genres("MPREb_2", &[], 1_000).unwrap();
+        assert!(db.albums_needing_genres(1_001, 10).unwrap().is_empty(), "both asked: found or not");
+        let month = crate::musicbrainz::MISSING_TTL_SECS;
+        assert_eq!(db.albums_needing_genres(1_000 + month, 10).unwrap().iter().map(|a| a.browse_id.as_str()).collect::<Vec<_>>(), ["MPREb_2"]);
+        // Spotify's, on import, beside MusicBrainz's; an album not saved is kept for them.
+        db.add_spotify_genres(&album("MPREb_1", "One"), &["house".into(), "uk garage".into()]).unwrap();
+        db.add_spotify_genres(&album("MPREb_3", "Three"), &["Jazz".into()]).unwrap();
+        db.set_musicbrainz_genres("MPREb_1", &["house".into()], 2_000).unwrap();
+        let albums = db.saved_albums().unwrap();
+        let one = albums.iter().find(|a| a.browse_id == "MPREb_1").unwrap();
+        assert_eq!((one.genres.musicbrainz.clone(), one.genres.spotify.clone()), (vec!["house".to_owned()], vec!["house".to_owned(), "uk garage".to_owned()]));
+        assert_eq!(one.genres.all(), ["house", "uk garage"]);
+        let three = albums.iter().find(|a| a.browse_id == "MPREb_3").unwrap();
+        assert_eq!((three.saved_at, three.genres.all()), (None, vec!["jazz".to_owned()]));
+    }
+
+    #[test]
+    fn album_lists_round_trip_with_their_albums_in_order_and_travel_in_the_sync_snapshot() {
+        use crate::album_list::{AlbumField, AlbumNode, AlbumSeries, AlbumSort};
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.sync_saved_albums(&[album("MPREb_1", "One"), album("MPREb_2", "Two")], 1_000).unwrap();
+        db.set_musicbrainz_genres("MPREb_1", &["house".into()], 1_000).unwrap();
+        let manual = AlbumList::manual("al-trip", "Road trip", 10);
+        db.save_album_list(&manual).unwrap();
+        assert!(db.add_to_album_list("al-trip", &[album("MPREb_2", "Two"), album("MPREb_x", "Unsaved")], 11).unwrap());
+        assert!(!db.add_to_album_list("al-trip", &[album("MPREb_2", "Two")], 12).unwrap(), "already in it");
+        let mut smart = AlbumList::smart("al-house", "House", 20);
+        smart.rules = vec![AlbumNode::Rule(crate::album_list::AlbumRule::new(AlbumField::Genre, smart_playlist::RuleOp::Contains, "house", ""))];
+        smart.match_all = false;
+        smart.sort_by = AlbumSort::Year;
+        smart.limit = Some(10);
+        smart.series = Some(AlbumSeries::seasons(now_unix()));
+        db.save_album_list(&smart).unwrap();
+        assert!(!db.add_to_album_list("al-house", &[album("MPREb_2", "Two")], 21).unwrap(), "a smart list takes no albums");
+        assert!(db.save_album_list(&AlbumList::manual("al-bad", " ", 0)).is_err());
+
+        let lists = db.album_lists().unwrap();
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[0].items.iter().map(|i| i.album_id.as_str()).collect::<Vec<_>>(), ["MPREb_2", "MPREb_x"]);
+        assert_eq!(lists[1], smart);
+        let shown = crate::album_list::evaluate(&lists[0], &db.album_library().unwrap(), now_unix()).unwrap();
+        assert_eq!(shown[0].albums.iter().map(|m| m.album.title.as_str()).collect::<Vec<_>>(), ["Two", "Unsaved"]);
+
+        // To a phone that knows one album differently, and has an older copy of the list.
+        let phone = LibraryDb::open_in_memory().unwrap();
+        phone.sync_saved_albums(&[album("MPREb_1", "One")], 500).unwrap();
+        phone.add_spotify_genres(&album("MPREb_1", "One"), &["garage".into()]).unwrap();
+        phone.save_album_list(&AlbumList::manual("al-trip", "Old name", 5)).unwrap();
+        let snap: SyncSnapshot = serde_json::from_str(&serde_json::to_string(&db.export_sync_snapshot().unwrap()).unwrap()).unwrap();
+        phone.merge_sync_snapshot(&snap).unwrap();
+        let albums = phone.saved_albums().unwrap();
+        let one = albums.iter().find(|a| a.browse_id == "MPREb_1").unwrap();
+        assert_eq!(one.saved_at, Some(500), "saved since the earlier");
+        assert_eq!(one.genres.all(), ["house", "garage"]);
+        assert_eq!(phone.album_lists().unwrap(), lists, "the newer lists win, albums and all");
+        // Merging it again changes nothing.
+        phone.merge_sync_snapshot(&snap).unwrap();
+        assert_eq!(phone.album_lists().unwrap(), lists);
+    }
+
+    fn list_items(db: &LibraryDb, id: &str) -> i64 {
+        db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM album_list_items WHERE list_id = ?1", params![id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_deleted_album_list_stays_deleted_when_an_older_copy_comes_back() {
+        let mac = LibraryDb::open_in_memory().unwrap();
+        mac.save_album_list(&AlbumList::manual("al-trip", "Road trip", 10)).unwrap();
+        assert!(mac.add_to_album_list("al-trip", &[album("MPREb_1", "One"), album("MPREb_2", "Two")], 11).unwrap());
+        mac.save_album_list(&AlbumList::smart("al-new", "New", 12)).unwrap();
+        let older = mac.export_sync_snapshot().unwrap();
+        // The phone has both, then deletes the manual one, albums and all.
+        let phone = LibraryDb::open_in_memory().unwrap();
+        phone.merge_sync_snapshot(&older).unwrap();
+        assert_eq!(list_items(&phone, "al-trip"), 2);
+        phone.delete_album_list("al-trip").unwrap();
+        assert_eq!(list_items(&phone, "al-trip"), 0, "its albums go with it");
+        let ids = |db: &LibraryDb| db.album_lists().unwrap().into_iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(ids(&phone), ["al-new"]);
+        // The Mac's older copy doesn't bring it back...
+        phone.merge_sync_snapshot(&older).unwrap();
+        assert_eq!(ids(&phone), ["al-new"]);
+        assert_eq!(list_items(&phone, "al-trip"), 0);
+        // ...and the deletion goes to the Mac.
+        mac.merge_sync_snapshot(&phone.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(ids(&mac), ["al-new"]);
+        assert_eq!(list_items(&mac, "al-trip"), 0);
+        assert_eq!(mac.album_list_deletions().unwrap().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["al-trip"]);
+        // A list changed after it was deleted elsewhere wins, here and there.
+        let deleted_at = phone.album_list_deletions().unwrap()[0].deleted_at;
+        let mut again = AlbumList::manual("al-trip", "Road trip again", deleted_at + 60);
+        again.add(&["MPREb_2".to_owned()], deleted_at + 60);
+        let tablet = LibraryDb::open_in_memory().unwrap();
+        tablet.save_album_list(&again).unwrap();
+        phone.merge_sync_snapshot(&tablet.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(ids(&phone), ["al-new", "al-trip"]);
+        assert_eq!(list_items(&phone, "al-trip"), 1);
+        assert!(phone.album_list_deletions().unwrap().is_empty());
+        mac.merge_sync_snapshot(&phone.export_sync_snapshot().unwrap()).unwrap();
+        assert_eq!(ids(&mac), ["al-new", "al-trip"]);
+        // A deletion older than a list's last change here leaves it be.
+        let stale = SyncSnapshot { album_list_deletions: vec![AlbumListDeletion { id: "al-trip".into(), deleted_at: deleted_at + 1 }], ..Default::default() };
+        mac.merge_sync_snapshot(&stale).unwrap();
+        assert_eq!(ids(&mac), ["al-new", "al-trip"]);
+    }
+
+    #[test]
+    fn an_album_without_an_id_isnt_put_in_a_list() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.save_album_list(&AlbumList::manual("al-trip", "Road trip", 10)).unwrap();
+        assert!(!db.add_to_album_list("al-trip", &[album("", "Nothing"), album("  ", "Blank")], 11).unwrap());
+        assert!(db.add_to_album_list("al-trip", &[album(" ", "Blank"), album("MPREb_1", "One")], 12).unwrap());
+        assert_eq!(db.album_lists().unwrap()[0].items.iter().map(|i| i.album_id.as_str()).collect::<Vec<_>>(), ["MPREb_1"]);
+        assert!(db.saved_albums().unwrap().iter().all(|a| !a.browse_id.trim().is_empty()));
+    }
+
+    #[test]
+    fn rated_albums_become_known_albums_once() {
+        let dir = std::env::temp_dir().join(format!("ytm-core-albums-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = LibraryDb::open(&dir).unwrap();
+            db.set_album_rating("MPREb_r", "Rated", "Someone", 4).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("DROP TABLE album_list_items; DROP TABLE album_lists; DROP TABLE saved_albums; DELETE FROM library_migrations WHERE name = 'album_lists_v1';").unwrap();
+        }
+        let db = LibraryDb::open(&dir).unwrap();
+        let albums = db.saved_albums().unwrap();
+        assert_eq!(albums.iter().map(|a| (a.browse_id.as_str(), a.title.as_str(), a.saved_at)).collect::<Vec<_>>(), [("MPREb_r", "Rated", None)]);
+        db.conn.lock().unwrap().execute("DELETE FROM saved_albums", []).unwrap();
+        drop(db);
+        assert!(LibraryDb::open(&dir).unwrap().saved_albums().unwrap().is_empty(), "the migration runs once");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

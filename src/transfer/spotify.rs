@@ -63,6 +63,9 @@ pub struct Track {
     /// Canonical Spotify URI (e.g. spotify:track:...).
     #[serde(default)]
     pub uri: Option<String>,
+    /// Its album's genres (or its artists'), when Spotify includes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
 }
 
 impl Track {
@@ -577,6 +580,7 @@ fn parse_track(item: &Value) -> Option<Track> {
             release_year: None,
             track_nr: None,
             uri,
+            genres: Vec::new(),
         });
     }
     let artists = track["artists"]["items"].as_array().or(track["artists"].as_array())?;
@@ -624,6 +628,24 @@ fn parse_track(item: &Value) -> Option<Track> {
         release_year,
         track_nr,
         uri,
+        genres: genres(track),
+    })
+}
+
+/// The genres Spotify gives a song's album, else its artists': names, or `{name}` items
+/// (the web player's shape), at the album's or a level below (`items`).
+fn genres(track: &Value) -> Vec<String> {
+    let read = |v: &Value| -> Vec<String> {
+        let list = v.as_array().or_else(|| v["items"].as_array());
+        list.into_iter().flatten().filter_map(|g| g.as_str().or_else(|| g["name"].as_str())).map(str::trim).filter(|g| !g.is_empty()).map(str::to_owned).collect()
+    };
+    let album = [&track["albumOfTrack"]["genres"], &track["album"]["genres"]].into_iter().map(read).find(|g| !g.is_empty());
+    album.unwrap_or_else(|| {
+        let artists = track["artists"]["items"].as_array().or(track["artists"].as_array());
+        let mut all: Vec<String> = artists.into_iter().flatten().flat_map(|a| read(&a["genres"]).into_iter().chain(read(&a["profile"]["genres"]))).collect();
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|g| seen.insert(g.to_lowercase()));
+        all
     })
 }
 
@@ -833,6 +855,21 @@ mod tests {
         let mut track = track;
         track["discNumber"] = 2.into();
         assert_eq!(parse_track(&track).unwrap().track_nr, None);
+    }
+
+    #[test]
+    fn keeps_the_albums_genres_or_else_its_artists() {
+        let track = serde_json::json!({
+            "name": "Teardrop", "artists": [{"name": "Massive Attack", "genres": ["trip hop", "Bristol sound"]}],
+            "album": {"name": "Mezzanine", "genres": ["Trip Hop", "electronica"]}
+        });
+        assert_eq!(parse_track(&track).unwrap().genres, ["Trip Hop", "electronica"]);
+        let track = serde_json::json!({
+            "name": "Teardrop", "artists": {"items": [{"profile": {"name": "Massive Attack"}, "genres": {"items": [{"name": "trip hop"}]}}, {"profile": {"name": "Liz Fraser"}, "genres": ["Trip hop", "dream pop"]}]},
+            "albumOfTrack": {"name": "Mezzanine"}
+        });
+        assert_eq!(parse_track(&track).unwrap().genres, ["trip hop", "dream pop"]);
+        assert!(parse_track(&serde_json::json!({"name": "A", "artists": [{"name": "B"}]})).unwrap().genres.is_empty());
     }
 
     #[test]

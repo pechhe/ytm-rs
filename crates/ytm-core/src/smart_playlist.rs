@@ -1019,7 +1019,7 @@ fn fnv1a(parts: &[&[u8]]) -> u64 {
 }
 
 /// The first moment of the current local day, week (from Monday), month or year.
-fn period_start(unit: WindowUnit, now: i64) -> Option<i64> {
+pub(crate) fn period_start(unit: WindowUnit, now: i64) -> Option<i64> {
     let today = crate::series::local_date(now)?;
     let first = match unit {
         WindowUnit::Days => today,
@@ -1030,7 +1030,7 @@ fn period_start(unit: WindowUnit, now: i64) -> Option<i64> {
     Local.from_local_datetime(&first.and_hms_opt(0, 0, 0)?).earliest().map(|d| d.timestamp())
 }
 
-fn matches_timestamp(ts: Option<i64>, rule: &Rule, now_unix: i64, treat_missing_as_not_recent: bool) -> bool {
+pub(crate) fn matches_timestamp(ts: Option<i64>, rule: &Rule, now_unix: i64, treat_missing_as_not_recent: bool) -> bool {
     match rule.op {
         RuleOp::IsSet => ts.is_some(),
         RuleOp::IsNotSet => ts.is_none(),
@@ -1069,7 +1069,7 @@ fn matches_timestamp(ts: Option<i64>, rule: &Rule, now_unix: i64, treat_missing_
     }
 }
 
-fn matches_number(val: Option<f64>, rule: &Rule) -> bool {
+pub(crate) fn matches_number(val: Option<f64>, rule: &Rule) -> bool {
     let Some(v) = val else { return false };
     let Ok(target) = rule.value.trim().parse::<f64>() else { return false };
     match rule.op {
@@ -1084,7 +1084,7 @@ fn matches_number(val: Option<f64>, rule: &Rule) -> bool {
     }
 }
 
-fn matches_text(haystack: &str, rule: &Rule) -> bool {
+pub(crate) fn matches_text(haystack: &str, rule: &Rule) -> bool {
     let needle = rule.value.trim().to_lowercase();
     if needle.is_empty() {
         return true;

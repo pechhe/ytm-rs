@@ -11,7 +11,7 @@ use crate::smart_playlist::is_smart_id;
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
-use super::{Action, App, Dialog, LibTab, NpTab, Page, SongCredits, Unlike, jam, palette, radio, transfer};
+use super::{Action, App, Dialog, LibTab, NpTab, Page, SongCredits, Unlike, album_lists, jam, palette, radio, transfer};
 
 fn selection_unlike(mut tracks: Vec<Track>, liked: &HashSet<String>) -> Option<(Vec<Track>, Req)> {
     let (mut seen, mut stand_ins) = (HashSet::new(), HashMap::new());
@@ -139,6 +139,11 @@ impl App {
             Action::TogglePlay => self.toggle(),
             Action::TransferPick(t) => transfer::use_pick(self, t),
             // A smart playlist's songs are here: at once.
+            // An album list's albums, one after another.
+            Action::PlayCollection(Target::AlbumList(id), shuffle) => album_lists::play(self, &id, shuffle, None),
+            Action::QueueCollection(Target::AlbumList(id), next) => album_lists::play(self, &id, false, Some(next)),
+            Action::NewAlbumList { smart, albums } => album_lists::create(self, smart, &albums),
+            Action::AddToAlbumList(list, albums) => album_lists::add(self, &list, &albums),
             Action::PlayCollection(Target::Playlist(id), shuffle) if is_smart_id(&id) => {
                 let tracks = self.smart_ui.songs(&id);
                 if tracks.is_empty() {
@@ -196,6 +201,7 @@ impl App {
             Action::Open(Target::Playlist(id)) => self.go(Page::Playlist(id)),
             Action::Open(Target::Artist(id)) => self.go(Page::Artist(id)),
             Action::Open(Target::SmartSeries(id)) => self.go(Page::SmartSeries(id)),
+            Action::Open(Target::AlbumList(id)) => self.go(Page::AlbumList(id)),
             Action::OpenLink(link, queue) => self.open_link(link, queue),
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
@@ -354,6 +360,7 @@ impl App {
                 if let Err(e) = self.library_db.set_album_rating(&id, &title, &artist, stars) {
                     log::warn!("rate album {id}: {e:#}");
                 }
+                self.album_ui.mark_dirty();
                 if stars == 0 {
                     self.album_stars.remove(&id);
                 } else {
@@ -866,7 +873,7 @@ impl App {
 /// Whether a link to it opens for others: an uploaded album's or artist's page opens
 /// only for the account that uploaded it.
 pub(super) fn shareable(target: &Target) -> bool {
-    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id)) && !matches!(target, Target::Playlist(id) if is_smart_id(id)) && !matches!(target, Target::SmartSeries(_))
+    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id)) && !matches!(target, Target::Playlist(id) if is_smart_id(id)) && !matches!(target, Target::SmartSeries(_) | Target::AlbumList(_))
 }
 
 fn share_url(target: &Target) -> String {
@@ -875,7 +882,7 @@ fn share_url(target: &Target) -> String {
         Target::Playlist(id) => format!("https://music.youtube.com/playlist?list={}", crate::ytm::list_id(id)),
         Target::Album(id) => format!("https://music.youtube.com/browse/{id}"),
         Target::Artist(id) => format!("https://music.youtube.com/channel/{id}"),
-        Target::SmartSeries(_) => String::new(),
+        Target::SmartSeries(_) | Target::AlbumList(_) => String::new(),
     }
 }
 

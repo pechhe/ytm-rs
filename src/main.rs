@@ -46,6 +46,7 @@ mod lyrics;
 mod m4a;
 mod media;
 mod model;
+mod musicbrainz;
 mod node;
 mod notify;
 mod opus;

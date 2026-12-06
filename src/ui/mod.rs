@@ -4,6 +4,7 @@
 //! content → player bar → now-playing overlay (slides up) → toasts.
 
 mod ab_loop;
+mod album_lists;
 mod account;
 mod actions;
 mod arrive;
@@ -103,6 +104,8 @@ pub enum Page {
     /// A smart playlist (kept here, listed with the others), by its id.
     Smart(String),
     SmartSeries(String),
+    /// An album list (kept here), by its id.
+    AlbumList(String),
     /// Seamless Upload Manager & watched inbox.
     Uploader,
     /// Live radio, with rewind and song capture.
@@ -348,6 +351,10 @@ pub enum Action {
     /// A playlist's DJ switch: its songs mix into each other when it plays.
     DjPlaylist(String, bool),
     NewPlaylist(Vec<Track>),
+    /// Make an album list (smart: by rules), with these albums in it.
+    NewAlbumList { smart: bool, albums: Vec<ytm_core::album_list::AlbumInput> },
+    /// Put albums in an album list, by its id.
+    AddToAlbumList(String, Vec<ytm_core::album_list::AlbumInput>),
     EditPlaylist,
     /// Save one of your playlist's sort orders to it: (playlist id, what to send).
     SortPlaylist(String, serde_json::Value),
@@ -958,6 +965,7 @@ pub struct App {
     /// Local SQLite library index (rich metadata, folders, Smart Playlists, DJ cache, pending uploads).
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
+    pub(super) album_ui: album_lists::AlbumListsState,
     /// Playlists to sort liked songs into, and what's suggested for them.
     pub(super) suggest: suggest::Suggest,
     /// Songs loved (the heart's second click): liked, and marked here.
@@ -1499,6 +1507,7 @@ impl App {
             album_stars: library_db.album_ratings().unwrap_or_default().into_iter().map(|r| (r.browse_id, r.stars)).collect(),
             like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
             smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
+            album_ui: Default::default(),
             suggest,
             library_db,
             radio,
@@ -1562,6 +1571,7 @@ impl App {
             Ok("home") => app.go(Page::Home),
             Ok("explore") => app.go(Page::Explore),
             Ok("library") => app.go(Page::Library(LibTab::Playlists)),
+            Ok("albums") => app.go(Page::Library(LibTab::Albums)),
             Ok("artists") => app.go(Page::Library(LibTab::Artists)),
             Ok("uploads") => app.go(Page::Library(LibTab::Uploads)),
             Ok("songs") => app.go(Page::Library(LibTab::Saved)),
@@ -1583,6 +1593,7 @@ impl App {
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),
             Ok(p) if p.starts_with("playlist:") => app.go(Page::Playlist(p[9..].to_owned())),
             Ok(p) if p.starts_with("smart:") => app.go(Page::Smart(p[6..].to_owned())),
+            Ok(p) if p.starts_with("albumlist:") => app.go(Page::AlbumList(p[10..].to_owned())),
             Ok(p) if p.starts_with("search:") => app.go(Page::Search(p[7..].to_owned())),
             _ => {}
         }
@@ -2147,6 +2158,7 @@ impl eframe::App for App {
         radio::logic(self);
         self.publish_loved(ctx);
         smart_playlists::logic(self, ctx, now);
+        album_lists::logic(self);
         suggest::logic(self, ctx, now);
         if now - self.folders_refresh_at > 4.0 {
             self.folders_cache = self.library_db.list_folders().unwrap_or_default();

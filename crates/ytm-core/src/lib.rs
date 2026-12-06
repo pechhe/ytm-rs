@@ -4,10 +4,12 @@
 //! Spotify-style DJ analysis + per-deck transition DSP, cross-device sync snapshots,
 //! and a C FFI layer consumed directly by the SwiftUI iOS app.
 
+pub mod album_list;
 pub mod dj;
 pub mod ffi;
 pub mod handoff;
 pub mod library_db;
+pub mod musicbrainz;
 pub mod nts;
 pub mod queue;
 pub mod radio;

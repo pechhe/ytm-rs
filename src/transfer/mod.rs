@@ -1130,6 +1130,10 @@ impl Transfer {
                 // Matched catalog tracks must not be indexed as uploads.
                 false,
             );
+            // Spotify's genres go with the album the song was matched on.
+            if let Some(album) = spotify_album(sp, yt) {
+                let _ = self.db.add_spotify_genres(&album, &sp.genres);
+            }
         }
     }
 
@@ -1659,6 +1663,20 @@ fn score(hit: &YtTrack, t: &Track) -> (i32, bool, bool, i32, i32) {
     (title.min(3), matched && !hit.has_video(), matched, title, score)
 }
 
+/// The album a matched song is on, to keep Spotify's genres with: only when Spotify gave
+/// some and the match names its album's page.
+fn spotify_album(sp: &Track, yt: &YtTrack) -> Option<ytm_core::album_list::AlbumInput> {
+    let album = yt.album.as_ref()?;
+    let id = album.id.as_deref().filter(|id| id.starts_with("MPRE"))?;
+    (!sp.genres.is_empty()).then(|| ytm_core::album_list::AlbumInput {
+        browse_id: id.to_owned(),
+        title: album.name.clone(),
+        artist: yt.artists.first().map(|a| a.name.clone()).unwrap_or_default(),
+        art_url: yt.thumbs.last().map(|t| t.url.clone()),
+        year: sp.release_year,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1939,6 +1957,22 @@ mod tests {
         assert_eq!(tracks[0].liked_at, None);
         assert_eq!(crate::smart_playlist::LikeLevel::of(&tracks[0]), crate::smart_playlist::LikeLevel::NotLiked);
         assert_eq!(tracks[0].release_year, Some(2023));
+        std::fs::remove_dir_all(&transfer.data_dir).unwrap();
+    }
+
+    #[test]
+    fn spotify_genres_are_kept_with_the_album_the_song_was_matched_on() {
+        let transfer = test_transfer();
+        let ratings = crate::backend::TransferRatings::mocked(1);
+        let album = Link { name: "Mezzanine".into(), id: Some("MPREb_mezz".into()) };
+        let song = YtTrack { id: "song".into(), title: "Teardrop".into(), artists: vec![Link { name: "Massive Attack".into(), id: None }], album: Some(album), ..Default::default() };
+        let sp = Track { genres: vec!["Trip Hop".into(), "electronica".into()], release_year: Some(1998), ..Default::default() };
+        let no_album = YtTrack { id: "other".into(), title: "Other".into(), ..Default::default() };
+        transfer.persist_spotify_metadata(&[(sp.clone(), song), (sp, no_album)], &ratings, &HashSet::new(), |_| {});
+        let albums = transfer.db.saved_albums().unwrap();
+        assert_eq!(albums.len(), 1, "only an album with a page");
+        assert_eq!((albums[0].browse_id.as_str(), albums[0].artist.as_str(), albums[0].year, albums[0].saved_at), ("MPREb_mezz", "Massive Attack", Some(1998), None));
+        assert_eq!(albums[0].genres.spotify, ["trip hop", "electronica"]);
         std::fs::remove_dir_all(&transfer.data_dir).unwrap();
     }
 

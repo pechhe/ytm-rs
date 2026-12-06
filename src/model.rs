@@ -255,6 +255,8 @@ pub enum Target {
     Playlist(String),
     Artist(String),
     SmartSeries(String),
+    /// An album list (kept here), by its id.
+    AlbumList(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -395,6 +395,10 @@ impl App {
                 }).collect();
                 // One deleted here, waiting on its Undo, stays out.
                 l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
+                // The saved albums, kept with when each was saved, for album lists.
+                if !l.albums_failed && self.logged_in {
+                    super::album_lists::library_read(self, &l.albums);
+                }
                 self.library = Some(l);
                 // A sync: series gain the windows that have started, and copies are checked.
                 self.smart_ui.synced();

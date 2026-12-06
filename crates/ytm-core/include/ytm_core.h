@@ -28,6 +28,21 @@ bool ytm_core_upsert_smart_playlist_json(const YtmCoreHandle *handle, const char
 bool ytm_core_delete_smart_playlist(const YtmCoreHandle *handle, const char *id);
 char *ytm_core_evaluate_smart_playlist_json(const YtmCoreHandle *handle, const char *playlist_json, bool dj_order, const char *account_scope);
 
+// Album lists (album_list). Albums are [{"browse_id","title","artist","art_url"?,"year"?}];
+// library true: the library's saved albums as just read, newest first (others are unsaved).
+char *ytm_core_saved_albums_json(const YtmCoreHandle *handle);
+bool ytm_core_remember_albums_json(const YtmCoreHandle *handle, const char *albums_json, bool library);
+char *ytm_core_album_lists_json(const YtmCoreHandle *handle);
+bool ytm_core_save_album_list_json(const YtmCoreHandle *handle, const char *list_json);
+bool ytm_core_delete_album_list(const YtmCoreHandle *handle, const char *id);
+bool ytm_core_add_to_album_list_json(const YtmCoreHandle *handle, const char *list_id, const char *albums_json);
+// A list's albums now (a draft too): [{"name","start"?,"end"?,"albums":[{"album","stars","liked_songs","first_liked"}]}].
+char *ytm_core_album_list_sections_json(const YtmCoreHandle *handle, const char *list_json);
+// Every saved list's albums now, read together: {"<list id>": [sections], ...}; a list
+// whose window can't expand isn't there.
+char *ytm_core_album_lists_sections_json(const YtmCoreHandle *handle);
+char *ytm_core_album_genres_json(const YtmCoreHandle *handle);
+
 char *ytm_core_list_folders_json(const YtmCoreHandle *handle);
 bool ytm_core_upsert_folder(const YtmCoreHandle *handle, const char *id, const char *name, const char *parent_id);
 bool ytm_core_toggle_folder(const YtmCoreHandle *handle, const char *id);
