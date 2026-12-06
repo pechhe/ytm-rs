@@ -1709,6 +1709,8 @@ pub struct RowOpts {
     pub remove: Option<usize>,
     /// The row's index in the queue: on hover, an × takes the duration's place to take it out.
     pub queue_remove: Option<usize>,
+    /// A row of the queue itself, which has no Add to queue button.
+    pub in_queue: bool,
 }
 
 
@@ -1758,8 +1760,7 @@ pub fn visible_rows_gaps(ui: &mut Ui, n: usize, gaps: &[(usize, f32)], mut row: 
 /// Song row: cover (or index), title, artists, album, duration. Click plays.
 pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) -> Response {
     let in_queue;
-    let queue_row = ui.data(|d| d.get_temp::<bool>(egui::Id::unique("in-queue"))).unwrap_or(false);
-    let rl = match queue_row.then(|| crate::preset::active().app.queue_look) {
+    let rl = match ui.data(|d| d.get_temp::<bool>(egui::Id::unique("in-queue"))).filter(|on| *on).map(|_| crate::preset::active().app.queue_look) {
         Some(q) => {
             let base = &crate::preset::active().app.row_look;
             in_queue = crate::preset::RowLook { thumb_radius: q.thumb_radius.or(base.thumb_radius), radius: q.radius.unwrap_or(base.radius), pad: q.pad.unwrap_or(base.pad), hover_border: q.hover_border.unwrap_or(base.hover_border), image_zoom: q.image_zoom.unwrap_or(base.image_zoom), image_dim: q.image_dim.unwrap_or(base.image_dim), ..base.clone() };
@@ -1974,7 +1975,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     // Not `hovered`: the queue's drag grip counts as dragged from the press, which would hide
     // the × before the click lands. The queue leaves it out once a drag has really started.
     // Elsewhere, on hover, Add to queue takes the duration's place the same way.
-    let quick_queue = !queue_row && !o.pick && o.selected.is_none() && !o.current && pointer_on(&base) && ui.ctx().dragged_id().is_none();
+    let quick_queue = !o.in_queue && !o.pick && o.selected.is_none() && !o.current && pointer_on(&base) && ui.ctx().dragged_id().is_none();
     if quick_queue {
         let slot = Rect::from_center_size(pos2(right - 14.0, cy), Vec2::splat(28.0));
         let label = crate::tr!("ui-add-queue");

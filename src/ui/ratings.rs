@@ -990,7 +990,7 @@ mod tests {
         use SongRating::*;
 
         let track = Track { id: "audio".into(), title: "Song".into(), stands_for: Some("video".into()), ..Default::default() };
-        let opts = widgets::RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None };
+        let opts = widgets::RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None, in_queue: false };
         let look = &crate::preset::active().app.row_look;
         let api = crate::ytmapi::Api::mocked(|_, _, _| panic!("the old click must not reach the new channel"));
         // The neutral rating is only known after the account's reply.

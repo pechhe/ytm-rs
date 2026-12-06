@@ -3353,7 +3353,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
                 Some(name) => Some(crate::tr!("player-added-by", name = name)),
                 None => queue_state.is_mixed(&t.id).then(|| crate::tr!("settings-smart-shuffle").to_owned()),
             };
-            let o = widgets::RowOpts { current, added, queue_remove, ..rows.opts(liked, t, None, false) };
+            let o = widgets::RowOpts { current, added, queue_remove, in_queue: true, ..rows.opts(liked, t, None, false) };
             let row = widgets::track_row(ui, t, &o, acts);
             if row.clicked() {
                 // The playing row pauses/resumes instead of doing nothing.

@@ -137,6 +137,7 @@ impl Rows {
             selected: None,
             remove: None,
             queue_remove: None,
+            in_queue: false,
         }
     }
 }
