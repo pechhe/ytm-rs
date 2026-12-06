@@ -116,9 +116,15 @@ impl Api {
 
     #[cfg(test)]
     pub(crate) fn switch_mock_account(&self, name: &str) {
+        self.use_mock_session(Session::new(name.into(), 0, None));
+    }
+
+    /// Act as `s` from now on, as signing in or switching channel would, without saving it.
+    #[cfg(test)]
+    pub(crate) fn use_mock_session(&self, s: Session) {
         assert!(self.mock_call.is_some());
         let mut slot = self.account.write().unwrap();
-        *slot = Some(Arc::new(Session::new(name.into(), 0, None)));
+        *slot = Some(Arc::new(s));
         self.epoch.fetch_add(1, Relaxed);
     }
 

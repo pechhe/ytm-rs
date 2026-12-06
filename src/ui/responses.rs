@@ -1251,6 +1251,9 @@ impl App {
             self.request_library();
             self.request_liked(false);
             self.backend.request(Req::Account);
+            // Uploads left waiting for this sign-in and channel can be placed now.
+            let wake = self.backend.clone();
+            self.backend.spawn(crate::uploader::watch_pending_uploads(self.backend.api(), self.library_db.clone(), move |_| wake.wake()));
         }
         self.toast(if v { crate::tr!("status-signed-in") } else { crate::tr!("status-signed-out") });
     }

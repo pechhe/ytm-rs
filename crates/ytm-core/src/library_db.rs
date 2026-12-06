@@ -183,6 +183,11 @@ pub struct PendingUpload {
     pub liked_at: Option<i64>,
     pub created_at: i64,
     pub status: String,
+    /// The sign-in and channel it was uploaded as (the `(sign_in, channel)` of
+    /// `smart_library_accounts`: the session's cache id, and its brand channel or ""),
+    /// whose library alone it may be placed in. `None` for jobs kept before this was.
+    #[serde(default)]
+    pub owner: Option<(String, String)>,
 }
 
 /// A song heard on the radio by song capture: where, when (ms since the epoch, the
@@ -490,6 +495,10 @@ impl LibraryDb {
         }
         if !has_column("smart_playlists", "output_json")? {
             tx.execute_batch("ALTER TABLE smart_playlists ADD COLUMN output_json TEXT;")?;
+        }
+        // Who a pending upload belongs to; rows from before stay unowned, and are never placed.
+        if !has_column("pending_uploads", "sign_in")? {
+            tx.execute_batch("ALTER TABLE pending_uploads ADD COLUMN sign_in TEXT; ALTER TABLE pending_uploads ADD COLUMN channel TEXT;")?;
         }
         if !has_column("radio_stations", "logo")? {
             tx.execute_batch("ALTER TABLE radio_stations ADD COLUMN logo TEXT;")?;
@@ -1574,8 +1583,8 @@ impl LibraryDb {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO pending_uploads (
-                id, title, artist, album, dest_playlist_id, like_after, liked_at, created_at, status
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                id, title, artist, album, dest_playlist_id, like_after, liked_at, created_at, status, sign_in, channel
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 job.id,
                 job.title,
@@ -1586,6 +1595,8 @@ impl LibraryDb {
                 job.liked_at,
                 job.created_at,
                 job.status,
+                job.owner.as_ref().map(|o| &o.0),
+                job.owner.as_ref().map(|o| &o.1),
             ],
         )?;
         Ok(())
@@ -1594,7 +1605,7 @@ impl LibraryDb {
     pub fn list_pending_uploads(&self) -> Result<Vec<PendingUpload>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, artist, album, dest_playlist_id, like_after, liked_at, created_at, status
+            "SELECT id, title, artist, album, dest_playlist_id, like_after, liked_at, created_at, status, sign_in, channel
              FROM pending_uploads WHERE status = 'processing' ORDER BY created_at ASC",
         )?;
         let rows = stmt
@@ -1609,6 +1620,10 @@ impl LibraryDb {
                     liked_at: r.get(6)?,
                     created_at: r.get(7)?,
                     status: r.get(8)?,
+                    owner: match (r.get::<_, Option<String>>(9)?, r.get::<_, Option<String>>(10)?) {
+                        (Some(sign_in), Some(channel)) => Some((sign_in, channel)),
+                        _ => None,
+                    },
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3371,6 +3386,32 @@ mod tests {
         // Opening again backfills nothing twice.
         let db = LibraryDb::open(&dir).unwrap();
         assert_eq!(db.library(now).unwrap().plays["once"].len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Uploads waiting from before owners were kept stay, unowned; those kept since keep
+    /// their sign-in and channel across reopening.
+    #[test]
+    fn pending_uploads_keep_their_owner_and_older_ones_have_none() {
+        let dir = std::env::temp_dir().join(format!("ytm-core-pending-owner-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Connection::open(dir.join("library.db")).unwrap().execute_batch(
+            "CREATE TABLE pending_uploads (id TEXT PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT, dest_playlist_id TEXT,
+                like_after INTEGER NOT NULL DEFAULT 0, liked_at INTEGER, created_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'processing');
+             INSERT INTO pending_uploads VALUES ('old', 'Old', 'A', 'Al', 'PLx', 1, 5, 10, 'processing');",
+        ).unwrap();
+        let db = LibraryDb::open(&dir).unwrap();
+        let old = PendingUpload {
+            id: "old".into(), title: "Old".into(), artist: "A".into(), album: Some("Al".into()), dest_playlist_id: Some("PLx".into()),
+            like_after: true, liked_at: Some(5), created_at: 10, status: "processing".into(), owner: None,
+        };
+        assert_eq!(db.list_pending_uploads().unwrap(), std::slice::from_ref(&old));
+        let new = PendingUpload { id: "new".into(), created_at: 20, owner: Some(("sign-in".into(), "UCbrand".into())), ..old.clone() };
+        db.add_pending_upload(&new).unwrap();
+        drop(db);
+        let db = LibraryDb::open(&dir).unwrap();
+        assert_eq!(db.list_pending_uploads().unwrap(), [old, new]);
+        drop(db);
         std::fs::remove_dir_all(&dir).ok();
     }
 

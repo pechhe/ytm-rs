@@ -1639,10 +1639,9 @@ impl App {
         app.set_gapless();
         app.audio.set_spectrum(app.visualizer);
         app.set_crossfade();
-        if app.logged_in && app.library_db.list_pending_uploads().map(|v| !v.is_empty()).unwrap_or(false) {
-            let wake = app.backend.clone();
-            crate::uploader::spawn_pending_watcher(app.backend.api(), app.library_db.clone(), move |_| wake.wake());
-        }
+        // Uploads still waiting from the last run, for the sign-in and channel in use.
+        let wake = app.backend.clone();
+        app.backend.spawn(crate::uploader::watch_pending_uploads(app.backend.api(), app.library_db.clone(), move |_| wake.wake()));
         app.audio.set_pause_fade(app.pause_fade);
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
