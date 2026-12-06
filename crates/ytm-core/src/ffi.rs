@@ -886,6 +886,25 @@ pub unsafe extern "C" fn ytm_core_queue_jump_to_auto_json(
     })
 }
 
+/// Put `auto` in the order `order_json` (a JSON array of indices into `auto`, each once)
+/// gives, as DJ mixing's harmonic reorder does; `manual` stays. False, changing nothing,
+/// on an invalid handle, malformed JSON or an order that isn't a permutation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_queue_reorder_auto_json(
+    handle: *mut YtmQueueHandle,
+    order_json: *const c_char,
+) -> bool {
+    catch_ffi(false, || {
+        let (Some(h), Some(json)) = (unsafe { handle.as_mut() }, cstr_to_str(order_json)) else {
+            return false;
+        };
+        let Ok(order) = serde_json::from_str::<Vec<usize>>(json) else {
+            return false;
+        };
+        h.queue.reorder_auto(&order)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,6 +1100,9 @@ mod tests {
             assert!(take(ytm_core_queue_jump_to_auto_json(q, 0)).is_some());
             assert!(take(ytm_core_queue_jump_to_manual_json(q, 0)).is_some());
             assert!(take(ytm_core_queue_jump_to_auto_json(q, 99)).is_none());
+            let bad_order = CString::new("[0, 0]").unwrap();
+            assert!(!ytm_core_queue_reorder_auto_json(q, bad_order.as_ptr()));
+            assert!(!ytm_core_queue_reorder_auto_json(std::ptr::null_mut(), bad_order.as_ptr()));
             assert!(ytm_core_queue_import_json(q, exported.as_ptr()));
             assert!(ytm_core_queue_needs_choice(q));
 

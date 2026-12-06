@@ -29,10 +29,39 @@ public struct QueueItem: Identifiable {
     }
 }
 
+/// A song picked from a list while songs wait in "Next in queue": what it should do is
+/// asked first (`DjAudioEngine.resolve(_:_:)`), as on the Mac.
+public struct PendingPick: Identifiable {
+    public let id = UUID()
+    public let item: QueueItem
+    fileprivate let items: [QueueItem]
+    fileprivate let index: Int
+    fileprivate let context: QueueContextDTO
+}
+
+/// The answers to a song picked with songs queued.
+public enum PickChoice {
+    /// At the end of "Next in queue": the answer offered first.
+    case addToQueue
+    /// At the top of "Next in queue", after any other Play next.
+    case playNext
+    /// Plays now, from its list, "Next in queue" still after it.
+    case playNow
+}
+
+/// Plays the queue: the song playing, then "Next in queue" (`upNext`, songs queued by hand)
+/// and "Next from" the list it's playing (`nextFrom`). Their order is the shared model's
+/// (`YtmQueue`, `ytm_core::queue::Queue`), so it's the Mac's, step for step.
 @MainActor
 public final class DjAudioEngine: ObservableObject {
-    @Published public private(set) var queue: [QueueItem] = []
-    @Published public var currentIndex: Int?
+    @Published public private(set) var currentItem: QueueItem?
+    /// "Next in queue": songs added by hand (Add to queue, Play next), in their order.
+    @Published public private(set) var upNext: [QueueItem] = []
+    /// "Next from": the rest of the list playing, shuffled when shuffle is on.
+    @Published public private(set) var nextFrom: [QueueItem] = []
+    /// The song moving on plays next: the first queued, else from the list (from its start
+    /// again when repeating all).
+    @Published public private(set) var upcomingTrack: TrackRecordDTO?
     @Published public var isPlaying: Bool = false
     @Published public var positionSecs: Double = 0
     @Published public var durationSecs: Double = 0
@@ -40,13 +69,18 @@ public final class DjAudioEngine: ObservableObject {
     @Published public var djPreset: DjPreset = .blend
     @Published public var activeTransitionPlan: DjTransitionPlanDTO?
     @Published public private(set) var playbackError: String?
-    /// Where the queue came from (a playlist's name), for Now Playing's top bar.
-    @Published public var contextName: String?
+    /// The list playing (a playlist's name): Now Playing's top bar, and "Next from".
+    @Published public private(set) var contextName: String?
     @Published public private(set) var repeatMode: RepeatMode = .off
-    /// Whether the songs after the current one play in a random order.
+    /// Whether "Next from" plays in a random order ("Next in queue" keeps its own).
     @Published public private(set) var shuffleEnabled = false
-    /// The queue in its own order while shuffled, to put back when shuffle goes off.
-    private var unshuffledQueue: [QueueItem]?
+    /// A song picked while songs were queued, waiting for Add to queue, Play next or Play now.
+    public private(set) var pendingPick: PendingPick?
+
+    private let core = YtmQueue()
+    /// Each song given to the queue, by id: the model holds what plays it; this, the rest
+    /// (its library record, the playlist entry it was picked from).
+    private var known: [String: QueueItem] = [:]
 
     private var activePlayer: AVPlayer?
     private var incomingPlayer: AVPlayer?
@@ -89,10 +123,8 @@ public final class DjAudioEngine: ObservableObject {
     private weak var store: YtmCoreStore?
     private weak var client: YTMClient?
 
-    public var currentItem: QueueItem? {
-        guard let idx = currentIndex, queue.indices.contains(idx) else { return nil }
-        return queue[idx]
-    }
+    /// What plays after the current song, in order: "Next in queue", then "Next from".
+    public var upcoming: [QueueItem] { upNext + nextFrom }
 
     public var currentTrack: TrackRecordDTO? { currentItem?.track }
 
@@ -178,129 +210,191 @@ public final class DjAudioEngine: ObservableObject {
         if attachedToken != playToken { playToken += 1 }
     }
 
-    public func playList(_ tracks: [TrackRecordDTO], startAt index: Int = 0, context: String? = nil) {
+    public func playList(_ tracks: [TrackRecordDTO], startAt index: Int = 0, context: QueueContextDTO) {
         playList(tracks.map { QueueItem($0) }, startAt: index, context: context)
     }
 
-    public func playList(_ items: [QueueItem], startAt index: Int = 0, context: String? = nil) {
+    /// Plays `items[index]` now, the rest of `items` "Next from" after "Next in queue",
+    /// which stays: a list's Play and Shuffle, a radio song.
+    public func playList(_ items: [QueueItem], startAt index: Int = 0, context: QueueContextDTO) {
         guard !items.isEmpty else { return }
         let clamped = min(max(0, index), items.count - 1)
-        contextName = context
-        if shuffleEnabled {
-            // The chosen song first, the rest in a random order.
-            unshuffledQueue = items
-            var rest = items
-            let first = rest.remove(at: clamped)
-            queue = [first] + rest.shuffled()
-            currentIndex = 0
-        } else {
-            unshuffledQueue = nil
-            queue = items
-            currentIndex = clamped
-        }
+        remember(items)
+        core.playNow(context, items.map { $0.track.toInput() }, at: clamped)
+        sync(fresh: items)
         startCurrentTrack()
     }
 
-    /// Plays `track` right after the current song; with nothing playing, now. `origin` is
-    /// the playlist entry it was picked from.
-    /// Plays `items` from `index`, `seconds` into the song, as another device was.
-    public func playList(_ items: [QueueItem], startAt index: Int, context: String?, from seconds: Double, paused: Bool) {
+    /// Plays `items` from `index`, `seconds` into the song, as another device was: its
+    /// queue, with nothing of this one's.
+    public func playList(_ items: [QueueItem], startAt index: Int, context: QueueContextDTO, from seconds: Double, paused: Bool) {
+        core.clearManual()
         carriedStart = (seconds, paused)
         playList(items, startAt: index, context: context)
         carriedStart = nil
     }
 
-    public func playNext(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
-        let item = QueueItem(track, from: origin)
-        guard let current = currentItem, let idx = currentIndex else {
-            playList([item], startAt: 0)
-            return
-        }
-        queue.insert(item, at: idx + 1)
-        if var original = unshuffledQueue {
-            let at = original.firstIndex { $0.id == current.id }.map { $0 + 1 } ?? original.count
-            original.insert(item, at: at)
-            unshuffledQueue = original
-        }
-        recomputeTransitionPlan()
+    public func pick(_ tracks: [TrackRecordDTO], startAt index: Int, context: QueueContextDTO) {
+        pick(tracks.map { QueueItem($0) }, startAt: index, context: context)
     }
 
-    /// Plays `track` after everything queued; with nothing playing, now. `origin` is the
-    /// playlist entry it was picked from.
+    /// A song tapped in a list: plays it from there, unless songs wait in "Next in queue":
+    /// then nothing plays until `resolve(_:_:)` says what it should do (`pendingPick`).
+    public func pick(_ items: [QueueItem], startAt index: Int, context: QueueContextDTO) {
+        guard items.indices.contains(index) else { return }
+        if items[index].track.video_id == currentTrack?.video_id {
+            return playList(items, startAt: index, context: context)
+        }
+        remember(items)
+        switch core.playFromContext(context, items.map { $0.track.toInput() }, at: index) {
+        case .played:
+            sync(fresh: items)
+            startCurrentTrack()
+        case .needsChoice:
+            pendingPick = PendingPick(item: items[index], items: items, index: index, context: context)
+        case .refused:
+            break
+        }
+    }
+
+    /// Does what was answered for `pick`, a song picked while songs were queued.
+    public func resolve(_ pick: PendingPick, _ choice: PickChoice) {
+        pendingPick = nil
+        switch choice {
+        case .addToQueue: addToQueue(pick.item.track, from: pick.item.origin)
+        case .playNext: playNext(pick.item.track, from: pick.item.origin)
+        case .playNow: playList(pick.items, startAt: pick.index, context: pick.context)
+        }
+    }
+
+    public func cancelPick() {
+        pendingPick = nil
+    }
+
+    /// Puts `track` at the top of "Next in queue", after any other Play next since the
+    /// song changed; with nothing playing, plays it. `origin` is the playlist entry it was
+    /// picked from.
+    public func playNext(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
+        let item = QueueItem(track, from: origin)
+        remember([item])
+        core.playNext([track.toInput()])
+        queued(item, first: true)
+    }
+
+    /// Puts `track` at the end of "Next in queue"; with nothing playing, plays it. `origin`
+    /// is the playlist entry it was picked from.
     public func addToQueue(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
         let item = QueueItem(track, from: origin)
-        guard currentItem != nil else {
-            playList([item], startAt: 0)
-            return
-        }
-        queue.append(item)
-        unshuffledQueue?.append(item)
-        recomputeTransitionPlan()
+        remember([item])
+        core.addToQueue([track.toInput()])
+        queued(item, first: false)
+    }
+
+    private func queued(_ item: QueueItem, first: Bool) {
+        let starts = currentItem == nil && core.next()
+        sync(fresh: [item], freshFirst: first)
+        if starts { startCurrentTrack() } else { recomputeTransitionPlan() }
     }
 
     /// The entry `removed` names left its playlist: the songs queued from it no longer
     /// offer to take it out.
     public func forget(_ removed: PlaylistOrigin) {
-        func forget(_ items: inout [QueueItem]) {
-            for i in items.indices {
-                if let o = items[i].origin, o.playlistId == removed.playlistId, o.entry.isTaken(by: removed.entry) {
-                    items[i].origin = nil
-                }
+        func forget(_ item: inout QueueItem) {
+            if let o = item.origin, o.playlistId == removed.playlistId, o.entry.isTaken(by: removed.entry) {
+                item.origin = nil
             }
         }
-        forget(&queue)
-        if unshuffledQueue != nil { forget(&unshuffledQueue!) }
+        for key in known.keys { forget(&known[key]!) }
+        if currentItem != nil { forget(&currentItem!) }
+        for i in upNext.indices { forget(&upNext[i]) }
+        for i in nextFrom.indices { forget(&nextFrom[i]) }
+    }
+
+    /// Keeps what the queue model doesn't of `items`: their records and entries.
+    private func remember(_ items: [QueueItem]) {
+        for item in items { known[item.track.video_id] = item }
+    }
+
+    /// Reads the queue back from the model. Each song keeps the entry it had (its id, so
+    /// lists animate, and the playlist entry it's from); `fresh` are the ones just given,
+    /// matched after those (before, when they went in at the top: `freshFirst`).
+    private func sync(fresh: [QueueItem] = [], freshFirst: Bool = false) {
+        guard let snapshot = core.snapshot else { return }
+        let held = [currentItem].compactMap { $0 } + upNext + nextFrom
+        var pool = Dictionary(grouping: freshFirst ? fresh + held : held + fresh, by: \.track.video_id)
+        func item(_ track: TrackInputDTO) -> QueueItem {
+            if let first = pool[track.video_id]?.first {
+                pool[track.video_id]?.removeFirst()
+                return first
+            }
+            return QueueItem(record(track), from: known[track.video_id]?.origin)
+        }
+        currentItem = snapshot.current.map(item)
+        upNext = snapshot.manual.map(item)
+        nextFrom = snapshot.auto.map(item)
+        contextName = snapshot.context_name.flatMap { $0.isEmpty ? nil : $0 }
+        shuffleEnabled = snapshot.shuffle
+        upcomingTrack = core.peekNext.map(record)
+    }
+
+    /// The library's record of a song the model holds.
+    private func record(_ track: TrackInputDTO) -> TrackRecordDTO {
+        known[track.video_id]?.track ?? store?.tracks.first { $0.video_id == track.video_id } ?? TrackRecordDTO(queued: track)
     }
 
     #if DEBUG
-    /// Screenshot runs: `items` queued with the one at `index` showing, nothing playing.
-    public func showDemoQueue(_ items: [QueueItem], at index: Int, context: String) {
-        queue = items
-        currentIndex = min(max(0, index), items.count - 1)
-        contextName = context
+    /// Screenshot runs: `items` from `context` with the one at `index` showing, `queued` in
+    /// "Next in queue", nothing playing.
+    public func showDemoQueue(_ items: [QueueItem], at index: Int, context: QueueContextDTO, queued: [QueueItem] = []) {
+        guard !items.isEmpty else { return }
+        remember(items + queued)
+        core.playNow(context, items.map { $0.track.toInput() }, at: min(max(0, index), items.count - 1))
+        core.addToQueue(queued.map { $0.track.toInput() })
+        sync(fresh: items + queued)
         durationSecs = Double(currentTrack?.duration_secs ?? 200)
         positionSecs = 83
         recomputeTransitionPlan()
     }
+
+    /// Screenshot runs: starts the song showing.
+    public func startDemoSong() {
+        startCurrentTrack()
+    }
     #endif
 
-    /// Plays the queue's song at `index`, leaving the queue as it is.
-    public func jump(to index: Int) {
-        guard queue.indices.contains(index) else { return }
-        currentIndex = index
+    /// Plays the song at `index` in "Next in queue", the ones before it dropped.
+    public func jump(toQueued index: Int) {
+        guard core.jumpToManual(index) else { return }
+        sync()
+        startCurrentTrack()
+    }
+
+    /// Plays the song at `index` in "Next from", the ones before it dropped; "Next in
+    /// queue" stays.
+    public func jump(toNextFrom index: Int) {
+        guard core.jumpToAuto(index) else { return }
+        sync()
         startCurrentTrack()
     }
 
     public func cycleRepeat() {
         repeatMode = repeatMode.next
+        let mode: UInt8 = switch repeatMode {
+        case .off: 0
+        case .all: 1
+        case .one: 2
+        }
+        core.setRepeat(mode)
+        sync()
         recomputeTransitionPlan()
     }
 
-    /// Shuffles the songs after the current one, or puts them back in their own order.
+    /// Shuffles "Next from", or puts it back in the list's order from the song playing on;
+    /// "Next in queue" keeps its order.
     public func toggleShuffle() {
-        shuffleEnabled.toggle()
-        guard let idx = currentIndex, queue.indices.contains(idx) else {
-            unshuffledQueue = nil
-            return
-        }
-        if shuffleEnabled {
-            unshuffledQueue = queue
-            queue = Array(queue[...idx]) + queue[(idx + 1)...].shuffled()
-        } else if let original = unshuffledQueue {
-            // By the queue entry, not the song: it may be in the queue twice.
-            let current = queue[idx].id
-            queue = original
-            currentIndex = original.firstIndex { $0.id == current } ?? 0
-            unshuffledQueue = nil
-        }
+        core.setShuffle(!shuffleEnabled)
+        sync()
         recomputeTransitionPlan()
-    }
-
-    /// The song after the current one: past the end, the first when repeating all.
-    public var upcomingIndex: Int? {
-        guard let idx = currentIndex, !queue.isEmpty else { return nil }
-        if idx + 1 < queue.count { return idx + 1 }
-        return repeatMode == .all ? 0 : nil
     }
 
     public func togglePlayPause() {
@@ -365,12 +459,12 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     public func next(manual: Bool = true) {
-        guard currentIndex != nil else { return }
+        guard currentItem != nil else { return }
         if manual, let cur = currentTrack, positionSecs >= 2, durationSecs > 0, positionSecs < durationSecs * 0.5 {
             store?.recordSkip(cur.toInput())
         }
-        if let upcoming = upcomingIndex {
-            currentIndex = upcoming
+        if core.next() {
+            sync()
             startCurrentTrack()
         } else {
             pause()
@@ -393,45 +487,53 @@ public final class DjAudioEngine: ObservableObject {
         }
     }
 
+    /// Back to the start of the song, or within its first seconds, to the one before.
     public func previous() {
-        guard let idx = currentIndex else { return }
+        guard currentItem != nil else { return }
         if positionSecs > 3 {
             seek(to: 0)
             return
         }
-        if idx > 0 {
-            currentIndex = idx - 1
+        if core.previous() {
+            sync()
             startCurrentTrack()
         }
     }
 
+    /// Puts "Next from" in a harmonic order for mixing; "Next in queue" stays as queued.
     public func reorderQueueForDjMix() {
-        guard let store, let idx = currentIndex, idx + 2 < queue.count else { return }
-        let prefix = Array(queue[0...idx])
-        let upcoming = Array(queue[(idx + 1)...])
-        let ordered = store.orderForDjMix([queue[idx].track] + upcoming.map(\.track)).filter { $0.video_id != queue[idx].track.video_id }
-        // Back to the queue's own entries, in the new order; any the order left out go last.
-        var waiting = Dictionary(grouping: upcoming, by: \.track.video_id)
-        var reordered: [QueueItem] = []
+        guard let store, let current = currentTrack, nextFrom.count >= 2 else { return }
+        let ordered = store.orderForDjMix([current] + nextFrom.map(\.track)).filter { $0.video_id != current.video_id }
+        // Back to positions in "Next from"; any the order left out go last.
+        var waiting = Dictionary(grouping: nextFrom.indices, by: { nextFrom[$0].track.video_id })
+        var order: [Int] = []
         for track in ordered {
-            if let item = waiting[track.video_id]?.first {
+            if let i = waiting[track.video_id]?.first {
                 waiting[track.video_id]?.removeFirst()
-                reordered.append(item)
+                order.append(i)
             }
         }
-        let placed = Set(reordered.map(\.id))
-        queue = prefix + reordered + upcoming.filter { !placed.contains($0.id) }
+        let placed = Set(order)
+        order += nextFrom.indices.filter { !placed.contains($0) }
+        guard core.reorderAuto(order) else { return }
+        sync()
         recomputeTransitionPlan()
     }
 
+    /// The next song mixes in: there is one, and it isn't this song again.
+    private var mixesIntoNext: Bool {
+        guard let current = currentTrack, let upcoming = upcomingTrack, repeatMode != .one else { return false }
+        return upcoming.video_id != current.video_id
+    }
+
     public func recomputeTransitionPlan() {
-        guard let store, let idx = currentIndex, repeatMode != .one, let upcoming = upcomingIndex, upcoming != idx else {
+        guard let store, mixesIntoNext, let current = currentTrack, let upcoming = upcomingTrack else {
             activeTransitionPlan = nil
             return
         }
         activeTransitionPlan = store.planDjTransition(
-            outgoingId: queue[idx].track.video_id,
-            incomingId: queue[upcoming].track.video_id,
+            outgoingId: current.video_id,
+            incomingId: upcoming.video_id,
             preset: djPreset,
             baseCrossfadeMs: djPreset == .quickCut ? 4_000 : 8_000
         )
@@ -623,8 +725,7 @@ public final class DjAudioEngine: ObservableObject {
     private func checkDjTransition(remaining: Double, token: Int) {
         guard djMixEnabled, isPlaying, PlaybackSession.shared.owner == .music,
               fadingToken != token,
-              repeatMode != .one,
-              let idx = currentIndex, let upcoming = upcomingIndex, upcoming != idx
+              mixesIntoNext
         else { return }
         let windowSecs = Double(activeTransitionPlan?.transition_ms ?? (djPreset == .quickCut ? 4000 : 8000)) / 1000.0
         if remaining > 0.2, remaining <= windowSecs {

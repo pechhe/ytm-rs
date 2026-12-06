@@ -153,14 +153,14 @@ struct SmartPlaylistDetailView: View {
             } else {
                 Section {
                     PlayShuffleButtons {
-                        player.playList(matches, startAt: 0, context: playlist.name)
+                        player.playList(matches, startAt: 0, context: .smartPlaylist(playlist.id, name: playlist.name))
                     } shuffle: {
-                        player.playList(matches.shuffled(), startAt: 0, context: playlist.name)
+                        player.playList(matches.shuffled(), startAt: 0, context: .smartPlaylist(playlist.id, name: playlist.name))
                     }
                     ForEach(Array(matches.enumerated()), id: \.element.id) { idx, track in
                         SongRow(track: track)
                             .songRowActions(track.toInput()) {
-                                player.playList(matches, startAt: idx, context: playlist.name)
+                                player.pick(matches, startAt: idx, context: .smartPlaylist(playlist.id, name: playlist.name))
                             }
                     }
                 } footer: {

@@ -266,6 +266,8 @@ bool ytm_core_queue_move_auto_to_manual(YtmQueueHandle *handle, size_t auto_inde
 bool ytm_core_queue_clear_manual(YtmQueueHandle *handle);
 char *ytm_core_queue_jump_to_manual_json(YtmQueueHandle *handle, size_t index);
 char *ytm_core_queue_jump_to_auto_json(YtmQueueHandle *handle, size_t index);
+/* order_json: a JSON array of indices into `auto`, each once (DJ mixing's harmonic order). */
+bool ytm_core_queue_reorder_auto_json(YtmQueueHandle *handle, const char *order_json);
 
 #ifdef __cplusplus
 }

@@ -791,6 +791,19 @@ impl Queue {
         Some(self.auto.remove(index))
     }
 
+    /// Put `auto` in a new order (DJ mixing's harmonic order): `order[i]` is the index in
+    /// `auto` of the track that goes `i`th. `manual` is left as the user queued it.
+    /// Returns `false`, changing nothing, unless `order` names each index once.
+    pub fn reorder_auto(&mut self, order: &[usize]) -> bool {
+        let len = self.auto.len();
+        let mut seen = vec![false; len];
+        if order.len() != len || order.iter().any(|&i| i >= len || std::mem::replace(&mut seen[i], true)) {
+            return false;
+        }
+        self.apply_auto_order(order);
+        true
+    }
+
     /// Move a track within `manual` from `from` to `to`. Returns `false` if out of bounds.
     pub fn move_manual(&mut self, from: usize, to: usize) -> bool {
         if from >= self.manual.len() || to >= self.manual.len() {
@@ -987,6 +1000,11 @@ impl Queue {
         }
         let (order, next_rng) = shuffled_indices(len, self.rng_state);
         self.rng_state = next_rng;
+        self.apply_auto_order(&order);
+    }
+
+    /// `auto` (and each track's context position) in `order`, a permutation of its indices.
+    fn apply_auto_order(&mut self, order: &[usize]) {
         let old_tracks = std::mem::take(&mut self.auto);
         let old_indices = std::mem::take(&mut self.auto_indices);
         self.auto = order.iter().map(|&i| old_tracks[i].clone()).collect();
@@ -1073,6 +1091,29 @@ mod tests {
 
     fn playlist_ctx(id: &str, name: &str) -> PlayContext {
         PlayContext::new(id, name, ContextKind::Playlist)
+    }
+
+    #[test]
+    fn reorder_auto_leaves_manual_and_keeps_context_positions() {
+        let mut q = Queue::new();
+        q.play_from_context(playlist_ctx("pl", "Mix"), tracks(&["a", "b", "c", "d", "e"]), 0);
+        q.add_to_queue(tracks(&["m1", "m2"]));
+
+        assert!(q.reorder_auto(&[3, 1, 0, 2]));
+        assert_eq!(ids(q.manual()), vec!["m1", "m2"]);
+        assert_eq!(ids(q.auto()), vec!["e", "c", "b", "d"]);
+
+        // Not a permutation: nothing changes.
+        for bad in [&[0, 1, 2][..], &[0, 0, 1, 2], &[0, 1, 2, 9]] {
+            assert!(!q.reorder_auto(bad));
+            assert_eq!(ids(q.auto()), vec!["e", "c", "b", "d"]);
+        }
+
+        // Each track still knows its place in the list: shuffle off puts it back.
+        q.set_shuffle(true);
+        q.set_shuffle(false);
+        assert_eq!(ids(q.auto()), vec!["b", "c", "d", "e"]);
+        assert_eq!(ids(q.manual()), vec!["m1", "m2"]);
     }
 
     #[test]

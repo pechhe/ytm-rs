@@ -103,12 +103,23 @@ private struct SongRowActions: ViewModifier {
     let origin: PlaylistOrigin?
     let play: () -> Void
 
+    /// This row's song was picked while songs were queued: what it should do is asked here.
+    @State private var asking = false
+
     func body(content: Content) -> some View {
         let actions = SongActions.groups(for: song, from: origin, store: store, client: client, player: player).flatMap { $0 }
         content
             .contentShape(Rectangle())
-            .onTapGesture(perform: play)
-            .accessibilityAction(named: "Play", play)
+            .onTapGesture(perform: pick)
+            .accessibilityAction(named: "Play", pick)
+            .confirmationDialog("You have songs queued", isPresented: $asking, titleVisibility: .visible, presenting: player.pendingPick) { pending in
+                Button("Add to queue") { player.resolve(pending, .addToQueue) }
+                Button("Play next") { player.resolve(pending, .playNext) }
+                Button("Play now") { player.resolve(pending, .playNow) }
+                Button("Cancel", role: .cancel) { player.cancelPick() }
+            } message: { pending in
+                Text("What should “\(pending.item.track.title)” do?")
+            }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 swipe(actions.first { $0.id == "next" }, tint: .indigo)
             }
@@ -120,6 +131,12 @@ private struct SongRowActions: ViewModifier {
             } preview: {
                 SongPreview(song: song)
             }
+    }
+
+    /// Plays the song, or asks what it should do while songs are queued.
+    private func pick() {
+        play()
+        asking = player.pendingPick != nil
     }
 
     @ViewBuilder

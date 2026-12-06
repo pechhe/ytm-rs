@@ -495,7 +495,7 @@ struct DjSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let next = player.upcomingIndex.map { player.queue[$0].track }
+        let next = player.upcomingTrack
         VStack(alignment: .leading, spacing: 18) {
             HStack {
                 Label("DJ mixing", systemImage: "opticaldisc.fill")
@@ -582,7 +582,9 @@ struct DjSheet: View {
     }
 }
 
-/// What's playing and what's next. A tap plays that song; the queue stays as it is.
+/// What's playing and what's next: "Next in queue" (songs queued by hand), then "Next
+/// from" the list playing, as on the Mac. A tap plays that song, dropping the ones before
+/// it in its part.
 struct QueueSheet: View {
     @EnvironmentObject private var player: DjAudioEngine
 
@@ -594,12 +596,25 @@ struct QueueSheet: View {
                         SongRow(track: current.track, origin: current.origin)
                     }
                 }
-                let start = (player.currentIndex ?? -1) + 1
-                if start < player.queue.count {
-                    Section("Next Up") {
-                        ForEach(Array(player.queue.enumerated().dropFirst(start)), id: \.element.id) { i, item in
+                if !player.upNext.isEmpty {
+                    Section("Next in queue") {
+                        ForEach(Array(player.upNext.enumerated()), id: \.element.id) { i, item in
                             SongRow(track: item.track, origin: item.origin)
-                                .songRowActions(item.track.toInput(), from: item.origin) { player.jump(to: i) }
+                                .songRowActions(item.track.toInput(), from: item.origin) { player.jump(toQueued: i) }
+                        }
+                    }
+                }
+                if !player.nextFrom.isEmpty {
+                    Section {
+                        ForEach(Array(player.nextFrom.enumerated()), id: \.element.id) { i, item in
+                            SongRow(track: item.track, origin: item.origin)
+                                .songRowActions(item.track.toInput(), from: item.origin) { player.jump(toNextFrom: i) }
+                        }
+                    } header: {
+                        if let name = player.contextName {
+                            Text("Next from: \(name)")
+                        } else {
+                            Text("Next up")
                         }
                     }
                 }

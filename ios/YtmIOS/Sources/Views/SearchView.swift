@@ -25,7 +25,7 @@ struct SearchView: View {
                     Section("In Your Library") {
                         ForEach(Array(local.enumerated()), id: \.element.id) { idx, track in
                             SongRow(track: track)
-                                .songRowActions(track.toInput()) { player.playList(local, startAt: idx) }
+                                .songRowActions(track.toInput()) { player.pick(local, startAt: idx, context: .search(query)) }
                         }
                     }
                 }
@@ -54,7 +54,7 @@ struct SearchView: View {
                                 .songRowActions(item) {
                                     store.upsertTrack(item, liked: nil)
                                     if let rec = store.tracks.first(where: { $0.video_id == item.video_id }) {
-                                        player.playList([rec], startAt: 0)
+                                        player.pick([rec], startAt: 0, context: .search(query))
                                     }
                                 }
                         }
