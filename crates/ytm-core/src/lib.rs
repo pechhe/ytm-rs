@@ -9,6 +9,7 @@ pub mod dj;
 pub mod ffi;
 pub mod handoff;
 pub mod library_db;
+pub mod listen_later;
 pub mod musicbrainz;
 pub mod nts;
 pub mod queue;

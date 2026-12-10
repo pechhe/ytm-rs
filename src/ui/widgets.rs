@@ -1190,6 +1190,9 @@ fn card_menu(ui: &mut Ui, c: CardView<'_>, liked: bool, pin: Option<bool>, acts:
                 if menu_action(ui, Some(icon::LIST_MUSIC), crate::tr!("ui-add-queue")) {
                     acts.push(Action::QueueCollection(t.clone(), false));
                 }
+                if let Target::Album(id) = t {
+                    super::listen_later::album_card_menu_action(ui, id, c.title, c.subtitle, c.thumbs, acts);
+                }
             }
             if menu_action(ui, None, crate::tr!("settings-open")) {
                 acts.push(Action::Open(t.clone()));
@@ -1511,6 +1514,7 @@ pub fn song_actions_rest(ui: &mut Ui, t: &Track, album: Option<&str>, acts: &mut
     if menu_action(ui, Some(icon::LIST_MUSIC), crate::tr!("ui-add-queue")) {
         acts.push(Action::Enqueue(t.clone()));
     }
+    super::listen_later::song_menu_action(ui, t, acts);
     if menu_action(ui, Some(icon::RADIO), crate::tr!("player-start-radio")) {
         acts.push(Action::Radio(t.clone()));
     }

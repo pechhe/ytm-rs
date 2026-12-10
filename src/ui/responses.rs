@@ -37,6 +37,7 @@ impl App {
             match ev {
                 AudioEvent::Finished { generation } if generation == self.generation && self.jam.guest() => {}
                 AudioEvent::Finished { generation } if generation == self.generation && self.sleep == Some(Sleep::SongEnd) => {
+                    super::listen_later::on_track_finished(self);
                     self.left_at_end();
                     self.sleep_at_song_end();
                 }
@@ -49,6 +50,7 @@ impl App {
                     }
                 }
                 AudioEvent::Finished { generation } if generation == self.generation => {
+                    super::listen_later::on_track_finished(self);
                     self.left_at_end();
                     if self.repeats_one() {
                         self.play_current();
@@ -73,6 +75,7 @@ impl App {
                 // Drop a queued Ending if Repeat One was switched on after it went out.
                 AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd)
                     && self.ab_stretch().is_none() && self.dj_mode() != DjMode::RepeatOne => {
+                    super::listen_later::on_track_finished(self);
                     self.handoff = true;
                     if self.repeats_one() {
                         self.play_current();
@@ -339,6 +342,9 @@ impl App {
                 }
                 // Picked rows go by number: they only stand while the rows stay where they are.
                 let id = c.id.clone();
+                if c.is_album {
+                    super::listen_later::backfill_album_tracks(self, &id, &c.tracks);
+                }
                 let rows = |app: &Self| app.opened(&id).map(|o| o.c.tracks.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
                 let before = rows(&*self);
                 self.collection_in(load, c, more, account.scope());
@@ -589,6 +595,8 @@ impl App {
                 } else if let Some(i) = self.queue_pending.iter().position(|(p, _)| *p == target) {
                     let (_, next) = self.queue_pending.remove(i);
                     self.queue_tracks(tracks, next);
+                } else {
+                    let _ = super::listen_later::on_play_queue_arrived(self, &target, &tracks);
                 }
             }
             Resp::Liked { video_ids, like, others } => {

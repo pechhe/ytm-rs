@@ -752,19 +752,46 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if resp.clicked() {
             *go_to = Some(page);
         }
+        rect
     };
+    let listen_later_label = super::listen_later::sidebar_label(app);
+    let mut listen_later_dropped: Option<crate::model::Track> = None;
     if tray {
         if let Some(page) = areas(app, ui, t) {
             go_to = Some(page);
+        }
+        ui.add_space(6.0);
+        let ll_rect = nav(ui, icon::LIST_CHECKS, &listen_later_label, Page::ListenLater, p == Page::ListenLater, &mut go_to);
+        if let Some(over) = row_drag::target(ui, &mut app.row_drag, ll_rect) {
+            match over {
+                row_drag::Over::Held => {
+                    ui.painter().rect_filled(ll_rect, look.radius, theme::with_alpha(look.accent, 0.18));
+                    ui.painter().rect_stroke(ll_rect, look.radius, egui::Stroke::new(1.5, look.accent), egui::StrokeKind::Inside);
+                }
+                row_drag::Over::Dropped(track) => listen_later_dropped = Some((*track).clone()),
+            }
         }
     } else {
         nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
         nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::Mood(_)), &mut go_to);
         nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
+        let ll_rect = nav(ui, icon::LIST_CHECKS, &listen_later_label, Page::ListenLater, p == Page::ListenLater, &mut go_to);
+        if let Some(over) = row_drag::target(ui, &mut app.row_drag, ll_rect) {
+            match over {
+                row_drag::Over::Held => {
+                    ui.painter().rect_filled(ll_rect, look.radius, theme::with_alpha(look.accent, 0.18));
+                    ui.painter().rect_stroke(ll_rect, look.radius, egui::Stroke::new(1.5, look.accent), egui::StrokeKind::Inside);
+                }
+                row_drag::Over::Dropped(track) => listen_later_dropped = Some((*track).clone()),
+            }
+        }
         let jam_label = jam_label(app);
         nav(ui, icon::RADIO, crate::tr!("radio-title"), Page::Radio, p == Page::Radio, &mut go_to);
         nav(ui, icon::UPLOAD, crate::tr!("uploader-nav"), Page::Uploader, p == Page::Uploader, &mut go_to);
         nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
+    }
+    if let Some(track) = listen_later_dropped {
+        app.actions.push(Action::SaveListenLaterSong(track));
     }
 
     ui.add_space(14.0);

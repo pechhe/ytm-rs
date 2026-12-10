@@ -138,6 +138,14 @@ impl App {
             Action::PlayRadioCapture(track) => radio::open_capture(self, track),
             Action::TogglePlay => self.toggle(),
             Action::TransferPick(t) => transfer::use_pick(self, t),
+            Action::SaveListenLaterSong(t) => super::listen_later::save_song(self, &t),
+            Action::SaveListenLaterSongs(tracks) => super::listen_later::save_songs(self, &tracks),
+            Action::SaveListenLaterAlbum { id, title, artist, artist_id, art_url, tracks } => {
+                super::listen_later::save_album(self, id, title, artist, artist_id, art_url, tracks);
+            }
+            Action::SetListenLaterListened { id, listened } => super::listen_later::set_listened(self, &id, listened),
+            Action::RemoveListenLater(id) => super::listen_later::remove(self, &id),
+            Action::ClearListenedListenLater => super::listen_later::clear_listened(self),
             // A smart playlist's songs are here: at once.
             // An album list's albums, one after another.
             Action::PlayCollection(Target::AlbumList(id), shuffle) => album_lists::play(self, &id, shuffle, None),

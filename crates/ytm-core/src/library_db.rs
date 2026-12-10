@@ -16,6 +16,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::album_list::{AlbumInput, AlbumLibrary, AlbumList, AlbumListDeletion, AlbumListItem, AlbumListKind, SavedAlbum};
+use crate::listen_later::{
+    HeardOutcome, ListenLaterAlbumTrack, ListenLaterItem, ListenLaterKind, SaveAlbumInput, SaveOutcome, SaveSongInput, album_entry_id,
+    song_entry_id,
+};
 use crate::series::{self, SmartSeries};
 use crate::smart_playlist::{self, Frozen, Library, Origin, Refresh, SeenPlaylist, SmartPlaylist, Source};
 
@@ -490,6 +494,40 @@ impl LibraryDb {
                 ids_json TEXT NOT NULL,
                 PRIMARY KEY (account, channel, day, playlist_id)
             );
+
+            CREATE TABLE IF NOT EXISTS listen_later_items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                artist_id TEXT,
+                album_name TEXT,
+                album_id TEXT,
+                duration_secs INTEGER,
+                art_url TEXT,
+                explicit INTEGER NOT NULL DEFAULT 0,
+                is_upload INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL,
+                listened_at INTEGER,
+                track_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_listen_later_state ON listen_later_items(listened_at, added_at);
+
+            CREATE TABLE IF NOT EXISTS listen_later_album_tracks (
+                album_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                video_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                artist_id TEXT,
+                duration_secs INTEGER,
+                art_url TEXT,
+                explicit INTEGER NOT NULL DEFAULT 0,
+                listened_at INTEGER,
+                PRIMARY KEY (album_id, video_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_listen_later_album_tracks_video ON listen_later_album_tracks(video_id);
             ",
         )?;
         let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> { tx.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?.exists([table, column]) };
@@ -2717,6 +2755,400 @@ impl LibraryDb {
         tx.commit()?;
         Ok(())
     }
+
+    // ---- Listen Later ----
+
+    /// All Listen Later entries: unlistened first (newest saved first), then listened
+    /// (most recently listened first), with grouped album tracks attached in order.
+    pub fn list_listen_later(&self) -> Result<Vec<ListenLaterItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, item_id, title, artist, artist_id, album_name, album_id,
+                    duration_secs, art_url, explicit, is_upload, added_at, listened_at, track_count
+             FROM listen_later_items
+             ORDER BY (listened_at IS NOT NULL) ASC,
+                      CASE WHEN listened_at IS NULL THEN added_at ELSE listened_at END DESC,
+                      added_at DESC",
+        )?;
+        let mut items: Vec<ListenLaterItem> = stmt
+            .query_map([], |r| {
+                let kind_str: String = r.get(1)?;
+                let kind = ListenLaterKind::from_db(&kind_str).unwrap_or(ListenLaterKind::Song);
+                Ok(ListenLaterItem {
+                    id: r.get(0)?,
+                    kind,
+                    item_id: r.get(2)?,
+                    title: r.get(3)?,
+                    artist: r.get(4)?,
+                    artist_id: r.get(5)?,
+                    album_name: r.get(6)?,
+                    album_id: r.get(7)?,
+                    duration_secs: r.get::<_, Option<i64>>(8)?.and_then(|v| u32::try_from(v).ok()),
+                    art_url: r.get(9)?,
+                    explicit: r.get::<_, i32>(10)? != 0,
+                    is_upload: r.get::<_, i32>(11)? != 0,
+                    added_at: r.get(12)?,
+                    listened_at: r.get(13)?,
+                    track_count: r.get::<_, i64>(14)?.max(0) as usize,
+                    tracks: Vec::new(),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut track_stmt = conn.prepare(
+            "SELECT position, video_id, title, artist, artist_id, duration_secs, art_url, explicit, listened_at
+             FROM listen_later_album_tracks
+             WHERE album_id = ?1
+             ORDER BY position ASC",
+        )?;
+        for item in &mut items {
+            if item.kind == ListenLaterKind::Album {
+                let tracks: Vec<ListenLaterAlbumTrack> = track_stmt
+                    .query_map(params![&item.item_id], |r| {
+                        Ok(ListenLaterAlbumTrack {
+                            position: r.get(0)?,
+                            video_id: r.get(1)?,
+                            title: r.get(2)?,
+                            artist: r.get(3)?,
+                            artist_id: r.get(4)?,
+                            duration_secs: r.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
+                            art_url: r.get(6)?,
+                            explicit: r.get::<_, i32>(7)? != 0,
+                            listened_at: r.get(8)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if !tracks.is_empty() {
+                    item.track_count = tracks.len();
+                    item.tracks = tracks;
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// Save a song into Listen Later. If it was previously marked listened, moves it back
+    /// into To Listen; if it is already unlistened, leaves it untouched.
+    pub fn save_listen_later_song(&self, input: &SaveSongInput, now: i64) -> Result<SaveOutcome> {
+        let id = song_entry_id(&input.video_id);
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<Option<i64>> = conn
+            .query_row("SELECT listened_at FROM listen_later_items WHERE id = ?1", params![&id], |r| r.get(0))
+            .optional()?;
+        match existing {
+            Some(None) => Ok(SaveOutcome::AlreadySaved),
+            Some(Some(_)) => {
+                conn.execute(
+                    "UPDATE listen_later_items
+                     SET title = ?2, artist = ?3, artist_id = COALESCE(?4, artist_id),
+                         album_name = COALESCE(?5, album_name), album_id = COALESCE(?6, album_id),
+                         duration_secs = COALESCE(?7, duration_secs), art_url = COALESCE(?8, art_url),
+                         explicit = ?9, is_upload = ?10, added_at = ?11, listened_at = NULL
+                     WHERE id = ?1",
+                    params![
+                        &id,
+                        &input.title,
+                        &input.artist,
+                        &input.artist_id,
+                        &input.album_name,
+                        &input.album_id,
+                        input.duration_secs.map(i64::from),
+                        &input.art_url,
+                        input.explicit as i32,
+                        input.is_upload as i32,
+                        now,
+                    ],
+                )?;
+                Ok(SaveOutcome::MovedBack)
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO listen_later_items
+                        (id, kind, item_id, title, artist, artist_id, album_name, album_id,
+                         duration_secs, art_url, explicit, is_upload, added_at, listened_at, track_count)
+                     VALUES (?1, 'song', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 0)",
+                    params![
+                        &id,
+                        &input.video_id,
+                        &input.title,
+                        &input.artist,
+                        &input.artist_id,
+                        &input.album_name,
+                        &input.album_id,
+                        input.duration_secs.map(i64::from),
+                        &input.art_url,
+                        input.explicit as i32,
+                        input.is_upload as i32,
+                        now,
+                    ],
+                )?;
+                Ok(SaveOutcome::Added)
+            }
+        }
+    }
+
+    /// Save an album into Listen Later as a grouped entry with optional tracks.
+    /// Re-saving a listened album moves it back into To Listen and resets its tracks' listened state.
+    pub fn save_listen_later_album(&self, input: &SaveAlbumInput, now: i64) -> Result<SaveOutcome> {
+        let id = album_entry_id(&input.album_id);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<Option<i64>> = tx
+            .query_row("SELECT listened_at FROM listen_later_items WHERE id = ?1", params![&id], |r| r.get(0))
+            .optional()?;
+        let outcome = match existing {
+            Some(None) => {
+                if !input.tracks.is_empty() {
+                    replace_album_tracks_tx(&tx, &input.album_id, &input.tracks, true)?;
+                    tx.execute(
+                        "UPDATE listen_later_items
+                         SET title = CASE WHEN ?2 != '' THEN ?2 ELSE title END,
+                             artist = CASE WHEN ?3 != '' THEN ?3 ELSE artist END,
+                             artist_id = COALESCE(?4, artist_id),
+                             art_url = COALESCE(?5, art_url),
+                             track_count = ?6
+                         WHERE id = ?1",
+                        params![&id, &input.title, &input.artist, &input.artist_id, &input.art_url, input.tracks.len() as i64],
+                    )?;
+                }
+                SaveOutcome::AlreadySaved
+            }
+            Some(Some(_)) => {
+                tx.execute(
+                    "UPDATE listen_later_items
+                     SET title = CASE WHEN ?2 != '' THEN ?2 ELSE title END,
+                         artist = CASE WHEN ?3 != '' THEN ?3 ELSE artist END,
+                         artist_id = COALESCE(?4, artist_id),
+                         art_url = COALESCE(?5, art_url),
+                         added_at = ?6,
+                         listened_at = NULL,
+                         track_count = CASE WHEN ?7 > 0 THEN ?7 ELSE track_count END
+                     WHERE id = ?1",
+                    params![&id, &input.title, &input.artist, &input.artist_id, &input.art_url, now, input.tracks.len() as i64],
+                )?;
+                if !input.tracks.is_empty() {
+                    replace_album_tracks_tx(&tx, &input.album_id, &input.tracks, false)?;
+                } else {
+                    tx.execute("UPDATE listen_later_album_tracks SET listened_at = NULL WHERE album_id = ?1", params![&input.album_id])?;
+                }
+                SaveOutcome::MovedBack
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO listen_later_items
+                        (id, kind, item_id, title, artist, artist_id, album_name, album_id,
+                         duration_secs, art_url, explicit, is_upload, added_at, listened_at, track_count)
+                     VALUES (?1, 'album', ?2, ?3, ?4, ?5, NULL, ?2, NULL, ?6, 0, 0, ?7, NULL, ?8)",
+                    params![&id, &input.album_id, &input.title, &input.artist, &input.artist_id, &input.art_url, now, input.tracks.len() as i64],
+                )?;
+                if !input.tracks.is_empty() {
+                    replace_album_tracks_tx(&tx, &input.album_id, &input.tracks, false)?;
+                }
+                SaveOutcome::Added
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Populate or refresh tracks for an already-saved Listen Later album while preserving
+    /// any per-track listened timestamps that were already recorded.
+    pub fn set_listen_later_album_tracks(&self, album_id: &str, tracks: &[ListenLaterAlbumTrack]) -> Result<bool> {
+        if tracks.is_empty() {
+            return Ok(false);
+        }
+        let id = album_entry_id(album_id);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: Option<Option<i64>> = tx
+            .query_row("SELECT listened_at FROM listen_later_items WHERE id = ?1", params![&id], |r| r.get(0))
+            .optional()?;
+        let Some(album_listened_at) = exists else {
+            return Ok(false);
+        };
+        replace_album_tracks_tx(&tx, album_id, tracks, true)?;
+        if let Some(at) = album_listened_at {
+            tx.execute(
+                "UPDATE listen_later_album_tracks SET listened_at = COALESCE(listened_at, ?2) WHERE album_id = ?1",
+                params![album_id, at],
+            )?;
+        }
+        tx.execute(
+            "UPDATE listen_later_items SET track_count = ?2 WHERE id = ?1",
+            params![&id, tracks.len() as i64],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Record that the given track video IDs (e.g. a song and any `stands_for` video id) were
+    /// heard past the listen threshold. Marks matching unlistened songs listened, updates
+    /// matching saved album tracks, and marks a saved album listened once all its tracks are heard.
+    pub fn mark_listen_later_heard(&self, video_ids: &[&str], now: i64) -> Result<HeardOutcome> {
+        let mut outcome = HeardOutcome::default();
+        if video_ids.is_empty() {
+            return Ok(outcome);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut touched_albums: HashSet<String> = HashSet::new();
+
+        for &vid in video_ids {
+            if vid.is_empty() {
+                continue;
+            }
+            let sid = song_entry_id(vid);
+            if tx.execute(
+                "UPDATE listen_later_items SET listened_at = ?2 WHERE id = ?1 AND listened_at IS NULL",
+                params![&sid, now],
+            )? > 0
+            {
+                outcome.marked_songs.push(vid.to_owned());
+            }
+
+            let affected_albums: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT album_id FROM listen_later_album_tracks WHERE video_id = ?1 AND listened_at IS NULL",
+                )?;
+                stmt.query_map(params![vid], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            if !affected_albums.is_empty() {
+                tx.execute(
+                    "UPDATE listen_later_album_tracks SET listened_at = ?2 WHERE video_id = ?1 AND listened_at IS NULL",
+                    params![vid, now],
+                )?;
+                touched_albums.extend(affected_albums);
+            }
+        }
+
+        for album_id in touched_albums {
+            let aid = album_entry_id(&album_id);
+            let is_unlistened: bool = tx
+                .query_row("SELECT listened_at IS NULL FROM listen_later_items WHERE id = ?1", params![&aid], |r| r.get::<_, i32>(0))
+                .optional()?
+                .is_some_and(|v| v != 0);
+            if !is_unlistened {
+                continue;
+            }
+            let (total, heard): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COUNT(listened_at) FROM listen_later_album_tracks WHERE album_id = ?1",
+                params![&album_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if total > 0 && heard >= total {
+                tx.execute(
+                    "UPDATE listen_later_items SET listened_at = ?2 WHERE id = ?1 AND listened_at IS NULL",
+                    params![&aid, now],
+                )?;
+                outcome.marked_albums.push(album_id);
+            } else {
+                outcome.updated_albums.push(album_id);
+            }
+        }
+
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Manually mark a Listen Later item listened or unlistened.
+    pub fn set_listen_later_listened(&self, id: &str, listened: bool, now: i64) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let kind_and_item: Option<(String, String)> = tx
+            .query_row("SELECT kind, item_id FROM listen_later_items WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((kind, item_id)) = kind_and_item else {
+            return Ok(false);
+        };
+        let ts = listened.then_some(now);
+        tx.execute("UPDATE listen_later_items SET listened_at = ?2 WHERE id = ?1", params![id, ts])?;
+        if kind == "album" {
+            if listened {
+                tx.execute(
+                    "UPDATE listen_later_album_tracks SET listened_at = COALESCE(listened_at, ?2) WHERE album_id = ?1",
+                    params![&item_id, now],
+                )?;
+            } else {
+                tx.execute("UPDATE listen_later_album_tracks SET listened_at = NULL WHERE album_id = ?1", params![&item_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Remove one entry from Listen Later (and its album tracks, if an album).
+    pub fn remove_listen_later(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let kind_and_item: Option<(String, String)> = tx
+            .query_row("SELECT kind, item_id FROM listen_later_items WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((kind, item_id)) = kind_and_item else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM listen_later_items WHERE id = ?1", params![id])?;
+        if kind == "album" {
+            tx.execute("DELETE FROM listen_later_album_tracks WHERE album_id = ?1", params![&item_id])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Delete every item in Listen Later that has already been marked listened.
+    pub fn clear_listened_listen_later(&self) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM listen_later_album_tracks
+             WHERE album_id IN (SELECT item_id FROM listen_later_items WHERE kind = 'album' AND listened_at IS NOT NULL)",
+            [],
+        )?;
+        let removed = tx.execute("DELETE FROM listen_later_items WHERE listened_at IS NOT NULL", [])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+}
+
+fn replace_album_tracks_tx(
+    tx: &rusqlite::Transaction<'_>,
+    album_id: &str,
+    tracks: &[ListenLaterAlbumTrack],
+    preserve_listened: bool,
+) -> rusqlite::Result<()> {
+    let prev: HashMap<String, i64> = if preserve_listened {
+        let mut stmt = tx.prepare("SELECT video_id, listened_at FROM listen_later_album_tracks WHERE album_id = ?1 AND listened_at IS NOT NULL")?;
+        stmt.query_map(params![album_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<std::result::Result<HashMap<_, _>, _>>()?
+    } else {
+        HashMap::new()
+    };
+    tx.execute("DELETE FROM listen_later_album_tracks WHERE album_id = ?1", params![album_id])?;
+    let mut insert = tx.prepare(
+        "INSERT OR REPLACE INTO listen_later_album_tracks
+            (album_id, position, video_id, title, artist, artist_id, duration_secs, art_url, explicit, listened_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?;
+    for (idx, t) in tracks.iter().enumerate() {
+        let listened_at = if preserve_listened {
+            prev.get(&t.video_id).copied().or(t.listened_at)
+        } else {
+            None
+        };
+        insert.execute(params![
+            album_id,
+            idx as i32,
+            &t.video_id,
+            &t.title,
+            &t.artist,
+            &t.artist_id,
+            t.duration_secs.map(i64::from),
+            &t.art_url,
+            t.explicit as i32,
+            listened_at,
+        ])?;
+    }
+    Ok(())
 }
 
 /// `s` in one case and one form, Unicode-wide: what case-insensitive comparison goes by

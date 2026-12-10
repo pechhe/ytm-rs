@@ -23,6 +23,7 @@ mod hotkeys;
 mod integrations;
 mod jam;
 mod karaoke;
+mod listen_later;
 mod lists;
 mod lyric_prefs;
 mod mini;
@@ -112,6 +113,8 @@ pub enum Page {
     Radio,
     /// Listen together.
     Jam,
+    /// Personal backlog of songs and albums to listen to later.
+    ListenLater,
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -374,6 +377,25 @@ pub enum Action {
     TogglePlay,
     /// A song chosen on the search page as the Spotify transfer's match.
     TransferPick(Track),
+    /// Save a song into Listen Later.
+    SaveListenLaterSong(Track),
+    /// Save multiple songs into Listen Later.
+    SaveListenLaterSongs(Vec<Track>),
+    /// Save an album into Listen Later as a grouped entry.
+    SaveListenLaterAlbum {
+        id: String,
+        title: String,
+        artist: String,
+        artist_id: Option<String>,
+        art_url: Option<String>,
+        tracks: Vec<Track>,
+    },
+    /// Manually mark a Listen Later entry listened or unlistened.
+    SetListenLaterListened { id: String, listened: bool },
+    /// Remove a Listen Later entry.
+    RemoveListenLater(String),
+    /// Remove all listened items from Listen Later.
+    ClearListenedListenLater,
 }
 
 impl Action {
@@ -966,6 +988,7 @@ pub struct App {
     pub(super) library_db: Arc<crate::library_db::LibraryDb>,
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
     pub(super) album_ui: album_lists::AlbumListsState,
+    pub(super) listen_later: listen_later::ListenLaterState,
     /// Playlists to sort liked songs into, and what's suggested for them.
     pub(super) suggest: suggest::Suggest,
     /// Songs loved (the heart's second click): liked, and marked here.
@@ -1525,6 +1548,7 @@ impl App {
             like_on_add_off: library_db.like_on_add_off().unwrap_or_default(),
             smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
             album_ui: Default::default(),
+            listen_later: listen_later::ListenLaterState::default(),
             suggest,
             library_db,
             radio,
@@ -1598,6 +1622,7 @@ impl App {
             Ok("tosort") => app.go(Page::Library(LibTab::ToSort)),
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
+            Ok("listen-later") => app.go(Page::ListenLater),
             Ok("jam") => app.go(Page::Jam),
             Ok("radio") => app.go(Page::Radio),
             // Radio's NTS view, or an episode in it by its path ("nts:/shows/…/episodes/…").
@@ -2278,6 +2303,8 @@ impl eframe::App for App {
         self.sync_discord(ctx);
         self.sync_song_notification(ctx);
         self.sync_scrobbles();
+        listen_later::sync_index(self, ctx);
+        listen_later::sync_playback(self);
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
         let np = widgets::NowPlaying {

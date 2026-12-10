@@ -912,6 +912,7 @@ impl App {
     /// The staged gapless track `generation` began playing seamlessly after the previous song:
     /// advance the queue and refresh UI/media/lyrics without touching the audio player.
     pub(super) fn on_gapless_advanced(&mut self, generation: u64) {
+        super::listen_later::on_track_finished(self);
         self.sync_staged();
         let Some(staged) = self.staged.take().filter(|s| s.generation == generation) else {
             // `clear_staged` raced with the audio thread's gate: the engine already switched
@@ -1086,6 +1087,7 @@ impl App {
             // the end would; any other stays in the song, which doesn't finish while it loops.
             Some((start, end)) if pos >= end || seg.end >= end => self.loop_back(start),
             None if seg.end >= duration - 1.0 => {
+                super::listen_later::on_track_finished(self);
                 if self.repeats_one() {
                     self.play_current();
                 } else {

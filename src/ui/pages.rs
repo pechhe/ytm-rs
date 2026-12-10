@@ -75,6 +75,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Uploader => super::uploader_ui::page(app, ui),
             Page::Radio => super::radio::page(app, ui, radio_snap.as_ref().expect("radio snapshot")),
             Page::Jam => super::jam::page(app, ui),
+            Page::ListenLater => super::listen_later::page(app, ui, now),
         }
         ui.add_space(40.0 + insets[1]);
     });
@@ -567,6 +568,9 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
                             }
                             if button(ui, crate::tr!("ui-add-queue"), icon::LIST_MUSIC, false).clicked() {
                                 acts.extend(picked.iter().cloned().map(Action::Enqueue));
+                            }
+                            if button(ui, crate::tr!("listen-later-title"), icon::LIST_CHECKS, false).clicked() {
+                                acts.push(Action::SaveListenLaterSongs(picked.clone()));
                             }
                             if !matches!(page, Page::Library(LibTab::Downloads)) && button(ui, crate::tr!("settings-download"), icon::DOWNLOAD, false).clicked() {
                                 acts.push(Action::DownloadMany(None, String::new(), Some(picked.clone())));
@@ -1319,6 +1323,28 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                                 acts.push(Action::SaveCollection(save_id, !saved));
                             }
                     }
+                    if is_album {
+                        let ll_state = app.listen_later.album_state(id);
+                        let (ll_label, ll_icon, ll_primary) = match ll_state {
+                            super::listen_later::ItemState::Unlistened => (crate::tr!("listen-later-saved-pill"), icon::CHECK, true),
+                            super::listen_later::ItemState::NotSaved | super::listen_later::ItemState::Listened => (crate::tr!("listen-later-title"), icon::LIST_CHECKS, false),
+                        };
+                        if pill(ui, ll_label, Some(ll_icon), ll_primary).clicked() {
+                            if ll_state == super::listen_later::ItemState::Unlistened {
+                                acts.push(Action::RemoveListenLater(ytm_core::listen_later::album_entry_id(id)));
+                            } else {
+                                let artist = c.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                                acts.push(Action::SaveListenLaterAlbum {
+                                    id: id.to_owned(),
+                                    title: c.title.clone(),
+                                    artist,
+                                    artist_id: c.artists.first().and_then(|a| a.id.clone()),
+                                    art_url: c.thumbs.last().map(|t| t.url.clone()),
+                                    tracks: tracks.clone(),
+                                });
+                            }
+                        }
+                    }
                     // Rated here, on this computer: 1-5 stars, the one it has again clears it.
                     if is_album {
                         let stars = app.album_stars.get(id).copied().unwrap_or(0);
@@ -1374,6 +1400,34 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                             }
                             if widgets::menu_action(ui, Some(icon::LIST_MUSIC), crate::tr!("ui-add-queue")) {
                                 acts.push(Action::QueueCollection(target.clone(), false));
+                            }
+                            if is_album {
+                                let ll_state = app.listen_later.album_state(id);
+                                match ll_state {
+                                    super::listen_later::ItemState::Unlistened => {
+                                        if widgets::menu_action(ui, Some(icon::CHECK), crate::tr!("listen-later-remove-short")) {
+                                            acts.push(Action::RemoveListenLater(ytm_core::listen_later::album_entry_id(id)));
+                                        }
+                                    }
+                                    super::listen_later::ItemState::NotSaved | super::listen_later::ItemState::Listened => {
+                                        let lbl = if ll_state == super::listen_later::ItemState::Listened {
+                                            crate::tr!("listen-later-save-again")
+                                        } else {
+                                            crate::tr!("listen-later-save")
+                                        };
+                                        if widgets::menu_action(ui, Some(icon::LIST_CHECKS), lbl) {
+                                            let artist = c.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                                            acts.push(Action::SaveListenLaterAlbum {
+                                                id: id.to_owned(),
+                                                title: c.title.clone(),
+                                                artist,
+                                                artist_id: c.artists.first().and_then(|a| a.id.clone()),
+                                                art_url: c.thumbs.last().map(|t| t.url.clone()),
+                                                tracks: tracks.clone(),
+                                            });
+                                        }
+                                    }
+                                }
                             }
                         }
                         if super::actions::shareable(&target) && widgets::menu_action(ui, Some(icon::LINK), crate::tr!("ui-share")) {

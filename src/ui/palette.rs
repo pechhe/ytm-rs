@@ -56,6 +56,7 @@ enum Act {
     NewPlaylist,
     Recognize,
     GrabPage,
+    SaveListenLater,
 }
 
 /// Listed in this order when nothing ranks one above another.
@@ -172,6 +173,7 @@ fn entries(app: &App) -> Vec<Entry> {
             add(Group::Pages, Command::Go(page), &label, "", glyph);
         }
     }
+    add(Group::Pages, Command::Go(Page::ListenLater), crate::tr!("listen-later-title"), "", icon::LIST_CHECKS);
     add(Group::Pages, Command::Go(Page::Jam), crate::tr!("nav-listen-together"), "", icon::USERS);
     add(Group::Pages, Command::Go(Page::Radio), crate::tr!("radio-title"), "", icon::RADIO);
     add(Group::Pages, Command::Go(Page::Uploader), crate::tr!("uploader-title"), "", icon::UPLOAD);
@@ -198,6 +200,7 @@ fn entries(app: &App) -> Vec<Entry> {
         add(Group::Actions, act(Act::Prev), crate::tr!("player-previous-song"), "Ctrl + ←", icon::SKIP_BACK);
         add(Group::Actions, act(Act::Shuffle), if app.queue.shuffled() { crate::tr!("player-shuffle-off") } else { crate::tr!("player-shuffle-on") }, "", icon::SHUFFLE);
         add(Group::Actions, act(Act::Like), if app.heard_liked() { crate::tr!("ui-unlike") } else { crate::tr!("ui-like-song") }, "", icon::HEART);
+        add(Group::Actions, act(Act::SaveListenLater), crate::tr!("listen-later-save-current"), "", icon::LIST_CHECKS);
         add(Group::Actions, act(Act::Lyrics), crate::tr!("settings-lyrics-and-now-playing"), "L", icon::MIC_VOCAL);
         let (label, glyph) = if app.fullscreen { (crate::tr!("player-exit-full-screen"), icon::SHRINK) } else { (crate::tr!("player-full-screen"), icon::EXPAND) };
         add(Group::Actions, act(Act::FullScreen), label, "F", glyph);
@@ -506,6 +509,11 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             Act::NewPlaylist => app.actions.push(Action::NewPlaylist(Vec::new())),
             Act::Recognize => super::recognize::start(app),
             Act::GrabPage => super::uploader_ui::grab_page(app),
+            Act::SaveListenLater => {
+                if let Some(t) = app.heard_song() {
+                    app.actions.push(Action::SaveListenLaterSong(t.clone()));
+                }
+            }
         },
     }
 }
