@@ -63,6 +63,30 @@ fn over_pin_card(pointer: egui::Pos2, cover: Rect, card: Rect) -> bool {
         || ((card.bottom()..=cover.top()).contains(&pointer.y) && cover.expand(4.0).x_range().contains(pointer.x))
 }
 
+/// The way up from a pin's cover (`top` of it) to the line naming it (`bottom` of that), at
+/// `x`, as the pieces left once it stops short of every other cover it would cross.
+fn way_up(x: f32, bottom: f32, top: f32, covers: &[Rect]) -> Vec<egui::Rangef> {
+    let mut crossed: Vec<egui::Rangef> = covers
+        .iter()
+        .map(|c| c.expand(3.0))
+        .filter(|c| c.x_range().contains(x) && c.top() < top && c.bottom() > bottom)
+        .map(|c| c.y_range())
+        .collect();
+    crossed.sort_by(|a, b| a.min.total_cmp(&b.min));
+    let mut pieces = Vec::new();
+    let mut from = bottom;
+    for c in crossed {
+        if c.min > from {
+            pieces.push(egui::Rangef::new(from, c.min));
+        }
+        from = from.max(c.max);
+    }
+    if top > from {
+        pieces.push(egui::Rangef::new(from, top));
+    }
+    pieces
+}
+
 /// How wide the line naming `c` is: its title, its artist and when it aired, and a button.
 fn card_width(ui: &Ui, c: &RadioCapture) -> f32 {
     let title = widgets::galley(ui, &c.title, theme::semibold(13.5), Color32::PLACEHOLDER, CARD_TEXT).size().x;
@@ -161,6 +185,7 @@ pub(super) fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Co
     let mut last = [f32::MIN; 2];
     let mut tip = None;
     let mut held_tip = None;
+    let mut covers = Vec::new();
     let hover_id = ui.scope_id().with("tape-hover-pin");
     let last_hover = ui.ctx().data(|d| d.get_temp::<String>(hover_id));
     for entry in app.radio_ui.history.pins(snap) {
@@ -170,6 +195,7 @@ pub(super) fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Co
         if cover.top() < inner.top() + CARD {
             continue;
         }
+        covers.push(cover);
         let is_result = result == Some(c.id.as_str());
         let retained = last_hover.as_deref() == Some(&c.id) || (last_hover.is_none() && is_result);
         let over_cover = hover.is_some_and(|p| cover.expand(4.0).contains(p));
@@ -223,7 +249,11 @@ pub(super) fn tape(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Co
     if let Some((card, cover, entry, _)) = tip {
         let c = &entry.raw;
         if cover.top() - card.bottom() > HEADROOM + 1.0 {
-            p.line_segment([pos2(cover.center().x, card.bottom()), pos2(cover.center().x, cover.top() - 2.0)], egui::Stroke::new(1.5, theme::text()));
+            // Around, not over, the cover of a pin staggered above this one.
+            let others: Vec<Rect> = covers.iter().copied().filter(|o| *o != cover).collect();
+            for piece in way_up(cover.center().x, card.bottom(), cover.top() - 2.0, &others) {
+                p.line_segment([pos2(cover.center().x, piece.min), pos2(cover.center().x, piece.max)], egui::Stroke::new(1.5, theme::text()));
+            }
         }
         p.rect_filled(card, card.height() / 2.0, theme::menu_fill_solid());
         let room = card.width() - 14.0 - 44.0;
@@ -301,6 +331,25 @@ mod tests {
                 assert!(!over_pin_card(cover.center() + vec2(side, if lane == 0 { -LANE } else { LANE }), cover, card));
             }
         }
+    }
+
+    #[test]
+    fn the_way_up_from_a_lower_pin_goes_around_the_one_above() {
+        let tape = egui::Rangef::new(0.0, 800.0);
+        let band_top = pins_height(2);
+        let lower = pin_cover(400.0, 0, tape, band_top);
+        let upper = pin_cover(415.0, 1, tape, band_top);
+        let x = lower.center().x;
+        let pieces = way_up(x, CARD, lower.top() - 2.0, &[upper]);
+        assert_eq!(pieces.len(), 2, "split once, around the upper cover");
+        for piece in &pieces {
+            assert!(!upper.expand(2.0).y_range().intersects(*piece), "the line never crosses the upper cover");
+        }
+        assert_eq!(pieces.first().unwrap().min, CARD, "it still starts at the line naming the pin");
+        assert_eq!(pieces.last().unwrap().max, lower.top() - 2.0, "and still reaches the pin");
+        // With nothing in the way, it is one line.
+        let apart = pin_cover(700.0, 1, tape, band_top);
+        assert_eq!(way_up(x, CARD, lower.top() - 2.0, &[apart]), vec![egui::Rangef::new(CARD, lower.top() - 2.0)]);
     }
 
     #[test]

@@ -27,7 +27,10 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         history(app, ui, snap);
     } else if w < 820.0 {
         shows::schedule(app, ui, snap, accent);
-        follow::list(app, ui);
+        if follow::any(app) {
+            follow::list(app, ui);
+            ui.add_space(22.0);
+        }
         history(app, ui, snap);
     } else {
         let gap = 40.0;
