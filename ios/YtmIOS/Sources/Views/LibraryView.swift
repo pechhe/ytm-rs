@@ -205,9 +205,10 @@ struct LibraryView: View {
             VStack(spacing: 0) {
                 libraryTopHeader
                 filterBar
-                Divider().opacity(0.4)
+                Divider().opacity(0.25)
                 categoryBody
             }
+            .playingAmbientBackground(intensity: 0.36)
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: PlaylistRoute.self) { route in
                 PlaylistDetailView(playlistId: route.id, title: route.title)
@@ -537,6 +538,7 @@ struct LibraryView: View {
                 }
                 .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
 
                 NavigationLink(value: ListenLaterRoute()) {
                     let count = store.listenLaterUnlistenedCount
@@ -553,6 +555,7 @@ struct LibraryView: View {
                 }
                 .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
 
                 if !uploadTracks.isEmpty {
                     NavigationLink(value: SpecialPlaylistRoute.uploads) {
@@ -569,6 +572,7 @@ struct LibraryView: View {
                     }
                     .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                     .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
                 }
 
                 // Synced Pinned Playlists (Mac <-> iOS)
@@ -605,6 +609,7 @@ struct LibraryView: View {
                         }
                         .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
                         .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
                         .contextMenu {
                             Button {
                                 editingDivider = div
@@ -640,6 +645,7 @@ struct LibraryView: View {
                         .buttonStyle(.plain)
                         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                         .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
                         .contextMenu {
                             Button {
                                 let cleanLabel = folder.name.allSatisfy { $0 == "~" || $0 == "-" || $0 == "─" || $0.isWhitespace } ? "" : folder.name
@@ -952,6 +958,7 @@ extension LibraryView {
             }
             .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
             .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
         case .smart(let sp):
             let preview = store.smartPlaylistPreviews[sp.id]
             NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
@@ -979,6 +986,7 @@ extension LibraryView {
             }
             .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
             .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
             .swipeActions(edge: .trailing) {
                 Button(role: .destructive) { store.deleteSmartPlaylist(id: sp.id) } label: {
                     Label("Delete", systemImage: "trash")
@@ -1267,6 +1275,11 @@ struct SpecialPlaylistDetailView: View {
             .padding(.bottom, 96)
         }
         .coordinateSpace(name: "sp-scroll")
+        .artworkAmbientBackground(
+            artURL: nil,
+            fallback: kind == .liked ? Color(red: 0.34, green: 0.28, blue: 0.78) : Color(red: 0.72, green: 0.32, blue: 0.24),
+            intensity: 0.52
+        )
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -1671,6 +1684,10 @@ struct PlaylistDetailView: View {
             .padding(.bottom, 96)
         }
         .coordinateSpace(name: "pl-scroll")
+        .artworkAmbientBackground(
+            artURL: playlistArtURL ?? coverURLs.first,
+            intensity: 0.52
+        )
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {

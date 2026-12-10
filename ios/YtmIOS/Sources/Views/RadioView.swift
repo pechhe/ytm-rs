@@ -35,6 +35,7 @@ struct RadioView: View {
                 }
             }
             .onChange(of: alerts.opened) { page = .onAir }
+            .playingAmbientBackground(intensity: 0.34)
             .navigationTitle("Radio")
             .navigationBarTitleDisplayMode(.inline)
             .areaList()

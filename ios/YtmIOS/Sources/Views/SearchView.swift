@@ -92,6 +92,7 @@ struct SearchView: View {
                     ContentUnavailableView("Search", systemImage: "magnifyingglass", description: Text("Find songs in your library and on YouTube Music."))
                 }
             }
+            .playingAmbientBackground(intensity: 0.32)
             .navigationTitle("Search")
             .areaList()
         }

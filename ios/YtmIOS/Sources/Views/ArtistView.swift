@@ -508,6 +508,7 @@ struct SongListView: View {
             .padding(.bottom, 96)
         }
         .coordinateSpace(name: "alb-scroll")
+        .artworkAmbientBackground(artURL: route.artURL, intensity: 0.52)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {

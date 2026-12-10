@@ -14,6 +14,7 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $path) {
             content
+                .playingAmbientBackground(intensity: 0.36)
                 .navigationTitle("Home")
                 .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
                 .navigationDestination(for: PlaylistRoute.self) { PlaylistDetailView(playlistId: $0.id, title: $0.title) }
