@@ -296,6 +296,19 @@ bool ytm_core_remove_listen_later(const YtmCoreHandle *handle, const char *id);
 int32_t ytm_core_clear_listened_listen_later(const YtmCoreHandle *handle);
 bool ytm_core_meets_listen_threshold(double position_secs, double duration_secs, bool finished);
 
+/* Local "Your Music" Home shelves, track display overrides, and automatic normalization */
+char *ytm_core_local_home_json(const YtmCoreHandle *handle, int64_t now_secs);
+char *ytm_core_list_display_overrides_json(const YtmCoreHandle *handle);
+bool ytm_core_set_display_override(
+    const YtmCoreHandle *handle,
+    const char *video_id,
+    const char *title,
+    const char *artist,
+    const char *album
+);
+bool ytm_core_clear_display_override(const YtmCoreHandle *handle, const char *video_id);
+char *ytm_core_normalize_track_json(const char *raw_title, const char *raw_artist, bool has_album);
+
 #ifdef __cplusplus
 }
 #endif

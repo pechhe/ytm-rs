@@ -433,6 +433,7 @@ mod tests {
             track: "Likemind".to_owned(),
             cleaned_title: "Nuron - Likemind".to_owned(),
             uploader_hint: None,
+            catalog_number: None,
         };
         let ranked = rank_releases(
             vec![

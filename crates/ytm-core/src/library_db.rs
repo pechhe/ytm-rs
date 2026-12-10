@@ -158,6 +158,23 @@ pub struct SyncSnapshot {
     /// Listen Later songs and grouped albums, with per-item and per-track listened state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listen_later: Vec<ListenLaterItem>,
+    /// User/auto display metadata overrides (clean title/artist/album keyed by video_id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub display_overrides: Vec<TrackDisplayOverride>,
+}
+
+/// Optional display-only metadata override for any YouTube Music video_id.
+/// Keeps raw YTM IDs and playback intact while showing clean artist/title/album everywhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackDisplayOverride {
+    pub video_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    pub updated_at: i64,
 }
 
 /// An album's star rating (1-5), by its browse id, with its title and artist for showing
@@ -531,6 +548,14 @@ impl LibraryDb {
                 PRIMARY KEY (album_id, video_id)
             );
             CREATE INDEX IF NOT EXISTS idx_listen_later_album_tracks_video ON listen_later_album_tracks(video_id);
+
+            CREATE TABLE IF NOT EXISTS track_display_overrides (
+                video_id TEXT PRIMARY KEY,
+                title TEXT,
+                artist TEXT,
+                album TEXT,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
         let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> { tx.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?.exists([table, column]) };
@@ -2077,6 +2102,7 @@ impl LibraryDb {
             album_lists: self.album_lists()?,
             album_list_deletions: self.album_list_deletions()?,
             listen_later: self.list_listen_later()?,
+            display_overrides: self.list_display_overrides()?,
         })
     }
 
@@ -2291,7 +2317,120 @@ impl LibraryDb {
             }
             tx.commit()?;
         }
+        if !snap.display_overrides.is_empty() {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            for ov in &snap.display_overrides {
+                tx.execute(
+                    "INSERT INTO track_display_overrides (video_id, title, artist, album, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(video_id) DO UPDATE SET
+                        title = excluded.title,
+                        artist = excluded.artist,
+                        album = excluded.album,
+                        updated_at = excluded.updated_at
+                     WHERE excluded.updated_at >= track_display_overrides.updated_at",
+                    params![ov.video_id, ov.title, ov.artist, ov.album, ov.updated_at],
+                )?;
+            }
+            tx.commit()?;
+        }
         Ok(merged)
+    }
+
+    /// Save or update a display metadata override for a track. Empty strings clear that field;
+    /// if all fields are empty, the override row is removed.
+    pub fn set_display_override(
+        &self,
+        video_id: &str,
+        title: Option<&str>,
+        artist: Option<&str>,
+        album: Option<&str>,
+    ) -> Result<()> {
+        let vid = video_id.trim();
+        if vid.is_empty() {
+            return Ok(());
+        }
+        let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let (t, a, al) = (clean(title), clean(artist), clean(album));
+        let conn = self.conn.lock().unwrap();
+        if t.is_none() && a.is_none() && al.is_none() {
+            conn.execute("DELETE FROM track_display_overrides WHERE video_id = ?1", [vid])?;
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO track_display_overrides (video_id, title, artist, album, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                album = excluded.album,
+                updated_at = excluded.updated_at",
+            params![vid, t, a, al, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    /// Save a display override only if the user hasn't already set one for this track.
+    pub fn set_display_override_if_absent(
+        &self,
+        video_id: &str,
+        title: Option<&str>,
+        artist: Option<&str>,
+        album: Option<&str>,
+    ) -> Result<bool> {
+        let vid = video_id.trim();
+        if vid.is_empty() {
+            return Ok(false);
+        }
+        let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let (t, a, al) = (clean(title), clean(artist), clean(album));
+        if t.is_none() && a.is_none() && al.is_none() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO track_display_overrides (video_id, title, artist, album, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![vid, t, a, al, now_unix()],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn clear_display_override(&self, video_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM track_display_overrides WHERE video_id = ?1", [video_id])? > 0)
+    }
+
+    pub fn list_display_overrides(&self) -> Result<Vec<TrackDisplayOverride>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT video_id, title, artist, album, updated_at
+             FROM track_display_overrides
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TrackDisplayOverride {
+                video_id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                album: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn display_overrides_map(&self) -> Result<HashMap<String, TrackDisplayOverride>> {
+        Ok(self
+            .list_display_overrides()?
+            .into_iter()
+            .map(|o| (o.video_id.clone(), o))
+            .collect())
     }
 }
 

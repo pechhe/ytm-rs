@@ -6,6 +6,7 @@
 
 mod album_lists;
 mod handoff;
+mod home_and_display;
 mod listen_later;
 mod radio;
 
