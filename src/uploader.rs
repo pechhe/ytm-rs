@@ -179,7 +179,8 @@ pub fn prepare_and_tag(src_path: &Path, meta: &TagMetadata, cover_bytes: Option<
         dst
     } else if CONVERTIBLE_EXTS.contains(&ext.as_str()) {
         let dst = tmp_dir.join(format!("{stem}.flac"));
-        let status = Command::new("ffmpeg")
+        let ffmpeg = crate::grab::find_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let status = Command::new(ffmpeg)
             .args(["-y", "-v", "error", "-i"])
             .arg(src_path)
             .args(["-vn", "-c:a", "flac"])
@@ -272,15 +273,34 @@ pub async fn upload_with_post_actions(
     db: &Arc<LibraryDb>,
     req: UploadRequest,
 ) -> Result<UploadOutcome> {
+    upload_with_cached_uploads(api, http, db, req, None).await
+}
+
+/// Like [`upload_with_post_actions`], but reuses a pre-fetched slice of existing YTM Uploads
+/// so bulk imports avoid re-fetching the entire Uploads list for every single file.
+pub async fn upload_with_cached_uploads(
+    api: &Arc<Api>,
+    http: &reqwest::Client,
+    db: &Arc<LibraryDb>,
+    req: UploadRequest,
+    cached_uploads: Option<&[Track]>,
+) -> Result<UploadOutcome> {
     let session = api.account().ok_or_else(|| anyhow::anyhow!("sign in to upload music"))?;
     // Still the epoch after reading the session: it's the one `req.epoch` was for.
     check_upload_epoch(api, req.epoch, &req.meta.title)?;
 
     // 1. Check existing Uploads to skip duplicates and link directly.
-    let uploads = ytm::uploads_at(api, req.epoch).await;
-    check_upload_epoch(api, req.epoch, &req.meta.title)?;
-    if let Ok(uploads) = uploads
-        && let Some(existing) = find_existing_upload(&uploads, &req.meta.title, &req.meta.artist)
+    let fetched;
+    let uploads_slice = match cached_uploads {
+        Some(list) => Some(list),
+        None => {
+            fetched = ytm::uploads_at(api, req.epoch).await.ok();
+            check_upload_epoch(api, req.epoch, &req.meta.title)?;
+            fetched.as_deref()
+        }
+    };
+    if let Some(uploads) = uploads_slice
+        && let Some(existing) = find_existing_upload(uploads, &req.meta.title, &req.meta.artist)
     {
         apply_post_actions(api, req.epoch, db, existing, req.dest_playlist_id.as_deref(), req.like_after, req.liked_at).await?;
         return Ok(UploadOutcome::LinkedExisting(existing.clone()));
@@ -463,17 +483,39 @@ async fn apply_post_actions(
     Ok(())
 }
 
-/// Scan a watched inbox directory for new audio files not yet processed.
-pub fn scan_inbox_dir(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
+/// Recursively collect all supported audio files under `dir`, skipping hidden files and
+/// iCloud placeholder stubs, sorted deterministically by path.
+pub fn scan_audio_tree(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else { return found };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() && is_supported_audio(&path) && seen.insert(path.clone()) {
-            found.push(path);
+    let mut stack = vec![dir.to_owned()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || name_str.ends_with(".icloud") {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() && is_supported_audio(&path) {
+                found.push(path);
+            }
         }
     }
     found.sort();
+    found
+}
+
+/// Scan a watched inbox directory (including album subfolders) for new audio files not yet processed.
+pub fn scan_inbox_dir(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for path in scan_audio_tree(dir) {
+        if seen.insert(path.clone()) {
+            found.push(path);
+        }
+    }
     found
 }
 

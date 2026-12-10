@@ -55,6 +55,7 @@ enum Act {
     Jam,
     NewPlaylist,
     Recognize,
+    GrabPage,
 }
 
 /// Listed in this order when nothing ranks one above another.
@@ -217,6 +218,7 @@ fn entries(app: &App) -> Vec<Entry> {
     };
     add(Group::Actions, act(Act::Jam), jam, "", icon::USERS);
     add(Group::Actions, act(Act::Recognize), crate::tr!("recognize-song"), crate::tr!("recognize-experimental"), icon::HEADPHONES);
+    add(Group::Actions, act(Act::GrabPage), crate::tr!("grab-this-page"), "", icon::DOWNLOAD);
     if app.logged_in {
         add(Group::Actions, act(Act::NewPlaylist), crate::tr!("ui-new-playlist"), "", icon::LIST_PLUS);
     }
@@ -503,6 +505,7 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             }
             Act::NewPlaylist => app.actions.push(Action::NewPlaylist(Vec::new())),
             Act::Recognize => super::recognize::start(app),
+            Act::GrabPage => super::uploader_ui::grab_page(app),
         },
     }
 }

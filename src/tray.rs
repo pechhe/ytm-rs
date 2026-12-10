@@ -28,7 +28,26 @@ pub enum Cmd {
     Next,
     Prev,
     Recognize,
+    GrabPage,
+    CancelGrab,
+    RevealLastGrab,
+    ShowGrabError,
+    OpenGrabFolder,
     Quit,
+}
+
+/// Grab section state shown in the tray / macOS menu bar item.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GrabMenu {
+    pub running: bool,
+    pub target: Option<String>,
+    pub step: Option<String>,
+    /// Short badge drawn beside the macOS menu bar icon (e.g. " …", " 3/8", " ✓").
+    pub badge: Option<String>,
+    /// Label for revealing the last locally saved grab in Finder/file manager.
+    pub reveal_label: Option<String>,
+    /// True when the last Grab finished with an error/warning to inspect.
+    pub has_error: bool,
 }
 
 static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
@@ -63,6 +82,10 @@ pub struct Tray {
     shown: bool,
     /// The song the menu and tooltip show now, and whether it says "Pause".
     now: Now,
+    /// Current Grab state reflected in the menu and macOS menu bar badge.
+    grab: GrabMenu,
+    /// Whether left-click opens the menu (macOS standard when click-to-play is off).
+    menu_on_left_click: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,12 +103,21 @@ struct Icon {
     next: MenuItem,
     prev: MenuItem,
     toggle: MenuItem,
+    /// Dynamic items rebuilt when Grab state transitions (idle / running / reveal).
+    shown: bool,
+    now: Now,
+    grab: GrabMenu,
 }
 
 impl Tray {
     /// `wake` is called (from the UI thread's message loop) after each click, and `claim`
     /// as Play, Next or Previous is picked, before the window gets to it.
-    pub fn new(icon: &crate::appicon::Variant, wake: impl Fn() + Send + Sync + Clone + 'static, claim: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Self> {
+    pub fn new(
+        icon: &crate::appicon::Variant,
+        menu_on_left_click: bool,
+        wake: impl Fn() + Send + Sync + Clone + 'static,
+        claim: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
         // The handlers are process-wide and can only be set once.
         static HANDLERS: Once = Once::new();
         HANDLERS.call_once(|| {
@@ -100,6 +132,11 @@ impl Tray {
                 "next" => push(Cmd::Next, &wake, &claim),
                 "prev" => push(Cmd::Prev, &wake, &claim),
                 "recognize" => push(Cmd::Recognize, &wake, &claim),
+                "grab_page" => push(Cmd::GrabPage, &wake, &claim),
+                "cancel_grab" => push(Cmd::CancelGrab, &wake, &claim),
+                "reveal_grab" => push(Cmd::RevealLastGrab, &wake, &claim),
+                "show_grab_error" => push(Cmd::ShowGrabError, &wake, &claim),
+                "open_grab_folder" => push(Cmd::OpenGrabFolder, &wake, &claim),
                 "toggle" => push(Cmd::Toggle, &wake, &claim),
                 "quit" => push(Cmd::Quit, &wake, &claim),
                 _ => {}
@@ -108,15 +145,31 @@ impl Tray {
 
         let png = icon.rgba(32).ok_or_else(|| anyhow::anyhow!("icon doesn't decode"))?;
         #[cfg(not(target_os = "linux"))]
-        return Ok(Self { icon: build(png)?, shown: false, now: Now::default() });
+        return Ok(Self {
+            icon: build(png, menu_on_left_click)?,
+            shown: false,
+            now: Now::default(),
+            grab: GrabMenu::default(),
+            menu_on_left_click,
+        });
         #[cfg(target_os = "linux")]
         {
+            let _ = menu_on_left_click;
             gtk_thread::show(png)?;
-            Ok(Self { shown: false, now: Now::default() })
+            Ok(Self {
+                shown: false,
+                now: Now::default(),
+                grab: GrabMenu::default(),
+                menu_on_left_click: false,
+            })
         }
     }
 
-    /// Say "Hide YT Music" while the window is on screen, else "Show YT Music".
+    pub fn menu_on_left_click(&self) -> bool {
+        self.menu_on_left_click
+    }
+
+    /// Say "Hide Peach Music" while the window is on screen, else "Show Peach Music".
     pub fn set_shown(&mut self, shown: bool) {
         if shown == self.shown {
             return;
@@ -141,21 +194,48 @@ impl Tray {
         #[cfg(target_os = "linux")]
         gtk_thread::set_now(now);
     }
+
+    /// Update the Grab items and macOS menu bar badge.
+    pub fn set_grab(&mut self, grab: GrabMenu) {
+        if grab == self.grab {
+            return;
+        }
+        self.grab = grab.clone();
+        #[cfg(not(target_os = "linux"))]
+        self.icon.set_grab(grab);
+        #[cfg(target_os = "linux")]
+        gtk_thread::set_grab(grab);
+    }
 }
 
 impl Icon {
-    fn set_shown(&self, shown: bool) {
+    fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
         self.toggle.set_text(if shown { crate::tr!("window-tray-hide") } else { crate::tr!("window-tray-show") });
     }
 
-    fn set_now(&self, now: &Now) {
+    fn set_now(&mut self, now: &Now) {
+        self.now = now.clone();
         self.song.set_text(now.song.as_deref().map_or_else(|| crate::tr!("player-nothing-playing").to_owned(), menu_song));
         self.play.set_text(if now.playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
-        // Nothing to play, skip or go back to.
         for item in [&self.play, &self.next, &self.prev] {
             item.set_enabled(now.song.is_some());
         }
         let _ = self.icon.set_tooltip(Some(tooltip(now.song.as_deref())));
+    }
+
+    fn set_grab(&mut self, grab: GrabMenu) {
+        self.grab = grab;
+        #[cfg(target_os = "macos")]
+        self.icon.set_title(self.grab.badge.as_deref());
+        if let Ok((menu, song, play, next, prev, toggle)) = build_menu(&self.now, self.shown, &self.grab) {
+            self.song = song;
+            self.play = play;
+            self.next = next;
+            self.prev = prev;
+            self.toggle = toggle;
+            self.icon.set_menu(Some(Box::new(menu)));
+        }
     }
 }
 
@@ -202,29 +282,77 @@ impl Drop for Tray {
     }
 }
 
-fn build(png: image::RgbaImage) -> anyhow::Result<Icon> {
-    let song = MenuItem::with_id("song", crate::tr!("player-nothing-playing"), false, None);
-    let play = MenuItem::with_id("play", crate::tr!("ui-play"), false, None);
-    let next = MenuItem::with_id("next", crate::tr!("ui-next"), false, None);
-    let prev = MenuItem::with_id("prev", crate::tr!("ui-previous"), false, None);
-    let toggle = MenuItem::with_id("toggle", crate::tr!("window-tray-show"), true, None);
-    let menu = Menu::with_items(&[
-        &song,
-        &play,
-        &next,
-        &prev,
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("recognize", crate::tr!("recognize-song"), true, None),
-        &toggle,
-        &MenuItem::with_id("quit", crate::tr!("window-quit"), true, None),
-    ])?;
+fn build_menu(
+    now: &Now,
+    shown: bool,
+    grab: &GrabMenu,
+) -> anyhow::Result<(Menu, MenuItem, MenuItem, MenuItem, MenuItem, MenuItem)> {
+    let song_text = now
+        .song
+        .as_deref()
+        .map_or_else(|| crate::tr!("player-nothing-playing").to_owned(), menu_song);
+    let song = MenuItem::with_id("song", song_text, false, None);
+    let has_song = now.song.is_some();
+    let play = MenuItem::with_id("play", if now.playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }, has_song, None);
+    let next = MenuItem::with_id("next", crate::tr!("ui-next"), has_song, None);
+    let prev = MenuItem::with_id("prev", crate::tr!("ui-previous"), has_song, None);
+    let toggle = MenuItem::with_id(
+        "toggle",
+        if shown { crate::tr!("window-tray-hide") } else { crate::tr!("window-tray-show") },
+        true,
+        None,
+    );
+
+    let menu = Menu::new();
+    menu.append(&song)?;
+    menu.append(&play)?;
+    menu.append(&next)?;
+    menu.append(&prev)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+
+    if grab.running {
+        let target_label = grab
+            .target
+            .as_deref()
+            .map(|t| crate::tr!("grab-tray-grabbing-target", target = t))
+            .unwrap_or_else(|| crate::tr!("grab-tray-grabbing").to_owned());
+        menu.append(&MenuItem::with_id("grab_target", target_label, false, None))?;
+        let step_label = grab
+            .step
+            .as_deref()
+            .map(|s| cut(s, 64, |_| 1))
+            .unwrap_or_else(|| crate::tr!("grab-tray-starting").to_owned());
+        menu.append(&MenuItem::with_id("grab_step", step_label, false, None))?;
+        menu.append(&MenuItem::with_id("cancel_grab", crate::tr!("grab-tray-cancel"), true, None))?;
+    } else {
+        menu.append(&MenuItem::with_id("grab_page", crate::tr!("grab-tray-this-page"), true, None))?;
+    }
+    if let Some(reveal) = grab.reveal_label.as_deref() {
+        menu.append(&MenuItem::with_id("reveal_grab", reveal, true, None))?;
+    }
+    if grab.has_error && !grab.running {
+        menu.append(&MenuItem::with_id("show_grab_error", crate::tr!("grab-tray-show-error"), true, None))?;
+    }
+    menu.append(&MenuItem::with_id("open_grab_folder", crate::tr!("grab-tray-open-folder"), true, None))?;
+
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&MenuItem::with_id("recognize", crate::tr!("recognize-song"), true, None))?;
+    menu.append(&toggle)?;
+    menu.append(&MenuItem::with_id("quit", crate::tr!("window-quit"), true, None))?;
+    Ok((menu, song, play, next, prev, toggle))
+}
+
+fn build(png: image::RgbaImage, menu_on_left_click: bool) -> anyhow::Result<Icon> {
+    let now = Now::default();
+    let grab = GrabMenu::default();
+    let (menu, song, play, next, prev, toggle) = build_menu(&now, false, &grab)?;
     let (w, h) = png.dimensions();
     #[allow(unused_mut)]
     let mut builder = TrayIconBuilder::new()
         .with_icon(tray_icon::Icon::from_rgba(png.into_raw(), w, h)?)
         .with_tooltip(crate::APP_NAME)
         .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false);
+        .with_menu_on_left_click(menu_on_left_click);
     #[cfg(target_os = "linux")]
     if crate::update::flatpak()
         && let Some(dir) = flatpak_icon_dir(std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("FLATPAK_ID"))
@@ -232,7 +360,7 @@ fn build(png: image::RgbaImage) -> anyhow::Result<Icon> {
         builder = builder.with_temp_dir_path(dir);
     }
     let icon = builder.build()?;
-    Ok(Icon { icon, song, play, next, prev, toggle })
+    Ok(Icon { icon, song, play, next, prev, toggle, shown: false, now, grab })
 }
 
 /// Where a Flatpak keeps the icon's picture. The tray, outside the sandbox, reads it from
@@ -331,7 +459,7 @@ mod gtk_thread {
         start()?;
         let (tx, rx) = std::sync::mpsc::channel();
         invoke(move || {
-            let res = super::build(png).map(|icon| ICON.with(|i| *i.borrow_mut() = Some(icon)));
+            let res = super::build(png, false).map(|icon| ICON.with(|i| *i.borrow_mut() = Some(icon)));
             let _ = tx.send(res.map_err(|e| e.to_string()));
         });
         match rx.recv_timeout(Duration::from_secs(5)) {
@@ -344,7 +472,7 @@ mod gtk_thread {
     pub fn set_shown(shown: bool) {
         invoke(move || {
             ICON.with(|i| {
-                if let Some(i) = &*i.borrow() {
+                if let Some(i) = &mut *i.borrow_mut() {
                     i.set_shown(shown);
                 }
             })
@@ -354,8 +482,18 @@ mod gtk_thread {
     pub fn set_now(now: super::Now) {
         invoke(move || {
             ICON.with(|i| {
-                if let Some(i) = &*i.borrow() {
+                if let Some(i) = &mut *i.borrow_mut() {
                     i.set_now(&now);
+                }
+            })
+        });
+    }
+
+    pub fn set_grab(grab: super::GrabMenu) {
+        invoke(move || {
+            ICON.with(|i| {
+                if let Some(i) = &mut *i.borrow_mut() {
+                    i.set_grab(grab);
                 }
             })
         });

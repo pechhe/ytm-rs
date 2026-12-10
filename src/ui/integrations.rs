@@ -463,12 +463,18 @@ impl App {
     /// window counts as hidden until it has focus again.
     pub(super) fn tray_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         // Turning the setting off and on again tries again after a failure.
-        self.tray_failed &= self.close_to_tray;
-        let want = self.close_to_tray && !self.exiting && !self.tray_failed;
+        let tray_requested = self.close_to_tray || self.menu_bar_icon;
+        self.tray_failed &= tray_requested;
+        let want = tray_requested && !self.exiting && !self.tray_failed;
+        // On macOS, standard menu bar items open their menu on left-click unless click-to-play is on.
+        let want_menu_on_left = cfg!(target_os = "macos") && !self.tray_click_plays;
+        if self.tray.as_ref().is_some_and(|t| t.menu_on_left_click() != want_menu_on_left) {
+            self.tray = None;
+        }
         if want && self.tray.is_none() {
             let (c, audio) = (ctx.clone(), self.audio.clone());
             self.tray_error = None;
-            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), move || c.request_repaint(), move || {
+            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), want_menu_on_left, move || c.request_repaint(), move || {
                 audio.claim_playback();
             }) {
                 Ok(t) => self.tray = Some(t),
@@ -478,6 +484,7 @@ impl App {
                     if let Some(u) = e.downcast_ref::<crate::tray::Unsupported>() {
                         // It can't work here: off, with the reason under the setting.
                         self.close_to_tray = false;
+                        self.menu_bar_icon = false;
                         self.tray_error = Some(u.0.clone());
                     } else {
                         self.tray_failed = true;
@@ -513,7 +520,7 @@ impl App {
             app.tray_left_focus = false;
         };
         let show = |app: &mut Self| app.bring_back(ctx, wayland);
-        if ctx.input(|i| i.viewport().close_requested()) && !self.exiting {
+        if self.close_to_tray && ctx.input(|i| i.viewport().close_requested()) && !self.exiting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             hide(self);
         }
@@ -535,6 +542,14 @@ impl App {
                 crate::tray::Cmd::Next => super::radio::front(self, super::radio::Transport::Next),
                 crate::tray::Cmd::Prev => super::radio::front(self, super::radio::Transport::Prev),
                 crate::tray::Cmd::Recognize => super::recognize::toggle(self),
+                crate::tray::Cmd::GrabPage => super::uploader_ui::grab_page(self),
+                crate::tray::Cmd::CancelGrab => super::uploader_ui::cancel_grab(self),
+                crate::tray::Cmd::RevealLastGrab => super::uploader_ui::reveal_last_grab(self),
+                crate::tray::Cmd::ShowGrabError => {
+                    show(self);
+                    self.go(super::Page::Uploader);
+                }
+                crate::tray::Cmd::OpenGrabFolder => super::uploader_ui::open_grab_folder(self),
                 crate::tray::Cmd::Quit => self.quit(ctx),
             }
         }
@@ -550,9 +565,11 @@ impl App {
         // "Pause" while a song is starting too, as the media controls have it.
         let playing = self.playing() || self.buffering;
         let song = self.current().map(|t| (t.title.clone(), t.artist_line()));
+        let grab_menu = super::uploader_ui::grab_menu_state(&self.uploader_ui);
         if let Some(t) = &mut self.tray {
             t.set_shown(shown);
             t.set_now(song.as_ref().map(|(title, artist)| (title.as_str(), artist.as_str())), playing);
+            t.set_grab(grab_menu);
         }
     }
 

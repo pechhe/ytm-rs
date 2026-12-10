@@ -1038,6 +1038,8 @@ pub struct App {
     media_cover: MediaCoverSlot,
 
     // window
+    /// Keep the macOS menu bar icon visible even when Close to tray is off.
+    menu_bar_icon: bool,
     /// Clicking × hides the window to the tray instead of quitting.
     close_to_tray: bool,
     /// Settings › General › Open when you sign in.
@@ -1178,11 +1180,25 @@ impl App {
         let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
         let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());
+        crate::grab::browser::start_tracker();
         let mut uploader_ui = uploader_ui::UploaderState::default();
         if let Some(dir) = get("uploader_inbox_dir").filter(|s| !s.is_empty()) {
             uploader_ui.inbox_dir = Some(std::path::PathBuf::from(dir));
         }
         uploader_ui.inbox_enabled = get("uploader_inbox_on").is_some_and(|v| v == "1");
+        uploader_ui.like_after = get("uploader_like_after").is_none_or(|v| v == "1");
+        if let Some(id) = get("uploader_dest_playlist_id").filter(|s| !s.is_empty()) {
+            uploader_ui.dest_playlist_id = Some(id);
+            uploader_ui.dest_playlist_name = get("uploader_dest_playlist_name").unwrap_or_default();
+        }
+        uploader_ui.grab_save_local = get("grab_save_local").is_none_or(|v| v == "1");
+        uploader_ui.grab_auto_upload = get("grab_auto_upload").is_none_or(|v| v == "1");
+        if let Some(dir) = get("grab_dir").filter(|s| !s.is_empty()) {
+            uploader_ui.grab_dir = std::path::PathBuf::from(dir);
+        }
+        if let Some(tok) = get("grab_discogs_token") {
+            uploader_ui.grab_discogs_token = tok;
+        }
         let transfer_handle = {
             let b = backend.clone();
             crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()), library_db.clone())
@@ -1348,6 +1364,7 @@ impl App {
             update_nightly: get("update_channel")
                 .filter(|_| !crate::update::flatpak())
                 .map_or_else(|| crate::update::is_nightly(&crate::update::build_version()), |v| v == "nightly"),
+            menu_bar_icon: get("menu_bar_icon").map_or(cfg!(target_os = "macos"), |v| v == "1"),
             close_to_tray: get("close_to_tray").is_some_and(|v| v == "1"),
             autostart: crate::autostart::Start::from_key(&get("autostart").unwrap_or_default()),
             autostart_error: None,
@@ -2155,6 +2172,7 @@ impl eframe::App for App {
             }
         }
         uploader_ui::poll_inbox(self, now);
+        uploader_ui::poll_grab(self, ctx);
         radio::logic(self);
         self.publish_loved(ctx);
         smart_playlists::logic(self, ctx, now);
@@ -2855,6 +2873,7 @@ impl eframe::App for App {
             storage.set_string("window", w.clone());
             self.good_window = Some(w);
         }
+        storage.set_string("menu_bar_icon", b(self.menu_bar_icon));
         storage.set_string("close_to_tray", b(self.close_to_tray));
         storage.set_string("autostart", self.autostart.key().to_owned());
         storage.set_string("tray_click_plays", b(self.tray_click_plays));
@@ -2915,6 +2934,13 @@ impl eframe::App for App {
         storage.set_string("crossfade_skips", b(self.crossfade_skips));
         storage.set_string("uploader_inbox_on", b(self.uploader_ui.inbox_enabled));
         storage.set_string("uploader_inbox_dir", self.uploader_ui.inbox_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+        storage.set_string("uploader_like_after", b(self.uploader_ui.like_after));
+        storage.set_string("uploader_dest_playlist_id", self.uploader_ui.dest_playlist_id.clone().unwrap_or_default());
+        storage.set_string("uploader_dest_playlist_name", self.uploader_ui.dest_playlist_name.clone());
+        storage.set_string("grab_save_local", b(self.uploader_ui.grab_save_local));
+        storage.set_string("grab_auto_upload", b(self.uploader_ui.grab_auto_upload));
+        storage.set_string("grab_dir", self.uploader_ui.grab_dir.display().to_string());
+        storage.set_string("grab_discogs_token", self.uploader_ui.grab_discogs_token.clone());
         storage.set_string("eq", b(self.eq_on));
         storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));

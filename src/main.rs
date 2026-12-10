@@ -25,6 +25,7 @@ mod deeplink;
 mod destination;
 mod discord;
 mod downloads;
+mod grab;
 mod hotkeys;
 mod images;
 mod handoff;

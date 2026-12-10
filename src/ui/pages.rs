@@ -3842,6 +3842,12 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 }
             });
         });
+        if cfg!(target_os = "macos") {
+            divider(ui);
+            setting_row(ui, tr!("settings-menu-bar-icon"), Some(tr!("settings-menu-bar-icon-desc")), |ui| {
+                toggle(ui, &mut app.menu_bar_icon, tr!("settings-menu-bar-icon"));
+            });
+        }
         divider(ui);
         // Linux tray icons only open their menu on click.
         let how = if cfg!(target_os = "linux") {

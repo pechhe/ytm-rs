@@ -135,6 +135,53 @@ fn has_runtime() -> bool {
     std::env::split_paths(&path).any(|dir| ["node", "deno"].iter().any(|n| dir.join(exe(n)).is_file()))
 }
 
+/// Find a system-installed yt-dlp binary on PATH or Homebrew locations as a fallback when
+/// the managed copy cannot be fetched.
+fn system_ytdlp() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join(BIN);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+        let cand = Path::new(dir).join(BIN);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Resolve an up-to-date yt-dlp binary and optional JS runtime for Grab downloads.
+pub async fn ensure_for_grab(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<(PathBuf, Option<String>)> {
+    let bin = match ensure(http, data_dir, BIN, REPO, ASSET, MAX_AGE).await {
+        Ok(p) => p,
+        Err(e) => match system_ytdlp() {
+            Some(sys) => {
+                log::warn!("using system yt-dlp after managed fetch failed: {e:#}");
+                sys
+            }
+            None => return Err(e),
+        },
+    };
+    let runtime = if has_runtime() {
+        None
+    } else if let Some(node) = crate::node::installed(http, data_dir) {
+        Some(format!("node:{}", node.display()))
+    } else {
+        crate::node::fetch_later(http, data_dir);
+        match ensure(http, data_dir, QJS, QJS_REPO, QJS_ASSET, QJS_MAX_AGE).await {
+            Ok(p) => Some(format!("quickjs:{}", p.display())),
+            Err(_) => None,
+        }
+    };
+    Ok((bin, runtime))
+}
+
 pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, video_id: &str, format: Format) -> anyhow::Result<Stream> {
     let bin = ensure(http, data_dir, BIN, REPO, ASSET, MAX_AGE).await?;
     // Signed in, yt-dlp can't get at the audio without solving YouTube's challenges: with
