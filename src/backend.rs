@@ -420,6 +420,9 @@ pub enum Req {
     Credits(Track),
     /// Look up the canonical studio album audio version of a song/video/upload.
     FindAlbumVersion(Track),
+    LabelPage(String),
+    OpenLabelRelease { artist: String, title: String },
+    AlbumLabel { album_id: String, artist: String, title: String },
     /// A playlist's collaboration settings and invite link.
     Collaboration(String),
     SetCollaboration { info: ytm::Collaboration, change: ytm::CollabChange },
@@ -482,6 +485,9 @@ impl Req {
             Req::DeleteUpload { .. } => crate::tr!("dialog-delete-upload"),
             Req::Credits(_) => crate::tr!("ui-song-info"),
             Req::FindAlbumVersion(_) => crate::tr!("track-find-album-version"),
+            Req::LabelPage(_) => crate::tr!("labels-section-title"),
+            Req::OpenLabelRelease { .. } => crate::tr!("labels-opening-release"),
+            Req::AlbumLabel { .. } => crate::tr!("labels-section-title"),
             Req::Collaboration(_) => crate::tr!("ui-collaborate"),
             Req::SetCollaboration { .. } => crate::tr!("ui-collaborate"),
             Req::SaveCollection { .. } => crate::tr!("ui-save-library"),
@@ -554,6 +560,7 @@ pub struct SearchResults {
     /// Podcast shows and episodes, when podcasts are shown.
     pub podcasts: Vec<Card>,
     pub episodes: Vec<Track>,
+    pub labels: Vec<crate::labels::LabelHit>,
 }
 
 /// An album or playlist page.
@@ -878,6 +885,9 @@ pub enum Resp {
     Credits { video_id: String, credits: Option<Vec<ytm::Credit>> },
     /// Canonical studio album lookup result for a track.
     AlbumVersionFound(Option<Track>),
+    LabelPage(crate::labels::LabelPage),
+    LabelReleaseResolved { target: Option<Target>, fallback_query: String },
+    AlbumLabel { album_id: String, label: Option<crate::labels::LabelHit> },
     Collaboration(ytm::Collaboration),
     /// Playback for `generation` failed before reaching the audio engine.
     PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration> },
@@ -1000,6 +1010,7 @@ fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> Sea
         community: Vec::new(),
         podcasts: Vec::new(),
         episodes: found.episodes,
+        labels: Vec::new(),
     };
     for c in found.cards {
         match &c.target {
@@ -2396,6 +2407,33 @@ impl Backend {
                         .flatten();
                     Resp::AlbumVersionFound(found)
                 }
+                Req::LabelPage(mbid) => {
+                    let http = crate::proxy::http();
+                    let page = crate::labels::fetch_label_page(&http, &mbid).await?;
+                    Resp::LabelPage(page)
+                }
+                Req::OpenLabelRelease { artist, title } => {
+                    let target = crate::labels::resolve_release_on_ytm(api, &artist, &title)
+                        .await
+                        .inspect_err(|e| log::warn!("resolve label release: {e:#}"))
+                        .ok()
+                        .flatten();
+                    let fallback_query = if artist.trim().is_empty() {
+                        title
+                    } else {
+                        format!("{artist} {title}")
+                    };
+                    Resp::LabelReleaseResolved { target, fallback_query }
+                }
+                Req::AlbumLabel { album_id, artist, title } => {
+                    let http = crate::proxy::http();
+                    let label = crate::labels::lookup_album_label(&http, &artist, &title)
+                        .await
+                        .inspect_err(|e| log::debug!("album label lookup: {e:#}"))
+                        .ok()
+                        .flatten();
+                    Resp::AlbumLabel { album_id, label }
+                }
                 Req::Collaboration(id) => Resp::Collaboration(ytm::collaboration(api, &id).await?),
                 Req::SetCollaboration { info, change } => {
                     ytm::set_collaboration(api, &info, change).await?;
@@ -2461,7 +2499,9 @@ impl Backend {
             let (shows, episodes) = tokio::join!(ytm::search_cards(api, &query, ytm::Filter::Podcasts, me), ytm::search_episodes(api, &query, me));
             (shows.unwrap_or_default(), episodes.unwrap_or_default())
         };
-        let (t, v, al, ar, pl, cm, (podcasts, episodes)) = tokio::join!(
+        let mb_http = crate::proxy::http();
+        let labels_fut = crate::labels::search_labels(&mb_http, &query);
+        let (t, v, al, ar, pl, cm, (podcasts, episodes), labels) = tokio::join!(
             ytm::search_songs_page(api, &query, me),
             ytm::search_videos_page(api, &query, me),
             ytm::search_cards(api, &query, ytm::Filter::Albums, me),
@@ -2469,6 +2509,7 @@ impl Backend {
             ytm::search_cards(api, &query, ytm::Filter::Playlists, me),
             ytm::search_cards(api, &query, ytm::Filter::Community, me),
             podcasts,
+            labels_fut,
         );
         let (mut t, v) = (t?, v.unwrap_or_default());
         crate::canonical::prefer_canonical_in_search(&mut t.tracks);
@@ -2486,6 +2527,7 @@ impl Backend {
             community: cm.unwrap_or_default().into_iter().filter(|c| matches!(c.target, Target::Playlist(_))).collect(),
             podcasts,
             episodes,
+            labels: labels.unwrap_or_default(),
             query,
             scope: ytm::Scope::Everywhere,
         }))

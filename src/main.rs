@@ -34,6 +34,7 @@ mod handoff;
 mod jam;
 mod innertube;
 mod jsc;
+mod labels;
 mod lastfm;
 mod library_db;
 mod scrobble_store;

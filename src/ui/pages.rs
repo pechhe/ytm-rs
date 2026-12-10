@@ -65,6 +65,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Search(q) => search(app, ui, q, now),
             Page::Album(id) | Page::Playlist(id) => collection(app, ui, id, now),
             Page::Artist(id) => artist(app, ui, id, now),
+            Page::Label { id, name } => label_page(app, ui, id, name, now),
             Page::Library(tab) => library(app, ui, *tab, now),
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
@@ -1041,6 +1042,16 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
     }
     card_row(ui, &shelf("artists"), crate::tr!("nav-artists"), &r.artists, acts);
+    if !r.labels.is_empty() {
+        ui.add_space(24.0);
+        shelf_header(ui, crate::tr!("labels-section-title"), None, None, None);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+            for label in &r.labels {
+                label_card(ui, label, acts);
+            }
+        });
+    }
     card_row(ui, &shelf("albums"), crate::tr!("nav-albums"), &r.albums, acts);
     if (!videos.is_empty() || r.videos_more.is_some()) && !app.hide_search_videos {
         ui.add_space(26.0);
@@ -1448,6 +1459,24 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                             }
                         }
                     }
+                    if is_album {
+                        if !app.album_label_requested.contains(id) {
+                            let artist_name = c.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                            if !artist_name.is_empty() && !c.title.is_empty() {
+                                app.album_label_requested.insert(id.to_owned());
+                                app.backend.request(crate::backend::Req::AlbumLabel {
+                                    album_id: id.to_owned(),
+                                    artist: artist_name,
+                                    title: c.title.clone(),
+                                });
+                            }
+                        }
+                        if let Some(Some(label)) = app.album_labels.get(id)
+                            && pill(ui, &label.name, Some(icon::DISC_3), false).clicked()
+                        {
+                            acts.push(Action::OpenLabel { id: label.id.clone(), name: label.name.clone() });
+                        }
+                    }
                     // Rated here, on this computer: 1-5 stars, the one it has again clears it.
                     if is_album {
                         let stars = app.album_stars.get(id).copied().unwrap_or(0);
@@ -1672,6 +1701,146 @@ fn download_run(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::m
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(close));
     widgets::icon_button(&mut child, icon::X, 16.0, crate::tr!("ui-cancel-download"), false).clicked()
+}
+
+// ------------------------------------------------------------------ record label
+
+fn label_card(ui: &mut Ui, label: &crate::labels::LabelHit, acts: &mut Vec<Action>) {
+    let w = 230.0;
+    let h = 76.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if resp.hovered() { theme::glass(0.11) } else { theme::glass(0.06) };
+    ui.painter().rect_filled(rect, 12.0, fill);
+    ui.painter().rect_stroke(
+        rect,
+        12.0,
+        egui::Stroke::new(1.0, theme::glass(if resp.hovered() { 0.16 } else { 0.08 })),
+        egui::StrokeKind::Inside,
+    );
+    let badge = Rect::from_center_size(pos2(rect.left() + 34.0, rect.center().y), vec2(40.0, 40.0));
+    ui.painter().rect_filled(badge, 10.0, theme::glass(0.10));
+    widgets::icon_at(ui, badge.center(), icon::DISC_3, 20.0, theme::text_dim());
+    let tx = badge.right() + 12.0;
+    let tw = (rect.right() - tx - 12.0).max(60.0);
+    widgets::text_at(ui, pos2(tx, rect.top() + 18.0), &label.name, theme::semibold(14.5), theme::text(), tw);
+    widgets::text_at(ui, pos2(tx, rect.top() + 40.0), &label.subtitle(), theme::regular(12.0), theme::text_dim(), tw);
+    if resp.clicked() {
+        acts.push(Action::OpenLabel { id: label.id.clone(), name: label.name.clone() });
+    }
+}
+
+fn label_page(app: &mut App, ui: &mut Ui, id: &str, fallback_name: &str, now: f64) {
+    if app.label_page.as_ref().is_none_or(|l| l.id != id) {
+        page_title(ui, fallback_name);
+        placeholder(app, ui, now, 2, CARD);
+        return;
+    }
+    let Some(label) = app.label_page.clone() else { return };
+    ui.add_space(12.0);
+    egui::Frame::new()
+        .fill(theme::glass_panel(0.06))
+        .corner_radius(theme::panel_radius())
+        .inner_margin(egui::Margin::symmetric(24, 20))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(crate::tr!("labels-badge").to_uppercase())
+                    .font(theme::bold(11.5))
+                    .color(theme::text_faint()),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(&label.name).font(theme::bold(32.0)).color(theme::text()));
+            let mut meta = Vec::new();
+            if let Some(t) = &label.label_type {
+                meta.push(t.clone());
+            }
+            if let Some(c) = &label.country {
+                meta.push(c.clone());
+            }
+            if let Some(y) = &label.founded {
+                meta.push(format!("Est. {y}"));
+            }
+            if let Some(d) = &label.disambiguation {
+                meta.push(d.clone());
+            }
+            if !meta.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(meta.join(" • ")).font(theme::regular(14.0)).color(theme::text_dim()));
+            }
+            if !label.genres.is_empty() {
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    for g in &label.genres {
+                        let _ = chip(ui, g, false);
+                    }
+                });
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if pill(ui, crate::tr!("labels-search-ytm"), Some(icon::SEARCH), true).clicked() {
+                    app.actions.push(Action::Go(Page::Search(label.name.clone())));
+                }
+            });
+        });
+
+    ui.add_space(22.0);
+    let count_title = format!("{} ({})", crate::tr!("labels-catalogue"), label.releases.len());
+    shelf_header(ui, &count_title, None, None, None);
+    if label.releases.is_empty() {
+        ui.add_space(12.0);
+        ui.label(RichText::new(crate::tr!("labels-empty")).color(theme::text_dim()));
+        return;
+    }
+    let gap = 16.0;
+    let avail = ui.available_width();
+    let cols = ((avail + gap) / (CARD + gap)).floor().max(1.0) as usize;
+    let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).clamp(150.0, 210.0);
+    for chunk in label.releases.chunks(cols) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for rel in chunk {
+                label_release_card(ui, rel, card_w, &mut app.actions);
+            }
+        });
+        ui.add_space(18.0);
+    }
+}
+
+fn label_release_card(ui: &mut Ui, rel: &crate::labels::LabelRelease, w: f32, acts: &mut Vec<Action>) {
+    let h = w + 64.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let art = Rect::from_min_size(rect.min, vec2(w, w));
+    let thumbs: Vec<crate::model::Thumb> = rel
+        .cover_url
+        .as_ref()
+        .map(|u| vec![crate::model::Thumb { url: u.clone(), width: 250, height: 250 }])
+        .unwrap_or_default();
+    paint_cover(ui, art, &thumbs, theme::card_radius(), if resp.hovered() { 1.03 } else { 1.0 });
+    if resp.hovered() {
+        ui.painter().rect_filled(art, theme::card_radius(), theme::shade(0.25));
+        widgets::play_triangle(ui, art.center(), 14.0, Color32::WHITE);
+    }
+    widgets::text_at(ui, pos2(rect.left(), art.bottom() + 8.0), &rel.title, theme::semibold(13.5), theme::text(), w);
+    let mut sub = rel.artist.clone();
+    if let Some(y) = &rel.year {
+        if !sub.is_empty() {
+            sub.push_str(" • ");
+        }
+        sub.push_str(y);
+    }
+    widgets::text_at(ui, pos2(rect.left(), art.bottom() + 27.0), &sub, theme::regular(12.0), theme::text_dim(), w);
+    if let Some(cat) = &rel.catalog_number {
+        widgets::text_at(ui, pos2(rect.left(), art.bottom() + 45.0), cat, theme::regular(11.0), theme::text_faint(), w);
+    }
+    if resp.clicked() {
+        acts.push(Action::OpenLabelRelease {
+            artist: rel.artist.clone(),
+            title: rel.title.clone(),
+        });
+    }
 }
 
 // ------------------------------------------------------------------ artist

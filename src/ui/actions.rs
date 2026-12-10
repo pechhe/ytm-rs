@@ -498,6 +498,13 @@ impl App {
                 self.toast(crate::tr!("track-find-album-searching"));
                 self.backend.request(Req::FindAlbumVersion(t));
             }
+            Action::OpenLabel { id, name } => {
+                self.go(Page::Label { id, name });
+            }
+            Action::OpenLabelRelease { artist, title } => {
+                self.toast(crate::tr!("labels-opening-release"));
+                self.backend.request(Req::OpenLabelRelease { artist, title });
+            }
             Action::SongInfo(mut t) => {
                 // Some home feed songs have no length until they play: then the stream's.
                 if t.duration.is_none() && self.playing_id() == Some(t.id.as_str()) {

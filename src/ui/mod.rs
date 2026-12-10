@@ -99,6 +99,7 @@ pub enum Page {
     Album(String),
     Playlist(String),
     Artist(String),
+    Label { id: String, name: String },
     Settings,
     /// Transfer from Spotify.
     Transfer,
@@ -296,6 +297,8 @@ pub enum Action {
     SongInfo(Track),
     EditTrackInfo(Track),
     FindAlbumVersion(Track),
+    OpenLabel { id: String, name: String },
+    OpenLabelRelease { artist: String, title: String },
     Go(Page),
     QueueJump(usize),
     QueueRemove(usize),
@@ -672,6 +675,9 @@ pub struct App {
     /// Playlists a sort was asked of, until they load in that order (or it fails).
     sorting: HashMap<String, lists::SortWait>,
     artist: Option<ArtistPage>,
+    label_page: Option<crate::labels::LabelPage>,
+    album_labels: HashMap<String, Option<crate::labels::LabelHit>>,
+    album_label_requested: HashSet<String>,
     /// Subscribes and unsubscribes: the one under way, and what they settled.
     subscriptions: actions::Subscriptions,
     library: Option<Library>,
@@ -1303,6 +1309,9 @@ impl App {
             lists: Lists::default(),
             sorting: HashMap::new(),
             artist: None,
+            label_page: None,
+            album_labels: HashMap::new(),
+            album_label_requested: HashSet::new(),
             subscriptions: actions::Subscriptions::default(),
             library: None,
             library_requested: std::time::Instant::now(),
@@ -1872,6 +1881,7 @@ impl App {
                 None
             }
             Page::Artist(id) => Some(Req::Artist(id.clone())),
+            Page::Label { id, .. } => Some(Req::LabelPage(id.clone())),
             Page::Library(LibTab::History) if self.logged_in => Some(Req::History),
             Page::Library(LibTab::Uploads) if self.logged_in => Some(Req::Uploads),
             Page::Library(LibTab::Songs) => {
@@ -1902,6 +1912,7 @@ impl App {
             Page::Mood(p) => self.mood.as_ref().is_some_and(|m| &m.params == p),
             Page::Album(id) | Page::Playlist(id) => self.opened(id).is_some(),
             Page::Artist(id) => self.artist.as_ref().is_some_and(|a| &a.id == id),
+            Page::Label { id, .. } => self.label_page.as_ref().is_some_and(|l| &l.id == id),
             Page::Library(LibTab::History) => self.history.is_some(),
             Page::Library(LibTab::Uploads) => self.uploads.is_some(),
             Page::Library(LibTab::Songs) => self.opened(LIKED_MUSIC).is_some(),

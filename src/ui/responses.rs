@@ -801,6 +801,20 @@ impl App {
                     *credits = found.map_or(SongCredits::Failed, SongCredits::Loaded);
                 }
             }
+            Resp::LabelPage(page) => {
+                self.label_page = Some(page);
+                self.loading = false;
+            }
+            Resp::LabelReleaseResolved { target, fallback_query } => {
+                if let Some(Target::Album(id)) = target {
+                    self.go(Page::Album(id));
+                } else {
+                    self.go(Page::Search(fallback_query));
+                }
+            }
+            Resp::AlbumLabel { album_id, label } => {
+                self.album_labels.insert(album_id, label);
+            }
             Resp::AlbumVersionFound(found) => match found {
                 Some(album_track) => {
                     let alb_name = album_track

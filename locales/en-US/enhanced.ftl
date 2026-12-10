@@ -475,3 +475,11 @@ home-jump-back-in = Jump back in
 home-forgotten-favorites = Forgotten favorites
 home-recent-uploads = Recent uploads & grabs
 home-open-listen-later = Open Listen Later
+
+# Record labels search & label pages
+labels-section-title = Record labels
+labels-badge = Record label
+labels-catalogue = Catalogue
+labels-search-ytm = Search on YouTube Music
+labels-empty = No catalogue releases found for this label.
+labels-opening-release = Opening release on YouTube Music…
