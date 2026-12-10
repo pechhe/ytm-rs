@@ -105,7 +105,8 @@ struct LibraryView: View {
 
     private var pinnedPlaylistItems: [UnifiedPlaylistItem] {
         let mirrorIds = Set(store.smartPlaylists.compactMap(\.ytm_mirror_playlist_id))
-        let regById = Dictionary(uniqueKeysWithValues: client.playlists.filter { $0.id != "LM" && !mirrorIds.contains($0.id) }.map { ($0.id, $0) })
+        let smartTitles = Set(store.smartPlaylists.map { $0.name.lowercased() })
+        let regById = Dictionary(uniqueKeysWithValues: client.playlists.filter { $0.id != "LM" && !mirrorIds.contains($0.id) && !smartTitles.contains($0.title.lowercased()) }.map { ($0.id, $0) })
         let smartById = Dictionary(uniqueKeysWithValues: store.smartPlaylists.map { ($0.id, $0) })
         var out: [UnifiedPlaylistItem] = []
         for id in store.libraryLayout.pinned_ids {
@@ -120,6 +121,7 @@ struct LibraryView: View {
 
     private var unifiedPlaylists: [UnifiedPlaylistItem] {
         let mirrorIds = Set(store.smartPlaylists.compactMap(\.ytm_mirror_playlist_id))
+        let smartTitles = Set(store.smartPlaylists.map { $0.name.lowercased() })
         let pinned = Set(store.libraryLayout.pinned_ids)
         let assigned = Set(store.folders.flatMap(\.playlist_ids))
 
@@ -140,7 +142,7 @@ struct LibraryView: View {
             defaultKeys.append(sp.id)
             pool[sp.id] = .smart(sp)
         }
-        for pl in client.playlists where pl.id != "LM" && !mirrorIds.contains(pl.id) && !pinned.contains(pl.id) && !assigned.contains(pl.id) {
+        for pl in client.playlists where pl.id != "LM" && !mirrorIds.contains(pl.id) && !smartTitles.contains(pl.title.lowercased()) && !pinned.contains(pl.id) && !assigned.contains(pl.id) {
             defaultKeys.append(pl.id)
             pool[pl.id] = .regular(pl)
         }

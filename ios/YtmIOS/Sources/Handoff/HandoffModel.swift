@@ -401,7 +401,7 @@ final class HandoffModel: ObservableObject {
         // The session times transfers out at 10 s; this only clears the spinner if a
         // reply never comes back to the effects at all.
         transferTimeout = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(12))
+            try? await Task.sleep(for: .seconds(22))
             if !Task.isCancelled { self?.endTransfer() }
         }
     }

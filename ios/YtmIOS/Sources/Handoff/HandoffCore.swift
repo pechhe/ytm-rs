@@ -177,6 +177,9 @@ enum HandoffCommand: Equatable {
     case pause, resume, next, prev
     case seekTo(UInt64)
     case pullRequest
+    case playTrack(HandoffTrack)
+    case queueNext(HandoffTrack)
+    case queueLast(HandoffTrack)
 
     var json: String {
         switch self {
@@ -186,10 +189,27 @@ enum HandoffCommand: Equatable {
         case .prev: #"{"type":"prev"}"#
         case .seekTo(let ms): #"{"type":"seek_to","data":\#(ms)}"#
         case .pullRequest: #"{"type":"pull_request"}"#
+        case .playTrack(let t): Self.trackCommandJSON("play_track", t)
+        case .queueNext(let t): Self.trackCommandJSON("queue_next", t)
+        case .queueLast(let t): Self.trackCommandJSON("queue_last", t)
         }
     }
 
+    private static func trackCommandJSON(_ type: String, _ track: HandoffTrack) -> String {
+        guard let trackData = try? JSONEncoder().encode(track),
+              let trackStr = String(data: trackData, encoding: .utf8)
+        else { return #"{"type":"pause"}"# }
+        return "{\"type\":\"\(type)\",\"data\":{\"track\":\(trackStr)}}"
+    }
+
     init?(json: [String: Any]) {
+        func decodeTrack(_ data: Any?) -> HandoffTrack? {
+            guard let dict = data as? [String: Any],
+                  let raw = dict["track"],
+                  let bytes = try? JSONSerialization.data(withJSONObject: raw)
+            else { return nil }
+            return try? JSONDecoder().decode(HandoffTrack.self, from: bytes)
+        }
         switch json["type"] as? String {
         case "pause": self = .pause
         case "resume": self = .resume
@@ -198,8 +218,36 @@ enum HandoffCommand: Equatable {
         case "seek_to":
             guard let ms = (json["data"] as? NSNumber)?.uint64Value else { return nil }
             self = .seekTo(ms)
+        case "play_track":
+            guard let t = decodeTrack(json["data"]) else { return nil }
+            self = .playTrack(t)
+        case "queue_next":
+            guard let t = decodeTrack(json["data"]) else { return nil }
+            self = .queueNext(t)
+        case "queue_last":
+            guard let t = decodeTrack(json["data"]) else { return nil }
+            self = .queueLast(t)
         default: return nil
         }
+    }
+}
+
+extension HandoffTrack {
+    init(from dto: TrackRecordDTO) {
+        self.init(
+            video_id: String(dto.video_id.prefix(64)),
+            title: String(dto.title.prefix(256)),
+            artists: dto.artist.isEmpty ? [] : [String(dto.artist.prefix(128))],
+            album: dto.album.map { String($0.prefix(128)) },
+            artwork_url: dto.art_url.flatMap { $0.count <= 512 ? $0 : nil },
+            duration_ms: UInt64(max(0, dto.duration_secs ?? 0)) * 1000,
+            artist_id: dto.artist_id,
+            first_artist: dto.first_artist
+        )
+    }
+
+    func toTrackRecord() -> TrackRecordDTO {
+        HandoffQueue.record(self)
     }
 }
 

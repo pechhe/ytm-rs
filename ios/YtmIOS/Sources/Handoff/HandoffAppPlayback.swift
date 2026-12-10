@@ -89,6 +89,13 @@ final class HandoffAppPlayback: HandoffPlayback {
         case .seekTo(let ms):
             if session.owner == .music { player.seek(to: Double(ms) / 1_000) }
         case .pullRequest: break
+        case .playTrack(let t):
+            let dto = t.toTrackRecord()
+            player.playList([QueueItem(dto)], startAt: 0, context: QueueContextDTO(id: "handoff", name: "Remote", kind: .other))
+        case .queueNext(let t):
+            player.playNext(t.toTrackRecord())
+        case .queueLast(let t):
+            player.addToQueue(t.toTrackRecord())
         }
     }
 
@@ -135,7 +142,7 @@ final class HandoffAppPlayback: HandoffPlayback {
         }
         if player.loadFailed || player.carryFailed || (player.playbackError != nil && !player.isLoaded) { return false }
         // From where it was moved: the seek there has finished.
-        guard player.isReady, let at = player.playerSeconds, at >= starting.from - 1 else { return nil }
+        guard player.isReady, let at = player.playerSeconds, at >= starting.from - 5 else { return nil }
         let there = player.isPlaying ? player.isRendering : player.isPrimed
         return there ? true : nil
     }

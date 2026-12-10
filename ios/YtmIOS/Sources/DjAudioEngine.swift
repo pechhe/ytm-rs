@@ -137,6 +137,7 @@ public final class DjAudioEngine: ObservableObject {
     private var carriedSeekToken: Int?
     private var primedToken: Int?
     private var priming: NSKeyValueObservation?
+    private var seekReadyObs: NSKeyValueObservation?
     private var primeAttempt = 0
 
     // Real-time Rust DJ filter DSP engine for local audio files & offline playback
@@ -146,6 +147,7 @@ public final class DjAudioEngine: ObservableObject {
 
     private weak var store: YtmCoreStore?
     private weak var client: YTMClient?
+    weak var handoff: HandoffModel?
 
     /// What plays after the current song, in order: "Next in queue", then "Next from".
     public var upcoming: [QueueItem] { upNext + nextFrom }
@@ -243,6 +245,10 @@ public final class DjAudioEngine: ObservableObject {
     public func playList(_ items: [QueueItem], startAt index: Int = 0, context: QueueContextDTO) {
         guard !items.isEmpty else { return }
         let clamped = min(max(0, index), items.count - 1)
+        if carriedStart == nil, context.id != "handoff", let handoff, handoff.remoteIsThePlayer {
+            handoff.send(.playTrack(HandoffTrack(from: items[clamped].track)))
+            return
+        }
         remember(items)
         core.playNow(context, items.map { $0.track.toInput() }, at: clamped)
         sync(fresh: items)
@@ -299,6 +305,10 @@ public final class DjAudioEngine: ObservableObject {
     /// song changed; with nothing playing, plays it. `origin` is the playlist entry it was
     /// picked from.
     public func playNext(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
+        if let handoff, handoff.remoteIsThePlayer {
+            handoff.send(.queueNext(HandoffTrack(from: track)))
+            return
+        }
         let item = QueueItem(track, from: origin)
         remember([item])
         core.playNext([track.toInput()])
@@ -308,6 +318,10 @@ public final class DjAudioEngine: ObservableObject {
     /// Puts `track` at the end of "Next in queue"; with nothing playing, plays it. `origin`
     /// is the playlist entry it was picked from.
     public func addToQueue(_ track: TrackRecordDTO, from origin: PlaylistOrigin? = nil) {
+        if let handoff, handoff.remoteIsThePlayer {
+            handoff.send(.queueLast(HandoffTrack(from: track)))
+            return
+        }
         let item = QueueItem(track, from: origin)
         remember([item])
         core.addToQueue([track.toInput()])
@@ -699,25 +713,52 @@ public final class DjAudioEngine: ObservableObject {
         let held = heldToken == token
         heldToken = nil
         isPlaying = !held
+        seekReadyObs = nil
         if let start {
-            // Play from the position it was moved from only once the seek there finishes.
+            // Wait until AVPlayerItem reaches .readyToPlay before seeking so remote HTTPS streams
+            // never fail with finished=false on unloaded headers; use a 2s tolerance for fast seeks.
             seekingToken = token
             positionSecs = start.seconds
-            player.seek(to: CMTime(seconds: start.seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                Task { @MainActor [weak self] in
-                    guard let self, token == self.playToken else { return }
-                    self.seekingToken = nil
-                    let at = player.currentTime().seconds
-                    if !finished || !at.isFinite || abs(at - start.seconds) > 1 {
-                        // Not there: the move fails, rather than play from somewhere else.
-                        self.carryFailedToken = token
-                        self.isPlaying = false
-                    } else if !self.carryFailed {
-                        self.carriedSeekToken = token
-                        if self.isPlaying { player.play() }
-                        else { self.prime(player, token: token) }
+            let performCarriedSeek = { [weak self, weak player] in
+                guard let self, let player, token == self.playToken, self.seekingToken == token else { return }
+                let target = CMTime(seconds: max(0, start.seconds), preferredTimescale: 600)
+                let tol = CMTime(seconds: 2.0, preferredTimescale: 600)
+                player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
+                    Task { @MainActor [weak self] in
+                        guard let self, token == self.playToken else { return }
+                        self.seekingToken = nil
+                        let at = player.currentTime().seconds
+                        if !finished || !at.isFinite || abs(at - start.seconds) > 5 {
+                            self.carryFailedToken = token
+                            self.isPlaying = false
+                        } else if !self.carryFailed {
+                            self.carriedSeekToken = token
+                            if self.isPlaying { player.play() }
+                            else { self.prime(player, token: token) }
+                        }
+                        self.updateNowPlayingInfo()
                     }
-                    self.updateNowPlayingInfo()
+                }
+            }
+            if item.status == .readyToPlay {
+                performCarriedSeek()
+            } else {
+                seekReadyObs = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, token == self.playToken else { return }
+                        switch observed.status {
+                        case .readyToPlay:
+                            self.seekReadyObs = nil
+                            performCarriedSeek()
+                        case .failed:
+                            self.seekReadyObs = nil
+                            self.seekingToken = nil
+                            self.carryFailedToken = token
+                            self.isPlaying = false
+                        default:
+                            break
+                        }
+                    }
                 }
             }
         } else if !held {

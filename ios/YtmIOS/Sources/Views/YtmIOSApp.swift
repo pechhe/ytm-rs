@@ -29,6 +29,7 @@ struct YtmIOSApp: App {
                 .environmentObject(alerts)
                 .onChange(of: scenePhase, initial: true) { old, phase in
                     handoff.libraryStore = store
+                    player.handoff = handoff
                     store.onLightSyncChanged = { [weak handoff] in handoff?.pushLibraryDelta(force: true) }
                     handoff.setActive(phase != .background)
                     if phase == .active { handoff.pushLibraryDelta(force: false) }
