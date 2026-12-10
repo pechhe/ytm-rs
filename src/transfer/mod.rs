@@ -596,6 +596,75 @@ impl Transfer {
         Some(self.job.lock().unwrap().as_ref()?.doubts.len() - 1)
     }
 
+    /// Confirm the current match for a single song directly from the song list.
+    /// Works during Searching, Checking, and Review so obvious matches can be approved inline.
+    pub fn confirm_row(&self, index: usize) {
+        {
+            let mut guard = self.job.lock().unwrap();
+            let Some(job) = guard.as_mut() else { return };
+            if let Some(Search::Unsure(t)) = job.results.get(index).cloned() {
+                job.results[index] = Search::Found(t);
+            } else {
+                return;
+            }
+            if let Some(d) = job.doubts.iter_mut().find(|d| d.index == index) {
+                d.decision = Some(Decision::Keep);
+            }
+            if job.phase == Phase::Review && job.current_doubt().is_none() {
+                self.job_changed.notify_one();
+            }
+        }
+        self.save();
+        self.wake();
+    }
+
+    /// Skip a single doubtful or missing song directly from the song list.
+    pub fn skip_row(&self, index: usize) {
+        {
+            let mut guard = self.job.lock().unwrap();
+            let Some(job) = guard.as_mut() else { return };
+            if !matches!(job.results.get(index), Some(Search::Unsure(_) | Search::Missing)) {
+                return;
+            }
+            job.results[index] = Search::Skipped;
+            if let Some(d) = job.doubts.iter_mut().find(|d| d.index == index) {
+                d.decision = Some(Decision::Skip);
+            }
+            if job.phase == Phase::Review && job.current_doubt().is_none() {
+                self.job_changed.notify_one();
+            }
+        }
+        self.save();
+        self.wake();
+    }
+
+    /// Confirm every song currently marked as needing a look (leaving missing songs for review).
+    pub fn confirm_all_unsure(&self) -> usize {
+        let confirmed = {
+            let mut guard = self.job.lock().unwrap();
+            let Some(job) = guard.as_mut() else { return 0 };
+            let mut count = 0usize;
+            for i in 0..job.results.len() {
+                if let Search::Unsure(t) = &job.results[i] {
+                    job.results[i] = Search::Found(t.clone());
+                    if let Some(d) = job.doubts.iter_mut().find(|d| d.index == i) {
+                        d.decision = Some(Decision::Keep);
+                    }
+                    count += 1;
+                }
+            }
+            if count > 0 && job.phase == Phase::Review && job.current_doubt().is_none() {
+                self.job_changed.notify_one();
+            }
+            count
+        };
+        if confirmed > 0 {
+            self.save();
+            self.wake();
+        }
+        confirmed
+    }
+
     /// Keep the current picks for every song not reviewed yet.
     pub fn finish_review(&self) {
         let mut guard = self.job.lock().unwrap();
@@ -847,6 +916,10 @@ impl Transfer {
         found.sort_by_key(|(i, _)| *i);
         self.with_job(|j| {
             for (i, cands) in found {
+                // Respect any inline confirm/skip the user already made while scanning or checking.
+                if !matches!(j.results[i], Search::Unsure(_) | Search::Missing) {
+                    continue;
+                }
                 // YouTube's results vary between searches, so the second one often has the exact song,
                 // or at least a likelier pick than the first.
                 let t = &j.tracks[i];

@@ -858,6 +858,8 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
 
     // ---- filter tabs and the song list
     let mut tab = app.xfer.tab;
+    let mut confirm_all = false;
+    let can_review_row = job.phase == Phase::Review;
     ui.horizontal(|ui| {
         for (t, label) in [
             (Tab::All, crate::tr!("transfer-all").to_owned()),
@@ -868,6 +870,14 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
             if widgets::chip(ui, &label, tab == t).clicked() {
                 tab = t;
             }
+        }
+        if unsure > 0 && matches!(job.phase, Phase::Searching | Phase::Checking | Phase::Review) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = crate::tr!("transfer-confirm-all", count = fmt_n(unsure));
+                if pill(ui, &label, Some(icon::CHECK), tab == Tab::Look).clicked() {
+                    confirm_all = true;
+                }
+            });
         }
     });
     app.xfer.tab = tab;
@@ -881,6 +891,8 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
         })
         .collect();
     let mut acts = Vec::new();
+    let mut row_action: Option<RowAction> = None;
+    let can_inline = matches!(job.phase, Phase::Searching | Phase::Checking | Phase::Review);
     egui::Frame::new().fill(theme::glass_panel(0.04)).corner_radius(theme::panel_radius()).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         list_header(ui, from_nts);
@@ -891,11 +903,27 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
         }
         widgets::visible_rows(ui, rows.len(), |ui, k| {
             let i = rows[k];
-            song_row(ui, i, &job.tracks[i], &job.results[i], accent, &mut acts);
+            let doubt_pos = can_review_row.then(|| job.doubts.iter().position(|d| d.index == i)).flatten();
+            if let Some(a) = song_row(ui, i, &job.tracks[i], &job.results[i], accent, can_inline, doubt_pos, &mut acts) {
+                row_action = Some(a);
+            }
         });
     });
     drop(guard);
     app.actions.extend(acts);
+    if confirm_all {
+        xfer.confirm_all_unsure();
+    } else if let Some(a) = row_action {
+        match a {
+            RowAction::Confirm(i) => xfer.confirm_row(i),
+            RowAction::Skip(i) => xfer.skip_row(i),
+            RowAction::ReviewDoubt(d) => {
+                app.xfer.focus = Some(d);
+                app.xfer.pick = None;
+                app.xfer.reviewing = true;
+            }
+        }
+    }
     apply_controls(app, pause, cancel, paused);
 }
 
@@ -954,9 +982,26 @@ fn list_header(ui: &mut Ui, from_nts: bool) {
     }
 }
 
-fn song_row(ui: &mut Ui, i: usize, sp: &Track, result: &Search, accent: Color32, acts: &mut Vec<super::Action>) {
+enum RowAction {
+    Confirm(usize),
+    Skip(usize),
+    ReviewDoubt(usize),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn song_row(
+    ui: &mut Ui,
+    i: usize,
+    sp: &Track,
+    result: &Search,
+    accent: Color32,
+    can_inline: bool,
+    doubt_pos: Option<usize>,
+    acts: &mut Vec<super::Action>,
+) -> Option<RowAction> {
     // Same height as the rows `visible_rows` expects.
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+    let mut row_action = None;
     let (num, spx, arrow, ytx, status) = columns(rect);
     let half = arrow - spx - 12.0;
     if resp.hovered() {
@@ -1002,8 +1047,36 @@ fn song_row(ui: &mut Ui, i: usize, sp: &Track, result: &Search, accent: Color32,
             ui.painter().text(pos2(ytx, rect.center().y), Align2::LEFT_CENTER, t, theme::regular(13.0), theme::text_faint());
         }
     }
-    ui.painter().circle_filled(pos2(status + 4.0, rect.center().y), 4.0, dot);
-    ui.painter().text(pos2(status + 16.0, rect.center().y), Align2::LEFT_CENTER, label, theme::semibold(13.0), fg);
+    let inline_review = can_inline && matches!(result, Search::Unsure(_) | Search::Missing);
+    if inline_review {
+        let mut x = status;
+        let cy = rect.center().y;
+        if matches!(result, Search::Unsure(_)) {
+            let r = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 28.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            if widgets::icon_button(&mut child, icon::CHECK, 16.0, crate::tr!("transfer-confirm-match"), true).clicked() {
+                row_action = Some(RowAction::Confirm(i));
+            }
+            x += 34.0;
+        }
+        if let Some(d) = doubt_pos {
+            let r = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 28.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            if widgets::icon_button(&mut child, icon::SEARCH, 15.0, crate::tr!("transfer-change-match"), false).clicked() {
+                row_action = Some(RowAction::ReviewDoubt(d));
+            }
+            x += 34.0;
+        }
+        let r = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 28.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        if widgets::icon_button(&mut child, icon::X, 15.0, crate::tr!("transfer-skip-song"), false).clicked() {
+            row_action = Some(RowAction::Skip(i));
+        }
+    } else {
+        ui.painter().circle_filled(pos2(status + 4.0, rect.center().y), 4.0, dot);
+        ui.painter().text(pos2(status + 16.0, rect.center().y), Align2::LEFT_CENTER, label, theme::semibold(13.0), fg);
+    }
+    row_action
 }
 
 // -------------------------------------------------------------------- 3. review
