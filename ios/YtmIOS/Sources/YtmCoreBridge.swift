@@ -299,6 +299,9 @@ public final class YtmCoreStore: ObservableObject {
     @Published public private(set) var displayOverrides: [String: TrackDisplayOverrideDTO] = [:]
     @Published public private(set) var savedLabels: [SavedLabelDTO] = []
     public private(set) var listenLaterUnlistenedCount: Int = 0
+    public private(set) var listenLaterListenedAlbumTracks: Set<String> = []
+    /// Invoked whenever Listen Later, followed labels, or display overrides change locally so Handoff pushes them live.
+    public var onLightSyncChanged: (() -> Void)?
     private var listenLaterSongIndex: [String: ListenLaterPresence] = [:]
     private var listenLaterAlbumIndex: [String: ListenLaterPresence] = [:]
     private var normalizedCache: [String: NormalizedTrackDTO] = [:]
@@ -480,12 +483,14 @@ public final class YtmCoreStore: ObservableObject {
         guard let json = encodeJSON(dto) else { return }
         _ = json.withCString { ytm_core_save_label_json(handle, $0) }
         refreshSavedLabels()
+        onLightSyncChanged?()
     }
 
     public func removeSavedLabel(_ id: String) {
         guard let handle else { return }
         _ = id.withCString { ytm_core_remove_saved_label(handle, $0) }
         refreshSavedLabels()
+        onLightSyncChanged?()
     }
 
     public func refreshDisplayOverrides() {
@@ -751,18 +756,30 @@ public final class YtmCoreStore: ObservableObject {
     private func rebuildListenLaterIndex() {
         var songs: [String: ListenLaterPresence] = [:]
         var albums: [String: ListenLaterPresence] = [:]
+        var heardTracks = Set<String>()
         var unlistened = 0
         for item in listenLater {
             let state: ListenLaterPresence = item.isListened ? .listened : .unlistened
             if !item.isListened { unlistened += 1 }
             switch item.kind {
-            case .song: songs[item.item_id] = state
-            case .album: albums[item.item_id] = state
+            case .song:
+                songs[item.item_id] = state
+            case .album:
+                albums[item.item_id] = state
+                for tr in item.tracks where tr.isListened {
+                    heardTracks.insert(tr.video_id)
+                }
             }
         }
         listenLaterSongIndex = songs
         listenLaterAlbumIndex = albums
+        listenLaterListenedAlbumTracks = heardTracks
         listenLaterUnlistenedCount = unlistened
+    }
+
+    public func exportLightSyncSnapshotJSON() -> String? {
+        guard let handle else { return nil }
+        return takeString(ytm_core_export_light_sync_json(handle))
     }
 
     public func listenLaterSongState(_ videoId: String) -> ListenLaterPresence {
@@ -780,6 +797,7 @@ public final class YtmCoreStore: ObservableObject {
         let outcome = ListenLaterSaveOutcome(ffiCode: code)
         if outcome == .added || outcome == .movedBack {
             refreshListenLater()
+            onLightSyncChanged?()
         }
         return outcome
     }

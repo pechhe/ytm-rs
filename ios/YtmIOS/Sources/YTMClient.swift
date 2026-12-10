@@ -100,7 +100,7 @@ public final class YTMClient: ObservableObject {
     /// Where Home's pages come from: YouTube Music, or in screenshot runs, fixtures.
     private var homeSource: ((_ params: String?, _ continuation: String?) async throws -> YtmHomePage)?
 
-    private let api: YTMAPI
+    let api: YTMAPI
     private let cacheURL: URL?
     private let persistSignIn: (String?, String?) -> Void
 

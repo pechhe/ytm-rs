@@ -20,6 +20,7 @@ struct NowPlayingView: View {
     /// The show's picture on the radio, once it's there to see.
     @State private var pictured: String?
     @State private var showQueue = false
+    @State private var showComments = false
     /// The artist page open over Now Playing, and one picked from the song menu or the
     /// queue's, opened once that sheet has gone (one sheet at a time).
     @State private var artistRoute: ArtistRoute?
@@ -66,6 +67,12 @@ struct NowPlayingView: View {
         .sheet(isPresented: $showDj) {
             DjSheet().presentationDetents([.height(400), .large])
                 .environment(\.openArtist, nil)
+        }
+        .sheet(isPresented: $showComments) {
+            if let track = player.currentTrack {
+                CommentsSheet(videoId: track.video_id, songTitle: store.displayTitle(for: track.toInput()))
+                    .presentationDetents([.medium, .large])
+            }
         }
         .sheet(isPresented: $showQueue, onDismiss: openPendingArtist) {
             QueueSheet().presentationDetents([.medium, .large])
@@ -360,6 +367,16 @@ struct NowPlayingView: View {
         HStack {
             DjButton { showDj = true }
             Spacer()
+            if let track = player.currentTrack, !track.is_upload, !track.video_id.hasPrefix("file://") {
+                Button { showComments = true } label: {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Comments")
+                Spacer()
+            }
             HandoffDevicesButton()
             Spacer()
             Button { showQueue = true } label: {

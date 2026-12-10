@@ -45,6 +45,8 @@ final class HandoffModel: ObservableObject {
     /// Forget couldn't delete the pairing, so it's still paired.
     @Published var forgetFailed = false
     @Published private(set) var status: Status = .offline
+    weak var libraryStore: YtmCoreStore?
+    private var lastLibraryPush: Date = .distantPast
     /// The Mac's playback as shown: its last State, with a play or pause asked of it and
     /// not yet answered.
     @Published private(set) var remote: HandoffState?
@@ -290,6 +292,15 @@ final class HandoffModel: ObservableObject {
         showRemote()
     }
 
+    func pushLibraryDelta(force: Bool = true) {
+        guard let store = libraryStore else { return }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastLibraryPush) < 15 { return }
+        guard let json = store.exportLightSyncSnapshotJSON(), json.utf8.count <= 48 * 1024 else { return }
+        lastLibraryPush = now
+        dispatch(HandoffEvent.sendLibraryDelta(json))
+    }
+
     func send(_ command: HandoffCommand) {
         dispatch(HandoffEvent.send(command))
         if case .seekTo(let ms) = command, var guess = confirmed {
@@ -486,6 +497,9 @@ final class HandoffModel: ObservableObject {
             }
             confirm(state.idle ? nil : state)
             refreshStatus()
+            pushLibraryDelta(force: false)
+        case .applyLibraryDelta(let json):
+            _ = libraryStore?.mergeSyncSnapshotJSON(json)
         case .peerGone:
             phoneOwnsUntil = nil
             confirm(nil)

@@ -209,6 +209,7 @@ enum HandoffEffect {
     case pauseLocal(generation: UInt64)
     case peerState(HandoffState)
     case peerGone
+    case applyLibraryDelta(String)
     case transferFailed(transferID: String, reason: String)
 
     init?(json: [String: Any]) {
@@ -233,6 +234,9 @@ enum HandoffEffect {
             guard let state = decode(HandoffState.self, data) else { return nil }
             self = .peerState(state)
         case "peer_gone": self = .peerGone
+        case "apply_library_delta":
+            guard let json = data as? String else { return nil }
+            self = .applyLibraryDelta(json)
         case "transfer_failed":
             guard let d = data as? [String: Any], let id = d["transfer_id"] as? String else { return nil }
             self = .transferFailed(transferID: id, reason: d["reason"] as? String ?? "")
@@ -422,6 +426,10 @@ enum HandoffEvent {
 
     static func send(_ command: HandoffCommand) -> Data {
         object([("type", encoded("send_command")), ("data", Data(command.json.utf8))])
+    }
+
+    static func sendLibraryDelta(_ json: String) -> Data {
+        object([("type", encoded("send_library_delta")), ("data", encoded(json))])
     }
 
     static func started(_ transferID: String) -> Data {

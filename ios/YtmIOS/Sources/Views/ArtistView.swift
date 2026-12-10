@@ -422,9 +422,21 @@ struct SongListView: View {
                     } shuffle: {
                         ArtistPage.play(songs.shuffled(), at: 0, context: route.title, store: store, player: player)
                     }
+                    let isAlbumRoute: Bool = {
+                        if case .release = route.source { return true }
+                        return false
+                    }()
                     ForEach(Array(songs.enumerated()), id: \.offset) { idx, song in
-                        SongRow(song: song)
-                            .songRowActions(song) { ArtistPage.play(songs, at: idx, context: route.title, pick: true, store: store, player: player) }
+                        let heard = isAlbumRoute && store.listenLaterListenedAlbumTracks.contains(song.video_id)
+                        HStack(spacing: 6) {
+                            if heard {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255))
+                            }
+                            SongRow(song: song)
+                        }
+                        .songRowActions(song) { ArtistPage.play(songs, at: idx, context: route.title, pick: true, store: store, player: player) }
                     }
                 } else if let problem {
                     Text(problem).foregroundStyle(.secondary)

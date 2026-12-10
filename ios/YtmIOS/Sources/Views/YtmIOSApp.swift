@@ -28,7 +28,10 @@ struct YtmIOSApp: App {
                 .environmentObject(handoff)
                 .environmentObject(alerts)
                 .onChange(of: scenePhase, initial: true) { old, phase in
+                    handoff.libraryStore = store
+                    store.onLightSyncChanged = { [weak handoff] in handoff?.pushLibraryDelta(force: true) }
                     handoff.setActive(phase != .background)
+                    if phase == .active { handoff.pushLibraryDelta(force: false) }
                     // Back in the app: the followed shows' notifications are brought up to
                     // date; leaving it, background app refresh keeps them going.
                     if phase == .active, old != .active { alerts.reschedule() }

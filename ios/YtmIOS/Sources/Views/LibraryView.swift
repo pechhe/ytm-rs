@@ -16,6 +16,7 @@ struct LibraryView: View {
     @State private var category: LibraryCategory = .playlists
     @State private var sortMode: LibrarySort = .recents
     @State private var gridLayout = false
+    @AppStorage("pinnedPlaylistIds") private var pinnedIdsRaw: String = ""
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
     @State private var showingAudioPicker = false
@@ -52,19 +53,60 @@ struct LibraryView: View {
         store.tracks.filter(\.is_upload)
     }
 
-    private var sortedPlaylists: [YtmPlaylistSummary] {
-        // Liked Music ("LM") is rendered as the pinned "Liked Songs" playlist at the top.
-        let base = client.playlists.filter { $0.id != "LM" }
-        switch sortMode {
-        case .recents: return base
-        case .alphabetical: return base.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    private var pinnedPlaylistIds: Set<String> {
+        Set(pinnedIdsRaw.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+    }
+
+    private func isPinned(_ id: String) -> Bool {
+        pinnedPlaylistIds.contains(id)
+    }
+
+    private func togglePin(_ id: String) {
+        var set = pinnedPlaylistIds
+        if set.contains(id) { set.remove(id) } else { set.insert(id) }
+        pinnedIdsRaw = set.sorted().joined(separator: ",")
+    }
+
+    private enum UnifiedPlaylistItem: Identifiable {
+        case regular(YtmPlaylistSummary)
+        case smart(SmartPlaylistDTO)
+
+        var id: String {
+            switch self {
+            case .regular(let p): p.id
+            case .smart(let sp): sp.id
+            }
+        }
+        var title: String {
+            switch self {
+            case .regular(let p): p.title
+            case .smart(let sp): sp.name
+            }
+        }
+        var isSmart: Bool {
+            if case .smart = self { return true }
+            return false
         }
     }
 
-    private var sortedSmartPlaylists: [SmartPlaylistDTO] {
-        switch sortMode {
-        case .recents: return store.smartPlaylists.sorted { $0.updated_at > $1.updated_at }
-        case .alphabetical: return store.smartPlaylists.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    /// Unified list of regular + smart playlists (never split into separate sections),
+    /// hiding YouTube Music mirror copies of smart playlists and putting pinned items first.
+    private var unifiedPlaylists: [UnifiedPlaylistItem] {
+        let mirrorIds = Set(store.smartPlaylists.compactMap(\.ytm_mirror_playlist_id))
+        let regular: [UnifiedPlaylistItem] = client.playlists
+            .filter { $0.id != "LM" && !mirrorIds.contains($0.id) }
+            .map { .regular($0) }
+        let smart: [UnifiedPlaylistItem] = store.smartPlaylists.map { .smart($0) }
+        let all = smart + regular
+        let pinned = pinnedPlaylistIds
+        return all.sorted { a, b in
+            let pa = pinned.contains(a.id)
+            let pb = pinned.contains(b.id)
+            if pa != pb { return pa }
+            switch sortMode {
+            case .recents: return false
+            case .alphabetical: return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            }
         }
     }
 
@@ -98,7 +140,8 @@ struct LibraryView: View {
                 Divider().opacity(0.4)
                 categoryBody
             }
-            .navigationTitle("Library")
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: PlaylistRoute.self) { route in
                 PlaylistDetailView(playlistId: route.id, title: route.title)
             }
@@ -122,6 +165,10 @@ struct LibraryView: View {
             .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
             .navigationDestination(for: LabelHitDTO.self) { LabelDetailView(hit: $0) }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Library")
+                        .font(.title2.bold())
+                }
                 if client.isSyncing {
                     ToolbarItem(placement: .topBarTrailing) { ProgressView() }
                 }
@@ -316,13 +363,35 @@ struct LibraryView: View {
                     }
                     .buttonStyle(.plain)
 
-                    ForEach(sortedPlaylists) { pl in
-                        NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
-                            GridTile(title: pl.title, subtitle: pl.subtitle ?? "Playlist", pinned: false, downloaded: downloads.isCollectionDownloaded(pl.id)) {
-                                ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 160, corner: 12)
+                    ForEach(unifiedPlaylists) { item in
+                        switch item {
+                        case .regular(let pl):
+                            NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
+                                GridTile(title: pl.title, subtitle: pl.subtitle ?? "Playlist", pinned: isPinned(pl.id), downloaded: downloads.isCollectionDownloaded(pl.id)) {
+                                    ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 160, corner: 12)
+                                }
                             }
+                            .buttonStyle(.plain)
+                            .contextMenu { playlistContextMenu(item) }
+                        case .smart(let sp):
+                            let preview = store.smartPlaylistPreviews[sp.id]
+                            NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
+                                GridTile(title: sp.name, subtitle: preview.map { "\($0.count) songs" } ?? "Smart playlist", pinned: isPinned(sp.id), downloaded: false) {
+                                    if let preview, !preview.covers.isEmpty {
+                                        MosaicArtwork(urls: preview.covers, size: 160, corner: 12)
+                                    } else {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color.accentColor.opacity(0.16))
+                                            Image(systemName: "sparkles").font(.largeTitle).foregroundStyle(Color.accentColor)
+                                        }
+                                        .frame(width: 160, height: 160)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu { playlistContextMenu(item) }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(16)
@@ -337,12 +406,15 @@ struct LibraryView: View {
                         title: "Liked Songs",
                         subtitle: "Playlist • \(likedCount) songs",
                         pinned: true,
+                        isSmart: false,
                         downloaded: downloads.isCollectionDownloaded("LM"),
                         downloading: downloads.isCollectionDownloading("LM")
                     ) {
-                        LikedTileArtwork(size: 54, corner: 8)
+                        LikedTileArtwork(size: 46, corner: 7)
                     }
                 }
+                .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                .listRowSeparator(.hidden)
 
                 NavigationLink(value: ListenLaterRoute()) {
                     let count = store.listenLaterUnlistenedCount
@@ -350,12 +422,15 @@ struct LibraryView: View {
                         title: "Listen Later",
                         subtitle: count > 0 ? "Queue • \(count) to listen" : "Queue • Up to date",
                         pinned: true,
+                        isSmart: false,
                         downloaded: false,
                         downloading: false
                     ) {
-                        ListenLaterTileArtwork(size: 54, corner: 8)
+                        ListenLaterTileArtwork(size: 46, corner: 7)
                     }
                 }
+                .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                .listRowSeparator(.hidden)
 
                 if !uploadTracks.isEmpty {
                     NavigationLink(value: SpecialPlaylistRoute.uploads) {
@@ -363,59 +438,72 @@ struct LibraryView: View {
                             title: "Uploads & Grabs",
                             subtitle: "Playlist • \(uploadTracks.count) tracks",
                             pinned: true,
+                            isSmart: false,
                             downloaded: downloads.isCollectionDownloaded("uploads"),
                             downloading: downloads.isCollectionDownloading("uploads")
                         ) {
-                            UploadsTileArtwork(size: 54, corner: 8)
+                            UploadsTileArtwork(size: 46, corner: 7)
                         }
                     }
+                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                    .listRowSeparator(.hidden)
                 }
 
-                // User Playlists
-                ForEach(sortedPlaylists) { pl in
-                    NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
-                        LibraryRow(
-                            title: pl.title,
-                            subtitle: pl.subtitle ?? "Playlist",
-                            pinned: false,
-                            downloaded: downloads.isCollectionDownloaded(pl.id),
-                            downloading: downloads.isCollectionDownloading(pl.id)
-                        ) {
-                            ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 54, corner: 8)
+                // Unified Playlists (regular + smart playlists together, mirrors hidden, sparkle icon on smart!)
+                ForEach(unifiedPlaylists) { item in
+                    switch item {
+                    case .regular(let pl):
+                        NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
+                            LibraryRow(
+                                title: pl.title,
+                                subtitle: pl.subtitle ?? "Playlist",
+                                pinned: isPinned(pl.id),
+                                isSmart: false,
+                                downloaded: downloads.isCollectionDownloaded(pl.id),
+                                downloading: downloads.isCollectionDownloading(pl.id)
+                            ) {
+                                ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 46, corner: 7)
+                            }
                         }
-                    }
-                }
-
-                // Smart Playlists
-                if !sortedSmartPlaylists.isEmpty {
-                    Section("Smart Playlists") {
-                        ForEach(sortedSmartPlaylists) { sp in
-                            let preview = store.smartPlaylistPreviews[sp.id]
-                            NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
-                                PlaylistRow(title: sp.name, subtitle: preview.map { "\($0.count) songs" }) {
-                                    if let preview, !preview.covers.isEmpty {
-                                        MosaicArtwork(urls: preview.covers, size: 54, corner: 8)
-                                    } else {
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .fill(Color.accentColor.opacity(0.15))
-                                                .frame(width: 54, height: 54)
-                                            Image(systemName: "sparkles")
-                                                .font(.title3)
-                                                .foregroundStyle(Color.accentColor)
-                                        }
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .contextMenu { playlistContextMenu(item) }
+                    case .smart(let sp):
+                        let preview = store.smartPlaylistPreviews[sp.id]
+                        NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
+                            LibraryRow(
+                                title: sp.name,
+                                subtitle: preview.map { "Playlist • \($0.count) songs" } ?? "Playlist",
+                                pinned: isPinned(sp.id),
+                                isSmart: true,
+                                downloaded: false,
+                                downloading: false
+                            ) {
+                                if let preview, !preview.covers.isEmpty {
+                                    MosaicArtwork(urls: preview.covers, size: 46, corner: 7)
+                                } else {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(Color.accentColor.opacity(0.15))
+                                            .frame(width: 46, height: 46)
+                                        Image(systemName: "sparkles")
+                                            .font(.body)
+                                            .foregroundStyle(Color.accentColor)
                                     }
                                 }
                             }
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) { store.deleteSmartPlaylist(id: sp.id) } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                                Button { editingSmartPlaylist = sp } label: {
-                                    Label("Edit", systemImage: "pencil")
-                                }
-                                .tint(.indigo)
+                        }
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .contextMenu { playlistContextMenu(item) }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) { store.deleteSmartPlaylist(id: sp.id) } label: {
+                                Label("Delete", systemImage: "trash")
                             }
+                            Button { editingSmartPlaylist = sp } label: {
+                                Label("Edit", systemImage: "pencil")
+                            }
+                            .tint(.indigo)
                         }
                     }
                 }
@@ -705,6 +793,71 @@ struct LibraryView: View {
 }
 
 extension LibraryView {
+    @ViewBuilder
+    private func playlistContextMenu(_ item: UnifiedPlaylistItem) -> some View {
+        Button {
+            togglePin(item.id)
+        } label: {
+            Label(isPinned(item.id) ? "Unpin Playlist" : "Pin Playlist", systemImage: isPinned(item.id) ? "pin.slash" : "pin")
+        }
+
+        switch item {
+        case .regular(let pl):
+            let tracks = (client.playlistEntries[pl.id] ?? []).compactMap { store.tracksById[$0.videoId] }
+            if !tracks.isEmpty {
+                Button {
+                    player.playList(tracks, startAt: 0, context: .playlist(pl.id, name: pl.title))
+                } label: {
+                    Label("Play", systemImage: "play.fill")
+                }
+                Button {
+                    player.playList(tracks.shuffled(), startAt: 0, context: .playlist(pl.id, name: pl.title))
+                } label: {
+                    Label("Shuffle", systemImage: "shuffle")
+                }
+                let isDone = downloads.isCollectionDownloaded(pl.id)
+                Button(role: isDone ? .destructive : nil) {
+                    if isDone {
+                        downloads.removeCollection(pl.id)
+                    } else {
+                        downloads.downloadCollection(
+                            id: pl.id,
+                            title: pl.title,
+                            kind: "playlist",
+                            artURL: pl.artURL,
+                            tracks: tracks.map { $0.toInput() },
+                            client: client
+                        )
+                    }
+                } label: {
+                    Label(isDone ? "Remove Download" : "Download", systemImage: isDone ? "arrow.down.circle.fill" : "arrow.down.circle")
+                }
+            }
+        case .smart(let sp):
+            Button {
+                Task {
+                    let tracks = await store.evaluateSmartPlaylistAsync(sp, djOrder: false, accountScope: client.smartPlaylistAccountScope)
+                    if !tracks.isEmpty {
+                        player.playList(tracks, startAt: 0, context: .smartPlaylist(sp.id, name: sp.name))
+                    }
+                }
+            } label: {
+                Label("Play", systemImage: "play.fill")
+            }
+            Button {
+                editingSmartPlaylist = sp
+            } label: {
+                Label("Edit Smart Rules", systemImage: "slider.horizontal.3")
+            }
+            Divider()
+            Button(role: .destructive) {
+                store.deleteSmartPlaylist(id: sp.id)
+            } label: {
+                Label("Delete Playlist", systemImage: "trash")
+            }
+        }
+    }
+
     private func newAlbumList(smart: Bool) {
         if smart {
             newSmartAlbumList = .new(name: String(localized: "Smart Album List"), smart: true)
@@ -829,6 +982,7 @@ private struct LibraryRow<Cover: View>: View {
     let title: String
     let subtitle: String
     let pinned: Bool
+    var isSmart: Bool = false
     let downloaded: Bool
     let downloading: Bool
     @ViewBuilder let cover: () -> Cover
@@ -836,13 +990,18 @@ private struct LibraryRow<Cover: View>: View {
     var body: some View {
         HStack(spacing: 12) {
             cover()
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.body.weight(.medium)).lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
                 HStack(spacing: 5) {
                     if pinned {
                         Image(systemName: "pin.fill")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10))
                             .foregroundStyle(Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255))
+                    }
+                    if isSmart {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
                     }
                     if downloaded {
                         DownloadedBadge(size: 12)
@@ -850,14 +1009,13 @@ private struct LibraryRow<Cover: View>: View {
                         ProgressView().controlSize(.mini)
                     }
                     Text(subtitle)
-                        .font(.subheadline)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
         }
-        .padding(.vertical, 2)
     }
 }
 
