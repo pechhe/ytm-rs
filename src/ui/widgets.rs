@@ -1125,13 +1125,13 @@ pub const DOWNLOAD_MARK_W: f32 = 18.0;
 /// whose middle is `y`: an arrow down in a filled circle, as other music apps show it.
 /// `alpha` fades it with the line it's on.
 pub fn download_mark(ui: &Ui, x: f32, y: f32, alpha: f32) {
-    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    // Spotify-style green downloaded badge so offline availability reads at a glance.
+    let green = Color32::from_rgb(30, 215, 96);
     let c = pos2(x + 6.5, y);
-    ui.painter().circle_filled(c, 6.5, theme::with_alpha(accent, alpha));
-    // Dark or white, whichever reads better on the accent.
-    let ink = egui::Stroke::new(1.4, theme::with_alpha(theme::on_fill(accent), alpha));
-    ui.painter().line_segment([c + vec2(0.0, -3.5), c + vec2(0.0, 3.2)], ink);
-    ui.painter().line(vec![c + vec2(-2.8, 0.6), c + vec2(0.0, 3.4), c + vec2(2.8, 0.6)], ink);
+    ui.painter().circle_filled(c, 6.5, theme::with_alpha(green, alpha));
+    let ink = egui::Stroke::new(1.5, theme::with_alpha(Color32::from_rgb(12, 18, 14), alpha));
+    ui.painter().line_segment([c + vec2(0.0, -3.4), c + vec2(0.0, 3.0)], ink);
+    ui.painter().line(vec![c + vec2(-2.7, 0.6), c + vec2(0.0, 3.3), c + vec2(2.7, 0.6)], ink);
 }
 
 /// While the album or playlist `id` downloads, its whole cover darkens, then the darkness

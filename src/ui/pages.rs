@@ -1779,7 +1779,29 @@ fn label_page(app: &mut App, ui: &mut Ui, id: &str, fallback_name: &str, now: f6
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if pill(ui, crate::tr!("labels-search-ytm"), Some(icon::SEARCH), true).clicked() {
+                let followed = app.library_db.is_label_saved(&label.id);
+                let (flabel, ficon, fprimary) = if followed {
+                    (crate::tr!("labels-following"), icon::CHECK, true)
+                } else {
+                    (crate::tr!("labels-follow"), icon::PLUS, false)
+                };
+                if pill(ui, flabel, Some(ficon), fprimary).clicked() {
+                    if followed {
+                        let _ = app.library_db.remove_saved_label(&label.id);
+                    } else {
+                        let _ = app.library_db.save_label(&ytm_core::library_db::SavedLabel {
+                            id: label.id.clone(),
+                            name: label.name.clone(),
+                            label_type: label.label_type.clone(),
+                            country: label.country.clone(),
+                            founded: label.founded.clone(),
+                            disambiguation: label.disambiguation.clone(),
+                            saved_at: ytm_core::library_db::now_unix(),
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                if pill(ui, crate::tr!("labels-search-ytm"), Some(icon::SEARCH), false).clicked() {
                     app.actions.push(Action::Go(Page::Search(label.name.clone())));
                 }
             });

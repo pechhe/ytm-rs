@@ -161,6 +161,25 @@ pub struct SyncSnapshot {
     /// User/auto display metadata overrides (clean title/artist/album keyed by video_id).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub display_overrides: Vec<TrackDisplayOverride>,
+    /// Followed/saved record labels (MusicBrainz MBID + metadata).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_labels: Vec<SavedLabel>,
+}
+
+/// A followed/saved record label synced across Mac and iOS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedLabel {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub founded: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disambiguation: Option<String>,
+    pub saved_at: i64,
 }
 
 /// Optional display-only metadata override for any YouTube Music video_id.
@@ -555,6 +574,16 @@ impl LibraryDb {
                 artist TEXT,
                 album TEXT,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS saved_labels (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                label_type TEXT,
+                country TEXT,
+                founded TEXT,
+                disambiguation TEXT,
+                saved_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -2103,6 +2132,7 @@ impl LibraryDb {
             album_list_deletions: self.album_list_deletions()?,
             listen_later: self.list_listen_later()?,
             display_overrides: self.list_display_overrides()?,
+            saved_labels: self.list_saved_labels()?,
         })
     }
 
@@ -2335,7 +2365,99 @@ impl LibraryDb {
             }
             tx.commit()?;
         }
+        if !snap.saved_labels.is_empty() {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            for label in &snap.saved_labels {
+                tx.execute(
+                    "INSERT INTO saved_labels (id, name, label_type, country, founded, disambiguation, saved_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        label_type = COALESCE(excluded.label_type, saved_labels.label_type),
+                        country = COALESCE(excluded.country, saved_labels.country),
+                        founded = COALESCE(excluded.founded, saved_labels.founded),
+                        disambiguation = COALESCE(excluded.disambiguation, saved_labels.disambiguation),
+                        saved_at = MAX(saved_labels.saved_at, excluded.saved_at)",
+                    params![
+                        label.id,
+                        label.name,
+                        label.label_type,
+                        label.country,
+                        label.founded,
+                        label.disambiguation,
+                        label.saved_at,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+        }
         Ok(merged)
+    }
+
+    pub fn save_label(&self, label: &SavedLabel) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let saved_at = if label.saved_at > 0 { label.saved_at } else { now_unix() };
+        conn.execute(
+            "INSERT INTO saved_labels (id, name, label_type, country, founded, disambiguation, saved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                label_type = COALESCE(excluded.label_type, saved_labels.label_type),
+                country = COALESCE(excluded.country, saved_labels.country),
+                founded = COALESCE(excluded.founded, saved_labels.founded),
+                disambiguation = COALESCE(excluded.disambiguation, saved_labels.disambiguation),
+                saved_at = excluded.saved_at",
+            params![
+                label.id,
+                label.name,
+                label.label_type,
+                label.country,
+                label.founded,
+                label.disambiguation,
+                saved_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_saved_label(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM saved_labels WHERE id = ?1", [id])? > 0)
+    }
+
+    pub fn is_label_saved(&self, id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT 1 FROM saved_labels WHERE id = ?1", [id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn list_saved_labels(&self) -> Result<Vec<SavedLabel>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, label_type, country, founded, disambiguation, saved_at
+             FROM saved_labels
+             ORDER BY saved_at DESC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SavedLabel {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                label_type: r.get(2)?,
+                country: r.get(3)?,
+                founded: r.get(4)?,
+                disambiguation: r.get(5)?,
+                saved_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Save or update a display metadata override for a track. Empty strings clear that field;

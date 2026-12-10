@@ -482,3 +482,5 @@ labels-catalogue = Catalogue
 labels-search-ytm = Search on YouTube Music
 labels-empty = No catalogue releases found for this label.
 labels-opening-release = Opening release on YouTube Music…
+labels-follow = Follow label
+labels-following = Following

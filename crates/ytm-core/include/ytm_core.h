@@ -308,6 +308,9 @@ bool ytm_core_set_display_override(
 );
 bool ytm_core_clear_display_override(const YtmCoreHandle *handle, const char *video_id);
 char *ytm_core_normalize_track_json(const char *raw_title, const char *raw_artist, bool has_album);
+char *ytm_core_saved_labels_json(const YtmCoreHandle *handle);
+bool ytm_core_save_label_json(const YtmCoreHandle *handle, const char *label_json);
+bool ytm_core_remove_saved_label(const YtmCoreHandle *handle, const char *id);
 
 #ifdef __cplusplus
 }

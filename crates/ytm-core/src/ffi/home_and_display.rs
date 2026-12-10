@@ -4,7 +4,7 @@
 use std::ffi::c_char;
 
 use super::{YtmCoreHandle, cstr_to_str, into_c_string};
-use crate::library_db::now_unix;
+use crate::library_db::{SavedLabel, now_unix};
 use crate::normalize::normalize_track_display;
 
 #[unsafe(no_mangle)]
@@ -88,6 +88,53 @@ pub unsafe extern "C" fn ytm_core_normalize_track_json(
         Ok(json) => into_c_string(json),
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_saved_labels_json(
+    handle: *const YtmCoreHandle,
+) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    match h.db.list_saved_labels() {
+        Ok(list) => match serde_json::to_string(&list) {
+            Ok(json) => into_c_string(json),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_save_label_json(
+    handle: *const YtmCoreHandle,
+    label_json: *const c_char,
+) -> bool {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    let Some(json) = cstr_to_str(label_json) else {
+        return false;
+    };
+    let Ok(label) = serde_json::from_str::<SavedLabel>(json) else {
+        return false;
+    };
+    h.db.save_label(&label).is_ok()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_remove_saved_label(
+    handle: *const YtmCoreHandle,
+    id: *const c_char,
+) -> bool {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    let Some(id) = cstr_to_str(id) else {
+        return false;
+    };
+    h.db.remove_saved_label(id).unwrap_or(false)
 }
 
 #[cfg(test)]
