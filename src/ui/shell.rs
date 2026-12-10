@@ -811,7 +811,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     // Each card is 6 pt and the gap egui leaves below its row, then the card: the transfer's
     // 58 pt, the update's 52.
     let card_h = |h: f32| 6.0 + ui.spacing().item_spacing.y + h;
-    let bottom_h = nav_h + 8.0 + if transferring { card_h(58.0) } else { 0.0 } + if ready.is_some() { card_h(52.0) } else { 0.0 };
+    let bottom_h = 8.0 + if transferring { card_h(58.0) } else { 0.0 } + if ready.is_some() { card_h(52.0) } else { 0.0 };
     let list_h = (ui.available_height() - bottom_h).max(0.0);
     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
@@ -1153,7 +1153,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     });
     let mut restart = false;
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        nav(ui, icon::SETTINGS, crate::tr!("settings-title"), Page::Settings, app.settings_open, &mut go_to);
         if transferring {
             super::transfer::sidebar_card(app, ui, collapsed, a, icon_x);
         }
@@ -1711,7 +1710,8 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                             return;
                         }
                         let now = ui.input(|i| i.time);
-                        let mut picked = false;
+                        let picked = suggested_hits(ui, app, follow);
+                        if !picked {
                         for (i, s) in app.suggestions.1.clone().into_iter().enumerate() {
                             let term = s.text;
                             // The removed one folds away, and the rows below slide up into its place.
@@ -1775,12 +1775,9 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                                 app.suggestions = Default::default();
                                 app.search_focused = false;
                                 app.actions.push(Action::Go(Page::Search(term)));
-                                picked = true;
                                 break;
                             }
                         }
-                        if !picked {
-                            suggested_hits(ui, app, follow);
                         }
                         if let Some((t, _)) = app.forgetting.take_if(|(_, at)| now - *at >= theme::secs(0.18)) {
                             app.suggestions.1.retain(|s| s.forget.as_deref() != Some(t.as_str()));
@@ -1869,29 +1866,96 @@ fn hit_row(ui: &mut Ui, item_radius: f32, c: &Card, line: &str, lit: bool) -> eg
 /// Under the search terms, the songs, videos, artists and albums the typed words most
 /// likely mean, with their art: a song or video plays, an artist or album opens. A right-click
 /// opens the menu its card has.
-fn suggested_hits(ui: &mut Ui, app: &mut App, follow: Option<usize>) {
+fn suggested_hits(ui: &mut Ui, app: &mut App, follow: Option<usize>) -> bool {
     let hits = app.suggestions.2.clone();
     if hits.is_empty() {
-        return;
+        return false;
     }
     let sl = &app.look().app.search_look;
     let item_radius = sl.item_radius;
     let first = app.suggestions.1.len();
-    if first > 0 {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
-        ui.painter().hline(r.x_range().shrink(12.0), r.center().y, egui::Stroke::new(1.0, theme::glass(0.08)));
-    }
-    // Whether a pick from a row's menu opens a page or a dialog.
     let mut acted = None;
+    let mut closed = false;
     for (j, c) in hits.into_iter().enumerate() {
-        let resp = hit_row(ui, item_radius, &c, &hit_line(&c), app.suggest_sel == Some(first + j));
+        let is_song = matches!(&c.target, Target::Song(_));
+        let (r, row_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+        let quick_w = if is_song { 104.0 } else { 0.0 };
+        let main_rect = Rect::from_min_max(r.min, pos2(r.right() - quick_w, r.bottom()));
+        let resp = named(ui.interact(main_rect, ui.scope_id().with(("hit-main", j)), Sense::click()), &c.title)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let lit = app.suggest_sel == Some(first + j) || row_resp.contains_pointer() || resp.contains_pointer();
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), lit, 0.1);
+        ui.painter().rect_filled(r, item_radius, theme::glass(0.08 * h));
+        let art = Rect::from_center_size(pos2(r.left() + 30.0, r.center().y), Vec2::splat(40.0));
+        let radius = if c.round { 20.0 } else { theme::thumb_radius().min(6.0) };
+        paint_cover(ui, art, &c.thumbs, radius, 1.0);
+        let x = art.right() + 12.0;
+        let width = (main_rect.right() - x - 10.0).max(40.0);
+        let (disp_title, disp_sub) = match &c.target {
+            Target::Song(t) => {
+                let d = crate::display_meta::display_track(t);
+                (d.title.clone(), d.artist_line())
+            }
+            _ => (c.title.clone(), hit_line(&c)),
+        };
+        let explicit = matches!(&c.target, Target::Song(t) if t.explicit);
+        widgets::title_at(ui, pos2(x, r.center().y - 19.0), &disp_title, explicit, theme::semibold(14.5), theme::text(), width);
+        text_at(ui, pos2(x, r.center().y + 2.0), &disp_sub, theme::regular(13.0), theme::text_dim(), width);
+
+        // Quick inline buttons for direct song hits: Play, Play next, Add to queue!
+        let mut quick_clicked = false;
+        if let Target::Song(t) = &c.target {
+            let cy = r.center().y;
+            let bx = r.right() - 98.0;
+            for (k, (glyph, tip, kind)) in [
+                (icon::PLAY, crate::tr!("ui-play"), 0u8),
+                (icon::SKIP_FORWARD, crate::tr!("player-play-next"), 1u8),
+                (icon::LIST_MUSIC, crate::tr!("ui-add-queue"), 2u8),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let br = Rect::from_center_size(pos2(bx + k as f32 * 32.0 + 14.0, cy), Vec2::splat(28.0));
+                let bresp = named(ui.interact(br, ui.scope_id().with(("hit-act", j, k)), Sense::click()), tip)
+                    .on_hover_text(tip)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if bresp.hovered() {
+                    ui.painter().circle_filled(br.center(), 14.0, theme::glass(0.16));
+                }
+                icon_at(ui, br.center(), glyph, 14.5, if bresp.hovered() { theme::text() } else { theme::text_dim() });
+                if pick(&bresp) {
+                    quick_clicked = true;
+                    match kind {
+                        0 => {
+                            app.suggestions = Default::default();
+                            app.search_focused = false;
+                            app.actions.push(Action::Play(vec![t.clone()], 0));
+                            closed = true;
+                        }
+                        1 => {
+                            app.actions.push(Action::PlayNext(t.clone()));
+                            app.search_refocus = true;
+                        }
+                        _ => {
+                            app.actions.push(Action::Enqueue(t.clone()));
+                            app.search_refocus = true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if closed {
+            break;
+        }
         if follow == Some(first + j) {
             resp.scroll_to_me(None);
         }
-        if pick(&resp) {
+        if !quick_clicked && pick(&resp) {
             app.suggestions = Default::default();
             app.search_focused = false;
             app.actions.push(Action::Open(c.target));
+            closed = true;
             break;
         }
         let liked = matches!(&c.target, Target::Song(t) if app.liked.contains(&t.id));
@@ -1902,17 +1966,21 @@ fn suggested_hits(ui: &mut Ui, app: &mut App, follow: Option<usize>) {
             acted = Some(app.actions[before..].iter().any(|a| matches!(a, Action::Open(_) | Action::Go(_) | Action::AddToPlaylist(_))));
         }
     }
+    if !closed && first > 0 {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+        ui.painter().hline(r.x_range().shrink(12.0), r.center().y, egui::Stroke::new(1.0, theme::glass(0.08)));
+    }
     match acted {
-        // As a pick from the list would.
         Some(true) => {
             app.suggestions = Default::default();
             app.search_focused = false;
             app.search_menu = false;
+            closed = true;
         }
-        // The click on the menu was outside the box, which took its focus: the list stays.
         Some(false) => app.search_refocus = true,
         None => {}
     }
+    closed
 }
 
 /// The line under a suggested row's title. Songs, videos and albums come with theirs

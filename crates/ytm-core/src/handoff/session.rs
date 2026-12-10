@@ -38,6 +38,7 @@ pub enum Event {
         transport: Transport,
     },
     SendCommand(Command),
+    SendLibraryDelta(String),
     /// Push the current snapshot to the paired peer.
     Push,
     /// Send a fresh State or Hello on link establishment.
@@ -68,6 +69,7 @@ pub enum Effect {
     },
     PeerStateChanged(State),
     PeerGone,
+    ApplyLibraryDelta(String),
     TransferFailed {
         transfer_id: String,
         reason: TransferFailure,
@@ -261,6 +263,7 @@ impl Session {
                 }
             }
             Event::SendCommand(cmd) => update.outbound.push(Message::Command(cmd)),
+            Event::SendLibraryDelta(json) => update.outbound.push(Message::LibraryDelta(json)),
             Event::Push => self.push(new_transfer(now_ms, rng), false, now_ms, &mut update),
             Event::Inbound { message, transport } => {
                 self.inbound(message, transport, now_ms, &mut update)
@@ -400,6 +403,9 @@ impl Session {
         self.last_transport = Some(transport);
         match message {
             Message::Hello(_) | Message::Bye => {}
+            Message::LibraryDelta(json) => {
+                update.effects.push(Effect::ApplyLibraryDelta(json));
+            }
             Message::State(state) => {
                 self.peer_state = Some(state.clone());
                 update.effects.push(Effect::PeerStateChanged(state));

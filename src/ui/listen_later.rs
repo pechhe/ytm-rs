@@ -39,6 +39,7 @@ pub struct ListenLaterIndex {
     pub listened_songs: HashSet<String>,
     pub unlistened_albums: HashSet<String>,
     pub listened_albums: HashSet<String>,
+    pub listened_album_tracks: HashSet<String>,
     pub unlistened_count: usize,
 }
 
@@ -81,9 +82,19 @@ impl ListenLaterIndex {
                 (ListenLaterKind::Album, false) => {
                     idx.unlistened_albums.insert(item.item_id.clone());
                     idx.unlistened_count += 1;
+                    for tr in &item.tracks {
+                        if tr.listened_at.is_some() {
+                            idx.listened_album_tracks.insert(tr.video_id.clone());
+                        }
+                    }
                 }
                 (ListenLaterKind::Album, true) => {
                     idx.listened_albums.insert(item.item_id.clone());
+                    for tr in &item.tracks {
+                        if tr.listened_at.is_some() {
+                            idx.listened_album_tracks.insert(tr.video_id.clone());
+                        }
+                    }
                 }
             }
         }

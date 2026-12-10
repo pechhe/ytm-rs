@@ -251,6 +251,8 @@ pub enum Command {
 pub enum Message {
     Hello(Device),
     Bye,
+    /// Compact JSON SyncSnapshot (Listen Later, saved labels, display overrides) synced live between paired devices.
+    LibraryDelta(String),
     State(State),
     Command(Command),
     PullRequest {

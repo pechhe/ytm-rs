@@ -137,6 +137,22 @@ pub unsafe extern "C" fn ytm_core_remove_saved_label(
     h.db.remove_saved_label(id).unwrap_or(false)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_export_light_sync_json(
+    handle: *const YtmCoreHandle,
+) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    match h.db.export_light_sync_snapshot() {
+        Ok(snap) => match serde_json::to_string(&snap) {
+            Ok(json) => into_c_string(json),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{CStr, CString};

@@ -425,7 +425,7 @@ impl Library {
 /// kept here rather than on YouTube Music: `sp-…` and `ss-…` (YouTube Music's own ids
 /// never start so).
 pub fn is_smart_id(id: &str) -> bool {
-    id.starts_with("sp-") || id.starts_with("ss-")
+    id.starts_with("sp-") || id.starts_with("ss-") || id.starts_with("smart-")
 }
 
 /// How much a song is liked. Loved implies liked: "Liked" alone is liked but not loved.

@@ -1983,8 +1983,48 @@ impl Backend {
                     Resp::SearchMore { query, scope, section, token, tracks: page.tracks, continuation: page.continuation }
                 }
                 Req::Suggest { query, round } => {
-                    let (terms, hits) = ytm::suggestions(api, &query, me).await?;
-                    Resp::Suggest { query, round, terms: terms.into_iter().take(8).collect(), hits }
+                    let trimmed = query.trim();
+                    let songs_fut = async {
+                        if trimmed.len() >= 3 {
+                            ytm::search_songs(api, trimmed, false).await.ok()
+                        } else {
+                            None
+                        }
+                    };
+                    let (sugg_res, song_hits) = tokio::join!(ytm::suggestions(api, &query, me), songs_fut);
+                    let (terms, mut hits) = sugg_res?;
+                    if let Some(mut tracks) = song_hits {
+                        crate::canonical::prefer_canonical_in_search(&mut tracks);
+                        let mut seen: std::collections::HashSet<String> = hits
+                            .iter()
+                            .filter_map(|c| match &c.target {
+                                Target::Song(t) => Some(t.id.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let mut song_cards = Vec::new();
+                        for t in tracks {
+                            if seen.insert(t.id.clone()) {
+                                song_cards.push(Card {
+                                    title: t.title.clone(),
+                                    subtitle: t.artist_line(),
+                                    thumbs: t.thumbs.clone(),
+                                    cover_kind: Default::default(),
+                                    target: Target::Song(t),
+                                    round: false,
+                                    links: Vec::new(),
+                                    album: None,
+                                });
+                                if song_cards.len() >= 4 {
+                                    break;
+                                }
+                            }
+                        }
+                        song_cards.extend(hits);
+                        song_cards.truncate(6);
+                        hits = song_cards;
+                    }
+                    Resp::Suggest { query, round, terms: terms.into_iter().take(6).collect(), hits }
                 }
                 Req::ForgetSearch(token) => {
                     ytm::forget_search(api, &token).await?;

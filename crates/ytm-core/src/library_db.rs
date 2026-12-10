@@ -2136,6 +2136,19 @@ impl LibraryDb {
         })
     }
 
+    /// Compact sync snapshot for live Mac <-> iOS Handoff exchange (Listen Later, followed
+    /// labels, display overrides — small enough to fit inside a single encrypted Handoff frame).
+    pub fn export_light_sync_snapshot(&self) -> Result<SyncSnapshot> {
+        Ok(SyncSnapshot {
+            version: 1,
+            exported_at: now_unix(),
+            listen_later: self.list_listen_later()?,
+            saved_labels: self.list_saved_labels()?,
+            display_overrides: self.list_display_overrides()?,
+            ..Default::default()
+        })
+    }
+
     /// Merge a sync snapshot from another device (preserving earliest liked_at, max play/skip counts,
     /// newest Smart Playlist revisions, and union of folder memberships).
     pub fn merge_sync_snapshot(&self, snap: &SyncSnapshot) -> Result<usize> {

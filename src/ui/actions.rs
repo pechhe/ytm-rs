@@ -138,14 +138,30 @@ impl App {
             Action::PlayRadioCapture(track) => radio::open_capture(self, track),
             Action::TogglePlay => self.toggle(),
             Action::TransferPick(t) => transfer::use_pick(self, t),
-            Action::SaveListenLaterSong(t) => super::listen_later::save_song(self, &t),
-            Action::SaveListenLaterSongs(tracks) => super::listen_later::save_songs(self, &tracks),
+            Action::SaveListenLaterSong(t) => {
+                super::listen_later::save_song(self, &t);
+                super::handoff::push_library_delta(self);
+            }
+            Action::SaveListenLaterSongs(tracks) => {
+                super::listen_later::save_songs(self, &tracks);
+                super::handoff::push_library_delta(self);
+            }
             Action::SaveListenLaterAlbum { id, title, artist, artist_id, art_url, tracks } => {
                 super::listen_later::save_album(self, id, title, artist, artist_id, art_url, tracks);
+                super::handoff::push_library_delta(self);
             }
-            Action::SetListenLaterListened { id, listened } => super::listen_later::set_listened(self, &id, listened),
-            Action::RemoveListenLater(id) => super::listen_later::remove(self, &id),
-            Action::ClearListenedListenLater => super::listen_later::clear_listened(self),
+            Action::SetListenLaterListened { id, listened } => {
+                super::listen_later::set_listened(self, &id, listened);
+                super::handoff::push_library_delta(self);
+            }
+            Action::RemoveListenLater(id) => {
+                super::listen_later::remove(self, &id);
+                super::handoff::push_library_delta(self);
+            }
+            Action::ClearListenedListenLater => {
+                super::listen_later::clear_listened(self);
+                super::handoff::push_library_delta(self);
+            }
             // A smart playlist's songs are here: at once.
             // An album list's albums, one after another.
             Action::PlayCollection(Target::AlbumList(id), shuffle) => album_lists::play(self, &id, shuffle, None),
@@ -704,9 +720,11 @@ impl App {
             (
                 k(egui::Key::Space),
                 (!backup_prompt_open && i.pointer.button_pressed(egui::PointerButton::Extra1))
-                    || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)),
+                    || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft))
+                    || (!editing && i.modifiers.command && i.key_pressed(egui::Key::OpenBracket)),
                 (!backup_prompt_open && i.pointer.button_pressed(egui::PointerButton::Extra2))
-                    || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)),
+                    || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight))
+                    || (!editing && i.modifiers.command && i.key_pressed(egui::Key::CloseBracket)),
                 ctrl(egui::Key::ArrowRight),
                 ctrl(egui::Key::ArrowLeft),
                 k(egui::Key::L),
@@ -726,9 +744,15 @@ impl App {
                 i.modifiers.command && i.key_pressed(egui::Key::Q),
                 // The toast's Undo. With Shift it would be redo, which there isn't.
                 !editing && i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                // macOS standard Cmd+, opens Settings.
+                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Comma),
             )
         });
-        let (space, back, fwd, next, prev, lyr, queue, full, esc, vol_up, vol_down, mini, refresh, quit, undo) = i;
+        let (space, back, fwd, next, prev, lyr, queue, full, esc, vol_up, vol_down, mini, refresh, quit, undo, open_settings) = i;
+        if open_settings {
+            self.settings_page = true;
+            self.actions.push(Action::Go(Page::Settings));
+        }
         // ← and → seek, unless something on screen has them: a focused widget moves the
         // focus with them (or its cursor, in a text box), and a menu, a dialog or the
         // palette is in front of the player.

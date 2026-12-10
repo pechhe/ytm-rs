@@ -1918,7 +1918,19 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     if marked {
         download_mark(ui, x, if sub.is_some() { cy + 10.0 } else { cy }, opacity);
     }
-    title_at(ui, pos2(title_x, title_y), &disp.title, t.explicit, theme::semibold(14.5), title_col, title_room);
+    let album_heard = album_row
+        && super::listen_later::index(ui.ctx())
+            .is_some_and(|ll| ll.listened_album_tracks.contains(&t.id));
+    let (heard_x, heard_room) = if album_heard {
+        let green = Color32::from_rgb(30, 215, 96);
+        let c = pos2(title_x + 7.0, title_y + 9.0);
+        ui.painter().circle_filled(c, 6.5, theme::with_alpha(green, 0.22 * opacity));
+        icon_at(ui, c, icon::CHECK, 10.5, theme::with_alpha(green, opacity));
+        (title_x + 18.0, (title_room - 18.0).max(20.0))
+    } else {
+        (title_x, title_room)
+    };
+    title_at(ui, pos2(heard_x, title_y), &disp.title, t.explicit, theme::semibold(14.5), title_col, heard_room);
     if let Some(sub) = &sub {
         linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &disp.artists, theme::regular(13.0), dim, title_w - mark_w, acts);
     }

@@ -202,7 +202,30 @@ fn local_generation(app: &mut App) -> u64 {
     if radio::on_bar(app).is_some() { radio::generation(app) } else { app.generation }
 }
 
-pub(super) fn send(app: &mut App, event: Event) {
+pub(super) fn push_library_delta(app: &mut App) {
+    if app.device_handoff.is_none() {
+        return;
+    }
+    if let Ok(snap) = app.library_db.export_light_sync_snapshot()
+        && let Ok(json) = serde_json::to_string(&snap)
+        && json.len() <= 48 * 1024
+    {
+        send(app, Event::SendLibraryDelta(json));
+    }
+}
+
+fn push_library_delta_if_due(app: &mut App) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_SYNC: AtomicI64 = AtomicI64::new(0);
+    let now = crate::library_db::now_unix();
+    let prev = LAST_SYNC.load(Ordering::Relaxed);
+    if now - prev >= 15 {
+        LAST_SYNC.store(now, Ordering::Relaxed);
+        push_library_delta(app);
+    }
+}
+
+fn send(app: &mut App, event: Event) {
     publish(app);
     if let Some(mac) = &mut app.device_handoff {
         mac.event(event);
@@ -256,7 +279,20 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
                 }
                 app.toast(crate::tr!("handoff-transfer-failed"));
             }
-            Effect::PeerStateChanged(_) | Effect::PeerGone => update_front(app),
+            Effect::PeerStateChanged(_) => {
+                update_front(app);
+                push_library_delta_if_due(app);
+            }
+            Effect::PeerGone => update_front(app),
+            Effect::ApplyLibraryDelta(json) => {
+                if let Ok(snap) = serde_json::from_str::<crate::library_db::SyncSnapshot>(&json)
+                    && app.library_db.merge_sync_snapshot(&snap).is_ok()
+                {
+                    app.listen_later.mark_dirty();
+                    app.listen_later.refresh_if_dirty(&app.library_db);
+                    crate::display_meta::sync_from_db(&app.library_db);
+                }
+            }
         }
     }
 }
