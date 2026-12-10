@@ -64,6 +64,25 @@ enum SongActions {
         }
         // Queued with the entry it's from, as a play from the playlist is, so its menu
         // there can still take it out.
+        let listenLaterAction: SongAction = {
+            switch store.listenLaterSongState(track.video_id) {
+            case .notSaved:
+                return SongAction(id: "listen-later", title: String(localized: "Save to Listen Later"), icon: "checklist", kind: .run {
+                    let outcome = store.saveListenLaterSong(track)
+                    if let msg = outcome.notice(title: track.title) { client.notice = msg }
+                })
+            case .unlistened:
+                return SongAction(id: "listen-later", title: String(localized: "Remove from Listen Later"), icon: "checkmark.circle.fill", kind: .run {
+                    store.removeListenLater(id: "song:\(track.video_id)")
+                    client.notice = String(localized: "Removed from Listen Later")
+                })
+            case .listened:
+                return SongAction(id: "listen-later", title: String(localized: "Save to Listen Later again"), icon: "checklist", kind: .run {
+                    let outcome = store.saveListenLaterSong(track)
+                    if let msg = outcome.notice(title: track.title) { client.notice = msg }
+                })
+            }
+        }()
         let queue = [
             SongAction(id: "next", title: String(localized: "Play next"), icon: "text.insert", kind: .run {
                 if let rec = record() {
@@ -77,6 +96,7 @@ enum SongActions {
                     client.notice = String(localized: "Added to queue")
                 }
             }),
+            listenLaterAction,
         ]
         return [account, queue].filter { !$0.isEmpty }
     }

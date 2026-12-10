@@ -320,6 +320,35 @@ private struct HomeCard: View {
             NavigationLink(value: SongListRoute(title: card.title, source: .release(release, artist: card.artist ?? "", artistId: card.artistId ?? ""),
                                                 artURL: card.artURL, subtitle: line)) { label }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    let llState = store.listenLaterAlbumState(browseId)
+                    if llState == .unlistened {
+                        Button {
+                            store.removeListenLater(id: "album:\(browseId)")
+                            client.notice = String(localized: "Removed from Listen Later")
+                        } label: {
+                            Label("Remove from Listen Later", systemImage: "checkmark.circle.fill")
+                        }
+                    } else {
+                        Button {
+                            ListenLaterActions.saveAlbum(
+                                albumId: browseId,
+                                title: card.title,
+                                artist: card.artist ?? "",
+                                artistId: card.artistId,
+                                artURL: card.artURL,
+                                playlistId: playlistId,
+                                store: store,
+                                client: client
+                            )
+                        } label: {
+                            Label(
+                                llState == .listened ? "Save to Listen Later again" : "Save to Listen Later",
+                                systemImage: "checklist"
+                            )
+                        }
+                    }
+                }
         case let .artist(id):
             Button { openArtist?(ArtistRoute(browseId: id, name: card.title)) } label: { label }
                 .buttonStyle(.plain)

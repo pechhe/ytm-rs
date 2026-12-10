@@ -284,6 +284,18 @@ char *ytm_core_queue_jump_to_auto_json(YtmQueueHandle *handle, size_t index);
 /* order_json: a JSON array of indices into `auto`, each once (DJ mixing's harmonic order). */
 bool ytm_core_queue_reorder_auto_json(YtmQueueHandle *handle, const char *order_json);
 
+/* Listen Later (songs + grouped albums with automatic listened tracking) */
+char *ytm_core_list_listen_later_json(const YtmCoreHandle *handle);
+/* Returns 0 = added, 1 = moved back from Listened, 2 = already saved, -1 = error. */
+int32_t ytm_core_save_listen_later_song_json(const YtmCoreHandle *handle, const char *input_json);
+int32_t ytm_core_save_listen_later_album_json(const YtmCoreHandle *handle, const char *input_json);
+bool ytm_core_set_listen_later_album_tracks_json(const YtmCoreHandle *handle, const char *album_id, const char *tracks_json);
+bool ytm_core_mark_listen_later_heard(const YtmCoreHandle *handle, const char *video_id);
+bool ytm_core_set_listen_later_listened(const YtmCoreHandle *handle, const char *id, bool listened);
+bool ytm_core_remove_listen_later(const YtmCoreHandle *handle, const char *id);
+int32_t ytm_core_clear_listened_listen_later(const YtmCoreHandle *handle);
+bool ytm_core_meets_listen_threshold(double position_secs, double duration_secs, bool finished);
+
 #ifdef __cplusplus
 }
 #endif

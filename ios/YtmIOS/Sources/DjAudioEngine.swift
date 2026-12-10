@@ -99,6 +99,8 @@ public final class DjAudioEngine: ObservableObject {
     private var carriedStart: (seconds: Double, paused: Bool)?
     /// The play whose stream is being looked up.
     private var lookupToken: Int?
+    /// Play token already credited to Listen Later.
+    private var listenLaterCreditedToken: Int?
     /// A play to arrive paused: started paused, or paused before its audio arrived. The
     /// latest pause or play asked for decides, whatever it started as.
     private var heldToken: Int?
@@ -498,6 +500,7 @@ public final class DjAudioEngine: ObservableObject {
     /// next. One the queue has moved on from by then is left alone.
     private func playEnded(_ token: Int) {
         guard token == playToken, PlaybackSession.shared.owner == .music else { return }
+        creditListenLaterIfNeeded(token: token, finished: true)
         if repeatMode == .one {
             // Playing it again is a new playback.
             playbackInstance += 1
@@ -711,6 +714,9 @@ public final class DjAudioEngine: ObservableObject {
                     self.durationSecs = dur
                     self.checkDjTransition(remaining: dur - self.positionSecs, token: token)
                 }
+                if self.isPlaying {
+                    self.creditListenLaterIfNeeded(token: token, finished: false)
+                }
                 self.updateNowPlayingInfo()
             }
         }
@@ -742,6 +748,14 @@ public final class DjAudioEngine: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    private func creditListenLaterIfNeeded(token: Int, finished: Bool) {
+        guard listenLaterCreditedToken != token, let track = currentTrack else { return }
+        if YtmCoreStore.meetsListenThreshold(position: positionSecs, duration: durationSecs, finished: finished) {
+            listenLaterCreditedToken = token
+            store?.markListenLaterHeard(videoId: track.video_id)
         }
     }
 

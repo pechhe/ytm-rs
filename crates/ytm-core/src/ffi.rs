@@ -6,6 +6,7 @@
 
 mod album_lists;
 mod handoff;
+mod listen_later;
 mod radio;
 
 use std::ffi::{CStr, CString, c_char};

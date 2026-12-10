@@ -40,6 +40,9 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
+                // Songs and albums saved to listen to later
+                ListenLaterSection()
+
                 // The account's playlists, as YouTube Music's library lists them
                 if !client.playlists.isEmpty {
                     Section("Playlists") {
@@ -147,6 +150,7 @@ struct LibraryView: View {
                     ContentUnavailableView("Smart Playlist Deleted", systemImage: "sparkles")
                 }
             }
+            .navigationDestination(for: ListenLaterRoute.self) { _ in ListenLaterView() }
             .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
             .refreshable { await client.syncLibrary(into: store) }
             .areaList()

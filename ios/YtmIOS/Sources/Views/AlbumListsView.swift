@@ -184,6 +184,31 @@ struct AlbumActions: View {
         } label: {
             Label("Shuffle", systemImage: "shuffle")
         }
+        let llState = store.listenLaterAlbumState(album.browse_id)
+        if llState == .unlistened {
+            Button {
+                store.removeListenLater(id: "album:\(album.browse_id)")
+                client.notice = String(localized: "Removed from Listen Later")
+            } label: {
+                Label("Remove from Listen Later", systemImage: "checkmark.circle.fill")
+            }
+        } else {
+            Button {
+                ListenLaterActions.saveAlbum(
+                    albumId: album.browse_id,
+                    title: album.title,
+                    artist: album.artist,
+                    artURL: album.art_url,
+                    store: store,
+                    client: client
+                )
+            } label: {
+                Label(
+                    llState == .listened ? "Save to Listen Later again" : "Save to Listen Later",
+                    systemImage: "checklist"
+                )
+            }
+        }
         let manual = store.albumLists.filter { !$0.isSmart }
         if !manual.isEmpty {
             Menu {

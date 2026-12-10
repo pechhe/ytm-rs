@@ -218,6 +218,7 @@ public final class YtmCoreStore: ObservableObject {
     /// The albums known, the library's saved ones first.
     @Published public private(set) var savedAlbums: [SavedAlbumDTO] = []
     @Published public private(set) var albumLists: [AlbumListDTO] = []
+    @Published public private(set) var listenLater: [ListenLaterItemDTO] = []
     /// Each saved album list's albums now, by its id: worked out off the main thread when
     /// albums, lists or songs change, so a row or a page only reads them.
     @Published public private(set) var albumSections: [String: [AlbumSectionDTO]] = [:]
@@ -364,6 +365,7 @@ public final class YtmCoreStore: ObservableObject {
         smartPlaylists = fetchSmartPlaylists()
         folders = fetchFolders()
         refreshAlbums()
+        refreshListenLater()
         refreshSmartPlaylistPreviews()
     }
 
@@ -473,6 +475,125 @@ public final class YtmCoreStore: ObservableObject {
     public func albumListSections(_ list: AlbumListDTO) async -> [AlbumSectionDTO]? {
         guard let json = encodeJSON(list) else { return nil }
         return await offMain { core in json.withCString { Self.decodeCore([AlbumSectionDTO].self, ytm_core_album_list_sections_json(core, $0)) } }
+    }
+
+    // MARK: - Listen Later
+
+    public func refreshListenLater() {
+        guard let handle else { return }
+        listenLater = decodeJSON([ListenLaterItemDTO].self, ytm_core_list_listen_later_json(handle)) ?? []
+    }
+
+    public var listenLaterUnlistenedCount: Int {
+        listenLater.reduce(0) { $0 + ($1.isListened ? 0 : 1) }
+    }
+
+    public func listenLaterSongState(_ videoId: String) -> ListenLaterPresence {
+        guard let item = listenLater.first(where: { $0.kind == .song && $0.item_id == videoId }) else {
+            return .notSaved
+        }
+        return item.isListened ? .listened : .unlistened
+    }
+
+    public func listenLaterAlbumState(_ albumId: String) -> ListenLaterPresence {
+        guard let item = listenLater.first(where: { $0.kind == .album && $0.item_id == albumId }) else {
+            return .notSaved
+        }
+        return item.isListened ? .listened : .unlistened
+    }
+
+    @discardableResult
+    public func saveListenLaterSong(_ track: TrackInputDTO) -> ListenLaterSaveOutcome {
+        guard let handle, let json = encodeJSON(SaveListenLaterSongDTO(track: track)) else { return .failed }
+        let code = json.withCString { ytm_core_save_listen_later_song_json(handle, $0) }
+        let outcome = ListenLaterSaveOutcome(ffiCode: code)
+        if outcome == .added || outcome == .movedBack {
+            refreshListenLater()
+        }
+        return outcome
+    }
+
+    @discardableResult
+    public func saveListenLaterAlbum(
+        albumId: String,
+        title: String,
+        artist: String,
+        artistId: String? = nil,
+        artURL: String? = nil,
+        tracks: [TrackInputDTO] = []
+    ) -> ListenLaterSaveOutcome {
+        guard let handle,
+              let json = encodeJSON(SaveListenLaterAlbumDTO(
+                albumId: albumId,
+                title: title,
+                artist: artist,
+                artistId: artistId,
+                artURL: artURL,
+                tracks: tracks
+              ))
+        else { return .failed }
+        let code = json.withCString { ytm_core_save_listen_later_album_json(handle, $0) }
+        let outcome = ListenLaterSaveOutcome(ffiCode: code)
+        if outcome != .failed {
+            refreshListenLater()
+        }
+        return outcome
+    }
+
+    public func setListenLaterAlbumTracks(albumId: String, tracks: [TrackInputDTO]) {
+        guard let handle, !tracks.isEmpty else { return }
+        let rows = tracks.enumerated().map { idx, t in
+            ListenLaterAlbumTrackDTO(
+                position: Int32(idx),
+                video_id: t.video_id,
+                title: t.title,
+                artist: t.artist,
+                artist_id: t.artist_id,
+                duration_secs: t.duration_secs,
+                art_url: t.art_url,
+                explicit: false,
+                listened_at: nil
+            )
+        }
+        guard let json = encodeJSON(rows) else { return }
+        if albumId.withCString({ aid in json.withCString { ytm_core_set_listen_later_album_tracks_json(handle, aid, $0) } }) {
+            refreshListenLater()
+        }
+    }
+
+    public func markListenLaterHeard(videoId: String) {
+        guard let handle, !videoId.isEmpty else { return }
+        if videoId.withCString({ ytm_core_mark_listen_later_heard(handle, $0) }) {
+            refreshListenLater()
+        }
+    }
+
+    public func setListenLaterListened(id: String, listened: Bool) {
+        guard let handle else { return }
+        if id.withCString({ ytm_core_set_listen_later_listened(handle, $0, listened) }) {
+            refreshListenLater()
+        }
+    }
+
+    public func removeListenLater(id: String) {
+        guard let handle else { return }
+        if id.withCString({ ytm_core_remove_listen_later(handle, $0) }) {
+            refreshListenLater()
+        }
+    }
+
+    @discardableResult
+    public func clearListenedListenLater() -> Int {
+        guard let handle else { return 0 }
+        let removed = Int(ytm_core_clear_listened_listen_later(handle))
+        if removed > 0 {
+            refreshListenLater()
+        }
+        return max(0, removed)
+    }
+
+    public static func meetsListenThreshold(position: Double, duration: Double, finished: Bool) -> Bool {
+        ytm_core_meets_listen_threshold(position, duration, finished)
     }
 
     /// The genres among the saved albums, most common first.

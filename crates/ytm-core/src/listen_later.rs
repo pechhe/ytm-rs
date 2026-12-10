@@ -103,28 +103,40 @@ impl ListenLaterItem {
 }
 
 /// Input payload for saving a song into Listen Later.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SaveSongInput {
     pub video_id: String,
     pub title: String,
+    #[serde(default)]
     pub artist: String,
+    #[serde(default)]
     pub artist_id: Option<String>,
+    #[serde(default)]
     pub album_name: Option<String>,
+    #[serde(default)]
     pub album_id: Option<String>,
+    #[serde(default)]
     pub duration_secs: Option<u32>,
+    #[serde(default)]
     pub art_url: Option<String>,
+    #[serde(default)]
     pub explicit: bool,
+    #[serde(default)]
     pub is_upload: bool,
 }
 
 /// Input payload for saving an album into Listen Later.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SaveAlbumInput {
     pub album_id: String,
     pub title: String,
+    #[serde(default)]
     pub artist: String,
+    #[serde(default)]
     pub artist_id: Option<String>,
+    #[serde(default)]
     pub art_url: Option<String>,
+    #[serde(default)]
     pub tracks: Vec<ListenLaterAlbumTrack>,
 }
 

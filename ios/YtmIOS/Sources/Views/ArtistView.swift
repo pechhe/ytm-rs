@@ -435,10 +435,45 @@ struct SongListView: View {
         .listStyle(.plain)
         .navigationTitle(route.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if case let .release(release, artist, artistId) = route.source {
+                ToolbarItem(placement: .topBarTrailing) {
+                    let state = store.listenLaterAlbumState(release.id)
+                    Button {
+                        if state == .unlistened {
+                            store.removeListenLater(id: "album:\(release.id)")
+                            client.notice = String(localized: "Removed from Listen Later")
+                        } else {
+                            ListenLaterActions.saveAlbum(
+                                albumId: release.id,
+                                title: release.title,
+                                artist: artist,
+                                artistId: artistId.isEmpty ? nil : artistId,
+                                artURL: release.artURL ?? route.artURL,
+                                playlistId: release.playlistId,
+                                tracks: songs ?? [],
+                                store: store,
+                                client: client
+                            )
+                        }
+                    } label: {
+                        Image(systemName: state == .unlistened ? "checkmark.circle.fill" : "checklist")
+                    }
+                    .accessibilityLabel(state == .unlistened ? "Remove from Listen Later" : "Save to Listen Later")
+                }
+            }
+        }
         .task {
             guard songs == nil else { return }
             do {
-                songs = try await route.songs(client)
+                let loaded = try await route.songs(client)
+                songs = loaded
+                if case let .release(release, _, _) = route.source,
+                   store.listenLaterAlbumState(release.id) != .notSaved,
+                   !loaded.isEmpty
+                {
+                    store.setListenLaterAlbumTracks(albumId: release.id, tracks: loaded)
+                }
             } catch {
                 problem = error.localizedDescription
             }

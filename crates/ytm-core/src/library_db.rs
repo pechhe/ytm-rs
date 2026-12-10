@@ -155,6 +155,9 @@ pub struct SyncSnapshot {
     /// Album lists deleted, and when: an older copy from another device doesn't bring one back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub album_list_deletions: Vec<AlbumListDeletion>,
+    /// Listen Later songs and grouped albums, with per-item and per-track listened state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen_later: Vec<ListenLaterItem>,
 }
 
 /// An album's star rating (1-5), by its browse id, with its title and artist for showing
@@ -2073,6 +2076,7 @@ impl LibraryDb {
             saved_albums: self.saved_albums()?,
             album_lists: self.album_lists()?,
             album_list_deletions: self.album_list_deletions()?,
+            listen_later: self.list_listen_later()?,
         })
     }
 
@@ -2235,6 +2239,54 @@ impl LibraryDb {
                 // A logo found on the other device saves looking for it here.
                 if let Some(logo) = &s.logo {
                     tx.execute("UPDATE radio_stations SET logo = ?2 WHERE url = ?1 AND logo IS NULL", params![s.url, logo])?;
+                }
+            }
+            tx.commit()?;
+        }
+        if !snap.listen_later.is_empty() {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            for item in &snap.listen_later {
+                tx.execute(
+                    "INSERT INTO listen_later_items
+                        (id, kind, item_id, title, artist, artist_id, album_name, album_id,
+                         duration_secs, art_url, explicit, is_upload, added_at, listened_at, track_count)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                     ON CONFLICT(id) DO UPDATE SET
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE listen_later_items.title END,
+                        artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE listen_later_items.artist END,
+                        artist_id = COALESCE(listen_later_items.artist_id, excluded.artist_id),
+                        album_name = COALESCE(listen_later_items.album_name, excluded.album_name),
+                        album_id = COALESCE(listen_later_items.album_id, excluded.album_id),
+                        duration_secs = COALESCE(listen_later_items.duration_secs, excluded.duration_secs),
+                        art_url = COALESCE(listen_later_items.art_url, excluded.art_url),
+                        added_at = MAX(listen_later_items.added_at, excluded.added_at),
+                        listened_at = CASE
+                            WHEN excluded.added_at > listen_later_items.added_at THEN excluded.listened_at
+                            WHEN listen_later_items.added_at > excluded.added_at THEN listen_later_items.listened_at
+                            ELSE COALESCE(listen_later_items.listened_at, excluded.listened_at)
+                        END,
+                        track_count = MAX(listen_later_items.track_count, excluded.track_count)",
+                    params![
+                        &item.id,
+                        item.kind.as_str(),
+                        &item.item_id,
+                        &item.title,
+                        &item.artist,
+                        &item.artist_id,
+                        &item.album_name,
+                        &item.album_id,
+                        item.duration_secs.map(i64::from),
+                        &item.art_url,
+                        item.explicit as i32,
+                        item.is_upload as i32,
+                        item.added_at,
+                        item.listened_at,
+                        item.total_track_count() as i64,
+                    ],
+                )?;
+                if item.kind == ListenLaterKind::Album && !item.tracks.is_empty() {
+                    replace_album_tracks_tx(&tx, &item.item_id, &item.tracks, true)?;
                 }
             }
             tx.commit()?;
