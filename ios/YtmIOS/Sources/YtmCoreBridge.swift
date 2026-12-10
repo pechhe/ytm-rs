@@ -113,6 +113,27 @@ public struct TrackDisplayOverrideDTO: Codable, Equatable {
     public let updated_at: Int64
 }
 
+public struct SavedLabelDTO: Codable, Equatable, Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let label_type: String?
+    public let country: String?
+    public let founded: String?
+    public let disambiguation: String?
+    public let saved_at: Int64
+
+    public func toHit() -> LabelHitDTO {
+        LabelHitDTO(
+            id: id,
+            name: name,
+            labelType: label_type,
+            country: country,
+            founded: founded,
+            disambiguation: disambiguation
+        )
+    }
+}
+
 public struct NormalizedTrackDTO: Codable, Equatable {
     public let title: String
     public let artist: String
@@ -276,6 +297,7 @@ public final class YtmCoreStore: ObservableObject {
     }
     @Published public private(set) var localHome: LocalHomeDTO = .empty
     @Published public private(set) var displayOverrides: [String: TrackDisplayOverrideDTO] = [:]
+    @Published public private(set) var savedLabels: [SavedLabelDTO] = []
     public private(set) var listenLaterUnlistenedCount: Int = 0
     private var listenLaterSongIndex: [String: ListenLaterPresence] = [:]
     private var listenLaterAlbumIndex: [String: ListenLaterPresence] = [:]
@@ -430,8 +452,40 @@ public final class YtmCoreStore: ObservableObject {
         refreshAlbums()
         refreshListenLater()
         refreshDisplayOverrides()
+        refreshSavedLabels()
         refreshLocalHome()
         refreshSmartPlaylistPreviews()
+    }
+
+    public func refreshSavedLabels() {
+        guard let handle else { return }
+        savedLabels = decodeJSON([SavedLabelDTO].self, ytm_core_saved_labels_json(handle)) ?? []
+    }
+
+    public func isLabelSaved(_ id: String) -> Bool {
+        savedLabels.contains { $0.id == id }
+    }
+
+    public func saveLabel(_ hit: LabelHitDTO) {
+        guard let handle else { return }
+        let dto = SavedLabelDTO(
+            id: hit.id,
+            name: hit.name,
+            label_type: hit.labelType,
+            country: hit.country,
+            founded: hit.founded,
+            disambiguation: hit.disambiguation,
+            saved_at: Int64(Date().timeIntervalSince1970)
+        )
+        guard let json = encodeJSON(dto) else { return }
+        _ = json.withCString { ytm_core_save_label_json(handle, $0) }
+        refreshSavedLabels()
+    }
+
+    public func removeSavedLabel(_ id: String) {
+        guard let handle else { return }
+        _ = id.withCString { ytm_core_remove_saved_label(handle, $0) }
+        refreshSavedLabels()
     }
 
     public func refreshDisplayOverrides() {

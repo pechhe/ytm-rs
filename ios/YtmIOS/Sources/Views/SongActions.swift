@@ -52,6 +52,20 @@ enum SongActions {
                 }))
             }
         }
+        if !local {
+            let dl = OfflineDownloadManager.shared
+            if dl.isDownloaded(track.video_id) {
+                account.append(SongAction(id: "remove-download", title: String(localized: "Remove Download"), icon: "arrow.down.circle.fill", role: .destructive, kind: .run {
+                    dl.removeDownload(videoId: track.video_id)
+                    client.notice = String(localized: "Removed download")
+                }))
+            } else if !dl.isDownloading(track.video_id) {
+                account.append(SongAction(id: "download", title: String(localized: "Download"), icon: "arrow.down.circle", kind: .run {
+                    dl.download(track: track, client: client)
+                    client.notice = String(localized: "Downloading \(track.title)…")
+                }))
+            }
+        }
         if !local, let link = URL(string: "https://music.youtube.com/watch?v=\(track.video_id)") {
             account.append(SongAction(id: "share", title: String(localized: "Share"), icon: "square.and.arrow.up", kind: .share(link)))
         }

@@ -5,6 +5,7 @@ import SwiftUI
 struct SongRow: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var downloads: OfflineDownloadManager
     let song: TrackInputDTO
     @State private var editingInfo = false
     /// Tempo and key, where the song's been analyzed for DJ mixing.
@@ -43,10 +44,17 @@ struct SongRow: View {
                 Text(store.displayTitle(for: song))
                     .font(.body)
                     .lineLimit(1)
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    if downloads.isDownloaded(song.video_id) {
+                        DownloadedBadge(size: 12)
+                    } else if downloads.isDownloading(song.video_id) {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                }
             }
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
             Spacer(minLength: 8)

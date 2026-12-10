@@ -311,6 +311,33 @@ struct LabelDetailView: View {
                 }
                 .padding(.top, 4)
             }
+            HStack(spacing: 10) {
+                let followed = store.isLabelSaved(hit.id)
+                Button {
+                    if followed {
+                        store.removeSavedLabel(hit.id)
+                        client.notice = "Unfollowed \(hit.name)"
+                    } else {
+                        let resolved = LabelHitDTO(
+                            id: hit.id,
+                            name: page?.name ?? hit.name,
+                            labelType: page?.labelType ?? hit.labelType,
+                            country: page?.country ?? hit.country,
+                            founded: page?.founded ?? hit.founded,
+                            disambiguation: page?.disambiguation ?? hit.disambiguation
+                        )
+                        store.saveLabel(resolved)
+                        client.notice = "Following \(resolved.name)"
+                    }
+                } label: {
+                    Label(followed ? "Following" : "Follow Label", systemImage: followed ? "checkmark" : "plus")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(followed ? .secondary : .accentColor)
+                .controlSize(.small)
+            }
+            .padding(.top, 6)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)

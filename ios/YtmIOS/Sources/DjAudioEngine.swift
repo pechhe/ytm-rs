@@ -654,12 +654,17 @@ public final class DjAudioEngine: ObservableObject {
             endObserver = nil
         }
 
-        // Support both local imported files (file:// in video_id) and YouTube Music stream URLs
+        // Support local imported files (file:// in video_id) and offline downloaded audio files first.
         if track.video_id.hasPrefix("file://"), let fileURL = URL(string: track.video_id) {
             if track.bpm == nil {
                 analyzeLocalFile(url: fileURL, videoId: track.video_id)
             }
             attachAndPlay(url: fileURL, token: token)
+            return
+        }
+        if let offlineURL = OfflineDownloadManager.shared.localFileURL(for: track.video_id) {
+            playbackError = nil
+            attachAndPlay(url: offlineURL, token: token)
             return
         }
 

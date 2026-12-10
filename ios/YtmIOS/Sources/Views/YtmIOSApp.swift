@@ -22,6 +22,7 @@ struct YtmIOSApp: App {
                 .environmentObject(client)
                 .environmentObject(player)
                 .environmentObject(player.clock)
+                .environmentObject(OfflineDownloadManager.shared)
                 .environmentObject(radio)
                 .environmentObject(handoff)
                 .environmentObject(alerts)

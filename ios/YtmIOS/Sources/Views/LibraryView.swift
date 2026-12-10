@@ -1,141 +1,109 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Spotify-style Mobile Library:
+/// - Sticky top filter chips: Playlists (default), Albums, Artists, Labels, Downloaded
+/// - No flat "All Songs" dump — Liked Songs, Listen Later, and Uploads sit as pinned playlists
+/// - Recents / A-Z sort toggle + List / Grid toggle
+/// - Green downloaded badges across downloaded songs, playlists, and albums
 struct LibraryView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var downloads: OfflineDownloadManager
+    @Environment(\.openArtist) private var openArtist
 
+    @State private var category: LibraryCategory = .playlists
+    @State private var sortMode: LibrarySort = .recents
+    @State private var gridLayout = false
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
     @State private var showingAudioPicker = false
-    @State private var filterMode: FilterMode = .all
     @State private var path = NavigationPath()
     @State private var showingSettings = false
     @State private var newSmartAlbumList: AlbumListDTO?
-    /// The smart playlist the rule editor has open: a new one, or one swiped to edit.
     @State private var editingSmartPlaylist: SmartPlaylistDTO?
 
-    enum FilterMode: String, CaseIterable, Identifiable {
-        case all, liked, uploads
+    enum LibraryCategory: String, CaseIterable, Identifiable {
+        case playlists, albums, artists, labels, downloaded
         var id: String { rawValue }
-
-        var title: LocalizedStringResource {
+        var title: String {
             switch self {
-            case .all: "All"
-            case .liked: "Liked"
-            case .uploads: "Uploads"
+            case .playlists: "Playlists"
+            case .albums: "Albums"
+            case .artists: "Artists"
+            case .labels: "Labels"
+            case .downloaded: "Downloaded"
             }
         }
     }
 
-    private var filteredTracks: [TrackRecordDTO] {
-        switch filterMode {
-        case .all: return store.tracks
-        case .liked: return store.tracks.filter { $0.liked_at != nil }
-        case .uploads: return store.tracks.filter { $0.is_upload }
+    enum LibrarySort: String, CaseIterable {
+        case recents = "Recents"
+        case alphabetical = "A–Z"
+    }
+
+    private var likedCount: Int {
+        if let entries = client.playlistEntries["LM"], !entries.isEmpty { return entries.count }
+        return store.tracks.reduce(0) { $0 + ($1.liked_at != nil ? 1 : 0) }
+    }
+
+    private var uploadTracks: [TrackRecordDTO] {
+        store.tracks.filter(\.is_upload)
+    }
+
+    private var sortedPlaylists: [YtmPlaylistSummary] {
+        // Liked Music ("LM") is rendered as the pinned "Liked Songs" playlist at the top.
+        let base = client.playlists.filter { $0.id != "LM" }
+        switch sortMode {
+        case .recents: return base
+        case .alphabetical: return base.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
+    }
+
+    private var sortedSmartPlaylists: [SmartPlaylistDTO] {
+        switch sortMode {
+        case .recents: return store.smartPlaylists.sorted { $0.updated_at > $1.updated_at }
+        case .alphabetical: return store.smartPlaylists.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    private var sortedAlbums: [SavedAlbumDTO] {
+        let saved = store.savedAlbums.filter { $0.saved_at != nil }
+        switch sortMode {
+        case .recents: return saved.sorted { ($0.saved_at ?? 0) > ($1.saved_at ?? 0) }
+        case .alphabetical: return saved.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
+    }
+
+    private var libraryArtists: [PreferredArtistDTO] {
+        let base = store.localHome.preferred_artists
+        switch sortMode {
+        case .recents: return base
+        case .alphabetical: return base.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    private var sortedLabels: [SavedLabelDTO] {
+        switch sortMode {
+        case .recents: return store.savedLabels
+        case .alphabetical: return store.savedLabels.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
     }
 
     var body: some View {
         NavigationStack(path: $path) {
-            List {
-                // Songs and albums saved to listen to later
-                ListenLaterSection()
-
-                // The account's playlists, as YouTube Music's library lists them
-                if !client.playlists.isEmpty {
-                    Section("Playlists") {
-                        ForEach(client.playlists) { pl in
-                            NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
-                                PlaylistRow(title: pl.title, subtitle: pl.subtitle) {
-                                    ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 48, corner: 8)
-                                }
-                            }
-                        }
-                    }
-                } else if client.isSignedIn, let status = client.lastStatus {
-                    Section("Playlists") {
-                        Text(status).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                }
-
-                // Playlist folders, synced from Spotify, the Mac app or a sync snapshot
-                if !store.folders.isEmpty {
-                    Section("Folders") {
-                        ForEach(store.folders) { folder in
-                            DisclosureGroup(
-                                isExpanded: Binding(
-                                    get: { !folder.collapsed },
-                                    set: { _ in store.toggleFolder(id: folder.id) }
-                                )
-                            ) {
-                                ForEach(folder.playlist_ids, id: \.self) { pid in
-                                    let pl = client.playlists.first(where: { $0.id == pid })
-                                    NavigationLink(value: PlaylistRoute(id: pid, title: pl?.title ?? pid)) {
-                                        PlaylistRow(title: pl?.title ?? pid, subtitle: pl?.subtitle) {
-                                            ArtworkView(url: pl?.artURL, placeholder: "music.note.list", size: 48, corner: 8)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                Label {
-                                    LabeledContent(folder.name, value: "\(folder.playlist_ids.count)")
-                                } icon: {
-                                    Image(systemName: "folder")
-                                }
-                            }
-                            .swipeActions {
-                                Button(role: .destructive) {
-                                    store.deleteFolder(id: folder.id)
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Playlists that fill themselves by rules, kept here and synced with the Mac
-                SmartPlaylistsSection { editingSmartPlaylist = $0 }
-
-                // Saved albums, and album lists: hand-picked, or filled by rules
-                AlbumListsSection(newList: newAlbumList)
-
-                Section {
-                    Picker("Filter", selection: $filterMode) {
-                        ForEach(FilterMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .listRowSeparator(.hidden)
-
-                    if filteredTracks.isEmpty {
-                        ContentUnavailableView(
-                            "No Songs",
-                            systemImage: "music.note",
-                            description: Text("Sign in to YouTube Music, import a Mac sync snapshot, or add audio files.")
-                        )
-                        .listRowSeparator(.hidden)
-                    } else {
-                        let tracks = filteredTracks
-                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
-                            SongRow(track: track)
-                                .songRowActions(track.toInput()) {
-                                    player.pick(tracks, startAt: idx, context: .library)
-                                }
-                        }
-                    }
-                } header: {
-                    Text("Songs")
-                }
+            VStack(spacing: 0) {
+                filterBar
+                Divider().opacity(0.4)
+                categoryBody
             }
-            .listStyle(.plain)
-            .headerProminence(.increased)
             .navigationTitle("Library")
             .navigationDestination(for: PlaylistRoute.self) { route in
                 PlaylistDetailView(playlistId: route.id, title: route.title)
+            }
+            .navigationDestination(for: SpecialPlaylistRoute.self) { route in
+                SpecialPlaylistDetailView(kind: route)
             }
             .navigationDestination(for: AlbumsRoute.self) { route in
                 switch route {
@@ -152,38 +120,28 @@ struct LibraryView: View {
             }
             .navigationDestination(for: ListenLaterRoute.self) { _ in ListenLaterView() }
             .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
-            .refreshable { await client.syncLibrary(into: store) }
-            .areaList()
+            .navigationDestination(for: LabelHitDTO.self) { LabelDetailView(hit: $0) }
             .toolbar {
                 if client.isSyncing {
                     ToolbarItem(placement: .topBarTrailing) { ProgressView() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button {
-                            showingAudioPicker = true
-                        } label: {
-                            Label("Add Audio Files", systemImage: "waveform.badge.plus")
-                        }
-                        Button {
-                            showingNewFolder = true
-                        } label: {
+                        Button { showingNewFolder = true } label: {
                             Label("New Folder", systemImage: "folder.badge.plus")
                         }
-                        Button {
-                            editingSmartPlaylist = .new()
-                        } label: {
+                        Button { editingSmartPlaylist = .new() } label: {
                             Label("New Smart Playlist", systemImage: "sparkles.rectangle.stack")
                         }
-                        Button {
-                            newAlbumList(smart: false)
-                        } label: {
+                        Button { newAlbumList(smart: false) } label: {
                             Label("New Album List", systemImage: "square.stack.badge.plus")
                         }
-                        Button {
-                            newAlbumList(smart: true)
-                        } label: {
+                        Button { newAlbumList(smart: true) } label: {
                             Label("New Smart Album List", systemImage: "sparkles")
+                        }
+                        Divider()
+                        Button { showingAudioPicker = true } label: {
+                            Label("Import Audio Files", systemImage: "waveform.badge.plus")
                         }
                     } label: {
                         Label("Add", systemImage: "plus")
@@ -255,10 +213,498 @@ struct LibraryView: View {
             }
         }
     }
+
+    // MARK: - Top Filter Chips + Sort/Grid Strip
+
+    private var filterBar: some View {
+        VStack(spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LibraryCategory.allCases) { cat in
+                        let selected = category == cat
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) { category = cat }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if cat == .downloaded && !downloads.downloadedIds.isEmpty {
+                                    DownloadedBadge(size: 12)
+                                }
+                                Text(cat.title)
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(
+                                selected ? Color.accentColor : Color.secondary.opacity(0.14),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+
+            if category != .downloaded {
+                HStack {
+                    Button {
+                        sortMode = sortMode == .recents ? .alphabetical : .recents
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.caption.weight(.semibold))
+                            Text(sortMode.rawValue)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    if category == .playlists || category == .albums {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) { gridLayout.toggle() }
+                        } label: {
+                            Image(systemName: gridLayout ? "list.bullet" : "square.grid.2x2")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(gridLayout ? "List view" : "Grid view")
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder private var categoryBody: some View {
+        switch category {
+        case .playlists: playlistsContent
+        case .albums: albumsContent
+        case .artists: artistsContent
+        case .labels: labelsContent
+        case .downloaded: downloadedContent
+        }
+    }
+
+    // MARK: - Playlists (Default, Spotify-style)
+
+    @ViewBuilder private var playlistsContent: some View {
+        if gridLayout {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
+                    NavigationLink(value: SpecialPlaylistRoute.liked) {
+                        GridTile(title: "Liked Songs", subtitle: "\(likedCount) songs", pinned: true, downloaded: downloads.isCollectionDownloaded("LM")) {
+                            LikedTileArtwork(size: 160, corner: 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    NavigationLink(value: ListenLaterRoute()) {
+                        GridTile(
+                            title: "Listen Later",
+                            subtitle: store.listenLaterUnlistenedCount > 0 ? "\(store.listenLaterUnlistenedCount) to listen" : "Up to date",
+                            pinned: true,
+                            downloaded: false
+                        ) {
+                            ListenLaterTileArtwork(size: 160, corner: 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    ForEach(sortedPlaylists) { pl in
+                        NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
+                            GridTile(title: pl.title, subtitle: pl.subtitle ?? "Playlist", pinned: false, downloaded: downloads.isCollectionDownloaded(pl.id)) {
+                                ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 160, corner: 12)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+            .refreshable { await client.syncLibrary(into: store) }
+            .areaList()
+        } else {
+            List {
+                // Pinned special playlists: Liked Songs, Listen Later, and Uploads & Grabs
+                NavigationLink(value: SpecialPlaylistRoute.liked) {
+                    LibraryRow(
+                        title: "Liked Songs",
+                        subtitle: "Playlist • \(likedCount) songs",
+                        pinned: true,
+                        downloaded: downloads.isCollectionDownloaded("LM"),
+                        downloading: downloads.isCollectionDownloading("LM")
+                    ) {
+                        LikedTileArtwork(size: 54, corner: 8)
+                    }
+                }
+
+                NavigationLink(value: ListenLaterRoute()) {
+                    let count = store.listenLaterUnlistenedCount
+                    LibraryRow(
+                        title: "Listen Later",
+                        subtitle: count > 0 ? "Queue • \(count) to listen" : "Queue • Up to date",
+                        pinned: true,
+                        downloaded: false,
+                        downloading: false
+                    ) {
+                        ListenLaterTileArtwork(size: 54, corner: 8)
+                    }
+                }
+
+                if !uploadTracks.isEmpty {
+                    NavigationLink(value: SpecialPlaylistRoute.uploads) {
+                        LibraryRow(
+                            title: "Uploads & Grabs",
+                            subtitle: "Playlist • \(uploadTracks.count) tracks",
+                            pinned: true,
+                            downloaded: downloads.isCollectionDownloaded("uploads"),
+                            downloading: downloads.isCollectionDownloading("uploads")
+                        ) {
+                            UploadsTileArtwork(size: 54, corner: 8)
+                        }
+                    }
+                }
+
+                // User Playlists
+                ForEach(sortedPlaylists) { pl in
+                    NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
+                        LibraryRow(
+                            title: pl.title,
+                            subtitle: pl.subtitle ?? "Playlist",
+                            pinned: false,
+                            downloaded: downloads.isCollectionDownloaded(pl.id),
+                            downloading: downloads.isCollectionDownloading(pl.id)
+                        ) {
+                            ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 54, corner: 8)
+                        }
+                    }
+                }
+
+                // Smart Playlists
+                if !sortedSmartPlaylists.isEmpty {
+                    Section("Smart Playlists") {
+                        ForEach(sortedSmartPlaylists) { sp in
+                            let preview = store.smartPlaylistPreviews[sp.id]
+                            NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
+                                PlaylistRow(title: sp.name, subtitle: preview.map { "\($0.count) songs" }) {
+                                    if let preview, !preview.covers.isEmpty {
+                                        MosaicArtwork(urls: preview.covers, size: 54, corner: 8)
+                                    } else {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(Color.accentColor.opacity(0.15))
+                                                .frame(width: 54, height: 54)
+                                            Image(systemName: "sparkles")
+                                                .font(.title3)
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) { store.deleteSmartPlaylist(id: sp.id) } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                Button { editingSmartPlaylist = sp } label: {
+                                    Label("Edit", systemImage: "pencil")
+                                }
+                                .tint(.indigo)
+                            }
+                        }
+                    }
+                }
+
+                // Folders
+                if !store.folders.isEmpty {
+                    Section("Folders") {
+                        ForEach(store.folders) { folder in
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.secondary.opacity(0.14))
+                                        .frame(width: 54, height: 54)
+                                    Image(systemName: "folder.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.secondary)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(folder.name).font(.body.weight(.medium)).lineLimit(1)
+                                    Text("Folder • \(folder.playlist_ids.count) playlists")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .refreshable { await client.syncLibrary(into: store) }
+            .areaList()
+        }
+    }
+
+    // MARK: - Albums
+
+    @ViewBuilder private var albumsContent: some View {
+        if gridLayout {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
+                    ForEach(sortedAlbums) { album in
+                        NavigationLink(value: albumSongsRoute(album)) {
+                            GridTile(
+                                title: album.title,
+                                subtitle: album.artist,
+                                pinned: false,
+                                downloaded: downloads.isCollectionDownloaded("album:\(album.browse_id)")
+                            ) {
+                                ArtworkView(url: album.art_url, placeholder: "opticaldisc", size: 160, corner: 10)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+            .refreshable { await client.syncLibrary(into: store) }
+            .areaList()
+        } else {
+            List {
+                if !store.albumLists.isEmpty {
+                    Section("Album Lists") {
+                        ForEach(store.albumLists) { list in
+                            NavigationLink(value: AlbumsRoute.list(list.id)) {
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.secondary.opacity(0.14))
+                                            .frame(width: 54, height: 54)
+                                        Image(systemName: list.isSmart ? "sparkles" : "square.stack")
+                                            .font(.title3)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(list.name).font(.body.weight(.medium)).lineLimit(1)
+                                        Text(list.isSmart ? "Smart Album List" : "Album List")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section(store.albumLists.isEmpty ? "" : "Saved Albums") {
+                    if sortedAlbums.isEmpty {
+                        ContentUnavailableView("No Saved Albums", systemImage: "opticaldisc", description: Text("Save albums from Search or Home to see them here."))
+                            .listRowSeparator(.hidden)
+                    } else {
+                        ForEach(sortedAlbums) { album in
+                            NavigationLink(value: albumSongsRoute(album)) {
+                                LibraryRow(
+                                    title: album.title,
+                                    subtitle: ["Album", album.artist, album.year.map(String.init)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " • "),
+                                    pinned: false,
+                                    downloaded: downloads.isCollectionDownloaded("album:\(album.browse_id)"),
+                                    downloading: downloads.isCollectionDownloading("album:\(album.browse_id)")
+                                ) {
+                                    ArtworkView(url: album.art_url, placeholder: "opticaldisc", size: 54, corner: 8)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .refreshable { await client.syncLibrary(into: store) }
+            .areaList()
+        }
+    }
+
+    // MARK: - Artists
+
+    @ViewBuilder private var artistsContent: some View {
+        List {
+            if libraryArtists.isEmpty {
+                ContentUnavailableView("No Artists Yet", systemImage: "music.mic", description: Text("Artists you listen to and like will appear here."))
+                    .listRowSeparator(.hidden)
+            } else {
+                ForEach(libraryArtists, id: \.name) { artist in
+                    Button {
+                        if let openArtist {
+                            openArtist(ArtistRoute(browseId: artist.artist_id ?? "", name: artist.name))
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.secondary.opacity(0.16))
+                                    .frame(width: 50, height: 50)
+                                Image(systemName: "music.mic")
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(artist.name)
+                                .font(.body.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .areaList()
+    }
+
+    // MARK: - Followed Record Labels
+
+    @ViewBuilder private var labelsContent: some View {
+        List {
+            if sortedLabels.isEmpty {
+                ContentUnavailableView(
+                    "No Followed Labels",
+                    systemImage: "opticaldisc",
+                    description: Text("Search for a record label (like Mule Musiq or Warp) and tap Follow Label to keep it here.")
+                )
+                .listRowSeparator(.hidden)
+            } else {
+                ForEach(sortedLabels) { saved in
+                    let hit = saved.toHit()
+                    NavigationLink(value: hit) {
+                        LibraryRow(
+                            title: hit.name,
+                            subtitle: hit.subtitle,
+                            pinned: false,
+                            downloaded: false,
+                            downloading: false
+                        ) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.14))
+                                    .frame(width: 54, height: 54)
+                                Image(systemName: "opticaldisc")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            store.removeSavedLabel(saved.id)
+                        } label: {
+                            Label("Unfollow", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .areaList()
+    }
+
+    // MARK: - Downloaded (Offline)
+
+    @ViewBuilder private var downloadedContent: some View {
+        let downloadedTracks: [TrackRecordDTO] = downloads.tracks.values
+            .sorted { $0.downloadedAt > $1.downloadedAt }
+            .map { meta in
+                store.tracksById[meta.videoId] ?? TrackRecordDTO(queued: TrackInputDTO(
+                    video_id: meta.videoId,
+                    title: meta.title,
+                    artist: meta.artist,
+                    album: meta.album,
+                    duration_secs: meta.durationSecs,
+                    art_url: meta.artURL,
+                    is_upload: false
+                ))
+            }
+        let downloadedCols = downloads.collections.values.sorted { $0.updatedAt > $1.updatedAt }
+
+        List {
+            if downloadedTracks.isEmpty && downloadedCols.isEmpty {
+                ContentUnavailableView(
+                    "No Downloads Yet",
+                    systemImage: "arrow.down.circle",
+                    description: Text("Download songs, albums, or playlists to listen offline without an internet connection.")
+                )
+                .listRowSeparator(.hidden)
+            } else {
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(downloadedTracks.count) songs ready offline")
+                                .font(.subheadline.weight(.semibold))
+                            Text(downloads.formattedStorageSize)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Remove All", role: .destructive) {
+                            downloads.clearAllDownloads()
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+
+                if !downloadedCols.isEmpty {
+                    Section("Downloaded Playlists & Albums") {
+                        ForEach(downloadedCols) { col in
+                            let progress = downloads.collectionProgress[col.id]
+                            LibraryRow(
+                                title: col.title,
+                                subtitle: progress.map { "Downloading \($0.done)/\($0.total)…" } ?? "\(col.kind.capitalized) • \(col.trackIds.count) tracks",
+                                pinned: false,
+                                downloaded: downloads.isCollectionDownloaded(col.id),
+                                downloading: progress != nil
+                            ) {
+                                ArtworkView(url: col.artURL, placeholder: col.kind == "album" ? "opticaldisc" : "music.note.list", size: 54, corner: 8)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    downloads.removeCollection(col.id)
+                                } label: {
+                                    Label("Remove", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !downloadedTracks.isEmpty {
+                    Section("Downloaded Songs") {
+                        PlayShuffleButtons {
+                            player.playList(downloadedTracks, startAt: 0, context: .named("Downloaded"))
+                        } shuffle: {
+                            player.playList(downloadedTracks.shuffled(), startAt: 0, context: .named("Downloaded"))
+                        }
+                        ForEach(Array(downloadedTracks.enumerated()), id: \.element.id) { idx, track in
+                            SongRow(track: track)
+                                .songRowActions(track.toInput()) {
+                                    player.pick(downloadedTracks, startAt: idx, context: .named("Downloaded"))
+                                }
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .areaList()
+    }
 }
 
 extension LibraryView {
-    /// A manual list, named and saved, opened to add albums to; a smart one to set its rules.
     private func newAlbumList(smart: Bool) {
         if smart {
             newSmartAlbumList = .new(name: String(localized: "Smart Album List"), smart: true)
@@ -267,6 +713,228 @@ extension LibraryView {
         let n = store.albumLists.filter { !$0.isSmart }.count + 1
         let list = AlbumListDTO.new(name: String(localized: "Album List \(n)"), smart: false)
         if store.saveAlbumList(list) { path.append(AlbumsRoute.list(list.id)) }
+    }
+}
+
+// MARK: - Supporting Views & Routes
+
+enum SpecialPlaylistRoute: Hashable {
+    case liked
+    case uploads
+}
+
+struct SpecialPlaylistDetailView: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var downloads: OfflineDownloadManager
+    let kind: SpecialPlaylistRoute
+
+    private var title: String {
+        switch kind {
+        case .liked: "Liked Songs"
+        case .uploads: "Uploads & Grabs"
+        }
+    }
+
+    private var colId: String {
+        switch kind {
+        case .liked: "LM"
+        case .uploads: "uploads"
+        }
+    }
+
+    private var tracks: [TrackRecordDTO] {
+        switch kind {
+        case .liked:
+            if let entries = client.playlistEntries["LM"], !entries.isEmpty {
+                return entries.compactMap { store.tracksById[$0.videoId] }
+            }
+            return store.tracks.filter { $0.liked_at != nil }.sorted { ($0.liked_at ?? 0) > ($1.liked_at ?? 0) }
+        case .uploads:
+            return store.tracks.filter(\.is_upload).sorted { $0.first_seen_at > $1.first_seen_at }
+        }
+    }
+
+    var body: some View {
+        let list = tracks
+        List {
+            if list.isEmpty {
+                ContentUnavailableView(
+                    kind == .liked ? "No Liked Songs Yet" : "No Uploads Yet",
+                    systemImage: kind == .liked ? "heart" : "arrow.up.circle",
+                    description: Text(kind == .liked ? "Songs you like appear here." : "Tracks grabbed or uploaded to Peach Music appear here.")
+                )
+                .listRowSeparator(.hidden)
+            } else {
+                Section {
+                    PlayShuffleButtons {
+                        player.playList(list, startAt: 0, context: .playlist(colId, name: title))
+                    } shuffle: {
+                        player.playList(list.shuffled(), startAt: 0, context: .playlist(colId, name: title))
+                    }
+                    ForEach(Array(list.enumerated()), id: \.element.id) { idx, track in
+                        SongRow(track: track)
+                            .songRowActions(track.toInput()) {
+                                player.pick(list, startAt: idx, context: .playlist(colId, name: title))
+                            }
+                    }
+                } footer: {
+                    Text(songsSummary(list))
+                }
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle(title)
+        .toolbarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                let isDone = downloads.isCollectionDownloaded(colId)
+                let progress = downloads.collectionProgress[colId]
+                Button {
+                    if progress != nil {
+                        downloads.cancelCollection(colId)
+                    } else if isDone {
+                        downloads.removeCollection(colId)
+                        client.notice = "Removed offline download"
+                    } else {
+                        downloads.downloadCollection(
+                            id: colId,
+                            title: title,
+                            kind: "playlist",
+                            artURL: list.first?.art_url,
+                            tracks: list.map { $0.toInput() },
+                            client: client
+                        )
+                        client.notice = "Downloading \(title)…"
+                    }
+                } label: {
+                    if progress != nil {
+                        ProgressView().controlSize(.small)
+                    } else if isDone {
+                        DownloadedBadge(size: 18)
+                    } else {
+                        Image(systemName: "arrow.down.circle")
+                    }
+                }
+                .disabled(list.isEmpty)
+            }
+        }
+        .refreshable { await client.syncLibrary(into: store) }
+        .areaList()
+    }
+}
+
+private struct LibraryRow<Cover: View>: View {
+    let title: String
+    let subtitle: String
+    let pinned: Bool
+    let downloaded: Bool
+    let downloading: Bool
+    @ViewBuilder let cover: () -> Cover
+
+    var body: some View {
+        HStack(spacing: 12) {
+            cover()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.body.weight(.medium)).lineLimit(1)
+                HStack(spacing: 5) {
+                    if pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255))
+                    }
+                    if downloaded {
+                        DownloadedBadge(size: 12)
+                    } else if downloading {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct GridTile<Cover: View>: View {
+    let title: String
+    let subtitle: String
+    let pinned: Bool
+    let downloaded: Bool
+    @ViewBuilder let cover: () -> Cover
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            cover()
+                .frame(maxWidth: .infinity)
+                .aspectRatio(1, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+            HStack(spacing: 4) {
+                if pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255))
+                }
+                if downloaded {
+                    DownloadedBadge(size: 11)
+                }
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+}
+
+private struct LikedTileArtwork: View {
+    let size: CGFloat
+    let corner: CGFloat
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(LinearGradient(colors: [Color(red: 0.32, green: 0.24, blue: 0.92), Color(red: 0.65, green: 0.80, blue: 0.88)], startPoint: .topLeading, endPoint: .bottomTrailing))
+            Image(systemName: "heart.fill")
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+private struct ListenLaterTileArtwork: View {
+    let size: CGFloat
+    let corner: CGFloat
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(LinearGradient(colors: [Color.orange, Color.pink], startPoint: .topLeading, endPoint: .bottomTrailing))
+            Image(systemName: "checklist")
+                .font(.system(size: size * 0.40, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+private struct UploadsTileArtwork: View {
+    let size: CGFloat
+    let corner: CGFloat
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(LinearGradient(colors: [Color.teal, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing))
+            Image(systemName: "arrow.up.circle.fill")
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
     }
 }
 
@@ -327,20 +995,19 @@ func songsSummary(_ tracks: [TrackRecordDTO]) -> String {
     return "\(songs), \(length)"
 }
 
-/// A playlist's songs, from the last sync, playable in order or shuffled.
+/// A playlist's songs, from the last sync, playable in order or shuffled, with offline download support.
 struct PlaylistDetailView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var downloads: OfflineDownloadManager
 
     let playlistId: String
     let title: String
 
-    /// Each entry, as the queue takes it: its song, and where in this playlist it is.
     private var items: [QueueItem] {
-        let byId = Dictionary(store.tracks.map { ($0.video_id, $0) }, uniquingKeysWith: { a, _ in a })
-        return (client.playlistEntries[playlistId] ?? []).compactMap { entry in
-            byId[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: playlistId, entry: entry)) }
+        (client.playlistEntries[playlistId] ?? []).compactMap { entry in
+            store.tracksById[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: playlistId, entry: entry)) }
         }
     }
 
@@ -374,8 +1041,42 @@ struct PlaylistDetailView: View {
         }
         .listStyle(.plain)
         .navigationTitle(title)
-        // Large, though layout B's area titles are inline.
         .toolbarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                let isDone = downloads.isCollectionDownloaded(playlistId)
+                let progress = downloads.collectionProgress[playlistId]
+                Button {
+                    if progress != nil {
+                        downloads.cancelCollection(playlistId)
+                    } else if isDone {
+                        downloads.removeCollection(playlistId)
+                        client.notice = "Removed playlist download"
+                    } else {
+                        let art = client.playlists.first(where: { $0.id == playlistId })?.artURL
+                        downloads.downloadCollection(
+                            id: playlistId,
+                            title: title,
+                            kind: "playlist",
+                            artURL: art,
+                            tracks: items.map { $0.track.toInput() },
+                            client: client
+                        )
+                        client.notice = "Downloading \(title)…"
+                    }
+                } label: {
+                    if progress != nil {
+                        ProgressView().controlSize(.small)
+                    } else if isDone {
+                        DownloadedBadge(size: 18)
+                    } else {
+                        Image(systemName: "arrow.down.circle")
+                    }
+                }
+                .disabled(items.isEmpty)
+                .accessibilityLabel(isDone ? "Remove Download" : "Download Playlist")
+            }
+        }
         .refreshable { await client.syncLibrary(into: store) }
         .areaList()
     }

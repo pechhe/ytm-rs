@@ -396,6 +396,7 @@ struct SongListView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var downloads: OfflineDownloadManager
 
     let route: SongListRoute
     @State private var songs: [TrackInputDTO]?
@@ -437,6 +438,32 @@ struct SongListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if case let .release(release, artist, artistId) = route.source {
+                ToolbarItem(placement: .topBarTrailing) {
+                    let colId = "album:\(release.id)"
+                    let isDone = downloads.isCollectionDownloaded(colId)
+                    let progress = downloads.collectionProgress[colId]
+                    Button {
+                        if progress != nil {
+                            downloads.cancelCollection(colId)
+                        } else if isDone {
+                            downloads.removeCollection(colId)
+                            client.notice = "Removed album download"
+                        } else if let songs {
+                            downloads.downloadCollection(id: colId, title: release.title, kind: "album", artURL: release.artURL, tracks: songs, client: client)
+                            client.notice = "Downloading \(release.title)…"
+                        }
+                    } label: {
+                        if progress != nil {
+                            ProgressView().controlSize(.small)
+                        } else if isDone {
+                            DownloadedBadge(size: 18)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                        }
+                    }
+                    .disabled(songs == nil)
+                    .accessibilityLabel(isDone ? "Remove Download" : "Download Album")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     let state = store.listenLaterAlbumState(release.id)
                     Button {
