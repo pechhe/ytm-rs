@@ -275,7 +275,7 @@ public final class OfflineDownloadManager: ObservableObject {
             guard FileManager.default.fileExists(atPath: fileURL.path) else { continue }
             let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
             let header = (try? FileHandle(forReadingFrom: fileURL).read(upToCount: 16)) ?? Data()
-            let looksBroken = size < 16_384 || header.starts(with: Data("#EXTM3U".utf8)) || meta.filename.hasSuffix(".webm")
+            let looksBroken = size < 16_384 || header.starts(with: Data("#EXTM3U".utf8)) || meta.filename.hasSuffix(".webm") || meta.filename.hasSuffix(".ts")
             if looksBroken {
                 try? FileManager.default.removeItem(at: fileURL)
                 purgedAny = true
@@ -344,18 +344,68 @@ public final class OfflineDownloadManager: ObservableObject {
         }
         guard !segmentURLs.isEmpty else { return (Data(), "m4a") }
 
-        var combined = Data()
-        for segURL in segmentURLs {
+        // Download segments concurrently in batches of 6 for fast offline downloads.
+        var chunks = Array<Data?>(repeating: nil, count: segmentURLs.count)
+        let batchSize = 6
+        for start in stride(from: 0, to: segmentURLs.count, by: batchSize) {
             try Task.checkCancellation()
-            let (segData, segResp) = try await URLSession.shared.data(from: segURL)
-            if let http = segResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                return (Data(), "m4a")
+            let end = min(start + batchSize, segmentURLs.count)
+            try await withThrowingTaskGroup(of: (Int, Data?).self) { group in
+                for idx in start..<end {
+                    let url = segmentURLs[idx]
+                    group.addTask {
+                        let (segData, segResp) = try await URLSession.shared.data(from: url)
+                        if let http = segResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                            return (idx, nil)
+                        }
+                        return (idx, segData)
+                    }
+                }
+                for try await (idx, data) in group {
+                    chunks[idx] = data
+                }
             }
-            combined.append(segData)
         }
-        let firstSeg = segmentURLs.last?.pathExtension.lowercased() ?? ""
-        let ext = (isFmp4 || firstSeg == "m4s" || firstSeg == "mp4" || firstSeg == "m4a") ? "m4a" : "ts"
+
+        var combined = Data()
+        var isAdtsAac = false
+        for maybe in chunks {
+            guard let raw = maybe, !raw.isEmpty else { return (Data(), "aac") }
+            // YouTube HLS itag 234 uses Apple Packed Audio: leading ID3v2 timestamp tag + raw ADTS AAC frames.
+            // Stripping the ID3 header yields clean native ADTS .aac playable by AVPlayer & AVURLAsset.
+            let stripped = Self.stripLeadingID3(raw)
+            if !isFmp4 && stripped.count >= 2 && stripped[stripped.startIndex] == 0xFF && (stripped[stripped.startIndex + 1] & 0xF0) == 0xF0 {
+                isAdtsAac = true
+                combined.append(stripped)
+            } else {
+                combined.append(raw)
+            }
+        }
+        let ext: String
+        if isFmp4 {
+            ext = "m4a"
+        } else if isAdtsAac {
+            ext = "aac"
+        } else {
+            ext = "m4a"
+        }
         return (combined, ext)
+    }
+
+    private static func stripLeadingID3(_ data: Data) -> Data {
+        guard data.count >= 10,
+              data[data.startIndex] == 0x49,     // 'I'
+              data[data.startIndex + 1] == 0x44, // 'D'
+              data[data.startIndex + 2] == 0x33  // '3'
+        else { return data }
+        let b6 = Int(data[data.startIndex + 6] & 0x7F)
+        let b7 = Int(data[data.startIndex + 7] & 0x7F)
+        let b8 = Int(data[data.startIndex + 8] & 0x7F)
+        let b9 = Int(data[data.startIndex + 9] & 0x7F)
+        let tagSize = (b6 << 21) | (b7 << 14) | (b8 << 7) | b9
+        let offset = 10 + tagSize
+        guard offset < data.count else { return data }
+        return data.subdata(in: (data.startIndex + offset)..<data.endIndex)
     }
 
     private func recomputeTotalBytes() {

@@ -65,6 +65,8 @@ public final class PlaybackClock: ObservableObject {
 public final class DjAudioEngine: ObservableObject {
     public let clock = PlaybackClock()
     @Published public private(set) var currentItem: QueueItem?
+    /// Songs played earlier in this session, shown greyed out above Now Playing in Queue.
+    @Published public private(set) var history: [QueueItem] = []
     /// "Next in queue": songs added by hand (Add to queue, Play next), in their order.
     @Published public private(set) var upNext: [QueueItem] = []
     /// "Next from": the rest of the list playing, shuffled when shuffle is on.
@@ -369,7 +371,13 @@ public final class DjAudioEngine: ObservableObject {
             }
             return QueueItem(record(track), from: known[track.video_id]?.origin)
         }
+        let prevItem = currentItem
         currentItem = stays ?? snapshot.current.map(item)
+        if let prevItem, prevItem.track.video_id != currentItem?.track.video_id,
+           history.last?.track.video_id != prevItem.track.video_id {
+            history.append(prevItem)
+            if history.count > 50 { history.removeFirst(history.count - 50) }
+        }
         upNext = snapshot.manual.map(item)
         nextFrom = snapshot.auto.map(item)
         contextName = snapshot.context_name.flatMap { $0.isEmpty ? nil : $0 }

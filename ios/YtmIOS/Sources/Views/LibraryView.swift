@@ -1085,6 +1085,9 @@ struct SpecialPlaylistDetailView: View {
     @EnvironmentObject private var downloads: OfflineDownloadManager
     let kind: SpecialPlaylistRoute
 
+    @State private var scrollOffset: CGFloat = 0
+    @State private var showMixControls = false
+
     private var title: String {
         switch kind {
         case .liked: "Liked Songs"
@@ -1111,72 +1114,173 @@ struct SpecialPlaylistDetailView: View {
         }
     }
 
+    private var navTitleOpacity: Double {
+        Double(min(max((scrollOffset - 160) / 50, 0), 1))
+    }
+
     var body: some View {
         let list = tracks
-        List {
-            if list.isEmpty {
-                ContentUnavailableView(
-                    kind == .liked ? "No Liked Songs Yet" : "No Uploads Yet",
-                    systemImage: kind == .liked ? "heart" : "arrow.up.circle",
-                    description: Text(kind == .liked ? "Songs you like appear here." : "Tracks grabbed or uploaded to Peach Music appear here.")
-                )
-                .listRowSeparator(.hidden)
-            } else {
-                Section {
-                    PlayShuffleButtons {
-                        player.playList(list, startAt: 0, context: .playlist(colId, name: title))
-                    } shuffle: {
-                        player.playList(list.shuffled(), startAt: 0, context: .playlist(colId, name: title))
+        let isDone = downloads.isCollectionDownloaded(colId)
+        let progress = downloads.collectionProgress[colId]
+        let djOn = store.isDjPlaylist(colId)
+
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                GeometryReader { geo in
+                    let minY = geo.frame(in: .named("sp-scroll")).minY
+                    let collapse = max(0, -minY)
+                    let scale = max(0.65, 1.0 - collapse / 360.0)
+                    let alpha = max(0.0, 1.0 - collapse / 170.0)
+                    HStack {
+                        Spacer()
+                        Group {
+                            if kind == .liked {
+                                LikedTileArtwork(size: 200, corner: 12)
+                            } else {
+                                UploadsTileArtwork(size: 200, corner: 12)
+                            }
+                        }
+                        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                        .scaleEffect(scale)
+                        .opacity(alpha)
+                        Spacer()
                     }
+                    .onChange(of: minY) { _, newY in
+                        scrollOffset = max(0, -newY)
+                    }
+                }
+                .frame(height: 212)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(title)
+                        .font(.title2.bold())
+                    Text(songsSummary(list))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 14) {
+                        Button {
+                            if progress != nil {
+                                downloads.cancelCollection(colId)
+                            } else if isDone {
+                                downloads.removeCollection(colId)
+                                client.notice = "Removed offline download"
+                            } else {
+                                downloads.downloadCollection(
+                                    id: colId,
+                                    title: title,
+                                    kind: "playlist",
+                                    artURL: list.first?.art_url,
+                                    tracks: list.map { $0.toInput() },
+                                    client: client
+                                )
+                                client.notice = "Downloading \(title)…"
+                            }
+                        } label: {
+                            if let p = progress {
+                                Text("\(p.done)/\(p.total)")
+                                    .font(.caption2.monospacedDigit())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .background(Color.secondary.opacity(0.18), in: Capsule())
+                            } else if isDone {
+                                DownloadedBadge(size: 22)
+                            } else {
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(list.isEmpty)
+
+                        Button {
+                            store.toggleDjPlaylist(colId)
+                            if store.isDjPlaylist(colId) {
+                                player.djMixEnabled = true
+                                showMixControls = true
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "opticaldisc.fill").font(.caption.weight(.semibold))
+                                Text("DJ Mix").font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(djOn ? Color.pink.opacity(0.24) : Color.secondary.opacity(0.16), in: Capsule())
+                            .foregroundStyle(djOn ? Color.pink : .primary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            if djOn { player.djMixEnabled = true }
+                            player.playList(list.shuffled(), startAt: 0, context: .playlist(colId, name: title))
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(list.isEmpty)
+
+                        Button {
+                            if djOn { player.djMixEnabled = true }
+                            player.playList(list, startAt: 0, context: .playlist(colId, name: title))
+                        } label: {
+                            Image(systemName: "play.fill")
+                                .font(.body.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color.accentColor, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(list.isEmpty)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+
+                if list.isEmpty {
+                    ContentUnavailableView(
+                        kind == .liked ? "No Liked Songs Yet" : "No Uploads Yet",
+                        systemImage: kind == .liked ? "heart" : "arrow.up.circle",
+                        description: Text(kind == .liked ? "Songs you like appear here." : "Tracks grabbed or uploaded to Peach Music appear here.")
+                    )
+                    .padding(.top, 24)
+                } else {
                     ForEach(Array(list.enumerated()), id: \.element.id) { idx, track in
                         SongRow(track: track)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                             .songRowActions(track.toInput()) {
-                                player.pick(list, startAt: idx, context: .playlist(colId, name: title))
+                                if djOn { player.djMixEnabled = true }
+                                return player.pick(list, startAt: idx, context: .playlist(colId, name: title))
                             }
                     }
-                } footer: {
-                    Text(songsSummary(list))
                 }
+            }
+            .padding(.bottom, 96)
+        }
+        .coordinateSpace(name: "sp-scroll")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .opacity(navTitleOpacity)
             }
         }
-        .listStyle(.plain)
-        .navigationTitle(title)
-        .toolbarTitleDisplayMode(.large)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                let isDone = downloads.isCollectionDownloaded(colId)
-                let progress = downloads.collectionProgress[colId]
-                Button {
-                    if progress != nil {
-                        downloads.cancelCollection(colId)
-                    } else if isDone {
-                        downloads.removeCollection(colId)
-                        client.notice = "Removed offline download"
-                    } else {
-                        downloads.downloadCollection(
-                            id: colId,
-                            title: title,
-                            kind: "playlist",
-                            artURL: list.first?.art_url,
-                            tracks: list.map { $0.toInput() },
-                            client: client
-                        )
-                        client.notice = "Downloading \(title)…"
-                    }
-                } label: {
-                    if progress != nil {
-                        ProgressView().controlSize(.small)
-                    } else if isDone {
-                        DownloadedBadge(size: 18)
-                    } else {
-                        Image(systemName: "arrow.down.circle")
-                    }
-                }
-                .disabled(list.isEmpty)
-            }
+        .sheet(isPresented: $showMixControls) {
+            PlaylistDjMixSheet(playlistId: colId, title: title)
+                .presentationDetents([.medium])
         }
         .refreshable { await client.syncLibrary(into: store) }
-        .areaList()
     }
 }
 
@@ -1378,6 +1482,10 @@ struct PlaylistDetailView: View {
         store.isDjPlaylist(playlistId)
     }
 
+    private var playlistArtURL: String? {
+        client.playlists.first(where: { $0.id == playlistId })?.artURL
+    }
+
     private var coverURLs: [String] {
         var urls: [String] = []
         var seen = Set<String>()
@@ -1410,7 +1518,9 @@ struct PlaylistDetailView: View {
                     HStack {
                         Spacer()
                         Group {
-                            if coverURLs.count >= 4 {
+                            if let art = playlistArtURL, !art.isEmpty {
+                                ArtworkView(url: Artwork.url(art, px: 544)?.absoluteString ?? art, placeholder: "music.note.list", size: 210, corner: 10)
+                            } else if coverURLs.count >= 4 {
                                 MosaicArtwork(urls: coverURLs, size: 210, corner: 10)
                             } else {
                                 ArtworkView(url: coverURLs.first, placeholder: "music.note.list", size: 210, corner: 10)
@@ -1549,7 +1659,7 @@ struct PlaylistDetailView: View {
                     ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                         SongRow(track: item.track, origin: item.origin)
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 5)
+                            .padding(.vertical, 3)
                             .contentShape(Rectangle())
                             .songRowActions(item.track.toInput(), from: item.origin) {
                                 if djOn { player.djMixEnabled = true }

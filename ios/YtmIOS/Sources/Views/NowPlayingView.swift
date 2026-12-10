@@ -609,6 +609,20 @@ struct QueueSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if !player.history.isEmpty {
+                    Section("History") {
+                        ForEach(Array(player.history.suffix(15))) { item in
+                            SongRow(track: item.track, origin: item.origin)
+                                .opacity(0.48)
+                                .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
+                                .listRowSeparator(.hidden)
+                                .songRowActions(item.track.toInput(), from: item.origin) {
+                                    player.playList([item], startAt: 0, context: .named("History"))
+                                    return nil
+                                }
+                        }
+                    }
+                }
                 if let current = player.currentItem {
                     Section("Now Playing") {
                         SongRow(track: current.track, origin: current.origin)

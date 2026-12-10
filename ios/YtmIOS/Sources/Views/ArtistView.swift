@@ -401,31 +401,85 @@ struct SongListView: View {
     let route: SongListRoute
     @State private var songs: [TrackInputDTO]?
     @State private var problem: String?
+    @State private var scrollOffset: CGFloat = 0
+
+    private var navTitleOpacity: Double {
+        Double(min(max((scrollOffset - 160) / 50, 0), 1))
+    }
 
     var body: some View {
-        List {
-            Section {
+        let isAlbumRoute: Bool = {
+            if case .release = route.source { return true }
+            return false
+        }()
+
+        ScrollView {
+            LazyVStack(spacing: 0) {
                 if let art = route.artURL {
-                    VStack(spacing: 10) {
-                        ArtworkView(url: art, placeholder: "square.stack", size: 220, corner: 10)
-                            .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
-                        Text(route.subtitle).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    GeometryReader { geo in
+                        let minY = geo.frame(in: .named("alb-scroll")).minY
+                        let collapse = max(0, -minY)
+                        let scale = max(0.65, 1.0 - collapse / 360.0)
+                        let alpha = max(0.0, 1.0 - collapse / 170.0)
+                        HStack {
+                            Spacer()
+                            ArtworkView(url: Artwork.url(art, px: 544)?.absoluteString ?? art, placeholder: "square.stack", size: 210, corner: 10)
+                                .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                                .scaleEffect(scale)
+                                .opacity(alpha)
+                            Spacer()
+                        }
+                        .onChange(of: minY) { _, newY in
+                            scrollOffset = max(0, -newY)
+                        }
                     }
-                    .frame(maxWidth: .infinity)
-                    .listRowSeparator(.hidden)
+                    .frame(height: 222)
                 }
-                if songs?.isEmpty == true {
-                    Text("These songs aren't available.").foregroundStyle(.secondary)
-                } else if let songs {
-                    PlayShuffleButtons {
-                        ArtistPage.play(songs, at: 0, context: route.title, store: store, player: player)
-                    } shuffle: {
-                        ArtistPage.play(songs.shuffled(), at: 0, context: route.title, store: store, player: player)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(route.title)
+                        .font(.title2.bold())
+                        .lineLimit(2)
+                    if !route.subtitle.isEmpty {
+                        Text(route.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    let isAlbumRoute: Bool = {
-                        if case .release = route.source { return true }
-                        return false
-                    }()
+                    if let songs, !songs.isEmpty {
+                        HStack(spacing: 14) {
+                            Spacer()
+                            Button {
+                                ArtistPage.play(songs.shuffled(), at: 0, context: route.title, store: store, player: player)
+                            } label: {
+                                Image(systemName: "shuffle")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 36, height: 36)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                ArtistPage.play(songs, at: 0, context: route.title, store: store, player: player)
+                            } label: {
+                                Image(systemName: "play.fill")
+                                    .font(.body.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                                    .background(Color.accentColor, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+
+                if songs?.isEmpty == true {
+                    Text("These songs aren't available.")
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 24)
+                } else if let songs {
                     ForEach(Array(songs.enumerated()), id: \.offset) { idx, song in
                         let heard = isAlbumRoute && store.listenLaterListenedAlbumTracks.contains(song.video_id)
                         HStack(spacing: 6) {
@@ -436,18 +490,33 @@ struct SongListView: View {
                             }
                             SongRow(song: song)
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
                         .songRowActions(song) { ArtistPage.play(songs, at: idx, context: route.title, pick: true, store: store, player: player) }
                     }
                 } else if let problem {
-                    Text(problem).foregroundStyle(.secondary)
+                    Text(problem)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 24)
                 } else {
-                    ProgressView().frame(maxWidth: .infinity)
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 32)
                 }
             }
+            .padding(.bottom, 96)
         }
-        .listStyle(.plain)
-        .navigationTitle(route.title)
+        .coordinateSpace(name: "alb-scroll")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(route.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .opacity(navTitleOpacity)
+            }
+        }
         .toolbar {
             if case let .release(release, artist, artistId) = route.source {
                 ToolbarItem(placement: .topBarTrailing) {
