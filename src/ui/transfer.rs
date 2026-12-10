@@ -917,6 +917,35 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
         match a {
             RowAction::Confirm(i) => xfer.confirm_row(i),
             RowAction::Skip(i) => xfer.skip_row(i),
+            RowAction::Placeholder(i) => {
+                let ph_opt = {
+                    let guard = xfer.job.lock().unwrap();
+                    guard.as_ref().and_then(|j| {
+                        let sp = j.tracks.get(i)?;
+                        let (pid, pname) = match &j.dest {
+                            crate::transfer::Dest::Playlist(name) => (String::new(), name.clone()),
+                            crate::transfer::Dest::Liked => ("LM".to_owned(), "Liked Music".to_owned()),
+                        };
+                        Some(crate::library_db::PlaylistPlaceholder {
+                            id: format!("ph-{}", uuid::Uuid::new_v4()),
+                            playlist_id: pid,
+                            playlist_name: pname,
+                            position: i,
+                            title: sp.name.clone(),
+                            artist: sp.artist_line(),
+                            album: sp.album.clone(),
+                            art_url: sp.art.clone(),
+                            created_at: crate::library_db::now_unix(),
+                        })
+                    })
+                };
+                if let Some(ph) = ph_opt {
+                    let pname = ph.playlist_name.clone();
+                    let _ = app.library_db.add_playlist_placeholder(&ph);
+                    app.toast(format!("Added upload placeholder in {pname}"));
+                }
+                xfer.skip_row(i);
+            }
             RowAction::ReviewDoubt(d) => {
                 app.xfer.focus = Some(d);
                 app.xfer.pick = None;
@@ -985,6 +1014,7 @@ fn list_header(ui: &mut Ui, from_nts: bool) {
 enum RowAction {
     Confirm(usize),
     Skip(usize),
+    Placeholder(usize),
     ReviewDoubt(usize),
 }
 
@@ -1057,7 +1087,15 @@ fn song_row(
             if widgets::icon_button(&mut child, icon::CHECK, 16.0, crate::tr!("transfer-confirm-match"), true).clicked() {
                 row_action = Some(RowAction::Confirm(i));
             }
-            x += 34.0;
+            x += 30.0;
+        }
+        {
+            let r = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 28.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            if widgets::icon_button(&mut child, icon::UPLOAD, 15.0, "Add placeholder to upload later", false).clicked() {
+                row_action = Some(RowAction::Placeholder(i));
+            }
+            x += 30.0;
         }
         if let Some(d) = doubt_pos {
             let r = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 28.0));

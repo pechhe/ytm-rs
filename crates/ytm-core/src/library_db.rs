@@ -169,6 +169,21 @@ pub struct SyncSnapshot {
     pub library_layout: Option<LibraryLayout>,
 }
 
+/// A missing-track placeholder saved for a playlist (e.g. from Spotify transfer)
+/// prompting the user to upload a local audio file at that spot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistPlaceholder {
+    pub id: String,
+    pub playlist_id: String,
+    pub playlist_name: String,
+    pub position: usize,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub art_url: Option<String>,
+    pub created_at: i64,
+}
+
 /// A first-class visual divider / labeled group in the Playlists list (not a folder).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistDivider {
@@ -624,6 +639,20 @@ impl LibraryDb {
                 layout_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS playlist_placeholders (
+                id TEXT PRIMARY KEY,
+                playlist_id TEXT NOT NULL,
+                playlist_name TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT,
+                art_url TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_playlist_placeholders_pid ON playlist_placeholders(playlist_id);
+            CREATE INDEX IF NOT EXISTS idx_playlist_placeholders_pname ON playlist_placeholders(playlist_name);
             ",
         )?;
         let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> { tx.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?.exists([table, column]) };
@@ -2541,6 +2570,63 @@ impl LibraryDb {
         };
         self.save_library_layout(&mut layout)?;
         Ok((div, layout))
+    }
+
+    pub fn add_playlist_placeholder(&self, ph: &PlaylistPlaceholder) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let created = if ph.created_at > 0 { ph.created_at } else { now_unix() };
+        conn.execute(
+            "INSERT OR REPLACE INTO playlist_placeholders
+             (id, playlist_id, playlist_name, position, title, artist, album, art_url, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                ph.id,
+                ph.playlist_id,
+                ph.playlist_name,
+                ph.position as i64,
+                ph.title,
+                ph.artist,
+                ph.album,
+                ph.art_url,
+                created,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_playlist_placeholders(&self, playlist_id: &str, playlist_name: &str) -> Result<Vec<PlaylistPlaceholder>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, playlist_id, playlist_name, position, title, artist, album, art_url, created_at
+             FROM playlist_placeholders
+             WHERE (playlist_id != '' AND playlist_id = ?1)
+                OR (playlist_name != '' AND LOWER(playlist_name) = LOWER(?2))
+             ORDER BY position ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![playlist_id, playlist_name], |r| {
+            Ok(PlaylistPlaceholder {
+                id: r.get(0)?,
+                playlist_id: r.get(1)?,
+                playlist_name: r.get(2)?,
+                position: r.get::<_, i64>(3)?.max(0) as usize,
+                title: r.get(4)?,
+                artist: r.get(5)?,
+                album: r.get(6)?,
+                art_url: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_playlist_placeholder(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM playlist_placeholders WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     pub fn delete_divider(&self, id: &str) -> Result<LibraryLayout> {

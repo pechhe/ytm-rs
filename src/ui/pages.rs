@@ -1624,6 +1624,52 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // And in the custom order, not one of YouTube Music's sorts.
     let movable = own && o.complete && !app.lists.loading(id) && !matches!(id, "LM" | "SE") && c.sorts.iter().all(|s| !s.on || s.manual);
     list(ui, &rows, &app.liked, tracks, !is_album, number, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable, page: &app.page, own }, acts);
+    if !is_album {
+        let placeholders = app.library_db.list_playlist_placeholders(id, &c.title).unwrap_or_default();
+        if !placeholders.is_empty() {
+            ui.add_space(16.0);
+            ui.label(RichText::new(format!("MISSING TRACKS TO UPLOAD ({})", placeholders.len())).font(theme::semibold(11.5)).color(theme::text_faint()));
+            ui.add_space(6.0);
+            let mut remove_ph: Option<String> = None;
+            let mut upload_ph: Option<crate::library_db::PlaylistPlaceholder> = None;
+            for ph in placeholders {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, theme::glass(0.03));
+                ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(1.0, theme::glass(0.09)), egui::StrokeKind::Inside);
+                let art = Rect::from_center_size(pos2(rect.left() + 28.0, rect.center().y), Vec2::splat(38.0));
+                let thumbs: Vec<crate::model::Thumb> = ph.art_url.iter().map(|u| crate::model::Thumb { url: u.clone(), width: 64, height: 64 }).collect();
+                widgets::paint_cover(ui, art, &thumbs, theme::thumb_radius(), 0.45);
+                let text_x = art.right() + 12.0;
+                let btn_area_w = 156.0;
+                let text_w = (rect.right() - text_x - btn_area_w).max(40.0);
+                widgets::text_at(ui, pos2(text_x, rect.top() + 9.0), &ph.title, theme::semibold(13.5), theme::with_alpha(theme::text(), 0.6), text_w);
+                widgets::text_at(ui, pos2(text_x, rect.top() + 28.0), &format!("{} · Missing — upload audio file", ph.artist), theme::regular(12.0), theme::text_faint(), text_w);
+                let up_rect = Rect::from_center_size(pos2(rect.right() - 88.0, rect.center().y), vec2(108.0, 28.0));
+                let mut up_ui = ui.new_child(egui::UiBuilder::new().max_rect(up_rect));
+                if pill(&mut up_ui, "Upload file", Some(icon::UPLOAD), false).clicked() {
+                    upload_ph = Some(ph.clone());
+                }
+                let del_rect = Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(26.0));
+                let mut del_ui = ui.new_child(egui::UiBuilder::new().max_rect(del_rect));
+                if widgets::icon_button(&mut del_ui, icon::X, 14.0, "Remove placeholder", false).clicked() {
+                    remove_ph = Some(ph.id.clone());
+                }
+                ui.add_space(4.0);
+            }
+            if let Some(pid) = remove_ph {
+                let _ = app.library_db.remove_playlist_placeholder(&pid);
+            }
+            if let Some(ph) = upload_ph
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Audio", &["mp3", "m4a", "flac", "wav", "ogg", "opus", "aac"])
+                    .pick_file()
+            {
+                app.uploader_ui.add_paths(vec![path]);
+                let _ = app.library_db.remove_playlist_placeholder(&ph.id);
+                acts.push(Action::Go(Page::Library(LibTab::Uploads)));
+            }
+        }
+    }
     if more {
         widgets::skeleton_rows(ui, now, 3);
     }

@@ -3719,7 +3719,9 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     let at = (app.queue.index, app.queue.current().map(|t| t.id.clone()));
     if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() != Some(&at) {
         ui.data_mut(|d| d.insert_temp(shown, at));
-        area = area.vertical_scroll_offset(start as f32 * widgets::row_height(ui));
+        // Peek the 2 most recently played history tracks greyed out right above Now Playing.
+        let peek = start.saturating_sub(2);
+        area = area.vertical_scroll_offset(peek as f32 * widgets::row_height(ui));
     }
     ui.data_mut(|d| d.insert_temp(egui::Id::unique("in-queue"), differs));
     // Mixing: the line between two songs to come opens their transition.
@@ -3744,21 +3746,36 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
         // The songs below the current one are lower by the spaces above them.
         let top = ui.cursor().top();
         let h = widgets::row_height(ui);
+        if has_current && start > 0 {
+            ui.horizontal(|ui| {
+                ui.add_space(q.side_pad);
+                ui.label(egui::RichText::new(format!("HISTORY ({start})")).font(theme::semibold(11.0)).color(theme::text_faint()));
+            });
+            ui.add_space(2.0);
+        }
         widgets::visible_rows_gaps(ui, queue.len(), &gaps, |ui, i| {
             let entry = &queue[i];
             let t = &entry.track;
             let current = i == start && has_current;
+            let is_history = has_current && i < start;
             if movable && !current {
                 row_drag::grip_entry(ui, drag, list, i, entry);
             }
             let queue_remove = (!current && drag.is_none()).then_some(i);
-            // A jam's songs say who added them, and Smart shuffle's say so.
             let added = match entry.jam.as_ref().and_then(|j| j.by.as_deref()) {
                 Some(name) => Some(crate::tr!("player-added-by", name = name)),
                 None => queue_state.is_mixed(&t.id).then(|| crate::tr!("settings-smart-shuffle").to_owned()),
             };
             let o = widgets::RowOpts { current, added, queue_remove, in_queue: true, ..rows.opts(liked, t, None, false) };
-            let row = widgets::track_row(ui, t, &o, acts);
+            let row = if is_history {
+                ui.scope(|ui| {
+                    ui.multiply_opacity(0.45);
+                    widgets::track_row(ui, t, &o, acts)
+                })
+                .inner
+            } else {
+                widgets::track_row(ui, t, &o, acts)
+            };
             if row.clicked() {
                 // The playing row pauses/resumes instead of doing nothing.
                 acts.push(if current { Action::TogglePlay } else { Action::QueueJump(i) });
