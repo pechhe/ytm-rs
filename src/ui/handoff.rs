@@ -6,6 +6,10 @@ use ytm_core::handoff::{Command, Effect, Event, Radio, State, Track, TransferFai
 use super::{Action, App, Repeat, radio};
 use crate::{audio::AudioCmd, handoff::now_ms, model};
 
+/// Playback Handoff (remote player control / transfer) is paused for now while
+/// keeping all code intact and keeping silent encrypted LibraryDelta sync running.
+pub(super) const PLAYBACK_HANDOFF_ENABLED: bool = false;
+
 #[derive(Default)]
 pub(super) struct Playback {
     initialized: bool,
@@ -234,6 +238,30 @@ fn send(app: &mut App, event: Event) {
 
 fn apply(app: &mut App, effects: Vec<Effect>) {
     for effect in effects {
+        if !PLAYBACK_HANDOFF_ENABLED {
+            match effect {
+                Effect::PeerStateChanged(_) => push_library_delta_if_due(app),
+                Effect::ApplyLibraryDelta(json) => {
+                    if let Ok(snap) = serde_json::from_str::<crate::library_db::SyncSnapshot>(&json)
+                        && app.library_db.merge_sync_snapshot(&snap).is_ok()
+                    {
+                        app.listen_later.mark_dirty();
+                        app.listen_later.refresh_if_dirty(&app.library_db);
+                        crate::display_meta::sync_from_db(&app.library_db);
+                        app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+                        if let Ok(layout) = app.library_db.get_library_layout() {
+                            app.pinned = layout.pinned_ids.clone();
+                            for pid in &layout.dj_playlists {
+                                app.dj_sync_playlist(pid, true);
+                            }
+                            app.library_layout = layout;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         match effect {
             Effect::ApplyCommand(command) => {
                 if !app.jam.guest() && !radio::handoff_command(app, &command) {
@@ -551,7 +579,7 @@ fn an_escape_heavy_queue_is_trimmed_from_its_tail_to_fit_a_frame() {
 }
 
 pub(super) fn remote_on_bar(app: &App) -> Option<&State> {
-    if !app.handoff_playback.remote_front || app.playing() || app.buffering {
+    if !PLAYBACK_HANDOFF_ENABLED || !app.handoff_playback.remote_front || app.playing() || app.buffering {
         return None;
     }
     let mac = app.device_handoff.as_ref()?;
@@ -736,7 +764,7 @@ fn state_line(state: Option<&State>) -> String {
 
 /// Whether the paired device can be reached: the bars light their Devices button while it can.
 pub(super) fn devices_online(app: &App) -> bool {
-    app.device_handoff.as_ref().and_then(crate::handoff::Mac::peer_transport).is_some()
+    PLAYBACK_HANDOFF_ENABLED && app.device_handoff.as_ref().and_then(crate::handoff::Mac::peer_transport).is_some()
 }
 
 pub(super) fn devices_menu(app: &mut App, button: &egui::Response) {

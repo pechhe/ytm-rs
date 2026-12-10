@@ -192,6 +192,9 @@ pub struct LibraryLayout {
     /// First-class dividers (unlabeled hairlines or labeled group headers).
     #[serde(default)]
     pub dividers: Vec<PlaylistDivider>,
+    /// Playlist IDs with DJ Mix mode enabled (synced Mac <-> iOS).
+    #[serde(default)]
+    pub dj_playlists: Vec<String>,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -2187,7 +2190,8 @@ impl LibraryDb {
             library_layout: (layout.updated_at > 0
                 || !layout.pinned_ids.is_empty()
                 || !layout.order.is_empty()
-                || !layout.dividers.is_empty())
+                || !layout.dividers.is_empty()
+                || !layout.dj_playlists.is_empty())
             .then_some(layout),
             ..Default::default()
         })
@@ -2455,9 +2459,18 @@ impl LibraryDb {
                 || (local.updated_at == 0
                     && (!incoming.pinned_ids.is_empty()
                         || !incoming.order.is_empty()
-                        || !incoming.dividers.is_empty()))
+                        || !incoming.dividers.is_empty()
+                        || !incoming.dj_playlists.is_empty()))
             {
                 self.save_library_layout_exact(incoming)?;
+                for pid in &local.dj_playlists {
+                    if !incoming.dj_playlists.contains(pid) {
+                        let _ = self.set_playlist_dj(pid, false);
+                    }
+                }
+                for pid in &incoming.dj_playlists {
+                    let _ = self.set_playlist_dj(pid, true);
+                }
             }
         }
         Ok(merged)

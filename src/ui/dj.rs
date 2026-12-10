@@ -136,17 +136,40 @@ impl App {
         on
     }
 
+    pub(super) fn dj_sync_playlist(&mut self, id: &str, on: bool) {
+        self.dj.set_playlist(id, on);
+    }
+
     pub(super) fn dj_set_playlist(&mut self, id: &str, on: bool) {
         if let Err(e) = self.library_db.set_playlist_dj(id, on) {
             log::warn!("dj: couldn't keep playlist {id}'s switch: {e:#}");
         }
         self.dj.set_playlist(id, on);
+        if on {
+            if !self.library_layout.dj_playlists.iter().any(|p| p == id) {
+                self.library_layout.dj_playlists.push(id.to_owned());
+            }
+        } else {
+            self.library_layout.dj_playlists.retain(|p| p != id);
+        }
+        let _ = self.library_db.save_library_layout(&mut self.library_layout);
+        super::handoff::push_library_delta(self);
+        if on && self.dj_on() {
+            self.dj_open_panel(None);
+        }
     }
 
-    /// The player bar's DJ button: mixing goes off for the session if it's on (whichever
-    /// turned it on), else on.
+    /// The player bar's DJ button: toggles mixing AND opens/closes the DJ transition side panel
+    /// automatically so mix controls (presets, bar length, waveforms, EQ/Filter curves, preview)
+    /// are immediately right in front of you.
     pub(super) fn dj_click(&mut self) {
-        self.dj.session = Some(!self.dj_on());
+        let next = !self.dj_on();
+        self.dj.session = Some(next);
+        if next {
+            self.dj_open_panel(None);
+        } else {
+            self.dj_close_panel();
+        }
     }
 
     /// What a click on the player bar's DJ button does, and why mixing is as it is.
