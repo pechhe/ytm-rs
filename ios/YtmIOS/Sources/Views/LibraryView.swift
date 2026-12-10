@@ -421,6 +421,7 @@ struct LibraryView: View {
                     ForEach(LibraryCategory.allCases) { cat in
                         let selected = category == cat
                         Button {
+                            Haptics.selection()
                             withAnimation(.easeInOut(duration: 0.16)) { category = cat }
                         } label: {
                             Text(cat.title)
@@ -438,6 +439,7 @@ struct LibraryView: View {
 
                     // Independent "Downloaded" filter chip — filters the current Library tab in place!
                     Button {
+                        Haptics.selection()
                         withAnimation(.easeInOut(duration: 0.16)) { downloadedOnly.toggle() }
                     } label: {
                         HStack(spacing: 5) {
@@ -484,6 +486,7 @@ struct LibraryView: View {
             if true {
                 HStack {
                     Button {
+                        Haptics.selection()
                         sortMode = sortMode.next
                     } label: {
                         HStack(spacing: 6) {
@@ -773,61 +776,88 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: - Albums
+    // MARK: - Albums (Clean transparent Spotify-style list & grid over ambient backdrop)
 
     @ViewBuilder private var albumsContent: some View {
-        if gridLayout {
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
-                    ForEach(sortedAlbums) { album in
-                        NavigationLink(value: albumSongsRoute(album)) {
-                            GridTile(
-                                title: album.title,
-                                subtitle: album.artist,
-                                pinned: false,
-                                downloaded: downloads.isCollectionDownloaded("album:\(album.browse_id)")
-                            ) {
-                                ArtworkView(url: album.art_url, placeholder: "opticaldisc", size: 160, corner: 10)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(16)
-            }
-            .refreshable { await client.syncLibrary(into: store) }
-            .areaList()
-        } else {
-            List {
-                if !store.albumLists.isEmpty {
-                    Section("Album Lists") {
-                        ForEach(store.albumLists) { list in
-                            NavigationLink(value: AlbumsRoute.list(list.id)) {
-                                HStack(spacing: 12) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(Color.secondary.opacity(0.14))
-                                            .frame(width: 54, height: 54)
-                                        Image(systemName: list.isSmart ? "sparkles" : "square.stack")
-                                            .font(.title3)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(list.name).font(.body.weight(.medium)).lineLimit(1)
-                                        Text(list.isSmart ? "Smart Album List" : "Album List")
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
-                                    }
+        ScrollView {
+            if gridLayout {
+                if sortedAlbums.isEmpty {
+                    ContentUnavailableView(
+                        downloadedOnly ? "No Downloaded Albums" : "No Saved Albums",
+                        systemImage: "opticaldisc",
+                        description: Text(downloadedOnly ? "Download an album to listen offline." : "Save albums from Search or Home to see them here.")
+                    )
+                    .padding(.top, 48)
+                } else {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
+                        ForEach(sortedAlbums) { album in
+                            NavigationLink(value: albumSongsRoute(album)) {
+                                GridTile(
+                                    title: album.title,
+                                    subtitle: album.artist,
+                                    pinned: false,
+                                    downloaded: downloads.isCollectionDownloaded("album:\(album.browse_id)")
+                                ) {
+                                    ArtworkView(url: album.art_url, placeholder: "opticaldisc", size: 160, corner: 10)
                                 }
                             }
+                            .buttonStyle(.plain)
                         }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 100)
                 }
+            } else {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if !downloadedOnly && !store.albumLists.isEmpty {
+                        Text("ALBUM LISTS")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                            .padding(.bottom, 4)
+                        ForEach(store.albumLists) { list in
+                            NavigationLink(value: AlbumsRoute.list(list.id)) {
+                                LibraryRow(
+                                    title: list.name,
+                                    subtitle: list.isSmart ? "Smart Album List" : "Album List",
+                                    pinned: false,
+                                    isSmart: list.isSmart,
+                                    downloaded: false,
+                                    downloading: false
+                                ) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(LinearGradient(colors: [Color.accentColor.opacity(0.32), Color.white.opacity(0.08)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                            .frame(width: 46, height: 46)
+                                        Image(systemName: list.isSmart ? "sparkles" : "square.stack")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 5)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if !sortedAlbums.isEmpty {
+                            Text("SAVED ALBUMS")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 14)
+                                .padding(.bottom, 4)
+                        }
+                    }
 
-                Section(store.albumLists.isEmpty ? "" : "Saved Albums") {
                     if sortedAlbums.isEmpty {
-                        ContentUnavailableView("No Saved Albums", systemImage: "opticaldisc", description: Text("Save albums from Search or Home to see them here."))
-                            .listRowSeparator(.hidden)
+                        ContentUnavailableView(
+                            downloadedOnly ? "No Downloaded Albums" : "No Saved Albums",
+                            systemImage: "opticaldisc",
+                            description: Text(downloadedOnly ? "Download an album to listen offline." : "Save albums from Search or Home to see them here.")
+                        )
+                        .padding(.top, 48)
                     } else {
                         ForEach(sortedAlbums) { album in
                             NavigationLink(value: albumSongsRoute(album)) {
@@ -838,102 +868,146 @@ struct LibraryView: View {
                                     downloaded: downloads.isCollectionDownloaded("album:\(album.browse_id)"),
                                     downloading: downloads.isCollectionDownloading("album:\(album.browse_id)")
                                 ) {
-                                    ArtworkView(url: album.art_url, placeholder: "opticaldisc", size: 54, corner: 8)
+                                    ArtworkView(url: album.art_url, placeholder: "opticaldisc", size: 46, corner: 7)
                                 }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 5)
                             }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
-            }
-            .listStyle(.plain)
-            .refreshable { await client.syncLibrary(into: store) }
-            .areaList()
-        }
-    }
-
-    // MARK: - Artists
-
-    @ViewBuilder private var artistsContent: some View {
-        List {
-            if libraryArtists.isEmpty {
-                ContentUnavailableView("No Artists Yet", systemImage: "music.mic", description: Text("Artists you listen to and like will appear here."))
-                    .listRowSeparator(.hidden)
-            } else {
-                ForEach(libraryArtists, id: \.name) { artist in
-                    Button {
-                        if let openArtist {
-                            openArtist(ArtistRoute(browseId: artist.artist_id ?? "", name: artist.name))
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .fill(Color.secondary.opacity(0.16))
-                                    .frame(width: 50, height: 50)
-                                Image(systemName: "music.mic")
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text(artist.name)
-                                .font(.body.weight(.medium))
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                .padding(.bottom, 100)
             }
         }
-        .listStyle(.plain)
+        .refreshable { await client.syncLibrary(into: store) }
         .areaList()
     }
 
-    // MARK: - Followed Record Labels
+    // MARK: - Artists (Clean transparent Spotify-style rows & circular avatars)
+
+    private func artistArtworkURL(for name: String) -> String? {
+        let lower = name.lowercased()
+        return store.tracks.first(where: { $0.artist.lowercased().contains(lower) && $0.art_url != nil })?.art_url
+    }
+
+    @ViewBuilder private var artistsContent: some View {
+        ScrollView {
+            if libraryArtists.isEmpty {
+                ContentUnavailableView(
+                    downloadedOnly ? "No Downloaded Artists" : "No Artists Yet",
+                    systemImage: "music.mic",
+                    description: Text(downloadedOnly ? "Downloaded tracks will group their artists here." : "Artists you listen to and like will appear here.")
+                )
+                .padding(.top, 48)
+            } else if gridLayout {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
+                    ForEach(libraryArtists, id: \.name) { artist in
+                        Button {
+                            Haptics.tap()
+                            if let openArtist {
+                                openArtist(ArtistRoute(browseId: artist.artist_id ?? "", name: artist.name))
+                            }
+                        } label: {
+                            VStack(spacing: 8) {
+                                ArtworkView(url: artistArtworkURL(for: artist.name), placeholder: "music.mic", size: 150, corner: 75)
+                                Text(artist.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 100)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(libraryArtists, id: \.name) { artist in
+                        Button {
+                            Haptics.tap()
+                            if let openArtist {
+                                openArtist(ArtistRoute(browseId: artist.artist_id ?? "", name: artist.name))
+                            }
+                        } label: {
+                            LibraryRow(
+                                title: artist.name,
+                                subtitle: "Artist",
+                                pinned: false,
+                                downloaded: false,
+                                downloading: false
+                            ) {
+                                ArtworkView(url: artistArtworkURL(for: artist.name), placeholder: "music.mic", size: 46, corner: 23)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.bottom, 100)
+            }
+        }
+        .areaList()
+    }
+
+    // MARK: - Followed Record Labels (Clean transparent Spotify-style vinyl rows)
 
     @ViewBuilder private var labelsContent: some View {
-        List {
+        ScrollView {
             if sortedLabels.isEmpty {
                 ContentUnavailableView(
                     "No Followed Labels",
                     systemImage: "opticaldisc",
                     description: Text("Search for a record label (like Mule Musiq or Warp) and tap Follow Label to keep it here.")
                 )
-                .listRowSeparator(.hidden)
+                .padding(.top, 48)
             } else {
-                ForEach(sortedLabels) { saved in
-                    let hit = saved.toHit()
-                    NavigationLink(value: hit) {
-                        LibraryRow(
-                            title: hit.name,
-                            subtitle: hit.subtitle,
-                            pinned: false,
-                            downloaded: false,
-                            downloading: false
-                        ) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.secondary.opacity(0.14))
-                                    .frame(width: 54, height: 54)
-                                Image(systemName: "opticaldisc")
-                                    .font(.title3)
-                                    .foregroundStyle(.secondary)
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(sortedLabels) { saved in
+                        let hit = saved.toHit()
+                        NavigationLink(value: hit) {
+                            LibraryRow(
+                                title: hit.name,
+                                subtitle: hit.subtitle.isEmpty ? "Record Label" : hit.subtitle,
+                                pinned: false,
+                                downloaded: false,
+                                downloading: false
+                            ) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [Color(red: 0.42, green: 0.24, blue: 0.56).opacity(0.65), Color.white.opacity(0.08)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .frame(width: 46, height: 46)
+                                    Image(systemName: "opticaldisc.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.white.opacity(0.9))
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                Haptics.warning()
+                                store.removeSavedLabel(saved.id)
+                            } label: {
+                                Label("Unfollow Label", systemImage: "trash")
                             }
                         }
                     }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) {
-                            store.removeSavedLabel(saved.id)
-                        } label: {
-                            Label("Unfollow", systemImage: "trash")
-                        }
-                    }
                 }
+                .padding(.bottom, 100)
             }
         }
-        .listStyle(.plain)
         .areaList()
     }
 

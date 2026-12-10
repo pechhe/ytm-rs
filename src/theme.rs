@@ -201,14 +201,13 @@ fn legible_on(c: Color32, surfaces: &[Color32], light: bool, fallback: Color32) 
 
 /// The page card's hairline edge.
 pub fn card_edge() -> Color32 {
-    if light() { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(14) }
+    if light() { Color32::from_black_alpha(20) } else { Color32::from_white_alpha(18) }
 }
 
-/// The shadow of a surface on the chrome (the page card, the player bar): faint, straight
-/// down and close in, so it reads as a sheet resting there rather than glowing over it.
+/// Elevated drop shadow for the raised content card floating above the base sidebar chrome.
 pub fn card_shadow() -> egui::epaint::Shadow {
-    let a = if light() { 14 } else { 70 };
-    egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(a) }
+    let a = if light() { 26 } else { 115 };
+    egui::epaint::Shadow { offset: [0, 4], blur: 20, spread: 0, color: Color32::from_black_alpha(a) }
 }
 
 /// The player bar's own surface on the chrome: apart from both the sidebar's chrome and

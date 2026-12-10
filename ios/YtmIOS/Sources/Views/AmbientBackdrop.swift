@@ -1,15 +1,41 @@
 import SwiftUI
+import UIKit
 
-/// Rich, atmospheric gradient backdrop driven by either the artwork currently on screen
-/// (playlists, albums) or the currently playing track across top-level tabs.
-struct AmbientGradientCanvas: View {
-    let color: Color
+/// Smoothly animatable RGB gradient backdrop — SwiftUI interpolates the underlying RGB components
+/// on every frame (~0.38s ease-out) whenever the playing track or artwork changes.
+struct AmbientGradientCanvas: View, Animatable {
+    var r: Double
+    var g: Double
+    var b: Double
     var intensity: Double = 0.44
+
+    var animatableData: AnimatablePair<Double, AnimatablePair<Double, Double>> {
+        get { AnimatablePair(r, AnimatablePair(g, b)) }
+        set {
+            r = newValue.first
+            g = newValue.second.first
+            b = newValue.second.second
+        }
+    }
+
+    init(color: Color, intensity: Double = 0.44) {
+        let ui = UIColor(color)
+        var red: CGFloat = 0.28
+        var green: CGFloat = 0.16
+        var blue: CGFloat = 0.24
+        var alpha: CGFloat = 1
+        ui.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        self.r = Double(red)
+        self.g = Double(green)
+        self.b = Double(blue)
+        self.intensity = intensity
+    }
 
     private static let deepBase = Color(red: 0.045, green: 0.042, blue: 0.058)
     private static let deepestBase = Color(red: 0.025, green: 0.024, blue: 0.032)
 
     var body: some View {
+        let color = Color(red: r, green: g, blue: b)
         ZStack {
             LinearGradient(
                 stops: [
@@ -29,42 +55,48 @@ struct AmbientGradientCanvas: View {
             )
         }
         .ignoresSafeArea()
-        .animation(.easeInOut(duration: 0.7), value: color)
     }
 }
 
-/// Applies a dynamic ambient gradient based on the currently playing track's cover artwork.
+/// Applies a dynamic ambient gradient based on the currently playing track's cover art.
 struct PlayingAmbientModifier: ViewModifier {
     @EnvironmentObject private var player: DjAudioEngine
-    @State private var resolved: Color = Self.idleTint
     var intensity: Double = 0.38
+    @State private var resolved: Color = Color(red: 0.28, green: 0.16, blue: 0.24)
 
-    private static let idleTint = Color(red: 0.36, green: 0.22, blue: 0.34)
+    private var artKey: String {
+        player.currentTrack?.art_url ?? ""
+    }
 
     func body(content: Content) -> some View {
         content
             .scrollContentBackground(.hidden)
             .background {
                 AmbientGradientCanvas(color: resolved, intensity: intensity)
+                    .animation(.easeInOut(duration: 0.38), value: resolved)
             }
-            .task(id: player.currentTrack?.art_url ?? "") {
-                guard let art = player.currentTrack?.art_url,
-                      let url = Artwork.url(art, px: 200)
-                else {
-                    resolved = Self.idleTint
+            .task(id: artKey) {
+                guard !artKey.isEmpty, let url = Artwork.url(artKey, px: 200) else {
+                    withAnimation(.easeInOut(duration: 0.38)) {
+                        resolved = Color(red: 0.28, green: 0.16, blue: 0.24)
+                    }
                     return
                 }
                 if let cached = ArtworkLoader.shared.backdropColorNow(url) {
-                    resolved = Color(uiColor: cached)
+                    withAnimation(.easeInOut(duration: 0.38)) {
+                        resolved = Color(uiColor: cached)
+                    }
                 }
                 if let fresh = await ArtworkLoader.shared.backdropColor(url) {
-                    resolved = Color(uiColor: fresh)
+                    withAnimation(.easeInOut(duration: 0.38)) {
+                        resolved = Color(uiColor: fresh)
+                    }
                 }
             }
     }
 }
 
-/// Applies a dynamic ambient gradient based on a specific cover artwork on screen
+/// Applies a dynamic ambient gradient based on a specific cover URL shown on screen
 /// (e.g. a playlist cover, album cover, or custom theme tint for Liked Songs / Uploads).
 struct ArtworkAmbientModifier: ViewModifier {
     let artURL: String?
@@ -77,17 +109,18 @@ struct ArtworkAmbientModifier: ViewModifier {
             .scrollContentBackground(.hidden)
             .background {
                 AmbientGradientCanvas(color: resolved ?? fallback, intensity: intensity)
+                    .animation(.easeInOut(duration: 0.38), value: resolved ?? fallback)
             }
             .task(id: artURL ?? "") {
                 guard let art = artURL, let url = Artwork.url(art, px: 200) else {
-                    resolved = nil
+                    withAnimation(.easeInOut(duration: 0.38)) { resolved = nil }
                     return
                 }
                 if let cached = ArtworkLoader.shared.backdropColorNow(url) {
-                    resolved = Color(uiColor: cached)
+                    withAnimation(.easeInOut(duration: 0.38)) { resolved = Color(uiColor: cached) }
                 }
                 if let fresh = await ArtworkLoader.shared.backdropColor(url) {
-                    resolved = Color(uiColor: fresh)
+                    withAnimation(.easeInOut(duration: 0.38)) { resolved = Color(uiColor: fresh) }
                 }
             }
     }

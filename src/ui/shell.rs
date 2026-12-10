@@ -247,36 +247,39 @@ pub fn card_on(app: &App) -> bool {
 pub const CARD_RADIUS: f32 = 13.0;
 pub const CARD_GAP: f32 = 8.0;
 
-/// The window's quiet chrome, under the sidebar, the player bar and the page card, in
-/// place of the pages' background.
+/// Ambient-tinted base chrome gradient endpoints (smoothly animated as songs change).
+fn chrome_stops(app: &App, ctx: &egui::Context) -> [Color32; 2] {
+    let [top, bottom] = theme::chrome();
+    let accent = app.animated_accent(ctx);
+    let tinted_top = theme::lerp_color(top, accent, if theme::light() { 0.12 } else { 0.22 });
+    let tinted_bottom = theme::lerp_color(bottom, accent, if theme::light() { 0.04 } else { 0.07 });
+    [tinted_top, tinted_bottom]
+}
+
+/// The window's quiet base-level chrome, under the sidebar and raised content card.
 pub fn chrome(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
     // Now playing's backdrop still runs on the background's clock.
     background_clock(app, now);
-    let painter = ui.painter();
-    let [top, bottom] = theme::chrome();
-    let accent = app.accent_color();
-    let tinted_top = theme::lerp_color(top, accent, if theme::light() { 0.10 } else { 0.16 });
-    let tinted_bottom = theme::lerp_color(bottom, accent, if theme::light() { 0.03 } else { 0.05 });
-    vgradient(painter, screen, tinted_top, tinted_bottom);
-    // Ambient album-art glow radiating softly from the top-left behind the sidebar & chrome.
-    let glow = crate::preset::Overlay { color: "accent".into(), alpha: if theme::light() { 0.14 } else { 0.16 }, x: 0.12, y: 0.0, rx: 0.95, ry: 0.65 };
-    overlay_light(painter, screen, &glow, accent);
+    let [tinted_top, tinted_bottom] = chrome_stops(app, ui.ctx());
+    vgradient(ui.painter(), screen, tinted_top, tinted_bottom);
 }
 
-/// The chrome's colour at height `y` of `screen`, for what has to match it exactly.
-fn chrome_at(screen: Rect, y: f32) -> Color32 {
-    let [top, bottom] = theme::chrome();
+/// The chrome's exact colour at height `y` of `screen`, so rounded card corners blend
+/// seamlessly into the base layer with zero notch artifact.
+fn chrome_at(app: &App, ctx: &egui::Context, screen: Rect, y: f32) -> Color32 {
+    let [top, bottom] = chrome_stops(app, ctx);
     theme::lerp_color(top, bottom, ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0))
 }
 
 /// Rounds off the page card's corners over whatever the page drew into them (egui clips
-/// only to rectangles), then draws its edge again over what ran up to it.
-pub fn card_corners(ui: &Ui, card: Rect) {
-    let screen = ui.ctx().content_rect();
+/// only to rectangles), then draws its hairline rim cleanly around all four corners.
+pub fn card_corners(app: &App, ui: &Ui, card: Rect) {
+    let ctx = ui.ctx();
+    let screen = ctx.content_rect();
     let painter = ui.painter().with_clip_rect(card.expand(1.0));
     let r = CARD_RADIUS;
-    const STEPS: usize = 10;
-    // Each corner: its square, less the quarter circle inside it.
+    const STEPS: usize = 12;
+    // Each corner: its square, less the quarter circle inside it, painted in the exact chrome colour at that Y.
     for (corner, sx, sy) in [(card.left_top(), 1.0, 1.0), (card.right_top(), -1.0, 1.0), (card.left_bottom(), 1.0, -1.0), (card.right_bottom(), -1.0, -1.0)] {
         let centre = corner + vec2(sx * r, sy * r);
         let mut points = vec![corner];
@@ -284,10 +287,9 @@ pub fn card_corners(ui: &Ui, card: Rect) {
             let a = i as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
             points.push(centre - vec2(sx * r * a.cos(), sy * r * a.sin()));
         }
-        let fill = chrome_at(screen, corner.y);
         let mut mesh = egui::Mesh::default();
         for p in &points {
-            mesh.colored_vertex(*p, fill);
+            mesh.colored_vertex(*p, chrome_at(app, ctx, screen, p.y));
         }
         for i in 1..points.len() as u32 - 1 {
             mesh.add_triangle(0, i, i + 1);
@@ -3746,16 +3748,52 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
         let headings = section_headings(has_current, start, manual.clone(), queue.len());
         let gaps: Vec<(usize, f32)> = headings.iter().enumerate().map(|(k, (after, _))| (*after, if k == 0 { current_gap } else { 0.0 } + SECTION_HEADING_H)).collect();
         let gaps = if headings.is_empty() && current_gap > 0.0 { vec![(start, current_gap)] } else { gaps };
-        // The songs below the current one are lower by the spaces above them.
-        let top = ui.cursor().top();
         let h = widgets::row_height(ui);
-        if has_current && start > 0 {
+        // Global cross-device recent play history (Mac + iPhone combined, greyed out above current queue).
+        let current_vid = queue.get(start).map(|e| e.track.id.as_str());
+        let queue_history_vids: std::collections::HashSet<&str> = queue.iter().take(start).map(|e| e.track.id.as_str()).collect();
+        let global_history: Vec<crate::model::Track> = app
+            .library_db
+            .recent_play_history(20)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|ev| Some(ev.video_id.as_str()) != current_vid && !queue_history_vids.contains(ev.video_id.as_str()))
+            .fold(Vec::new(), |mut acc, ev| {
+                if !acc.iter().any(|t: &crate::model::Track| t.id == ev.video_id) && acc.len() < 8 {
+                    acc.push(crate::model::Track {
+                        id: ev.video_id,
+                        title: ev.title,
+                        artists: if ev.artist.is_empty() { Vec::new() } else { vec![crate::model::Link { name: ev.artist, id: None }] },
+                        album: ev.album.map(|name| crate::model::Link { name, id: None }),
+                        duration: ev.duration_secs,
+                        thumbs: ev.art_url.map(|url| vec![crate::model::Thumb { url, width: 0, height: 0 }]).unwrap_or_default(),
+                        ..Default::default()
+                    });
+                }
+                acc
+            });
+        let history_total = (if has_current { start } else { 0 }) + global_history.len();
+        if history_total > 0 {
             ui.horizontal(|ui| {
                 ui.add_space(q.side_pad);
-                ui.label(egui::RichText::new(format!("HISTORY ({start})")).font(theme::semibold(11.0)).color(theme::text_faint()));
+                ui.label(egui::RichText::new(format!("HISTORY ({history_total})")).font(theme::semibold(11.0)).color(theme::text_faint()));
             });
             ui.add_space(2.0);
+            for t in global_history.iter().rev() {
+                let o = widgets::RowOpts { in_queue: true, ..rows.opts(liked, t, None, false) };
+                let row = ui
+                    .scope(|ui| {
+                        ui.multiply_opacity(0.42);
+                        widgets::track_row(ui, t, &o, acts)
+                    })
+                    .inner;
+                if row.clicked() {
+                    acts.push(Action::Play(vec![t.clone()], 0));
+                }
+            }
         }
+        // Capture top AFTER history rows so "Next up" aligns cleanly below the currently playing row!
+        let top = ui.cursor().top();
         widgets::visible_rows_gaps(ui, queue.len(), &gaps, |ui, i| {
             let entry = &queue[i];
             let t = &entry.track;

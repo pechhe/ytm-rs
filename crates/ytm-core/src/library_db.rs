@@ -128,6 +128,23 @@ impl TrackRecord {
     }
 }
 
+/// A single timestamped play event synced across devices (Mac <-> iOS + iCloud backup).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PlayEventSync {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_url: Option<String>,
+    #[serde(default)]
+    pub is_upload: bool,
+    pub at: i64,
+}
+
 /// Cross-device sync snapshot (Mac <-> iOS via iCloud Drive or JSON file).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SyncSnapshot {
@@ -167,6 +184,9 @@ pub struct SyncSnapshot {
     /// Synced playlist pins, custom ordering, and first-class labeled group dividers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_layout: Option<LibraryLayout>,
+    /// Global timestamped play history events across Mac and iPhone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub play_events: Vec<PlayEventSync>,
 }
 
 /// A missing-track placeholder saved for a playlist (e.g. from Spotify transfer)
@@ -2182,6 +2202,33 @@ impl LibraryDb {
         tx.commit()?;
         Ok(stats)
     }
+    /// Recent global play history (newest first), combining local and synced cross-device plays.
+    pub fn recent_play_history(&self, limit: usize) -> Result<Vec<PlayEventSync>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT pe.video_id, COALESCE(t.title, ''), COALESCE(t.artist, ''), t.album,
+                    t.duration_secs, t.art_url, COALESCE(t.is_upload, 0), pe.at
+             FROM play_events pe
+             LEFT JOIN tracks t ON t.video_id = pe.video_id
+             WHERE COALESCE(t.title, '') != ''
+             ORDER BY pe.at DESC, pe.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(PlayEventSync {
+                video_id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                album: r.get(3)?,
+                duration_secs: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u32),
+                art_url: r.get(5)?,
+                is_upload: r.get::<_, i64>(6)? != 0,
+                at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
     /// Export a JSON-serializable cross-device sync snapshot (Mac <-> iOS via iCloud Drive).
     pub fn export_sync_snapshot(&self) -> Result<SyncSnapshot> {
         Ok(SyncSnapshot {
@@ -2202,16 +2249,23 @@ impl LibraryDb {
             display_overrides: self.list_display_overrides()?,
             saved_labels: self.list_saved_labels()?,
             library_layout: Some(self.get_library_layout()?),
+            play_events: self.recent_play_history(10_000)?,
         })
     }
 
     /// Compact sync snapshot for live Mac <-> iOS Handoff exchange (Listen Later, followed
-    /// labels, display overrides, folders, pins, custom order & dividers).
+    /// labels, display overrides, folders, pins, custom order, dividers, recent plays & loves).
     pub fn export_light_sync_snapshot(&self) -> Result<SyncSnapshot> {
         let layout = self.get_library_layout()?;
+        let loved_tracks: Vec<TrackRecord> = self
+            .all_tracks()?
+            .into_iter()
+            .filter(|t| t.loved_at.is_some())
+            .collect();
         Ok(SyncSnapshot {
             version: 1,
             exported_at: now_unix(),
+            tracks: loved_tracks,
             folders: self.list_folders()?,
             listen_later: self.list_listen_later()?,
             saved_labels: self.list_saved_labels()?,
@@ -2222,6 +2276,7 @@ impl LibraryDb {
                 || !layout.dividers.is_empty()
                 || !layout.dj_playlists.is_empty())
             .then_some(layout),
+            play_events: self.recent_play_history(100)?,
             ..Default::default()
         })
     }
@@ -2501,6 +2556,63 @@ impl LibraryDb {
                     let _ = self.set_playlist_dj(pid, true);
                 }
             }
+        }
+        if !snap.play_events.is_empty() {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            let mut touched_vids = std::collections::HashSet::new();
+            for ev in &snap.play_events {
+                if ev.video_id.is_empty() || ev.at <= 0 {
+                    continue;
+                }
+                let exists: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM play_events WHERE video_id = ?1 AND ABS(at - ?2) <= 2",
+                    params![ev.video_id, ev.at],
+                    |r| r.get(0),
+                )?;
+                if exists == 0 {
+                    tx.execute(
+                        "INSERT INTO tracks (video_id, title, artist, album, duration_secs, art_url, is_upload, first_seen_at, play_count, last_played_at, first_played_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?8, ?8)
+                         ON CONFLICT(video_id) DO UPDATE SET
+                            title = CASE WHEN tracks.title = '' THEN excluded.title ELSE tracks.title END,
+                            artist = CASE WHEN tracks.artist = '' THEN excluded.artist ELSE tracks.artist END,
+                            album = COALESCE(tracks.album, excluded.album),
+                            duration_secs = COALESCE(tracks.duration_secs, excluded.duration_secs),
+                            art_url = COALESCE(tracks.art_url, excluded.art_url),
+                            last_played_at = MAX(COALESCE(tracks.last_played_at, 0), excluded.last_played_at),
+                            first_played_at = CASE
+                                WHEN tracks.first_played_at IS NOT NULL THEN MIN(tracks.first_played_at, excluded.first_played_at)
+                                ELSE excluded.first_played_at
+                            END",
+                        params![
+                            ev.video_id,
+                            ev.title,
+                            ev.artist,
+                            ev.album,
+                            ev.duration_secs.map(i64::from),
+                            ev.art_url,
+                            ev.is_upload as i32,
+                            ev.at,
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO play_events (video_id, at) VALUES (?1, ?2)",
+                        params![ev.video_id, ev.at],
+                    )?;
+                    touched_vids.insert(ev.video_id.clone());
+                }
+            }
+            for vid in touched_vids {
+                tx.execute(
+                    "UPDATE tracks
+                     SET play_count = MAX(play_count, (SELECT COUNT(*) FROM play_events WHERE video_id = ?1)),
+                         last_played_at = MAX(COALESCE(last_played_at, 0), COALESCE((SELECT MAX(at) FROM play_events WHERE video_id = ?1), 0))
+                     WHERE video_id = ?1",
+                    params![vid],
+                )?;
+            }
+            tx.commit()?;
         }
         Ok(merged)
     }

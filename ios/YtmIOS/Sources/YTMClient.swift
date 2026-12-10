@@ -502,20 +502,26 @@ public final class YTMClient: ObservableObject {
         saveCache()
     }
 
-    /// Likes or un-likes a song, here and on YouTube Music.
+    /// Likes or un-likes a song optimistically (0ms UI feedback), syncing to YouTube Music in the background.
     public func setLiked(_ track: TrackInputDTO, _ like: Bool, store: YtmCoreStore) async {
         guard let scope = smartPlaylistAccountScope else { return }
-        // The API call can start after a switch; bind it to the sign-in on this actor.
         let generation = api.currentSignInGeneration
+        let entry = PlaylistEntry(videoId: track.video_id, setVideoId: nil)
+
+        // Optimistic instant update in local store + Liked Music entries
+        store.optimisticSetLiked(track, liked: like)
+        store.upsertTrack(track, liked: like)
+        if !like { store.setLoved(track, loved: false) }
+        record(like ? .added(entry, atStart: true) : .removed(entry), in: "LM")
+
         do {
             try await api.setLike(videoId: track.video_id, like: like, generation: generation)
-            guard scope == smartPlaylistAccountScope else { return }
-            store.upsertTrack(track, liked: like)
-            let entry = PlaylistEntry(videoId: track.video_id, setVideoId: nil)
-            record(like ? .added(entry, atStart: true) : .removed(entry), in: "LM")
-            notice = like ? String(localized: "Added to Liked Music") : String(localized: "Removed from Liked Music")
         } catch {
             guard scope == smartPlaylistAccountScope else { return }
+            // Roll back on failure
+            store.optimisticSetLiked(track, liked: !like)
+            store.upsertTrack(track, liked: !like)
+            record(!like ? .added(entry, atStart: true) : .removed(entry), in: "LM")
             notice = like
                 ? String(localized: "Couldn't like \(track.title): \(error.localizedDescription)")
                 : String(localized: "Couldn't unlike \(track.title): \(error.localizedDescription)")

@@ -20,6 +20,8 @@ void ytm_core_close(YtmCoreHandle *handle);
 
 char *ytm_core_all_tracks_json(const YtmCoreHandle *handle);
 bool ytm_core_upsert_track_json(const YtmCoreHandle *handle, const char *track_json, int32_t liked_state);
+bool ytm_core_set_loved_json(const YtmCoreHandle *handle, const char *track_json, bool loved);
+char *ytm_core_recent_history_json(const YtmCoreHandle *handle, size_t limit);
 bool ytm_core_record_play_json(const YtmCoreHandle *handle, const char *track_json);
 bool ytm_core_record_skip_json(const YtmCoreHandle *handle, const char *track_json);
 

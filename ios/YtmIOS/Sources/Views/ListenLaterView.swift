@@ -165,6 +165,7 @@ struct ListenLaterView: View {
                             if llProgress != nil {
                                 downloads.cancelCollection("listen-later")
                             } else {
+                                Haptics.medium()
                                 downloads.autoDownloadListenLater.toggle()
                                 if downloads.autoDownloadListenLater {
                                     downloads.syncListenLaterAutoDownload(items: store.listenLater, client: client)

@@ -13,6 +13,7 @@ public struct TrackRecordDTO: Codable, Identifiable, Hashable {
     public let art_url: String?
     public let is_upload: Bool
     public let liked_at: Int64?
+    public var loved_at: Int64? = nil
     public let first_seen_at: Int64
     public let play_count: UInt32
     public let skip_count: UInt32
@@ -75,6 +76,30 @@ public struct TrackInputDTO: Codable, Hashable {
     public var artist_id: String? = nil
     /// The first credited artist's name, where the credit's runs told it.
     public var first_artist: String? = nil
+}
+
+public struct PlayEventSyncDTO: Codable, Identifiable, Hashable {
+    public var id: String { "\(video_id)-\(at)" }
+    public let video_id: String
+    public let title: String
+    public let artist: String
+    public let album: String?
+    public let duration_secs: UInt32?
+    public let art_url: String?
+    public let is_upload: Bool
+    public let at: Int64
+
+    public func toTrackInput() -> TrackInputDTO {
+        TrackInputDTO(
+            video_id: video_id,
+            title: title,
+            artist: artist,
+            album: album,
+            duration_secs: duration_secs,
+            art_url: art_url,
+            is_upload: is_upload
+        )
+    }
 }
 
 public struct PreferredArtistDTO: Codable, Hashable {
@@ -330,7 +355,8 @@ public final class YtmCoreStore: ObservableObject {
     /// The albums known, the library's saved ones first.
     @Published public private(set) var savedAlbums: [SavedAlbumDTO] = []
     @Published public private(set) var albumLists: [AlbumListDTO] = []
-    @Published public private(set) var listenLater: [ListenLaterItemDTO] = [] {
+    @Published public private(set) var listenLater: [ListenLaterItemDTO] = []
+    @Published public private(set) var recentHistory: [PlayEventSyncDTO] = [] {
         didSet { rebuildListenLaterIndex() }
     }
     @Published public private(set) var localHome: LocalHomeDTO = .empty
@@ -790,10 +816,79 @@ public final class YtmCoreStore: ObservableObject {
 
     // MARK: - Listen Later
 
+    public func refreshRecentHistory() {
+        guard let handle else { return }
+        recentHistory = decodeJSON([PlayEventSyncDTO].self, ytm_core_recent_history_json(handle, 40)) ?? []
+    }
+
+    public func setLoved(_ input: TrackInputDTO, loved: Bool) {
+        guard let handle,
+              let data = try? encoder.encode(input),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        _ = json.withCString { ytm_core_set_loved_json(handle, $0, loved) }
+        // Update in-memory cache immediately for 0ms UI feedback!
+        let now = Int64(Date().timeIntervalSince1970)
+        if let idx = tracks.firstIndex(where: { $0.video_id == input.video_id }) {
+            let old = tracks[idx]
+            let updated = TrackRecordDTO(
+                video_id: old.video_id, title: old.title, artist: old.artist, album: old.album,
+                duration_secs: old.duration_secs, art_url: old.art_url, is_upload: old.is_upload,
+                liked_at: loved ? (old.liked_at ?? now) : old.liked_at, loved_at: loved ? now : nil,
+                first_seen_at: old.first_seen_at, play_count: old.play_count, skip_count: old.skip_count,
+                last_played_at: old.last_played_at, release_year: old.release_year, bpm: old.bpm,
+                musical_key: old.musical_key, beat_offset_ms: old.beat_offset_ms, outro_cue_ms: old.outro_cue_ms,
+                intro_cue_ms: old.intro_cue_ms, source: old.source, spotify_uri: old.spotify_uri,
+                artist_id: old.artist_id, first_artist: old.first_artist, energy: old.energy, bass: old.bass
+            )
+            tracks[idx] = updated
+            tracksById[old.video_id] = updated
+        } else if loved {
+            var rec = TrackRecordDTO(queued: input)
+            rec.loved_at = now
+            tracks.append(rec)
+            tracksById[rec.video_id] = rec
+        }
+        scheduleRefresh()
+        onLightSyncChanged?()
+    }
+
+    /// Optimistically flip liked_at in memory so the heart updates in 0ms without waiting for SQLite reload.
+    public func optimisticSetLiked(_ input: TrackInputDTO, liked: Bool) {
+        let now = Int64(Date().timeIntervalSince1970)
+        if let idx = tracks.firstIndex(where: { $0.video_id == input.video_id }) {
+            let old = tracks[idx]
+            let updated = TrackRecordDTO(
+                video_id: old.video_id, title: old.title, artist: old.artist, album: old.album,
+                duration_secs: old.duration_secs, art_url: old.art_url, is_upload: old.is_upload,
+                liked_at: liked ? (old.liked_at ?? now) : nil, loved_at: liked ? old.loved_at : nil,
+                first_seen_at: old.first_seen_at, play_count: old.play_count, skip_count: old.skip_count,
+                last_played_at: old.last_played_at, release_year: old.release_year, bpm: old.bpm,
+                musical_key: old.musical_key, beat_offset_ms: old.beat_offset_ms, outro_cue_ms: old.outro_cue_ms,
+                intro_cue_ms: old.intro_cue_ms, source: old.source, spotify_uri: old.spotify_uri,
+                artist_id: old.artist_id, first_artist: old.first_artist, energy: old.energy, bass: old.bass
+            )
+            tracks[idx] = updated
+            tracksById[old.video_id] = updated
+        } else if liked {
+            let rec = TrackRecordDTO(
+                video_id: input.video_id, title: input.title, artist: input.artist, album: input.album,
+                duration_secs: input.duration_secs, art_url: input.art_url, is_upload: input.is_upload,
+                liked_at: now, loved_at: nil, first_seen_at: now, play_count: 0, skip_count: 0,
+                last_played_at: nil, release_year: nil, bpm: nil, musical_key: nil, beat_offset_ms: nil,
+                outro_cue_ms: nil, intro_cue_ms: nil, source: "ytm", spotify_uri: nil,
+                artist_id: input.artist_id, first_artist: input.first_artist, energy: nil, bass: nil
+            )
+            tracks.append(rec)
+            tracksById[rec.video_id] = rec
+        }
+    }
+
     public func refreshListenLater() {
         guard let handle else { return }
         listenLater = decodeJSON([ListenLaterItemDTO].self, ytm_core_list_listen_later_json(handle)) ?? []
         refreshLocalHome()
+        refreshRecentHistory()
         onListenLaterChanged?(listenLater)
     }
 
@@ -1055,7 +1150,9 @@ public final class YtmCoreStore: ObservableObject {
               let json = String(data: data, encoding: .utf8)
         else { return }
         _ = json.withCString { ytm_core_record_play_json(handle, $0) }
+        refreshRecentHistory()
         scheduleRefresh()
+        onLightSyncChanged?()
     }
 
     public func recordSkip(_ input: TrackInputDTO) {

@@ -1218,6 +1218,14 @@ impl App {
         }
         let library_db = crate::library_db::LibraryDb::open(backend.data_dir())
             .expect("opening local library.db");
+        // Auto-restore / merge from iCloud Drive backup so play history & library metadata survive local file deletion.
+        if let Some(icloud_path) = Self::icloud_backup_path()
+            && let Ok(text) = std::fs::read_to_string(&icloud_path)
+            && let Ok(snap) = serde_json::from_str::<ytm_core::library_db::SyncSnapshot>(&text)
+        {
+            let _ = library_db.merge_sync_snapshot(&snap);
+        }
+        Self::write_icloud_backup(&library_db);
         crate::display_meta::sync_from_db(&library_db);
         let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
@@ -2028,10 +2036,67 @@ impl App {
         }
     }
 
+    /// iCloud Drive path for automatic library & global play-history backup on macOS.
+    pub(crate) fn icloud_backup_path() -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "macos")]
+        if let Some(dirs) = directories::UserDirs::new() {
+            let root = dirs
+                .home_dir()
+                .join("Library")
+                .join("Mobile Documents")
+                .join("com~apple~CloudDocs");
+            if root.exists() {
+                return Some(root.join("Peach Music").join("library-sync.json"));
+            }
+        }
+        None
+    }
+
+    /// Atomically persist a full library & play-history snapshot to iCloud Drive in the background.
+    pub(crate) fn write_icloud_backup(db: &crate::library_db::LibraryDb) {
+        let Some(path) = Self::icloud_backup_path() else { return };
+        let Ok(snap) = db.export_sync_snapshot() else { return };
+        let Ok(json) = serde_json::to_vec(&snap) else { return };
+        std::thread::spawn(move || {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        });
+    }
+
     fn accent_color(&self) -> Color32 {
         let c = self.base_accent();
         // A pale cover colour would barely show on light pages: deepen it.
         if theme::light() { theme::deepen(c, theme::bg(), 3.0) } else { c }
+    }
+
+    /// Smoothly interpolated accent colour (~0.35s ease-out) so switching tracks transitions
+    /// the ambient backdrop gradually instead of snapping instantaneously.
+    pub(crate) fn animated_accent(&self, ctx: &egui::Context) -> Color32 {
+        let target = self.accent_color();
+        let target_rgb = [target.r() as f32, target.g() as f32, target.b() as f32];
+        let id = egui::Id::unique("ambient-accent-rgb");
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let cur = ctx.data(|d| d.get_temp::<[f32; 3]>(id)).unwrap_or(target_rgb);
+        let alpha = 1.0 - (-dt / 0.14).exp();
+        let next = [
+            cur[0] + (target_rgb[0] - cur[0]) * alpha,
+            cur[1] + (target_rgb[1] - cur[1]) * alpha,
+            cur[2] + (target_rgb[2] - cur[2]) * alpha,
+        ];
+        let delta = (next[0] - target_rgb[0]).abs().max((next[1] - target_rgb[1]).abs()).max((next[2] - target_rgb[2]).abs());
+        let settled = if delta < 0.6 {
+            target_rgb
+        } else {
+            ctx.request_repaint();
+            next
+        };
+        ctx.data_mut(|d| d.insert_temp(id, settled));
+        Color32::from_rgb(settled[0].round() as u8, settled[1].round() as u8, settled[2].round() as u8)
     }
 
     /// Whether pages draw light: Settings › Appearance › Mode, in any theme.
@@ -2715,16 +2780,12 @@ impl eframe::App for App {
             let tint = tint.or_else(|| ctx.data(|d| d.get_temp::<Color32>(tint_id))).filter(|_| shown > 0.0).map(|c| theme::with_alpha(c, shown));
             if card {
                 let gap = shell::CARD_GAP as i8;
-                let bottom_gap = if floating_bar { 0 } else { gap };
-                let card_cr = if floating_bar {
-                    egui::CornerRadius { nw: shell::CARD_RADIUS as u8, ne: shell::CARD_RADIUS as u8, sw: 0, se: 0 }
-                } else {
-                    egui::CornerRadius::same(shell::CARD_RADIUS as u8)
-                };
-                // Its inner margin: the page's own, and the top bar's row inside the card's top.
+                // Raised content card inset on top, right, and bottom with all four rounded corners
+                // and an elevated drop shadow above the base sidebar chrome (Yardsmith / Weave style).
+                let card_cr = egui::CornerRadius::same(shell::CARD_RADIUS as u8);
                 let inner = egui::Margin { left: PAGE_LEFT, right: 0, top: 8, bottom: 0 };
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::card()).corner_radius(card_cr).outer_margin(egui::Margin { left: 0, right: gap, top: gap, bottom: bottom_gap }).inner_margin(inner))
+                    .frame(egui::Frame::new().fill(theme::card()).corner_radius(card_cr).outer_margin(egui::Margin { left: 0, right: gap, top: gap, bottom: gap }).inner_margin(inner))
                     .show(ui, |ui| {
                         let card = ui.max_rect() + inner;
                         if let Some(slot) = card_shadow {
@@ -2732,11 +2793,11 @@ impl eframe::App for App {
                         }
                         // What the page draws stays on the card.
                         ui.set_clip_rect(card);
-                        // Ambient playing-track gradient wash across the top of the page card (silky & readable).
+                        // Smoothly animated playing-track ambient wash across the top of the raised card.
                         if let Some(c) = tint {
                             ui.painter().rect_filled(card, card_cr, c);
                         } else {
-                            let accent = self.accent_color();
+                            let accent = self.animated_accent(ui.ctx());
                             let wash_h = (card.height() * 0.52).max(260.0);
                             let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));
                             let top_col = theme::with_alpha(accent, if light { 0.12 } else { 0.22 });
@@ -2755,7 +2816,7 @@ impl eframe::App for App {
                         shell::top_bar(self, ui);
                         ui.add_space(6.0);
                         ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("main-page")), |ui| pages::page(self, ui, now));
-                        shell::card_corners(ui, card);
+                        shell::card_corners(self, ui, card);
                     });
             } else {
                 let sheet = app_style.sheet.map_or((Color32::TRANSPARENT, 0), |[a, r]| (theme::glass(a), r as u8));

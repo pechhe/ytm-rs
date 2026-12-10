@@ -61,6 +61,7 @@ struct NowPlayingView: View {
                     let pred = value.predictedEndTranslation.height
                     let isDown = dy > 0 && abs(dy) > abs(value.translation.width) * 1.3
                     if isDown && (dy > 90 || pred > 180) {
+                        Haptics.medium()
                         dismiss()
                     } else {
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -75,7 +76,9 @@ struct NowPlayingView: View {
             let color = await Artwork.url(art, px: Artwork.nowPlayingPx).asyncFlatMap { await ArtworkLoader.shared.backdropColor($0) }
             // A colour worked out after the song changed is the last song's.
             guard !Task.isCancelled, player.currentTrack?.art_url == art else { return }
-            worked = color ?? Self.defaultBackdrop
+            withAnimation(.easeInOut(duration: 0.38)) {
+                worked = color ?? Self.defaultBackdrop
+            }
         }
         .sheet(isPresented: $showMenu, onDismiss: openPendingArtist) {
             if let item = player.currentItem {
@@ -303,7 +306,10 @@ struct NowPlayingView: View {
     }
 
     private func titleRow(_ track: TrackRecordDTO) -> some View {
-        let liked = store.tracks.first { $0.video_id == track.video_id }?.liked_at != nil
+        let rec = store.tracksById[track.video_id]
+        let liked = rec?.liked_at != nil
+        let loved = rec?.loved_at != nil
+        let input = track.toInput()
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
@@ -312,7 +318,8 @@ struct NowPlayingView: View {
                     .minimumScaleFactor(0.75)
                 // The artist opens their page, as in Apple Music.
                 Button {
-                    artistRoute = ArtistRoute.of(track.toInput())
+                    Haptics.tap()
+                    artistRoute = ArtistRoute.of(input)
                 } label: {
                     Text(track.artist)
                         .font(.body)
@@ -320,7 +327,7 @@ struct NowPlayingView: View {
                         .lineLimit(1)
                 }
                 .buttonStyle(.plain)
-                .disabled(ArtistRoute.of(track.toInput()) == nil)
+                .disabled(ArtistRoute.of(input) == nil)
                 .accessibilityHint("Opens the artist's page")
                 if let problem = player.playbackError {
                     ProblemText(text: problem)
@@ -332,23 +339,54 @@ struct NowPlayingView: View {
             }
             Spacer(minLength: 0)
             if client.isSignedIn, !track.video_id.hasPrefix("file://") {
-                Button {
-                    Task { await client.setLiked(track.toInput(), !liked, store: store) }
-                } label: {
-                    Image(systemName: liked ? "heart.fill" : "heart")
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: (liked || loved) ? "heart.fill" : "heart")
                         .font(.title2)
-                        .foregroundStyle(liked ? Color.red : .white)
-                        .frame(width: 44, height: 44)
+                        .foregroundStyle(loved ? Color(red: 1.0, green: 0.32, blue: 0.68) : (liked ? Color.red : .white))
+                        .symbolEffect(.bounce, value: loved ? 2 : (liked ? 1 : 0))
+                    if loved {
+                        Image(systemName: "sparkle")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.yellow)
+                            .offset(x: 5, y: -4)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    // Instant 3-state cycle: Unliked -> Liked -> Loved -> Unliked
+                    if !liked && !loved {
+                        Haptics.medium()
+                        Task { await client.setLiked(input, true, store: store) }
+                    } else if liked && !loved {
+                        Haptics.success()
+                        store.setLoved(input, loved: true)
+                    } else {
+                        Haptics.tap()
+                        store.setLoved(input, loved: false)
+                        Task { await client.setLiked(input, false, store: store) }
+                    }
+                }
+                .onLongPressGesture(minimumDuration: 0.35) {
+                    // Long-press immediately Loves (and likes) the track!
+                    Haptics.success()
+                    store.setLoved(input, loved: true)
+                    if !liked {
+                        Task { await client.setLiked(input, true, store: store) }
+                    }
                 }
                 .padding(.trailing, -8)
-                .accessibilityLabel(liked ? "Remove from Liked Music" : "Like")
+                .accessibilityLabel(loved ? "Loved (tap to unlike)" : (liked ? "Liked (tap to love)" : "Like"))
             }
         }
     }
 
     private var transport: some View {
         HStack {
-            Button { player.toggleShuffle() } label: {
+            Button {
+                Haptics.selection()
+                player.toggleShuffle()
+            } label: {
                 Image(systemName: "shuffle")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(player.shuffleEnabled ? Color.pink : .white)
@@ -356,12 +394,18 @@ struct NowPlayingView: View {
             }
             .accessibilityLabel(player.shuffleEnabled ? "Shuffle on" : "Shuffle off")
             Spacer()
-            Button { player.previous() } label: {
+            Button {
+                Haptics.tap()
+                player.previous()
+            } label: {
                 Image(systemName: "backward.end.fill").font(.title).frame(width: 52, height: 52)
             }
             .accessibilityLabel("Previous")
             Spacer()
-            Button { player.togglePlayPause() } label: {
+            Button {
+                Haptics.medium()
+                player.togglePlayPause()
+            } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 30, weight: .bold))
                     .foregroundStyle(.black)
@@ -370,12 +414,18 @@ struct NowPlayingView: View {
             }
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
             Spacer()
-            Button { player.next(manual: true) } label: {
+            Button {
+                Haptics.tap()
+                player.next(manual: true)
+            } label: {
                 Image(systemName: "forward.end.fill").font(.title).frame(width: 52, height: 52)
             }
             .accessibilityLabel("Next")
             Spacer()
-            Button { player.cycleRepeat() } label: {
+            Button {
+                Haptics.selection()
+                player.cycleRepeat()
+            } label: {
                 Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(player.repeatMode == .off ? .white : Color.pink)
@@ -459,9 +509,15 @@ struct SeekBar: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged { dragging = min(max(0, $0.location.x / geo.size.width), 1) * duration }
+                        .onChanged {
+                            if dragging == nil { Haptics.selection() }
+                            dragging = min(max(0, $0.location.x / geo.size.width), 1) * duration
+                        }
                         .onEnded { _ in
-                            if let to = dragging { seek(to) }
+                            if let to = dragging {
+                                Haptics.soft()
+                                seek(to)
+                            }
                             dragging = nil
                         },
                     including: known ? .all : .none
@@ -629,18 +685,43 @@ struct DjSheet: View {
 /// it in its part; a swipe takes it out, and Clear empties "Next in queue".
 struct QueueSheet: View {
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var store: YtmCoreStore
+
+    private var globalHistoryItems: [QueueItem] {
+        let currentId = player.currentTrack?.video_id
+        var seen = Set<String>()
+        if let currentId { seen.insert(currentId) }
+        var out: [QueueItem] = []
+        let sessionHist = Array(player.history.suffix(10))
+        for item in sessionHist {
+            seen.insert(item.track.video_id)
+        }
+        var synced: [QueueItem] = []
+        for ev in store.recentHistory {
+            if seen.insert(ev.video_id).inserted {
+                let rec = store.tracksById[ev.video_id] ?? TrackRecordDTO(queued: ev.toTrackInput())
+                synced.append(QueueItem(rec))
+                if synced.count >= 10 { break }
+            }
+        }
+        out.append(contentsOf: synced.reversed())
+        out.append(contentsOf: sessionHist)
+        return out
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                if !player.history.isEmpty {
+                let hist = globalHistoryItems
+                if !hist.isEmpty {
                     Section("History") {
-                        ForEach(Array(player.history.suffix(15))) { item in
+                        ForEach(hist) { item in
                             SongRow(track: item.track, origin: item.origin)
-                                .opacity(0.48)
+                                .opacity(0.46)
                                 .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
                                 .listRowSeparator(.hidden)
                                 .songRowActions(item.track.toInput(), from: item.origin) {
+                                    Haptics.tap()
                                     player.playList([item], startAt: 0, context: .named("History"))
                                     return nil
                                 }

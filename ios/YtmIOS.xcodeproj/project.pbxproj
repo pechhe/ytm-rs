@@ -23,6 +23,7 @@
 		A10000E70000000000000001 /* OnDemandRadio.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E70000000000000001 /* OnDemandRadio.swift */; };
 		A10000E80000000000000001 /* CommentsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E80000000000000001 /* CommentsSheet.swift */; };
 		A10000E90000000000000001 /* AmbientBackdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E90000000000000001 /* AmbientBackdrop.swift */; };
+		A10000EA0000000000000001 /* Haptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000EA0000000000000001 /* Haptics.swift */; };
 		A10000010000000000000001 /* YtmCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* YtmCoreBridge.swift */; };
 		A10000020000000000000001 /* YTMClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* YTMClient.swift */; };
 		A100000A0000000000000001 /* YTMAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* YTMAPI.swift */; };
@@ -106,6 +107,7 @@
 		A20000E70000000000000001 /* OnDemandRadio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/OnDemandRadio.swift; sourceTree = "<group>"; };
 		A20000E80000000000000001 /* CommentsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/CommentsSheet.swift; sourceTree = "<group>"; };
 		A20000E90000000000000001 /* AmbientBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/AmbientBackdrop.swift; sourceTree = "<group>"; };
+		A20000EA0000000000000001 /* Haptics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Haptics.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* YtmIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = YtmIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000010000000000000001 /* YtmCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YtmCoreBridge.swift; sourceTree = "<group>"; };
 		A20000020000000000000001 /* YTMClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YTMClient.swift; sourceTree = "<group>"; };
@@ -227,6 +229,7 @@
 				A20000E50000000000000001 /* LabelView.swift */,
 				A20000E80000000000000001 /* CommentsSheet.swift */,
 				A20000E90000000000000001 /* AmbientBackdrop.swift */,
+				A20000EA0000000000000001 /* Haptics.swift */,
 				A20000060000000000000001 /* SmartPlaylistsView.swift */,
 				A20000070000000000000001 /* SearchView.swift */,
 				A20000500000000000000001 /* HomeView.swift */,
@@ -381,6 +384,7 @@
 				A10000E70000000000000001 /* OnDemandRadio.swift in Sources */,
 				A10000E80000000000000001 /* CommentsSheet.swift in Sources */,
 				A10000E90000000000000001 /* AmbientBackdrop.swift in Sources */,
+				A10000EA0000000000000001 /* Haptics.swift in Sources */,
 				A10000060000000000000001 /* SmartPlaylistsView.swift in Sources */,
 				A10000070000000000000001 /* SearchView.swift in Sources */,
 				A10000500000000000000001 /* HomeView.swift in Sources */,

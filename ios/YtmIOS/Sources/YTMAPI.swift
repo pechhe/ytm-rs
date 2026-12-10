@@ -604,46 +604,154 @@ public final class YTMAPI: @unchecked Sendable {
 
     // MARK: - Audio
 
-    /// Where `videoId`'s audio plays from: AAC as HLS (itag 234), from the visionOS
-    /// player, which serves it without a PO token.
-    public func audioURL(videoId: String) async throws -> URL {
-        if lock.withLock({ visitorData == nil }) { _ = try? await readPage() }
-        guard let visitor = lock.withLock({ visitorData }) else { throw YTMError.noVisitor }
-        let ua = Self.webUA
-        var req = URLRequest(url: URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")!)
+    private func extractAudioURL(from json: [String: Any]) async throws -> URL? {
+        let status = json["playabilityStatus"] as? [String: Any]
+        guard status?["status"] as? String == "OK" else { return nil }
+        guard let sd = json["streamingData"] as? [String: Any] else { return nil }
+
+        // 1. Prefer HLS audio-only AAC rendition (itag 234) when present
+        if let master = sd["hlsManifestUrl"] as? String, let masterURL = URL(string: master) {
+            if let (m, _) = try? await session.data(from: masterURL) {
+                let text = String(decoding: m, as: UTF8.self)
+                let renditions = text.split(separator: "\n").map(String.init).filter {
+                    $0.hasPrefix("#EXT-X-MEDIA:") && $0.contains("TYPE=AUDIO") && $0.contains("GROUP-ID=\"234\"") && $0.contains("URI=\"")
+                }
+                let pick = renditions.first { $0.contains("DEFAULT=YES") } ?? renditions.first
+                if let line = pick, let uri = Self.between(line, "URI=\"", "\""), let url = URL(string: uri) {
+                    return url
+                }
+            }
+            return masterURL
+        }
+
+        // 2. Direct unscrambled AAC / MP4 / M4A adaptiveFormats (how YouTube Music serves private uploads!)
+        let formats = (sd["adaptiveFormats"] as? [[String: Any]] ?? []) + (sd["formats"] as? [[String: Any]] ?? [])
+        let preferredItags = [141, 140, 139]
+        for itag in preferredItags {
+            if let f = formats.first(where: { ($0["itag"] as? Int) == itag && ($0["url"] as? String) != nil }),
+               let raw = f["url"] as? String, let u = URL(string: raw) {
+                return u
+            }
+        }
+        if let f = formats.first(where: {
+            let mime = ($0["mimeType"] as? String) ?? ""
+            return (mime.hasPrefix("audio/mp4") || mime.hasPrefix("audio/mpeg") || mime.hasPrefix("audio/aac")) && ($0["url"] as? String) != nil
+        }), let raw = f["url"] as? String, let u = URL(string: raw) {
+            return u
+        }
+        return nil
+    }
+
+    private func playerRequest(
+        videoId: String,
+        origin: String,
+        clientNameHeader: String,
+        clientVersion: String,
+        clientObj: [String: Any],
+        userAgent: String,
+        authenticated: Bool
+    ) async throws -> [String: Any] {
+        var req = URLRequest(url: URL(string: "\(origin)/youtubei/v1/player?prettyPrint=false")!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        req.setValue("101", forHTTPHeaderField: "X-YouTube-Client-Name")
-        req.setValue("1.02", forHTTPHeaderField: "X-YouTube-Client-Version")
-        req.setValue(visitor, forHTTPHeaderField: "X-Goog-Visitor-Id")
-        req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
-        let client: [String: Any] = [
-            "clientName": "VISIONOS", "clientVersion": "1.02", "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
-            "userAgent": ua, "osName": "visionOS", "osVersion": "26.5.23O471", "hl": "en", "gl": "GB", "visitorData": visitor,
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["videoId": videoId, "contentCheckOk": true, "racyCheckOk": true, "context": ["client": client]])
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(clientNameHeader, forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue(origin, forHTTPHeaderField: "Origin")
+        req.setValue(origin, forHTTPHeaderField: "X-Origin")
+
+        let (visitor, signedCookie, authUser, page) = lock.withLock { (visitorData, cookie, sessionIndex, pageId) }
+        if let visitor { req.setValue(visitor, forHTTPHeaderField: "X-Goog-Visitor-Id") }
+        if authenticated, let c = signedCookie {
+            req.setValue(c, forHTTPHeaderField: "Cookie")
+            if let auth = Self.authorization(cookie: c, origin: origin) {
+                req.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+            req.setValue(String(authUser), forHTTPHeaderField: "X-Goog-AuthUser")
+            if let page { req.setValue(page, forHTTPHeaderField: "X-Goog-PageId") }
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "videoId": videoId,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": ["client": clientObj],
+        ])
         let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else { throw YTMError.http(code) }
-        let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        let status = json["playabilityStatus"] as? [String: Any]
-        guard status?["status"] as? String == "OK" else {
-            throw YTMError.unplayable((status?["reason"] as? String) ?? "YouTube Music won't play this song.")
+        return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    /// Where `videoId`'s audio plays from.
+    /// Public tracks use the fast unauthenticated visionOS client; private uploads,
+    /// age-restricted tracks, and Premium-only tracks fall back seamlessly to authenticated
+    /// visionOS, iOS Music, and Web Music players (supporting both HLS and direct AAC streams).
+    public func audioURL(videoId: String) async throws -> URL {
+        if lock.withLock({ visitorData == nil }) { _ = try? await readPage() }
+        let (visitor, hasCookie, webVer) = lock.withLock { (visitorData, cookie != nil, clientVersion) }
+        guard let visitor else { throw YTMError.noVisitor }
+        let ua = Self.webUA
+        let visionClient: [String: Any] = [
+            "clientName": "VISIONOS", "clientVersion": "1.02", "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+            "userAgent": ua, "osName": "visionOS", "osVersion": "26.5.23O471", "hl": "en", "gl": "GB", "visitorData": visitor,
+        ]
+
+        // 1. Fast path: unauthenticated visionOS (public catalogue)
+        var lastReason: String?
+        if let json = try? await playerRequest(
+            videoId: videoId, origin: "https://www.youtube.com",
+            clientNameHeader: "101", clientVersion: "1.02",
+            clientObj: visionClient, userAgent: ua, authenticated: false
+        ) {
+            if let url = try await extractAudioURL(from: json) { return url }
+            lastReason = (json["playabilityStatus"] as? [String: Any])?["reason"] as? String
         }
-        guard let master = (json["streamingData"] as? [String: Any])?["hlsManifestUrl"] as? String, let masterURL = URL(string: master) else {
-            throw YTMError.unplayable("No audio for this song.")
+
+        // 2. Signed-in fallbacks (private YouTube Music uploads, Premium-only, age-restricted)
+        if hasCookie {
+            // 2a. Authenticated visionOS on music.youtube.com & www.youtube.com
+            for origin in ["https://music.youtube.com", "https://www.youtube.com"] {
+                if let json = try? await playerRequest(
+                    videoId: videoId, origin: origin,
+                    clientNameHeader: "101", clientVersion: "1.02",
+                    clientObj: visionClient, userAgent: ua, authenticated: true
+                ), let url = try await extractAudioURL(from: json) {
+                    return url
+                }
+            }
+
+            // 2b. Authenticated IOS_MUSIC (native iOS YouTube Music client — returns HLS or direct AAC for uploads!)
+            let iosMusicUA = "com.google.ios.youtubemusic/7.27 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)"
+            let iosMusicClient: [String: Any] = [
+                "clientName": "IOS_MUSIC", "clientVersion": "7.27",
+                "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+                "osName": "iPhone", "osVersion": "18.3.1.22D72",
+                "hl": "en", "gl": "GB", "visitorData": visitor,
+            ]
+            if let json = try? await playerRequest(
+                videoId: videoId, origin: "https://music.youtube.com",
+                clientNameHeader: "26", clientVersion: "7.27",
+                clientObj: iosMusicClient, userAgent: iosMusicUA, authenticated: true
+            ), let url = try await extractAudioURL(from: json) {
+                return url
+            }
+
+            // 2c. Authenticated WEB_REMIX fallback
+            let webClient: [String: Any] = [
+                "clientName": "WEB_REMIX", "clientVersion": webVer,
+                "hl": "en", "gl": "GB", "visitorData": visitor,
+            ]
+            if let json = try? await playerRequest(
+                videoId: videoId, origin: "https://music.youtube.com",
+                clientNameHeader: "67", clientVersion: webVer,
+                clientObj: webClient, userAgent: ua, authenticated: true
+            ) {
+                if let url = try await extractAudioURL(from: json) { return url }
+                lastReason = (json["playabilityStatus"] as? [String: Any])?["reason"] as? String ?? lastReason
+            }
         }
-        let (m, _) = try await session.data(from: masterURL)
-        let text = String(decoding: m, as: UTF8.self)
-        // The AAC-LC rendition, the original-language one when a video has dubs.
-        let renditions = text.split(separator: "\n").map(String.init).filter { $0.hasPrefix("#EXT-X-MEDIA:") && $0.contains("TYPE=AUDIO") && $0.contains("GROUP-ID=\"234\"") && $0.contains("URI=\"") }
-        let pick = renditions.first { $0.contains("DEFAULT=YES") } ?? renditions.first
-        guard let line = pick, let uri = Self.between(line, "URI=\"", "\""), let url = URL(string: uri) else {
-            // Without an audio-only rendition, the whole thing (AVPlayer picks a variant).
-            return masterURL
-        }
-        return url
+
+        throw YTMError.unplayable(lastReason ?? "YouTube Music won't play this song.")
     }
 }
 

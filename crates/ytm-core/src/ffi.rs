@@ -122,6 +122,34 @@ pub unsafe extern "C" fn ytm_core_upsert_track_json(
     h.db.upsert_track(&input, liked).is_ok()
 }
 
+/// Mark a track as loved (or clear loved) from \`TrackInput\` JSON.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_set_loved_json(
+    handle: *const YtmCoreHandle,
+    track_json: *const c_char,
+    loved: bool,
+) -> bool {
+    let (Some(h), Some(json)) = (unsafe { handle.as_ref() }, cstr_to_str(track_json)) else {
+        return false;
+    };
+    let Ok(input) = serde_json::from_str::<TrackInput>(json) else {
+        return false;
+    };
+    h.db.set_loved(&input, loved).is_ok()
+}
+
+/// Recent global play history (newest first, JSON array of \`PlayEventSync\`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_recent_history_json(handle: *const YtmCoreHandle, limit: usize) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    match h.db.recent_play_history(limit.clamp(1, 500)) {
+        Ok(events) => json_c_string(&events),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 /// Increment play_count and update last_played_at for a track (\`TrackInput\` JSON).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_record_play_json(handle: *const YtmCoreHandle, track_json: *const c_char) -> bool {
