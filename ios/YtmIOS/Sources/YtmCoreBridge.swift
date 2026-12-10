@@ -77,6 +77,50 @@ public struct TrackInputDTO: Codable, Hashable {
     public var first_artist: String? = nil
 }
 
+public struct PreferredArtistDTO: Codable, Hashable {
+    public let name: String
+    public let artist_id: String?
+    public let score: Float
+}
+
+public struct LocalHomeDTO: Codable, Equatable {
+    public let jump_back_in: [TrackRecordDTO]
+    public let listen_later: [ListenLaterItemDTO]
+    public let listen_later_total: Int
+    public let forgotten_favorites: [TrackRecordDTO]
+    public let recent_uploads: [TrackRecordDTO]
+    public let preferred_artists: [PreferredArtistDTO]
+
+    public static let empty = LocalHomeDTO(
+        jump_back_in: [],
+        listen_later: [],
+        listen_later_total: 0,
+        forgotten_favorites: [],
+        recent_uploads: [],
+        preferred_artists: []
+    )
+
+    public var isEmpty: Bool {
+        jump_back_in.isEmpty && listen_later.isEmpty && forgotten_favorites.isEmpty && recent_uploads.isEmpty
+    }
+}
+
+public struct TrackDisplayOverrideDTO: Codable, Equatable {
+    public let video_id: String
+    public let title: String?
+    public let artist: String?
+    public let album: String?
+    public let updated_at: Int64
+}
+
+public struct NormalizedTrackDTO: Codable, Equatable {
+    public let title: String
+    public let artist: String
+    public let catalog_number: String?
+    public let uploader_channel: String?
+    public let changed: Bool
+}
+
 public struct PlaylistFolderDTO: Codable, Identifiable, Hashable {
     public let id: String
     public let name: String
@@ -230,9 +274,12 @@ public final class YtmCoreStore: ObservableObject {
     @Published public private(set) var listenLater: [ListenLaterItemDTO] = [] {
         didSet { rebuildListenLaterIndex() }
     }
+    @Published public private(set) var localHome: LocalHomeDTO = .empty
+    @Published public private(set) var displayOverrides: [String: TrackDisplayOverrideDTO] = [:]
     public private(set) var listenLaterUnlistenedCount: Int = 0
     private var listenLaterSongIndex: [String: ListenLaterPresence] = [:]
     private var listenLaterAlbumIndex: [String: ListenLaterPresence] = [:]
+    private var normalizedCache: [String: NormalizedTrackDTO] = [:]
     private var refreshTask: Task<Void, Never>?
     private var refreshRound = 0
     /// Each saved album list's albums now, by its id: worked out off the main thread when
@@ -382,7 +429,93 @@ public final class YtmCoreStore: ObservableObject {
         folders = fetchFolders()
         refreshAlbums()
         refreshListenLater()
+        refreshDisplayOverrides()
+        refreshLocalHome()
         refreshSmartPlaylistPreviews()
+    }
+
+    public func refreshDisplayOverrides() {
+        guard let handle else { return }
+        let list = decodeJSON([TrackDisplayOverrideDTO].self, ytm_core_list_display_overrides_json(handle)) ?? []
+        var map: [String: TrackDisplayOverrideDTO] = [:]
+        map.reserveCapacity(list.count)
+        for item in list { map[item.video_id] = item }
+        displayOverrides = map
+    }
+
+    public func refreshLocalHome() {
+        let now = Int64(Date().timeIntervalSince1970)
+        Task {
+            let lh = await offMain { handle in
+                Self.decodeCore(LocalHomeDTO.self, ytm_core_local_home_json(handle, now))
+            }
+            if let lh, lh != localHome { localHome = lh }
+        }
+    }
+
+    public func displayTitle(for song: TrackInputDTO) -> String {
+        if let ov = displayOverrides[song.video_id]?.title, !ov.isEmpty { return ov }
+        return normalized(for: song)?.title ?? song.title
+    }
+
+    public func displayArtist(for song: TrackInputDTO) -> String {
+        if let ov = displayOverrides[song.video_id]?.artist, !ov.isEmpty { return ov }
+        return normalized(for: song)?.artist ?? song.artist
+    }
+
+    public func displayAlbum(for song: TrackInputDTO) -> String? {
+        if let ov = displayOverrides[song.video_id]?.album, !ov.isEmpty { return ov }
+        return song.album
+    }
+
+    private func normalized(for song: TrackInputDTO) -> NormalizedTrackDTO? {
+        let hasAlbum = song.album?.isEmpty == false
+        // Fast path: official album tracks without brackets or " - " rarely need normalization.
+        if hasAlbum && !song.title.contains("[") && !song.title.contains("(") && !song.title.contains(" - ") {
+            return nil
+        }
+        let key = "\(song.title)|\(song.artist)|\(hasAlbum)"
+        if let cached = normalizedCache[key] {
+            return cached.changed ? cached : nil
+        }
+        let ptr = song.title.withCString { t in
+            song.artist.withCString { a in
+                ytm_core_normalize_track_json(t, a, hasAlbum)
+            }
+        }
+        guard let parsed = decodeJSON(NormalizedTrackDTO.self, ptr) else { return nil }
+        if normalizedCache.count > 1000 { normalizedCache.removeAll(keepingCapacity: true) }
+        normalizedCache[key] = parsed
+        return parsed.changed ? parsed : nil
+    }
+
+    public func setDisplayOverride(videoId: String, title: String?, artist: String?, album: String?) {
+        guard let handle else { return }
+        _ = videoId.withCString { vid in
+            let call: (UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Bool = { t, a, al in
+                ytm_core_set_display_override(handle, vid, t, a, al)
+            }
+            let t = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let a = artist?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let al = album?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return withOptionalCString(t) { tp in
+                withOptionalCString(a) { ap in
+                    withOptionalCString(al) { alp in call(tp, ap, alp) }
+                }
+            }
+        }
+        refreshDisplayOverrides()
+    }
+
+    public func clearDisplayOverride(videoId: String) {
+        guard let handle else { return }
+        _ = videoId.withCString { ytm_core_clear_display_override(handle, $0) }
+        refreshDisplayOverrides()
+    }
+
+    private func withOptionalCString<R>(_ string: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
+        guard let string, !string.isEmpty else { return body(nil) }
+        return string.withCString { body($0) }
     }
 
     /// Coalesced off-main reload used after routine writes (play/skip/upsert) so rapid
@@ -394,18 +527,26 @@ public final class YtmCoreStore: ObservableObject {
         refreshTask = Task {
             try? await Task.sleep(nanoseconds: 60_000_000)
             guard !Task.isCancelled else { return }
-            let fetched = await offMain { handle -> ([TrackRecordDTO], [SmartPlaylistDTO], [PlaylistFolderDTO], [ListenLaterItemDTO])? in
+            let now = Int64(Date().timeIntervalSince1970)
+            let fetched = await offMain { handle -> ([TrackRecordDTO], [SmartPlaylistDTO], [PlaylistFolderDTO], [ListenLaterItemDTO], LocalHomeDTO, [TrackDisplayOverrideDTO])? in
                 let t = Self.decodeCore([TrackRecordDTO].self, ytm_core_all_tracks_json(handle)) ?? []
                 let sp = Self.decodeCore([SmartPlaylistDTO].self, ytm_core_list_smart_playlists_json(handle)) ?? []
                 let fl = Self.decodeCore([PlaylistFolderDTO].self, ytm_core_list_folders_json(handle)) ?? []
                 let ll = Self.decodeCore([ListenLaterItemDTO].self, ytm_core_list_listen_later_json(handle)) ?? []
-                return (t, sp, fl, ll)
+                let lh = Self.decodeCore(LocalHomeDTO.self, ytm_core_local_home_json(handle, now)) ?? .empty
+                let ov = Self.decodeCore([TrackDisplayOverrideDTO].self, ytm_core_list_display_overrides_json(handle)) ?? []
+                return (t, sp, fl, ll, lh, ov)
             }
-            guard !Task.isCancelled, round == refreshRound, let (t, sp, fl, ll) = fetched else { return }
+            guard !Task.isCancelled, round == refreshRound, let (t, sp, fl, ll, lh, ov) = fetched else { return }
             if tracks != t { tracks = t }
             if smartPlaylists != sp { smartPlaylists = sp }
             if folders != fl { folders = fl }
             if listenLater != ll { listenLater = ll }
+            if localHome != lh { localHome = lh }
+            var ovMap: [String: TrackDisplayOverrideDTO] = [:]
+            ovMap.reserveCapacity(ov.count)
+            for item in ov { ovMap[item.video_id] = item }
+            if displayOverrides != ovMap { displayOverrides = ovMap }
             refreshAlbums()
             refreshSmartPlaylistPreviews()
         }

@@ -5,6 +5,8 @@ import SwiftUI
 /// artist, and songs in columns (Quick picks). More shelves load as the end comes into view.
 struct HomeView: View {
     @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var player: DjAudioEngine
     @State private var path = NavigationPath()
     @State private var showingSettings = false
     @State private var showingSignIn = false
@@ -33,9 +35,17 @@ struct HomeView: View {
         if client.isSignedIn {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 28) {
-                    if !client.homeChips.isEmpty {
-                        HomeChips(chips: client.homeChips, loading: client.homeFiltering) { chip in
-                            await client.loadHome(chipParams: chip.params)
+                    if !chipSelected && !store.localHome.isEmpty {
+                        localYourMusic
+                    }
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Discover")
+                            .font(.title2.bold())
+                            .padding(.horizontal, 16)
+                        if !client.homeChips.isEmpty {
+                            HomeChips(chips: client.homeChips, loading: client.homeFiltering) { chip in
+                                await client.loadHome(chipParams: chip.params)
+                            }
                         }
                     }
                     feed
@@ -43,7 +53,10 @@ struct HomeView: View {
                 .padding(.top, 4)
                 .padding(.bottom, 20)
             }
-            .refreshable { await client.refreshHome() }
+            .refreshable {
+                store.refreshLocalHome()
+                await client.refreshHome()
+            }
             .areaList()
         } else {
             ContentUnavailableView {
@@ -57,6 +70,66 @@ struct HomeView: View {
         }
     }
 
+    private var chipSelected: Bool {
+        client.homeChips.contains { $0.selected }
+    }
+
+    @ViewBuilder private var localYourMusic: some View {
+        let lh = store.localHome
+        VStack(alignment: .leading, spacing: 24) {
+            Text("Your Music")
+                .font(.title2.bold())
+                .padding(.horizontal, 16)
+
+            if !lh.jump_back_in.isEmpty {
+                LocalTrackShelf(title: "Jump back in", tracks: lh.jump_back_in)
+            }
+
+            if !lh.listen_later.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Listen Later (\(lh.listen_later_total))")
+                            .font(.title3.bold())
+                        Spacer()
+                        NavigationLink("See All") { ListenLaterView() }
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 16)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 14) {
+                            ForEach(lh.listen_later) { item in
+                                if item.kind == .album {
+                                    NavigationLink(value: item.albumSongRoute()) {
+                                        LocalListenLaterCard(item: item)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    Button {
+                                        if let rec = store.ensureRecord(for: item.toTrackInput()) {
+                                            player.playList([rec], startAt: 0, context: .named("Listen Later"))
+                                        }
+                                    } label: {
+                                        LocalListenLaterCard(item: item)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+            }
+
+            if !lh.forgotten_favorites.isEmpty {
+                LocalTrackShelf(title: "Forgotten favorites", tracks: lh.forgotten_favorites)
+            }
+
+            if !lh.recent_uploads.isEmpty {
+                LocalTrackShelf(title: "Recent uploads & grabs", tracks: lh.recent_uploads)
+            }
+        }
+    }
+
     /// Under the chips: the shelves (with why Home didn't load again over them, if it
     /// didn't), or why there are none, or their shapes while the first load comes.
     @ViewBuilder private var feed: some View {
@@ -64,7 +137,7 @@ struct HomeView: View {
             if let error = client.homeError {
                 HomeErrorBanner(message: error) { await client.refreshHome() }
             }
-            ForEach(client.homeShelves) { shelf in
+            ForEach(client.homeShelves.filter { !( !chipSelected && !store.localHome.jump_back_in.isEmpty && $0.title == "Listen again" ) }) { shelf in
                 HomeShelfView(shelf: shelf)
             }
             .opacity(client.homeFiltering ? 0.4 : 1)
@@ -411,5 +484,64 @@ private struct HomePlaceholder: View {
         .clipped()
         .accessibilityElement()
         .accessibilityLabel("Loading Home")
+    }
+}
+
+
+private struct LocalTrackShelf: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var player: DjAudioEngine
+    let title: String
+    let tracks: [TrackRecordDTO]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.title3.bold())
+                .padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                        let input = track.toInput()
+                        Button {
+                            player.playList(tracks, startAt: idx, context: .named(title))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: 136, corner: 10)
+                                Text(store.displayTitle(for: input))
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(store.displayArtist(for: input))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 136, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu { SongMenuItems(track: input, origin: nil) }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+}
+
+private struct LocalListenLaterCard: View {
+    let item: ListenLaterItemDTO
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ArtworkView(url: item.art_url, placeholder: item.kind == .album ? "opticaldisc" : "music.note", size: 136, corner: 10)
+            Text(item.title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Text(item.artist)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(width: 136, alignment: .leading)
     }
 }

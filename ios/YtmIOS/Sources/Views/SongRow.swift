@@ -3,8 +3,10 @@ import SwiftUI
 /// A song in a list: cover, title and artist, and its menu at the end. The song playing
 /// now has moving bars over its cover.
 struct SongRow: View {
+    @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var player: DjAudioEngine
     let song: TrackInputDTO
+    @State private var editingInfo = false
     /// Tempo and key, where the song's been analyzed for DJ mixing.
     var tempo: String?
     /// The playlist entry the row shows, for its menu's "Remove from this playlist".
@@ -38,7 +40,7 @@ struct SongRow: View {
                     if current { PlayingBars(playing: player.isPlaying) }
                 }
             VStack(alignment: .leading, spacing: 2) {
-                Text(song.title)
+                Text(store.displayTitle(for: song))
                     .font(.body)
                     .lineLimit(1)
                 Text(subtitle)
@@ -50,6 +52,11 @@ struct SongRow: View {
             Spacer(minLength: 8)
             Menu {
                 SongMenuItems(track: song, origin: origin)
+                Button {
+                    editingInfo = true
+                } label: {
+                    Label("Edit Song Info", systemImage: "pencil")
+                }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.body)
@@ -63,10 +70,19 @@ struct SongRow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(current ? .isSelected : [])
+        .sheet(isPresented: $editingInfo) {
+            EditSongInfoSheet(
+                track: song,
+                resolvedTitle: store.displayTitle(for: song),
+                resolvedArtist: store.displayArtist(for: song),
+                resolvedAlbum: store.displayAlbum(for: song) ?? "",
+                hasOverride: store.displayOverrides[song.video_id] != nil
+            )
+        }
     }
 
     private var subtitle: String {
-        [detail ?? song.artist, tempo].compactMap { $0 }.joined(separator: " · ")
+        [detail ?? store.displayArtist(for: song), tempo].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

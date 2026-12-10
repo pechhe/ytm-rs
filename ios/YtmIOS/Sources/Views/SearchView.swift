@@ -6,6 +6,7 @@ struct SearchView: View {
     @EnvironmentObject private var player: DjAudioEngine
     @Environment(\.openArtist) private var openArtist
     @Binding var query: String
+    @State private var labelResults: [LabelHitDTO] = []
 
     private var localMatches: [TrackRecordDTO] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -47,13 +48,37 @@ struct SearchView: View {
                     }
                 }
 
+                if !query.isEmpty, !labelResults.isEmpty {
+                    Section("Record Labels") {
+                        ForEach(labelResults) { label in
+                            NavigationLink {
+                                LabelDetailView(hit: label)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.secondary.opacity(0.14))
+                                            .frame(width: 44, height: 44)
+                                        Image(systemName: "opticaldisc")
+                                            .font(.title3)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(label.name).font(.body.weight(.medium)).lineLimit(1)
+                                        Text(label.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if !query.isEmpty, !client.searchResults.isEmpty {
                     Section("YouTube Music") {
                         ForEach(client.searchResults, id: \.video_id) { item in
                             SongRow(song: item)
                                 .songRowActions(item) {
-                                    store.upsertTrack(item, liked: nil)
-                                    guard let rec = store.tracks.first(where: { $0.video_id == item.video_id }) else { return nil }
+                                    guard let rec = store.ensureRecord(for: item) else { return nil }
                                     return player.pick([rec], startAt: 0, context: .search(query))
                                 }
                         }
@@ -71,9 +96,20 @@ struct SearchView: View {
             .areaList()
         }
         // Under the title, always: the tab bar's own search field doesn't show beside the player.
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Songs, artists, uploads")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Songs, artists, labels, uploads")
         .onSubmit(of: .search) {
-            Task { await client.search(query: query) }
+            let q = query
+            Task {
+                async let ytm: Void = client.search(query: q)
+                async let labels = MusicBrainzLabels.search(q)
+                _ = await ytm
+                labelResults = await labels
+            }
+        }
+        .onChange(of: query) { _, newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                labelResults = []
+            }
         }
     }
 }

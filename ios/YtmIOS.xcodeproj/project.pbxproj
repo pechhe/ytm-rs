@@ -18,6 +18,7 @@
 		A10000E20000000000000001 /* AlbumListsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E20000000000000001 /* AlbumListsView.swift */; };
 		A10000E30000000000000001 /* ListenLaterDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E30000000000000001 /* ListenLaterDTO.swift */; };
 		A10000E40000000000000001 /* ListenLaterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E40000000000000001 /* ListenLaterView.swift */; };
+		A10000E50000000000000001 /* LabelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E50000000000000001 /* LabelView.swift */; };
 		A10000010000000000000001 /* YtmCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* YtmCoreBridge.swift */; };
 		A10000020000000000000001 /* YTMClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* YTMClient.swift */; };
 		A100000A0000000000000001 /* YTMAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* YTMAPI.swift */; };
@@ -96,6 +97,7 @@
 		A20000E20000000000000001 /* AlbumListsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/AlbumListsView.swift; sourceTree = "<group>"; };
 		A20000E30000000000000001 /* ListenLaterDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/ListenLaterDTO.swift; sourceTree = "<group>"; };
 		A20000E40000000000000001 /* ListenLaterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/ListenLaterView.swift; sourceTree = "<group>"; };
+		A20000E50000000000000001 /* LabelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/LabelView.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* YtmIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = YtmIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000010000000000000001 /* YtmCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YtmCoreBridge.swift; sourceTree = "<group>"; };
 		A20000020000000000000001 /* YTMClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YTMClient.swift; sourceTree = "<group>"; };
@@ -212,6 +214,7 @@
 				A20000050000000000000001 /* LibraryView.swift */,
 				A20000E20000000000000001 /* AlbumListsView.swift */,
 				A20000E40000000000000001 /* ListenLaterView.swift */,
+				A20000E50000000000000001 /* LabelView.swift */,
 				A20000060000000000000001 /* SmartPlaylistsView.swift */,
 				A20000070000000000000001 /* SearchView.swift */,
 				A20000500000000000000001 /* HomeView.swift */,
@@ -361,6 +364,7 @@
 				A10000050000000000000001 /* LibraryView.swift in Sources */,
 				A10000E20000000000000001 /* AlbumListsView.swift in Sources */,
 				A10000E40000000000000001 /* ListenLaterView.swift in Sources */,
+				A10000E50000000000000001 /* LabelView.swift in Sources */,
 				A10000060000000000000001 /* SmartPlaylistsView.swift in Sources */,
 				A10000070000000000000001 /* SearchView.swift in Sources */,
 				A10000500000000000000001 /* HomeView.swift in Sources */,
