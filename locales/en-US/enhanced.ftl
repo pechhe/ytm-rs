@@ -474,7 +474,6 @@ home-discover = Discover
 home-jump-back-in = Jump back in
 home-forgotten-favorites = Forgotten favorites
 home-recent-uploads = Recent uploads & grabs
-home-open-listen-later = Open Listen Later
 
 # Record labels search & label pages
 labels-section-title = Record labels
