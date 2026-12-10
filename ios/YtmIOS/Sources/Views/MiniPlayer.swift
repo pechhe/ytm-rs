@@ -392,7 +392,7 @@ struct PlayerCard: View {
 /// A thin progress line with times; on the radio, how far behind live; the Mac's, where
 /// it is there.
 struct PlayerProgress: View {
-    @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var clock: PlaybackClock
     @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
@@ -400,7 +400,7 @@ struct PlayerProgress: View {
     var body: some View {
         switch playing {
         case .song:
-            Self.line(position: player.positionSecs, duration: player.durationSecs)
+            Self.line(position: clock.positionSecs, duration: clock.durationSecs)
         case .radio:
             let held = radio.bufferRange.map { Double($0.upperBound - $0.lowerBound) / 1000 } ?? 0
             // Drawn steadied (full while live), gliding between readings; a seek, going live

@@ -519,8 +519,9 @@ struct AlbumListEditorSheet: View {
         return list
     }
 
+    @State private var genres: [String] = []
+
     var body: some View {
-        let genres = store.albumGenres()
         NavigationStack {
             Form {
                 Section {
@@ -604,6 +605,7 @@ struct AlbumListEditorSheet: View {
                 guard !Task.isCancelled else { return }
                 preview = Self.describe(sections, repeating: list.series != nil)
             }
+            .task { genres = store.albumGenres() }
             .navigationTitle(isNew ? "New Smart Album List" : "Edit Smart Album List")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -557,12 +557,16 @@ public final class RadioModel: ObservableObject {
         // Live, as on the Mac: the station's present held back, which runs on smoothly
         // between an HLS station's segments, rather than the newest audio held, which steps.
         let (liveAt, holdBack) = ring.live() ?? (latest.live_ms, 0)
-        bufferRange = span.oldest_ms...max(span.oldest_ms, liveAt)
-        position = current == nil ? nil : span.position_ms
-        let behind = position.map { max(0, liveAt - $0) }
-        behindLive = Double(behind ?? 0) / 1_000
-        if let failure = output.failure { health = .failed(failure) }
-        else {
+        let nextRange = span.oldest_ms...max(span.oldest_ms, liveAt)
+        if bufferRange != nextRange { bufferRange = nextRange }
+        let nextPos = current == nil ? nil : span.position_ms
+        if position != nextPos { position = nextPos }
+        let behind = nextPos.map { max(0, liveAt - $0) }
+        let nextBehind = (Double(behind ?? 0) / 1_000).rounded(.toNearestOrEven)
+        if behindLive != nextBehind { behindLive = nextBehind }
+        if let failure = output.failure {
+            if health != .failed(failure) { health = .failed(failure) }
+        } else {
             switch health {
             case .connecting, .reconnecting:
                 if ring.seek(.max) != lastFailedChunk { health = .ready }
@@ -571,7 +575,8 @@ public final class RadioModel: ObservableObject {
         }
         // Until the output is heard where it was sent, as it was sent.
         let atLive = live.read(behindMs: seeking == nil ? behind : nil, holdBackMs: holdBack, playing: !isPaused)
-        isLive = atLive && current != nil && health == .ready
+        let nextLive = atLive && current != nil && health == .ready
+        if isLive != nextLive { isLive = nextLive }
         // A station's connect burst (Rinse FM sends 16 s) or a reconnection can append
         // seconds ahead of the starting playhead, and the offset then holds: playback
         // doesn't drift. Bring it back to live: at once when it's far out, and when it's
@@ -594,14 +599,16 @@ public final class RadioModel: ObservableObject {
             || seek.at.duration(to: .now) >= .seconds(2) {
             seeking = nil
         }
-        hasAudioLeft = seeking.map { latest.live_ms - $0.to >= Self.endSlackMs }
+        let nextHasAudio = seeking.map { latest.live_ms - $0.to >= Self.endSlackMs }
             ?? Self.audioLeft(behindMs: current == nil ? nil : span.behind_ms,
                               queued: output.buffered, decodable: output.failure == nil)
+        if hasAudioLeft != nextHasAudio { hasAudioLeft = nextHasAudio }
         // Until the output reaches a seek, its playhead is the old one: the bars stay where
         // the seek went.
-        shown = timeline.show(range: span.oldest_ms...max(span.oldest_ms, liveAt), position: seeking == nil ? position : nil,
-                              pinned: isLive, coming: !streamGaveUp, moving: !isPaused && current != nil,
-                              holdsMs: RadioFormat.holdsMs, now: Self.uptime)
+        let nextShown = timeline.show(range: nextRange, position: seeking == nil ? position : nil,
+                                      pinned: isLive, coming: !streamGaveUp, moving: !isPaused && current != nil,
+                                      holdsMs: RadioFormat.holdsMs, now: Self.uptime)
+        if shown != nextShown { shown = nextShown }
         captureIfDue()
         if let station = currentStation { wantShows([station.url]) }
         let heard = HeardKey(song: heardSong?.id, show: heardShow?.start_ms)

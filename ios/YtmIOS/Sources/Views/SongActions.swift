@@ -29,7 +29,7 @@ enum SongActions {
     ) -> [[SongAction]] {
         let local = track.video_id.hasPrefix("file://")
         let online = client.isSignedIn && !local
-        let liked = store.tracks.first { $0.video_id == track.video_id }?.liked_at != nil
+        let liked = store.tracksById[track.video_id]?.liked_at != nil
 
         var account: [SongAction] = []
         if online {
@@ -58,9 +58,7 @@ enum SongActions {
 
         /// The song as the queue holds it, saved to the library first when it isn't (a search result).
         func record() -> TrackRecordDTO? {
-            if let rec = store.tracks.first(where: { $0.video_id == track.video_id }) { return rec }
-            store.upsertTrack(track)
-            return store.tracks.first { $0.video_id == track.video_id }
+            store.ensureRecord(for: track)
         }
         // Queued with the entry it's from, as a play from the playlist is, so its menu
         // there can still take it out.

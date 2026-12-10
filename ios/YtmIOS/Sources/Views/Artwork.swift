@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -74,9 +75,10 @@ final class ArtworkLoader {
         let task = Task<UIImage?, Never>.detached(priority: .userInitiated) {
             guard let (data, response) = try? await URLSession.shared.data(from: url),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                  let image = UIImage(data: data)
+                  let image = Self.decodeDownsampled(data, maxPixelSize: 1024)
             else { return nil }
-            return Self.squared(image).preparingForDisplay() ?? Self.squared(image)
+            let sq = Self.squared(image)
+            return sq.preparingForDisplay() ?? sq
         }
         loading[url] = task
         let image = await task.value
@@ -92,7 +94,27 @@ final class ArtworkLoader {
     /// colour of the same picture at the size already held (`standIn`).
     func backdropColorNow(_ url: URL) -> UIColor? {
         if let hit = colors.object(forKey: url as NSURL) { return hit }
-        return standIn(for: url).map(Self.dominantColor)
+        guard let fallback = standIn(for: url) else { return nil }
+        let color = Self.dominantColor(fallback)
+        colors.setObject(color, forKey: url as NSURL)
+        return color
+    }
+
+    nonisolated private static func decodeDownsampled(_ data: Data, maxPixelSize: Int) -> UIImage? {
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        return UIImage(data: data)
     }
 
     /// The cover's main colour, toned for white text on top of it.

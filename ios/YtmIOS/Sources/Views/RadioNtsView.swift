@@ -21,7 +21,7 @@ struct RadioNtsView: View {
     var body: some View {
         ScrollViewReader { scroll in
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     Text("Infinite Mixtapes").font(.title3.bold())
                     Text("NTS's non-stop themed streams. Rewind them and ask what's playing, as with any station.")
                         .font(.subheadline).foregroundStyle(.secondary)

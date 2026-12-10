@@ -382,9 +382,10 @@ private extension Optional {
 /// This iPhone's song on the seek bar.
 private struct Scrubber: View {
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var clock: PlaybackClock
 
     var body: some View {
-        SeekBar(position: player.positionSecs, duration: player.durationSecs) { player.seek(to: $0) }
+        SeekBar(position: clock.positionSecs, duration: clock.durationSecs) { player.seek(to: $0) }
     }
 }
 

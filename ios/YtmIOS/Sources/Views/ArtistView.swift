@@ -84,7 +84,7 @@ struct ArtistPage: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 hero
                 if let artist {
                     controls(artist)

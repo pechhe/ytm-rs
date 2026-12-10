@@ -17,7 +17,7 @@ struct RadioTapeView: View {
                 controls
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
+                LazyVStack(alignment: .leading, spacing: 26) {
                     if radio.currentStation == nil {
                         Text("Pick a station to start listening. You can rewind up to three hours once it's on.")
                             .font(.subheadline)

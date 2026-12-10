@@ -98,7 +98,6 @@ extension View {
 
 private struct SongRowActions: ViewModifier {
     @EnvironmentObject private var store: YtmCoreStore
-    @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
     let song: TrackInputDTO
     let origin: PlaylistOrigin?
@@ -110,7 +109,6 @@ private struct SongRowActions: ViewModifier {
     @State private var pending: PendingPick?
 
     func body(content: Content) -> some View {
-        let actions = SongActions.groups(for: song, from: origin, store: store, client: client, player: player).flatMap { $0 }
         content
             .contentShape(Rectangle())
             .onTapGesture(perform: pick)
@@ -124,13 +122,27 @@ private struct SongRowActions: ViewModifier {
                 Text("What should “\(pending.item.track.title)” do?")
             }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                swipe(actions.first { $0.id == "next" }, tint: .indigo)
+                Button {
+                    if let rec = store.ensureRecord(for: song) {
+                        player.playNext(rec, from: origin)
+                    }
+                } label: {
+                    Label("Play next", systemImage: "text.insert")
+                }
+                .tint(.indigo)
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                 if let remove {
                     Button(role: .destructive, action: remove) { Label("Remove from queue", systemImage: "trash") }
                 } else {
-                    swipe(actions.first { $0.id == "queue" }, tint: .orange)
+                    Button {
+                        if let rec = store.ensureRecord(for: song) {
+                            player.addToQueue(rec, from: origin)
+                        }
+                    } label: {
+                        Label("Add to queue", systemImage: "text.badge.plus")
+                    }
+                    .tint(.orange)
                 }
             }
             .contextMenu {
@@ -149,13 +161,6 @@ private struct SongRowActions: ViewModifier {
         pending = play()
     }
 
-    @ViewBuilder
-    private func swipe(_ action: SongAction?, tint: Color) -> some View {
-        if let action, case let .run(run) = action.kind {
-            Button(action: run) { Label(action.title, systemImage: action.icon) }
-                .tint(tint)
-        }
-    }
 }
 
 /// A long-pressed song: its cover, large, with its title.

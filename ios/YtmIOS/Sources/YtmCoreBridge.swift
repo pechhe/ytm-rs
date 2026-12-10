@@ -212,13 +212,29 @@ public final class YtmCoreStore: ObservableObject {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    @Published public private(set) var tracks: [TrackRecordDTO] = []
+    @Published public private(set) var tracks: [TrackRecordDTO] = [] {
+        didSet {
+            var map: [String: TrackRecordDTO] = [:]
+            map.reserveCapacity(tracks.count)
+            for t in tracks { map[t.video_id] = t }
+            tracksById = map
+        }
+    }
+    /// O(1) lookup by video_id so rows and action menus never linearly scan `tracks`.
+    public private(set) var tracksById: [String: TrackRecordDTO] = [:]
     @Published public private(set) var smartPlaylists: [SmartPlaylistDTO] = []
     @Published public private(set) var folders: [PlaylistFolderDTO] = []
     /// The albums known, the library's saved ones first.
     @Published public private(set) var savedAlbums: [SavedAlbumDTO] = []
     @Published public private(set) var albumLists: [AlbumListDTO] = []
-    @Published public private(set) var listenLater: [ListenLaterItemDTO] = []
+    @Published public private(set) var listenLater: [ListenLaterItemDTO] = [] {
+        didSet { rebuildListenLaterIndex() }
+    }
+    public private(set) var listenLaterUnlistenedCount: Int = 0
+    private var listenLaterSongIndex: [String: ListenLaterPresence] = [:]
+    private var listenLaterAlbumIndex: [String: ListenLaterPresence] = [:]
+    private var refreshTask: Task<Void, Never>?
+    private var refreshRound = 0
     /// Each saved album list's albums now, by its id: worked out off the main thread when
     /// albums, lists or songs change, so a row or a page only reads them.
     @Published public private(set) var albumSections: [String: [AlbumSectionDTO]] = [:]
@@ -369,6 +385,59 @@ public final class YtmCoreStore: ObservableObject {
         refreshSmartPlaylistPreviews()
     }
 
+    /// Coalesced off-main reload used after routine writes (play/skip/upsert) so rapid
+    /// updates and track transitions never stall scrolling on the main thread.
+    public func scheduleRefresh() {
+        refreshTask?.cancel()
+        refreshRound += 1
+        let round = refreshRound
+        refreshTask = Task {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            let fetched = await offMain { handle -> ([TrackRecordDTO], [SmartPlaylistDTO], [PlaylistFolderDTO], [ListenLaterItemDTO])? in
+                let t = Self.decodeCore([TrackRecordDTO].self, ytm_core_all_tracks_json(handle)) ?? []
+                let sp = Self.decodeCore([SmartPlaylistDTO].self, ytm_core_list_smart_playlists_json(handle)) ?? []
+                let fl = Self.decodeCore([PlaylistFolderDTO].self, ytm_core_list_folders_json(handle)) ?? []
+                let ll = Self.decodeCore([ListenLaterItemDTO].self, ytm_core_list_listen_later_json(handle)) ?? []
+                return (t, sp, fl, ll)
+            }
+            guard !Task.isCancelled, round == refreshRound, let (t, sp, fl, ll) = fetched else { return }
+            if tracks != t { tracks = t }
+            if smartPlaylists != sp { smartPlaylists = sp }
+            if folders != fl { folders = fl }
+            if listenLater != ll { listenLater = ll }
+            refreshAlbums()
+            refreshSmartPlaylistPreviews()
+        }
+    }
+
+    /// Returns the existing library record in O(1), or persists `input` asynchronously and
+    /// returns an immediate in-memory record so queue actions never stall the main thread.
+    public func ensureRecord(for input: TrackInputDTO) -> TrackRecordDTO? {
+        if let existing = tracksById[input.video_id] { return existing }
+        if let handle, let data = try? encoder.encode(input), let json = String(data: data, encoding: .utf8) {
+            _ = json.withCString { ytm_core_upsert_track_json(handle, $0, -1) }
+        }
+        let synthetic = TrackRecordDTO(queued: input)
+        tracksById[input.video_id] = synthetic
+        scheduleRefresh()
+        return synthetic
+    }
+
+    /// Evaluate a smart playlist off the main thread so detail views never block scrolling.
+    public func evaluateSmartPlaylistAsync(_ sp: SmartPlaylistDTO, djOrder: Bool = false, accountScope: String? = nil) async -> [TrackRecordDTO] {
+        guard let json = encodeJSON(sp) else { return [] }
+        return await offMain { handle in
+            let ptr = json.withCString { s in
+                if let accountScope {
+                    return accountScope.withCString { ytm_core_evaluate_smart_playlist_json(handle, s, djOrder, $0) }
+                }
+                return ytm_core_evaluate_smart_playlist_json(handle, s, djOrder, nil)
+            }
+            return Self.decodeCore([TrackRecordDTO].self, ptr) ?? []
+        } ?? []
+    }
+
     // MARK: - Smart playlist previews
 
     /// The account signed in, by its smart playlist scope: its songs are the ones the
@@ -484,22 +553,29 @@ public final class YtmCoreStore: ObservableObject {
         listenLater = decodeJSON([ListenLaterItemDTO].self, ytm_core_list_listen_later_json(handle)) ?? []
     }
 
-    public var listenLaterUnlistenedCount: Int {
-        listenLater.reduce(0) { $0 + ($1.isListened ? 0 : 1) }
+    private func rebuildListenLaterIndex() {
+        var songs: [String: ListenLaterPresence] = [:]
+        var albums: [String: ListenLaterPresence] = [:]
+        var unlistened = 0
+        for item in listenLater {
+            let state: ListenLaterPresence = item.isListened ? .listened : .unlistened
+            if !item.isListened { unlistened += 1 }
+            switch item.kind {
+            case .song: songs[item.item_id] = state
+            case .album: albums[item.item_id] = state
+            }
+        }
+        listenLaterSongIndex = songs
+        listenLaterAlbumIndex = albums
+        listenLaterUnlistenedCount = unlistened
     }
 
     public func listenLaterSongState(_ videoId: String) -> ListenLaterPresence {
-        guard let item = listenLater.first(where: { $0.kind == .song && $0.item_id == videoId }) else {
-            return .notSaved
-        }
-        return item.isListened ? .listened : .unlistened
+        listenLaterSongIndex[videoId] ?? .notSaved
     }
 
     public func listenLaterAlbumState(_ albumId: String) -> ListenLaterPresence {
-        guard let item = listenLater.first(where: { $0.kind == .album && $0.item_id == albumId }) else {
-            return .notSaved
-        }
-        return item.isListened ? .listened : .unlistened
+        listenLaterAlbumIndex[albumId] ?? .notSaved
     }
 
     @discardableResult
@@ -641,7 +717,7 @@ public final class YtmCoreStore: ObservableObject {
             guard let data = try? encoder.encode(input), let json = String(data: data, encoding: .utf8) else { continue }
             _ = json.withCString { ytm_core_upsert_track_json(handle, $0, flag) }
         }
-        refresh()
+        scheduleRefresh()
     }
 
     public func recordPlay(_ input: TrackInputDTO) {
@@ -650,7 +726,7 @@ public final class YtmCoreStore: ObservableObject {
               let json = String(data: data, encoding: .utf8)
         else { return }
         _ = json.withCString { ytm_core_record_play_json(handle, $0) }
-        refresh()
+        scheduleRefresh()
     }
 
     public func recordSkip(_ input: TrackInputDTO) {
@@ -659,7 +735,7 @@ public final class YtmCoreStore: ObservableObject {
               let json = String(data: data, encoding: .utf8)
         else { return }
         _ = json.withCString { ytm_core_record_skip_json(handle, $0) }
-        refresh()
+        scheduleRefresh()
     }
 
     public func upsertSmartPlaylist(_ sp: SmartPlaylistDTO) {

@@ -11,7 +11,7 @@ struct RadioOnAirView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            LazyVStack(alignment: .leading, spacing: 22) {
                 if let station = radio.currentStation {
                     hero(station)
                     if radio.bufferRange != nil {

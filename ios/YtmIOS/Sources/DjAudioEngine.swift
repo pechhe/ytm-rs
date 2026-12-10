@@ -53,8 +53,17 @@ public enum PickChoice {
 /// Plays the queue: the song playing, then "Next in queue" (`upNext`, songs queued by hand)
 /// and "Next from" the list it's playing (`nextFrom`). Their order is the shared model's
 /// (`YtmQueue`, `ytm_core::queue::Queue`), so it's the Mac's, step for step.
+/// High-frequency playback clock isolated from `DjAudioEngine` so 4x/sec ticks
+/// only redraw the seek bar and mini-player progress line, never scrolling lists.
+@MainActor
+public final class PlaybackClock: ObservableObject {
+    @Published public var positionSecs: Double = 0
+    @Published public var durationSecs: Double = 0
+}
+
 @MainActor
 public final class DjAudioEngine: ObservableObject {
+    public let clock = PlaybackClock()
     @Published public private(set) var currentItem: QueueItem?
     /// "Next in queue": songs added by hand (Add to queue, Play next), in their order.
     @Published public private(set) var upNext: [QueueItem] = []
@@ -64,8 +73,23 @@ public final class DjAudioEngine: ObservableObject {
     /// again when repeating all).
     @Published public private(set) var upcomingTrack: TrackRecordDTO?
     @Published public var isPlaying: Bool = false
-    @Published public var positionSecs: Double = 0
-    @Published public var durationSecs: Double = 0
+    public var positionSecs: Double {
+        get { clock.positionSecs }
+        set {
+            if abs(clock.positionSecs - newValue) >= 0.05 || newValue == 0 {
+                clock.positionSecs = newValue
+            }
+        }
+    }
+    public var durationSecs: Double {
+        get { clock.durationSecs }
+        set {
+            if abs(clock.durationSecs - newValue) >= 0.25 || newValue == 0 {
+                clock.durationSecs = newValue
+            }
+        }
+    }
+    private var lastNowPlayingTick: Date = .distantPast
     @Published public var djMixEnabled: Bool = true
     @Published public var djPreset: DjPreset = .blend
     @Published public var activeTransitionPlan: DjTransitionPlanDTO?
@@ -717,7 +741,10 @@ public final class DjAudioEngine: ObservableObject {
                 if self.isPlaying {
                     self.creditListenLaterIfNeeded(token: token, finished: false)
                 }
-                self.updateNowPlayingInfo()
+                let now = Date()
+                if now.timeIntervalSince(self.lastNowPlayingTick) >= 5.0 {
+                    self.updateNowPlayingInfo()
+                }
             }
         }
     }
@@ -810,6 +837,7 @@ public final class DjAudioEngine: ObservableObject {
                 loadLockScreenArt(url)
             }
         }
+        lastNowPlayingTick = Date()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 

@@ -87,9 +87,9 @@ struct SmartPlaylistDetailView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var player: DjAudioEngine
     let playlist: SmartPlaylistDTO
+    @State private var matches: [TrackRecordDTO] = []
 
     var body: some View {
-        let matches = store.evaluateSmartPlaylist(playlist, djOrder: false, accountScope: client.smartPlaylistAccountScope)
         List {
             if matches.isEmpty {
                 ContentUnavailableView("No Matches", systemImage: "sparkles", description: Text("No songs match these rules yet."))
@@ -117,6 +117,9 @@ struct SmartPlaylistDetailView: View {
         // Large, though layout B's area titles are inline.
         .toolbarTitleDisplayMode(.large)
         .areaList()
+        .task(id: "\(playlist.id)-\(playlist.updated_at)-\(store.tracks.count)-\(client.smartPlaylistAccountScope ?? "")") {
+            matches = await store.evaluateSmartPlaylistAsync(playlist, djOrder: false, accountScope: client.smartPlaylistAccountScope)
+        }
     }
 }
 
