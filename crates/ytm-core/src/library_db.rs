@@ -164,6 +164,36 @@ pub struct SyncSnapshot {
     /// Followed/saved record labels (MusicBrainz MBID + metadata).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_labels: Vec<SavedLabel>,
+    /// Synced playlist pins, custom ordering, and first-class labeled group dividers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_layout: Option<LibraryLayout>,
+}
+
+/// A first-class visual divider / labeled group in the Playlists list (not a folder).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistDivider {
+    pub id: String,
+    /// Optional group label (empty = subtle hairline divider; non-empty = labeled group header).
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Synced playlist pins, custom sidebar/library ordering, and labeled group dividers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryLayout {
+    /// Pinned playlist / smart-playlist IDs (synced Mac <-> iOS).
+    #[serde(default)]
+    pub pinned_ids: Vec<String>,
+    /// Ordered top-level keys: playlist ID, smart-playlist ID, "folder:<id>", or "divider:<id>".
+    #[serde(default)]
+    pub order: Vec<String>,
+    /// First-class dividers (unlabeled hairlines or labeled group headers).
+    #[serde(default)]
+    pub dividers: Vec<PlaylistDivider>,
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 /// A followed/saved record label synced across Mac and iOS.
@@ -584,6 +614,12 @@ impl LibraryDb {
                 founded TEXT,
                 disambiguation TEXT,
                 saved_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS library_layout (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                layout_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -2133,18 +2169,26 @@ impl LibraryDb {
             listen_later: self.list_listen_later()?,
             display_overrides: self.list_display_overrides()?,
             saved_labels: self.list_saved_labels()?,
+            library_layout: Some(self.get_library_layout()?),
         })
     }
 
     /// Compact sync snapshot for live Mac <-> iOS Handoff exchange (Listen Later, followed
-    /// labels, display overrides — small enough to fit inside a single encrypted Handoff frame).
+    /// labels, display overrides, folders, pins, custom order & dividers).
     pub fn export_light_sync_snapshot(&self) -> Result<SyncSnapshot> {
+        let layout = self.get_library_layout()?;
         Ok(SyncSnapshot {
             version: 1,
             exported_at: now_unix(),
+            folders: self.list_folders()?,
             listen_later: self.list_listen_later()?,
             saved_labels: self.list_saved_labels()?,
             display_overrides: self.list_display_overrides()?,
+            library_layout: (layout.updated_at > 0
+                || !layout.pinned_ids.is_empty()
+                || !layout.order.is_empty()
+                || !layout.dividers.is_empty())
+            .then_some(layout),
             ..Default::default()
         })
     }
@@ -2405,7 +2449,94 @@ impl LibraryDb {
             }
             tx.commit()?;
         }
+        if let Some(incoming) = &snap.library_layout {
+            let local = self.get_library_layout()?;
+            if incoming.updated_at > local.updated_at
+                || (local.updated_at == 0
+                    && (!incoming.pinned_ids.is_empty()
+                        || !incoming.order.is_empty()
+                        || !incoming.dividers.is_empty()))
+            {
+                self.save_library_layout_exact(incoming)?;
+            }
+        }
         Ok(merged)
+    }
+
+    pub fn get_library_layout(&self) -> Result<LibraryLayout> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<String> = conn
+            .query_row("SELECT layout_json FROM library_layout WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        match row {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(LibraryLayout::default()),
+        }
+    }
+
+    pub fn save_library_layout(&self, layout: &mut LibraryLayout) -> Result<()> {
+        layout.updated_at = now_unix().max(layout.updated_at + 1);
+        self.save_library_layout_exact(layout)
+    }
+
+    fn save_library_layout_exact(&self, layout: &LibraryLayout) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(layout)?;
+        conn.execute(
+            "INSERT INTO library_layout (id, layout_json, updated_at) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET layout_json = excluded.layout_json, updated_at = excluded.updated_at",
+            params![json, layout.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_pinned_playlist(&self, id: &str) -> Result<LibraryLayout> {
+        let mut layout = self.get_library_layout()?;
+        if let Some(pos) = layout.pinned_ids.iter().position(|p| p == id) {
+            layout.pinned_ids.remove(pos);
+        } else {
+            layout.pinned_ids.push(id.to_owned());
+        }
+        self.save_library_layout(&mut layout)?;
+        Ok(layout)
+    }
+
+    pub fn upsert_divider(&self, id: Option<&str>, label: &str) -> Result<(PlaylistDivider, LibraryLayout)> {
+        let mut layout = self.get_library_layout()?;
+        let now = now_unix();
+        let div = if let Some(existing_id) = id
+            && let Some(d) = layout.dividers.iter_mut().find(|d| d.id == existing_id)
+        {
+            d.label = label.trim().to_owned();
+            d.updated_at = now;
+            d.clone()
+        } else {
+            let new_id = id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("div-{}", uuid::Uuid::new_v4()));
+            let d = PlaylistDivider {
+                id: new_id.clone(),
+                label: label.trim().to_owned(),
+                updated_at: now,
+            };
+            layout.dividers.push(d.clone());
+            let key = format!("divider:{new_id}");
+            if !layout.order.contains(&key) {
+                layout.order.push(key);
+            }
+            d
+        };
+        self.save_library_layout(&mut layout)?;
+        Ok((div, layout))
+    }
+
+    pub fn delete_divider(&self, id: &str) -> Result<LibraryLayout> {
+        let mut layout = self.get_library_layout()?;
+        layout.dividers.retain(|d| d.id != id);
+        let key = format!("divider:{id}");
+        layout.order.retain(|k| k != &key);
+        self.save_library_layout(&mut layout)?;
+        Ok(layout)
     }
 
     pub fn save_label(&self, label: &SavedLabel) -> Result<()> {

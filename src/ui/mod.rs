@@ -1022,6 +1022,12 @@ pub struct App {
     pub(super) folders_refresh_at: f64,
     pub(super) new_folder_open: bool,
     pub(super) new_folder_name: String,
+    /// Synced playlist pins, custom ordering, and first-class labeled group dividers.
+    pub(super) library_layout: crate::library_db::LibraryLayout,
+    pub(super) new_divider_open: bool,
+    pub(super) new_divider_name: String,
+    pub(super) rename_divider_id: Option<String>,
+    pub(super) rename_divider_name: String,
     /// The Spotify transfer, running on the network runtime.
     transfer: Arc<crate::transfer::Transfer>,
     xfer: transfer::Setup,
@@ -1215,6 +1221,12 @@ impl App {
         crate::display_meta::sync_from_db(&library_db);
         let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
+        let legacy_pinned: Vec<String> = get("pinned_playlists").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        let mut library_layout = library_db.get_library_layout().unwrap_or_default();
+        if library_layout.pinned_ids.is_empty() && !legacy_pinned.is_empty() {
+            library_layout.pinned_ids = legacy_pinned;
+            let _ = library_db.save_library_layout(&mut library_layout);
+        }
         let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());
         crate::grab::browser::start_tracker();
         let mut uploader_ui = uploader_ui::UploaderState::default();
@@ -1344,7 +1356,7 @@ impl App {
             channels_asked: None,
             switching_to: None,
             sidebar_cache: None,
-            pinned: get("pinned_playlists").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+            pinned: library_layout.pinned_ids.clone(),
             resume: get("resume_points").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
             left_from: None,
             picked: false,
@@ -1578,6 +1590,11 @@ impl App {
             folders_refresh_at: 0.0,
             new_folder_open: false,
             new_folder_name: String::new(),
+            library_layout,
+            new_divider_open: false,
+            new_divider_name: String::new(),
+            rename_divider_id: None,
+            rename_divider_name: String::new(),
             transfer: transfer_handle,
             xfer: Default::default(),
             recognize: crate::recognize::Recognizer::new(),
@@ -2529,9 +2546,18 @@ impl eframe::App for App {
             ctx.set_sublayer(nowplaying::layer(), bar);
             bar
         });
-        if !self.fullscreen {
+        let floating_bar = !self.fullscreen && look.chrome.player_bar == crate::preset::PlayerBar::Floating;
+        if floating_bar {
+            // Content and sidebar extend all the way to the bottom edge underneath the floating Liquid Glass pill bar.
+            let [x, y] = look.chrome.bar_margin;
+            let h = look.chrome.bar_height;
+            floating_slot = Some(egui::Rect::from_min_max(
+                egui::pos2(screen.left() + x, screen.bottom() - h - y),
+                egui::pos2(screen.right() - x, screen.bottom() - y),
+            ));
+        } else if !self.fullscreen {
             let pages = theme::set_mode(&ctx, bar_light);
-            let floating = look.chrome.player_bar == crate::preset::PlayerBar::Floating;
+            let floating = false;
             let bar_alpha = app_style.bar_alpha.clamp(0.0, 1.0);
             let frame = if floating {
                 let [x, y] = look.chrome.bar_margin;
@@ -2682,10 +2708,16 @@ impl eframe::App for App {
             let tint = tint.or_else(|| ctx.data(|d| d.get_temp::<Color32>(tint_id))).filter(|_| shown > 0.0).map(|c| theme::with_alpha(c, shown));
             if card {
                 let gap = shell::CARD_GAP as i8;
+                let bottom_gap = if floating_bar { 0 } else { gap };
+                let card_cr = if floating_bar {
+                    egui::CornerRadius { nw: shell::CARD_RADIUS as u8, ne: shell::CARD_RADIUS as u8, sw: 0, se: 0 }
+                } else {
+                    egui::CornerRadius::same(shell::CARD_RADIUS as u8)
+                };
                 // Its inner margin: the page's own, and the top bar's row inside the card's top.
                 let inner = egui::Margin { left: PAGE_LEFT, right: 0, top: 8, bottom: 0 };
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::card()).corner_radius(shell::CARD_RADIUS).outer_margin(egui::Margin { left: 0, right: gap, top: gap, bottom: gap }).inner_margin(inner))
+                    .frame(egui::Frame::new().fill(theme::card()).corner_radius(card_cr).outer_margin(egui::Margin { left: 0, right: gap, top: gap, bottom: bottom_gap }).inner_margin(inner))
                     .show(ui, |ui| {
                         let card = ui.max_rect() + inner;
                         if let Some(slot) = card_shadow {
@@ -2695,9 +2727,9 @@ impl eframe::App for App {
                         ui.set_clip_rect(card);
                         // The tint fills the card, under its top bar too, in its corners.
                         if let Some(c) = tint {
-                            ui.painter().rect_filled(card, shell::CARD_RADIUS, c);
+                            ui.painter().rect_filled(card, card_cr, c);
                         }
-                        self.page_insets = [0.0, 0.0];
+                        self.page_insets = [0.0, if floating_bar { self.bar_height() } else { 0.0 }];
                         shell::top_bar(self, ui);
                         ui.add_space(6.0);
                         ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("main-page")), |ui| pages::page(self, ui, now));
@@ -2748,12 +2780,9 @@ impl eframe::App for App {
             }
         }
         if let Some(r) = floating_slot {
-            let mut builder = egui::UiBuilder::new().max_rect(r);
-            if let Some(layer) = over_np {
-                builder = builder.layer_id(layer);
-                bar_layer_state(&ctx, layer, shell::floating_rect(self.look(), r));
-            }
-            let mut bar = ui.new_child(builder);
+            let layer = over_np.unwrap_or_else(|| egui::LayerId::new(egui::Order::Middle, egui::Id::unique("floating-player-bar")));
+            bar_layer_state(&ctx, layer, shell::floating_rect(self.look(), r));
+            let mut bar = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(r));
             bar.set_clip_rect(screen);
             let pages = theme::set_mode(&ctx, bar_light);
             if bar_light != light {

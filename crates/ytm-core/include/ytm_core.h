@@ -311,6 +311,8 @@ char *ytm_core_normalize_track_json(const char *raw_title, const char *raw_artis
 char *ytm_core_saved_labels_json(const YtmCoreHandle *handle);
 bool ytm_core_save_label_json(const YtmCoreHandle *handle, const char *label_json);
 bool ytm_core_remove_saved_label(const YtmCoreHandle *handle, const char *id);
+char *ytm_core_get_library_layout_json(const YtmCoreHandle *handle);
+bool ytm_core_save_library_layout_json(const YtmCoreHandle *handle, const char *json);
 char *ytm_core_export_light_sync_json(const YtmCoreHandle *handle);
 
 #ifdef __cplusplus

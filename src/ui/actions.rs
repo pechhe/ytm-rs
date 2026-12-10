@@ -398,8 +398,11 @@ impl App {
             Action::Pin(id, on) => {
                 self.pinned.retain(|p| *p != id);
                 if on {
-                    self.pinned.insert(0, id);
+                    self.pinned.insert(0, id.clone());
                 }
+                self.library_layout.pinned_ids = self.pinned.clone();
+                let _ = self.library_db.save_library_layout(&mut self.library_layout);
+                super::handoff::push_library_delta(self);
             }
             Action::Download(track) => {
                 self.toast(crate::tr!("status-downloading", title = track.title.as_str()));

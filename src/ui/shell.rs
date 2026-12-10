@@ -652,11 +652,14 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let lights = super::titlebar::lights_rect(ui.ctx());
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), if lights.is_some() { 36.0 * t } else { 36.0 }), Sense::hover());
         let open_at = match lights {
-            Some(l) => pos2(ui.max_rect().right() - 14.0, l.center().y),
+            Some(l) => pos2(ui.max_rect().right() - 18.0, l.center().y),
             None => pos2(row.left() + icon_x, row.top() + 18.0),
         };
         let at = pos2(lerp(open_at.x..=row.center().x, t), lerp(open_at.y..=row.top() + 18.0, t));
-        collapse_button(app, ui, Rect::from_center_size(at, vec2(32.0, 28.0)));
+        let btn_rect = Rect::from_center_size(at, vec2(32.0, 28.0));
+        let mut btn_ui = ui.new_child(egui::UiBuilder::new().max_rect(btn_rect));
+        btn_ui.set_clip_rect(ui.ctx().content_rect());
+        collapse_button(app, &mut btn_ui, btn_rect);
         ui.add_space(if lights.is_some() { 6.0 * t } else { 6.0 });
     } else {
         // Menu button, logo. Laid out on its own, with only its height taken here: on the rail
@@ -871,6 +874,18 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     icon_at(ui, fld.center(), icon::FOLDER_OPEN, 14.0, theme::with_alpha(fcol, a));
                     if fresp.clicked() {
                         app.new_folder_open = !app.new_folder_open;
+                        app.new_divider_open = false;
+                    }
+                    let div_r = Rect::from_center_size(pos2(head.right() - 56.0, head.top() + 7.0), Vec2::splat(22.0));
+                    let dresp = named(ui.interact(div_r, ui.scope_id().with("new-divider"), Sense::click()), "New divider")
+                        .on_hover_text("New divider / group")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let dcol = if dresp.hovered() { theme::text() } else { theme::text_faint() };
+                    let ds = egui::Stroke::new(1.6, theme::with_alpha(dcol, a));
+                    ui.painter().line_segment([div_r.center() - vec2(6.0, 0.0), div_r.center() + vec2(6.0, 0.0)], ds);
+                    if dresp.clicked() {
+                        app.new_divider_open = !app.new_divider_open;
+                        app.new_folder_open = false;
                     }
                 }
             }
@@ -883,18 +898,52 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     let name = app.new_folder_name.trim().to_owned();
                     let id = format!("folder-{}", uuid::Uuid::new_v4());
                     let _ = app.library_db.upsert_folder(&id, &name, None, None);
+                    let key = format!("folder:{id}");
+                    if !app.library_layout.order.contains(&key) {
+                        app.library_layout.order.push(key);
+                        let _ = app.library_db.save_library_layout(&mut app.library_layout);
+                    }
                     app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+                    super::handoff::push_library_delta(app);
                     app.new_folder_name.clear();
                     app.new_folder_open = false;
                 }
             });
         }
+        if app.logged_in && app.new_divider_open && a > 0.2 {
+            ui.horizontal(|ui| {
+                let resp = ui.add(egui::TextEdit::singleline(&mut app.new_divider_name).desired_width((ui.available_width() - 48.0).max(80.0)).hint_text("Group label (optional)"));
+                let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || widgets::pill(ui, "+", None, true).clicked();
+                if submit {
+                    let label = app.new_divider_name.trim().to_owned();
+                    if let Ok((_, layout)) = app.library_db.upsert_divider(None, &label) {
+                        app.library_layout = layout;
+                        super::handoff::push_library_delta(app);
+                    }
+                    app.new_divider_name.clear();
+                    app.new_divider_open = false;
+                }
+            });
+        }
+        if let Some(ren_id) = app.rename_divider_id.clone() && a > 0.2 {
+            ui.horizontal(|ui| {
+                let resp = ui.add(egui::TextEdit::singleline(&mut app.rename_divider_name).desired_width((ui.available_width() - 56.0).max(70.0)).hint_text("Group label (blank = line)"));
+                let save = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || widgets::pill(ui, "OK", None, true).clicked();
+                if save {
+                    let label = app.rename_divider_name.trim().to_owned();
+                    if let Ok((_, layout)) = app.library_db.upsert_divider(Some(&ren_id), &label) {
+                        app.library_layout = layout;
+                        super::handoff::push_library_delta(app);
+                    }
+                    app.rename_divider_id = None;
+                    app.rename_divider_name.clear();
+                }
+            });
+        }
         // No taller than the room left, however low the window.
         egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).min_scrolled_height(0.0).scroll_bar_visibility(bars).show(ui, |ui| {
-            // Last launch's list until the library arrives.
             let remote_cards = app.logged_in.then(|| app.library.as_ref().map(|l| l.playlists.as_slice()).or(app.sidebar_cache.as_deref())).flatten();
             if remote_cards.is_none() && app.smart_ui.playlists.is_empty() && app.album_ui.lists.is_empty() {
-                // The spinner animates every frame: give up on a request that never answered.
                 if app.library_requested.elapsed() < std::time::Duration::from_secs(20) {
                     ui.horizontal(|ui| {
                         ui.add_space(icon_x - 8.0);
@@ -910,217 +959,417 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
                 return;
             }
-            // Smart playlists with the others, standing for their copies on YouTube Music;
-            // then album lists, under their own heading (from `first_album_list`).
             let mut merged = app.smart_ui.with_smart(remote_cards.unwrap_or_default());
             let first_album_list = merged.len();
             merged.extend(app.album_ui.cards().iter().cloned());
             let playlists = &merged;
-            // Native Playlist Folders (imported from Spotify or user-created).
             let folders = if app.logged_in { app.folders_cache.clone() } else { Vec::new() };
-            let mut toggle_folder: Option<String> = None;
-            let mut delete_folder: Option<String> = None;
-            let mut assign_folder: Option<(Option<String>, String)> = None;
+            let dividers = app.library_layout.dividers.clone();
+
             let mut assigned_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for f in &folders {
                 for pid in &f.playlist_ids {
                     assigned_ids.insert(pid.as_str());
                 }
             }
-            let ordered_indices: Vec<usize> = super::collections::pinned_first(&app.pinned, playlists, 0..first_album_list);
-            // Build display list: (playlist_index, indent_px). Folders render collapsible headers with their playlists inside.
-            let mut display_rows: Vec<(Option<usize>, Option<usize>, f32)> = Vec::new();
-            for (fi, f) in folders.iter().enumerate() {
-                display_rows.push((Some(fi), None, 0.0));
-                if !f.collapsed {
-                    for &pi in &ordered_indices {
-                        if let Target::Playlist(id) = &playlists[pi].target
-                            && f.playlist_ids.iter().any(|p| p == id.as_str())
-                        {
-                            display_rows.push((None, Some(pi), 14.0));
-                        }
-                    }
-                }
-            }
-            // A series' playlists go under a heading of its own (its name, how many), after
-            // the folders' (`folders.len()` on).
-            let mut series_heads: Vec<(String, String, usize)> = Vec::new();
-            for &pi in &ordered_indices {
-                let in_folder = matches!(&playlists[pi].target, Target::Playlist(id) if assigned_ids.contains(id.as_str()));
-                if in_folder {
-                    continue;
-                }
-                let series = match &playlists[pi].target {
-                    Target::Playlist(id) => crate::smart_playlist::is_smart_id(id).then(|| ytm_core::series::series_of(id)).flatten(),
-                    _ => None,
-                };
-                let Some(sid) = series else {
-                    display_rows.push((None, Some(pi), 0.0));
-                    continue;
-                };
-                if !series_heads.iter().any(|(id, ..)| id == sid) {
-                    let count = playlists.iter().filter(|c| matches!(&c.target, Target::Playlist(id) if ytm_core::series::series_of(id) == Some(sid))).count();
-                    let name = app.smart_ui.series_name(sid).unwrap_or(sid).to_owned();
-                    series_heads.push((sid.to_owned(), name, count));
-                    display_rows.push((Some(folders.len() + series_heads.len() - 1), None, 0.0));
-                }
-                if app.smart_ui.open_series.contains(sid) {
-                    display_rows.push((None, Some(pi), 14.0));
-                }
-            }
-            let mut toggle_series: Option<String> = None;
-            // Album lists' heading, past the folders' and series' (a row no heading index reaches).
-            let album_lists_head = usize::MAX;
-            if first_album_list < playlists.len() {
-                display_rows.push((Some(album_lists_head), None, 0.0));
-                display_rows.extend((first_album_list..playlists.len()).map(|pi| (None, Some(pi), 0.0)));
+
+            #[derive(Clone)]
+            enum SidebarRow {
+                Playlist { idx: usize, key: String, indent: f32, pinned: bool, draggable: bool },
+                Folder { fi: usize, key: String },
+                Divider { di: usize, key: String },
+                Series { sid: String, name: String },
+                AlbumListsHead,
             }
 
-            // A song dragged out of a list goes into the playlist it's let go on: your own
-            // playlists (the ones "Add to playlist" offers) and Liked Music.
-            row_drag::scroll_targets(ui, &app.row_drag);
-            let mut dropped = None;
-            let heading = |ui: &mut Ui, name: &str, count, open, glyph| {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                if !ui.is_rect_visible(rect) {
-                    return None;
-                }
-                let resp = named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
-                let h = theme::anim_bool(ui.ctx(), resp.id.with("fh"), resp.hovered(), 0.12);
-                ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h));
-                let chev = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
-                icon_at(ui, pos2(rect.left() + icon_x - 8.0, rect.center().y), chev, 12.0, theme::with_alpha(theme::text_faint(), a.max(0.4)));
-                icon_at(ui, pos2(rect.left() + icon_x + 8.0, rect.center().y), glyph, 16.0, theme::with_alpha(accent, a.max(0.6)));
-                if a > 0.0 {
-                    let label = crate::tr!("folder-heading-count", name = name, count = count);
-                    text_at(ui, pos2(rect.left() + icon_x + 24.0, rect.center().y - 8.0), &label, theme::semibold(13.0), theme::with_alpha(theme::text(), a), (full_w - 64.0).max(40.0));
-                }
-                Some(resp)
-            };
-            for (folder_idx, playlist_idx, indent) in display_rows {
-                if folder_idx == Some(album_lists_head) {
-                    // As the playlists' heading, folding away with the labels.
-                    ui.add_space(10.0 * (1.0 - t));
-                    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0 * (1.0 - t)), Sense::hover());
-                    if a > 0.0 {
-                        ui.painter().text(head.left_top(), Align2::LEFT_TOP, crate::tr!("album-lists-heading").to_uppercase(), theme::semibold(11.5), theme::with_alpha(theme::text_faint(), a));
-                    }
-                    continue;
-                }
-                if let Some((sid, name, count)) = folder_idx.and_then(|fi| fi.checked_sub(folders.len())).and_then(|si| series_heads.get(si)) {
-                    let Some(resp) = heading(ui, name, *count, app.smart_ui.open_series.contains(sid), icon::SPARKLES) else { continue };
-                    if resp.clicked() {
-                        toggle_series = Some(sid.clone());
-                    }
-                    continue;
-                }
-                if let Some(fi) = folder_idx {
-                    let f = &folders[fi];
-                    let Some(resp) = heading(ui, &f.name, f.playlist_ids.len(), !f.collapsed, icon::FOLDER_OPEN) else { continue };
-                    if resp.clicked() {
-                        toggle_folder = Some(f.id.clone());
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button(crate::tr!("folder-delete")).clicked() {
-                            delete_folder = Some(f.id.clone());
-                            ui.close();
-                        }
-                    });
-                    continue;
-                }
-                let Some(i) = playlist_idx else { continue };
-                let c = &playlists[i];
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-                if !ui.is_rect_visible(rect) {
-                    continue;
-                }
-                let rect = if indent > 0.0 && a > 0.2 { Rect::from_min_max(pos2(rect.left() + indent * a, rect.top()), rect.max) } else { rect };
-                let takes = matches!(&c.target, Target::Playlist(id) if id.starts_with("PL") || id == "LM");
-                let over = if takes { row_drag::target(ui, &mut app.row_drag, rect) } else { None };
-                if let (Some(row_drag::Over::Dropped(t)), Target::Playlist(id)) = (&over, &c.target) {
-                    dropped = Some((id.clone(), (**t).clone()));
-                }
-                let mut resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-                if collapsed {
-                    resp = resp.on_hover_text(&c.title);
-                }
-                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-                let selected = match &c.target {
-                    Target::Playlist(id) => app.page == Page::Playlist(id.clone()) || app.page == Page::Smart(id.clone()),
-                    Target::AlbumList(id) => app.page == Page::AlbumList(id.clone()),
-                    _ => false,
-                };
-                let pinned = matches!(&c.target, Target::Playlist(id) if app.pinned.contains(id));
-                ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h + if selected { 0.08 } else { 0.0 }));
-                if matches!(over, Some(row_drag::Over::Held)) {
-                    ui.painter().rect_filled(rect, 8.0, theme::with_alpha(accent, 0.18));
-                    ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
-                }
-                // Right-click: standard playlist menu + Move to folder.
-                resp.context_menu(|ui| {
-                    widgets::card_menu_contents(ui, c, false, Some(pinned), &mut app.actions);
-                    if let Target::Playlist(pid) = &c.target
-                        && !folders.is_empty()
-                    {
-                            ui.separator();
-                            ui.menu_button(crate::tr!("folder-move-to"), |ui| {
-                                for f in &folders {
-                                    if ui.button(&f.name).clicked() {
-                                        assign_folder = Some((Some(f.id.clone()), pid.clone()));
-                                        ui.close();
-                                    }
-                                }
-                                if assigned_ids.contains(pid.as_str()) {
-                                    ui.separator();
-                                    if ui.button(crate::tr!("folder-remove-from")).clicked() {
-                                        assign_folder = Some((None, pid.clone()));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                    }
-                });
-                // Under the nav's icons, which centre on their row on a labelled rail.
-                let img_x = if item.rail_labels && t > 0.5 { rect.shrink2(vec2(item.side_margin, 0.0)).center().x } else { rect.left() + icon_x };
-                let img = Rect::from_center_size(pos2(img_x, rect.center().y), Vec2::splat(36.0));
-                widgets::paint_card_cover(ui, img, c, theme::thumb_radius(), 1.0);
-                if let Target::Album(id) | Target::Playlist(id) = &c.target {
-                    widgets::download_veil(ui, img, theme::thumb_radius(), id);
-                }
-                // Pinned: a badge on the cover's corner, on the rail too.
-                if pinned {
-                    let at = img.right_bottom() - vec2(1.0, 1.0);
-                    ui.painter().circle_filled(at, 8.0, theme::shade(0.8));
-                    widgets::icon_turned(ui, at, icon::PIN, 10.0, Color32::WHITE, PIN_TILT);
-                }
-                if a > 0.0 {
-                    let w = full_w - 58.0;
-                    // The one the queue was started from, while it plays from it: in the accent,
-                    // as the playing song's row is (#486).
-                    let title_col = if widgets::active_state(ui, &c.target).is_some() { accent } else { theme::text() };
-                    text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(title_col, a), w);
-                    // A playlist kept downloaded: marked at the start of its subtitle.
-                    let mark_w = if widgets::kept_downloaded(ui, &c.target) { widgets::DOWNLOAD_MARK_W } else { 0.0 };
-                    if mark_w > 0.0 {
-                        widgets::download_mark(ui, img.right() + 10.0, rect.top() + 33.0, a);
-                    }
-                    text_at(ui, pos2(img.right() + 10.0 + mark_w, rect.top() + 26.0), &c.subtitle, theme::regular(12.0), theme::with_alpha(theme::text_dim(), a), w - mark_w);
-                }
-                // The first click opens it; a double click plays it too, as its menu's Play does.
-                // Only if the first click was on it: the list can change between the two. The
-                // one playing goes on (or out of pause), rather than starting over.
-                let first = egui::Id::unique("sidebar-first-click");
-                if resp.double_clicked() && ui.data(|d| d.get_temp::<Target>(first)).as_ref() == Some(&c.target) {
-                    match widgets::active_state(ui, &c.target) {
-                        Some(true) => {}
-                        Some(false) => app.actions.push(Action::TogglePlay),
-                        None => app.actions.push(Action::PlayCollection(c.target.clone(), false)),
-                    }
-                } else if resp.clicked() {
-                    ui.data_mut(|d| d.insert_temp(first, c.target.clone()));
-                    app.actions.push(Action::Open(c.target.clone()));
+            let mut rows: Vec<SidebarRow> = Vec::new();
+            let mut top_level_keys: Vec<String> = Vec::new();
+            let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            // 1. Pinned playlists always appear cleanly at the very top (in synced pin order).
+            for pin_id in &app.pinned {
+                if let Some(pi) = (0..first_album_list).find(|&i| matches!(&playlists[i].target, Target::Playlist(id) if id == pin_id))
+                    && seen_keys.insert(pin_id.clone())
+                {
+                    rows.push(SidebarRow::Playlist { idx: pi, key: pin_id.clone(), indent: 0.0, pinned: true, draggable: false });
                 }
             }
+
+            // 2. Unpinned top-level entries (playlists, folders, dividers) sorted by synced `library_layout.order`.
+            enum TopItem {
+                Playlist(usize, String),
+                Folder(usize, String),
+                Divider(usize, String),
+            }
+            let mut pool: std::collections::HashMap<String, TopItem> = std::collections::HashMap::new();
+            let mut default_keys: Vec<String> = Vec::new();
+
+            for (fi, f) in folders.iter().enumerate() {
+                let k = format!("folder:{}", f.id);
+                default_keys.push(k.clone());
+                pool.insert(k.clone(), TopItem::Folder(fi, k));
+            }
+            for (di, d) in dividers.iter().enumerate() {
+                let k = format!("divider:{}", d.id);
+                default_keys.push(k.clone());
+                pool.insert(k.clone(), TopItem::Divider(di, k));
+            }
+            let mut series_rows: Vec<(String, String, Vec<usize>)> = Vec::new();
+            for (pi, item) in playlists.iter().enumerate().take(first_album_list) {
+                let Target::Playlist(id) = &item.target else { continue };
+                if seen_keys.contains(id) || assigned_ids.contains(id.as_str()) {
+                    continue;
+                }
+                if crate::smart_playlist::is_smart_id(id)
+                    && let Some(sid) = ytm_core::series::series_of(id)
+                {
+                    if let Some(entry) = series_rows.iter_mut().find(|(s, ..)| s == sid) {
+                        entry.2.push(pi);
+                    } else {
+                        let name = app.smart_ui.series_name(sid).unwrap_or(sid).to_owned();
+                        series_rows.push((sid.to_owned(), name, vec![pi]));
+                    }
+                    continue;
+                }
+                default_keys.push(id.clone());
+                pool.insert(id.clone(), TopItem::Playlist(pi, id.clone()));
+            }
+
+            let mut ordered_top: Vec<TopItem> = Vec::new();
+            for k in &app.library_layout.order {
+                if let Some(item) = pool.remove(k) {
+                    ordered_top.push(item);
+                }
+            }
+            for k in default_keys {
+                if let Some(item) = pool.remove(&k) {
+                    ordered_top.push(item);
+                }
+            }
+
+            for item in ordered_top {
+                match item {
+                    TopItem::Folder(fi, key) => {
+                        top_level_keys.push(key.clone());
+                        rows.push(SidebarRow::Folder { fi, key });
+                        let f = &folders[fi];
+                        if !f.collapsed {
+                            for (pi, pitem) in playlists.iter().enumerate().take(first_album_list) {
+                                if let Target::Playlist(id) = &pitem.target
+                                    && !seen_keys.contains(id)
+                                    && f.playlist_ids.iter().any(|p| p == id.as_str())
+                                {
+                                    rows.push(SidebarRow::Playlist { idx: pi, key: id.clone(), indent: 14.0, pinned: false, draggable: false });
+                                }
+                            }
+                        }
+                    }
+                    TopItem::Divider(di, key) => {
+                        top_level_keys.push(key.clone());
+                        rows.push(SidebarRow::Divider { di, key });
+                    }
+                    TopItem::Playlist(pi, key) => {
+                        top_level_keys.push(key.clone());
+                        rows.push(SidebarRow::Playlist { idx: pi, key, indent: 0.0, pinned: false, draggable: true });
+                    }
+                }
+            }
+
+            for (sid, name, members) in series_rows {
+                rows.push(SidebarRow::Series { sid: sid.clone(), name });
+                if app.smart_ui.open_series.contains(&sid) {
+                    for pi in members {
+                        if let Target::Playlist(id) = &playlists[pi].target {
+                            rows.push(SidebarRow::Playlist { idx: pi, key: id.clone(), indent: 14.0, pinned: false, draggable: false });
+                        }
+                    }
+                }
+            }
+
+            if first_album_list < playlists.len() {
+                rows.push(SidebarRow::AlbumListsHead);
+                for pi in first_album_list..playlists.len() {
+                    rows.push(SidebarRow::Playlist { idx: pi, key: format!("al-{pi}"), indent: 0.0, pinned: false, draggable: false });
+                }
+            }
+
+            row_drag::scroll_targets(ui, &app.row_drag);
+
+            let drag_id = egui::Id::unique("sidebar-reorder-key");
+            let mut dragging_key: Option<String> = ui.ctx().data(|d| d.get_temp(drag_id));
+            let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos());
+            let pointer_released = ui.ctx().input(|i| i.pointer.any_released());
+            let mut drop_before_key: Option<String> = None;
+            let mut drop_into_folder: Option<(String, String)> = None;
+
+            let mut toggle_folder: Option<String> = None;
+            let mut delete_folder: Option<String> = None;
+            let mut convert_folder_to_divider: Option<(String, String)> = None;
+            let mut delete_divider: Option<String> = None;
+            let mut assign_folder: Option<(Option<String>, String)> = None;
+            let mut toggle_series: Option<String> = None;
+            let mut dropped: Option<(String, crate::model::Track)> = None;
+            let green = Color32::from_rgb(30, 215, 96);
+
+            for row in rows {
+                match row {
+                    SidebarRow::AlbumListsHead => {
+                        ui.add_space(10.0 * (1.0 - t));
+                        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0 * (1.0 - t)), Sense::hover());
+                        if a > 0.0 {
+                            ui.painter().text(pos2(head.left() + 6.0, head.top()), Align2::LEFT_TOP, crate::tr!("album-lists-heading").to_uppercase(), theme::semibold(11.0), theme::with_alpha(theme::text_faint(), a));
+                        }
+                    }
+                    SidebarRow::Series { sid, name } => {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                        if !ui.is_rect_visible(rect) { continue; }
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                        ui.painter().rect_filled(rect, 6.0, theme::glass(0.05 * h));
+                        if a > 0.0 {
+                            crate::emoji::paint_line_centered(ui, rect.left() + 8.0, rect.center().y, &name, theme::regular(13.5), theme::with_alpha(theme::text(), a), (full_w - 34.0).max(20.0));
+                            let chev = if app.smart_ui.open_series.contains(&sid) { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+                            icon_at(ui, pos2(rect.right() - 12.0, rect.center().y), chev, 13.0, theme::with_alpha(theme::text_dim(), a));
+                        }
+                        if resp.clicked() {
+                            toggle_series = Some(sid);
+                        }
+                    }
+                    SidebarRow::Divider { di, key } => {
+                        let d = &dividers[di];
+                        let row_h = if d.label.is_empty() { 18.0 } else { 26.0 };
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
+                        if !ui.is_rect_visible(rect) { continue; }
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::Grab);
+                        if resp.drag_started() {
+                            dragging_key = Some(key.clone());
+                            ui.ctx().data_mut(|dt| dt.insert_temp(drag_id, key.clone()));
+                        }
+                        if let (Some(dk), Some(p)) = (&dragging_key, pointer_pos)
+                            && dk != &key
+                            && rect.contains(p)
+                        {
+                            drop_before_key = Some(key.clone());
+                            ui.painter().hline(rect.x_range().shrink(4.0), rect.top() + 1.0, egui::Stroke::new(2.0, accent));
+                        }
+                        let is_self_drag = dragging_key.as_deref() == Some(key.as_str());
+                        if resp.hovered() || is_self_drag {
+                            ui.painter().rect_filled(rect, 4.0, theme::glass(0.05));
+                        }
+                        if a > 0.0 {
+                            if d.label.is_empty() {
+                                ui.painter().hline(rect.x_range().shrink(8.0), rect.center().y, egui::Stroke::new(1.0, theme::with_alpha(theme::glass(0.16), a)));
+                            } else {
+                                let label_col = theme::with_alpha(theme::text_faint(), a);
+                                crate::emoji::paint_line_centered(ui, rect.left() + 8.0, rect.center().y, &d.label, theme::semibold(11.5), label_col, (full_w - 24.0).max(20.0));
+                                ui.painter().hline(rect.x_range().shrink(8.0), rect.bottom() - 2.0, egui::Stroke::new(1.0, theme::with_alpha(theme::glass(0.10), a)));
+                            }
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Rename group / divider").clicked() {
+                                app.rename_divider_id = Some(d.id.clone());
+                                app.rename_divider_name = d.label.clone();
+                                ui.close();
+                            }
+                            if ui.button("Delete divider").clicked() {
+                                delete_divider = Some(d.id.clone());
+                                ui.close();
+                            }
+                        });
+                    }
+                    SidebarRow::Folder { fi, key } => {
+                        let f = &folders[fi];
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
+                        if !ui.is_rect_visible(rect) { continue; }
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.drag_started() {
+                            dragging_key = Some(key.clone());
+                            ui.ctx().data_mut(|dt| dt.insert_temp(drag_id, key.clone()));
+                        }
+                        if let (Some(dk), Some(p)) = (&dragging_key, pointer_pos)
+                            && dk != &key
+                            && rect.contains(p)
+                        {
+                            let is_playlist_drag = !dk.starts_with("folder:") && !dk.starts_with("divider:");
+                            if is_playlist_drag && p.y > rect.top() + rect.height() * 0.3 {
+                                drop_into_folder = Some((f.id.clone(), dk.clone()));
+                                ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                            } else {
+                                drop_before_key = Some(key.clone());
+                                ui.painter().hline(rect.x_range().shrink(4.0), rect.top() + 1.0, egui::Stroke::new(2.0, accent));
+                            }
+                        }
+                        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                        ui.painter().rect_filled(rect, 6.0, theme::glass(0.06 * h));
+                        if a > 0.0 {
+                            crate::emoji::paint_line_centered(ui, rect.left() + 8.0, rect.center().y, &f.name, theme::regular(13.5), theme::with_alpha(theme::text(), a), (full_w - 34.0).max(20.0));
+                            let chev = if !f.collapsed { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+                            icon_at(ui, pos2(rect.right() - 12.0, rect.center().y), chev, 13.0, theme::with_alpha(theme::text_dim(), a));
+                        }
+                        if resp.clicked() {
+                            toggle_folder = Some(f.id.clone());
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Convert to Divider").clicked() {
+                                let clean_label = if f.name.chars().all(|ch| ch == '~' || ch == '-' || ch == '─' || ch.is_whitespace()) {
+                                    String::new()
+                                } else {
+                                    f.name.clone()
+                                };
+                                convert_folder_to_divider = Some((f.id.clone(), clean_label));
+                                ui.close();
+                            }
+                            if ui.button(crate::tr!("folder-delete")).clicked() {
+                                delete_folder = Some(f.id.clone());
+                                ui.close();
+                            }
+                        });
+                    }
+                    SidebarRow::Playlist { idx, key, indent, pinned, draggable } => {
+                        let c = &playlists[idx];
+                        let compact = a > 0.25;
+                        let row_h = if compact { 30.0 } else { 42.0 };
+                        let sense = if draggable && compact { Sense::click_and_drag() } else { Sense::click() };
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), sense);
+                        if !ui.is_rect_visible(rect) { continue; }
+                        let rect = if indent > 0.0 && a > 0.2 { Rect::from_min_max(pos2(rect.left() + indent * a, rect.top()), rect.max) } else { rect };
+
+                        if draggable && compact && resp.drag_started() {
+                            dragging_key = Some(key.clone());
+                            ui.ctx().data_mut(|dt| dt.insert_temp(drag_id, key.clone()));
+                        }
+                        if draggable
+                            && let (Some(dk), Some(p)) = (&dragging_key, pointer_pos)
+                            && dk != &key
+                            && rect.contains(p)
+                        {
+                            drop_before_key = Some(key.clone());
+                            ui.painter().hline(rect.x_range().shrink(4.0), rect.top() + 1.0, egui::Stroke::new(2.0, accent));
+                        }
+
+                        let takes = matches!(&c.target, Target::Playlist(id) if id.starts_with("PL") || id == "LM");
+                        let over = if takes { row_drag::target(ui, &mut app.row_drag, rect) } else { None };
+                        if let (Some(row_drag::Over::Dropped(t)), Target::Playlist(id)) = (&over, &c.target) {
+                            dropped = Some((id.clone(), (**t).clone()));
+                        }
+                        let mut resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if collapsed {
+                            resp = resp.on_hover_text(&c.title);
+                        }
+                        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                        let selected = match &c.target {
+                            Target::Playlist(id) => app.page == Page::Playlist(id.clone()) || app.page == Page::Smart(id.clone()),
+                            Target::AlbumList(id) => app.page == Page::AlbumList(id.clone()),
+                            _ => false,
+                        };
+                        ui.painter().rect_filled(rect, 6.0, theme::glass(0.06 * h + if selected { 0.09 } else { 0.0 }));
+                        if matches!(over, Some(row_drag::Over::Held)) {
+                            ui.painter().rect_filled(rect, 6.0, theme::with_alpha(accent, 0.18));
+                            ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                        }
+
+                        resp.context_menu(|ui| {
+                            widgets::card_menu_contents(ui, c, false, Some(pinned), &mut app.actions);
+                            if let Target::Playlist(pid) = &c.target
+                                && !folders.is_empty()
+                            {
+                                ui.separator();
+                                ui.menu_button(crate::tr!("folder-move-to"), |ui| {
+                                    for f in &folders {
+                                        if ui.button(&f.name).clicked() {
+                                            assign_folder = Some((Some(f.id.clone()), pid.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                    if assigned_ids.contains(pid.as_str()) {
+                                        ui.separator();
+                                        if ui.button(crate::tr!("folder-remove-from")).clicked() {
+                                            assign_folder = Some((None, pid.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                        if compact {
+                            let is_smart = matches!(&c.target, Target::Playlist(id) if crate::smart_playlist::is_smart_id(id));
+                            let is_dl = widgets::kept_downloaded(ui, &c.target);
+                            let mut left_x = rect.left() + 8.0;
+                            if pinned {
+                                widgets::icon_turned(ui, pos2(left_x + 5.0, rect.center().y), icon::PIN, 12.0, theme::with_alpha(green, a), PIN_TILT);
+                                left_x += 18.0;
+                            }
+                            let mut right_x = rect.right() - 8.0;
+                            if is_dl {
+                                widgets::download_mark(ui, right_x - 10.0, rect.center().y, a);
+                                right_x -= 18.0;
+                            }
+                            if is_smart {
+                                icon_at(ui, pos2(right_x - 5.0, rect.center().y), icon::SPARKLES, 11.5, theme::with_alpha(accent, 0.85 * a));
+                                right_x -= 16.0;
+                            }
+                            let title_col = if widgets::active_state(ui, &c.target).is_some() {
+                                accent
+                            } else if selected {
+                                theme::text()
+                            } else {
+                                theme::with_alpha(theme::text(), 0.90)
+                            };
+                            let font = if selected || pinned { theme::semibold(13.5) } else { theme::regular(13.5) };
+                            crate::emoji::paint_line_centered(ui, left_x, rect.center().y, &c.title, font, theme::with_alpha(title_col, a), (right_x - left_x).max(20.0));
+                        } else {
+                            let img_x = if item.rail_labels && t > 0.5 { rect.shrink2(vec2(item.side_margin, 0.0)).center().x } else { rect.left() + icon_x };
+                            let img = Rect::from_center_size(pos2(img_x, rect.center().y), Vec2::splat(34.0));
+                            widgets::paint_card_cover(ui, img, c, theme::thumb_radius(), 1.0);
+                            if pinned {
+                                let at = img.right_bottom() - vec2(1.0, 1.0);
+                                ui.painter().circle_filled(at, 7.0, theme::shade(0.8));
+                                widgets::icon_turned(ui, at, icon::PIN, 9.0, green, PIN_TILT);
+                            }
+                        }
+
+                        let first = egui::Id::unique("sidebar-first-click");
+                        if resp.double_clicked() && ui.data(|d| d.get_temp::<Target>(first)).as_ref() == Some(&c.target) {
+                            match widgets::active_state(ui, &c.target) {
+                                Some(true) => {}
+                                Some(false) => app.actions.push(Action::TogglePlay),
+                                None => app.actions.push(Action::PlayCollection(c.target.clone(), false)),
+                            }
+                        } else if resp.clicked() {
+                            ui.data_mut(|d| d.insert_temp(first, c.target.clone()));
+                            app.actions.push(Action::Open(c.target.clone()));
+                        }
+                    }
+                }
+            }
+
+            if app.look().chrome.player_bar == crate::preset::PlayerBar::Floating {
+                ui.add_space(app.bar_height() + 16.0);
+            }
+
+            if pointer_released && let Some(dk) = dragging_key.take() {
+                ui.ctx().data_mut(|dt| dt.remove::<String>(drag_id));
+                if let Some((fid, pid)) = drop_into_folder {
+                    let _ = app.library_db.assign_playlist_to_folder(&fid, &pid);
+                    app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+                    super::handoff::push_library_delta(app);
+                } else if let Some(target_key) = drop_before_key {
+                    let mut new_order = top_level_keys;
+                    if let Some(from) = new_order.iter().position(|k| k == &dk) {
+                        let moved = new_order.remove(from);
+                        if let Some(to) = new_order.iter().position(|k| k == &target_key) {
+                            new_order.insert(to, moved);
+                        } else {
+                            new_order.push(moved);
+                        }
+                        app.library_layout.order = new_order;
+                        let _ = app.library_db.save_library_layout(&mut app.library_layout);
+                        super::handoff::push_library_delta(app);
+                    }
+                }
+            }
+
             if let Some(sid) = toggle_series
                 && !app.smart_ui.open_series.remove(&sid)
             {
@@ -1133,6 +1382,31 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             if let Some(fid) = delete_folder {
                 let _ = app.library_db.delete_folder(&fid);
                 app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+                let key = format!("folder:{fid}");
+                app.library_layout.order.retain(|k| k != &key);
+                let _ = app.library_db.save_library_layout(&mut app.library_layout);
+                super::handoff::push_library_delta(app);
+            }
+            if let Some((fid, label)) = convert_folder_to_divider {
+                let old_key = format!("folder:{fid}");
+                let _ = app.library_db.delete_folder(&fid);
+                app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+                if let Ok((div, mut layout)) = app.library_db.upsert_divider(None, &label) {
+                    let new_key = format!("divider:{}", div.id);
+                    if let Some(pos) = layout.order.iter().position(|k| k == &old_key) {
+                        layout.order.retain(|k| k != &new_key);
+                        layout.order[pos] = new_key;
+                        let _ = app.library_db.save_library_layout(&mut layout);
+                    }
+                    app.library_layout = layout;
+                    super::handoff::push_library_delta(app);
+                }
+            }
+            if let Some(did) = delete_divider
+                && let Ok(layout) = app.library_db.delete_divider(&did)
+            {
+                app.library_layout = layout;
+                super::handoff::push_library_delta(app);
             }
             if let Some((fid, pid)) = assign_folder {
                 match fid {
@@ -1140,6 +1414,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     None => { let _ = app.library_db.remove_playlist_from_folders(&pid); }
                 }
                 app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+                super::handoff::push_library_delta(app);
             }
             match dropped {
                 Some((id, t)) if id == "LM" => {

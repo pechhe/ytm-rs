@@ -210,7 +210,6 @@ grab-tray-show-file = Show { $name }
 grab-tray-show-tracks = Show { $count } Tracks
 grab-tray-show-error = Show Last Grab Error…
 
-folder-heading-count = { $name } ({ $count })
 folder-new = New folder
 folder-name-hint = Folder name…
 folder-delete = Delete folder

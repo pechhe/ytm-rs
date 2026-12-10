@@ -138,6 +138,39 @@ pub unsafe extern "C" fn ytm_core_remove_saved_label(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_get_library_layout_json(
+    handle: *const YtmCoreHandle,
+) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    match h.db.get_library_layout() {
+        Ok(layout) => match serde_json::to_string(&layout) {
+            Ok(json) => into_c_string(json),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_save_library_layout_json(
+    handle: *const YtmCoreHandle,
+    json: *const c_char,
+) -> bool {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    let Some(s) = cstr_to_str(json) else {
+        return false;
+    };
+    let Ok(mut layout) = serde_json::from_str::<crate::library_db::LibraryLayout>(s) else {
+        return false;
+    };
+    h.db.save_library_layout(&mut layout).is_ok()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_export_light_sync_json(
     handle: *const YtmCoreHandle,
 ) -> *mut c_char {

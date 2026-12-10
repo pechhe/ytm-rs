@@ -24,6 +24,7 @@ mod canonical;
 mod canvas;
 mod deeplink;
 mod display_meta;
+mod emoji;
 mod destination;
 mod discord;
 mod downloads;

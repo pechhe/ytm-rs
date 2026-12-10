@@ -291,6 +291,11 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
                     app.listen_later.mark_dirty();
                     app.listen_later.refresh_if_dirty(&app.library_db);
                     crate::display_meta::sync_from_db(&app.library_db);
+                    app.folders_cache = app.library_db.list_folders().unwrap_or_default();
+                    if let Ok(layout) = app.library_db.get_library_layout() {
+                        app.pinned = layout.pinned_ids.clone();
+                        app.library_layout = layout;
+                    }
                 }
             }
         }
