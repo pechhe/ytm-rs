@@ -1383,7 +1383,7 @@ private struct LikedTileArtwork: View {
     }
 }
 
-private struct ListenLaterTileArtwork: View {
+struct ListenLaterTileArtwork: View {
     let size: CGFloat
     let corner: CGFloat
 

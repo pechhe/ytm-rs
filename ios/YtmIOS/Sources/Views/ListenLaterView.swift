@@ -78,6 +78,11 @@ struct ListenLaterView: View {
     @State private var filter: Filter = .all
     @State private var showListened = false
     @State private var expandedAlbums: Set<String> = []
+    @State private var scrollOffset: CGFloat = 0
+
+    private var navTitleOpacity: Double {
+        Double(min(max((scrollOffset - 160) / 50, 0), 1))
+    }
 
     private var hasSongs: Bool { store.listenLater.contains { $0.kind == .song } }
     private var hasAlbums: Bool { store.listenLater.contains { $0.kind == .album } }
@@ -115,26 +120,87 @@ struct ListenLaterView: View {
         }
     }
 
+    private var summaryLine: String {
+        let open = store.listenLater.filter { !$0.isListened }.count
+        let done = store.listenLater.count - open
+        if open == 0 && done == 0 { return String(localized: "Queue • Save songs & albums for later") }
+        if done == 0 { return String(localized: "\(open) to listen") }
+        return String(localized: "\(open) to listen · \(done) listened")
+    }
+
     var body: some View {
-        List {
-            if store.listenLater.isEmpty {
-                ContentUnavailableView(
-                    "Nothing in Listen Later",
-                    systemImage: "checklist",
-                    description: Text("Use \"Save to Listen Later\" on any song or album to keep it here until you listen to it.")
-                )
-                .listRowSeparator(.hidden)
-            } else {
-                // Header actions + optional All / Songs / Albums filter
-                Section {
-                    if !unlistened.isEmpty {
-                        PlayShuffleButtons {
-                            playUnlistened(shuffled: false)
-                        } shuffle: {
-                            playUnlistened(shuffled: true)
-                        }
-                        .listRowSeparator(.hidden)
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                GeometryReader { geo in
+                    let minY = geo.frame(in: .named("ll-scroll")).minY
+                    let collapse = max(0, -minY)
+                    let scale = max(0.65, 1.0 - collapse / 360.0)
+                    let alpha = max(0.0, 1.0 - collapse / 170.0)
+                    HStack {
+                        Spacer()
+                        ListenLaterTileArtwork(size: 200, corner: 12)
+                            .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                            .scaleEffect(scale)
+                            .opacity(alpha)
+                        Spacer()
                     }
+                    .onChange(of: minY) { _, newY in
+                        scrollOffset = max(0, -newY)
+                    }
+                }
+                .frame(height: 212)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Listen Later")
+                        .font(.title2.bold())
+                    Text(summaryLine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 14) {
+                        if !listened.isEmpty {
+                            Button {
+                                let count = store.clearListenedListenLater()
+                                if count > 0 {
+                                    client.notice = String(localized: "Cleared \(count) listened items")
+                                }
+                            } label: {
+                                Label("Clear listened", systemImage: "trash")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(Color.secondary.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer()
+
+                        Button {
+                            playUnlistened(shuffled: true)
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(unlistened.isEmpty)
+
+                        Button {
+                            playUnlistened(shuffled: false)
+                        } label: {
+                            Image(systemName: "play.fill")
+                                .font(.body.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color.accentColor, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(unlistened.isEmpty)
+                    }
+                    .padding(.top, 2)
 
                     if hasSongs && hasAlbums {
                         Picker("Filter", selection: $filter) {
@@ -143,9 +209,20 @@ struct ListenLaterView: View {
                             }
                         }
                         .pickerStyle(.segmented)
-                        .listRowSeparator(.hidden)
+                        .padding(.top, 4)
                     }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
 
+                if store.listenLater.isEmpty {
+                    ContentUnavailableView(
+                        "Nothing in Listen Later",
+                        systemImage: "checklist",
+                        description: Text("Use \"Save to Listen Later\" on any song or album to keep it here until you listen to it.")
+                    )
+                    .padding(.top, 24)
+                } else {
                     if unlistened.isEmpty {
                         HStack(spacing: 10) {
                             Image(systemName: "checkmark.circle.fill")
@@ -154,52 +231,67 @@ struct ListenLaterView: View {
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 6)
-                        .listRowSeparator(.hidden)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     } else {
                         let openSongs = unlistened.filter { $0.kind == .song }.map { $0.toTrackInput() }
                         ForEach(unlistened) { item in
                             itemRow(item, listened: false, songPlaylist: openSongs)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 4)
                         }
                     }
-                }
 
-                // Collapsible, greyed-out Listened section at the bottom
-                if !listened.isEmpty {
-                    Section {
-                        DisclosureGroup(isExpanded: $showListened) {
-                            let doneSongs = listened.filter { $0.kind == .song }.map { $0.toTrackInput() }
-                            ForEach(listened) { item in
-                                itemRow(item, listened: true, songPlaylist: doneSongs)
-                                    .opacity(0.55)
-                            }
-                            Button(role: .destructive) {
-                                let count = store.clearListenedListenLater()
-                                if count > 0 {
-                                    client.notice = String(localized: "Cleared \(count) listened items")
-                                }
+                    if !listened.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) { showListened.toggle() }
                             } label: {
-                                Label("Clear listened", systemImage: "trash")
-                                    .font(.subheadline)
+                                HStack(spacing: 6) {
+                                    Text("Listened (\(listened.count))")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Image(systemName: showListened ? "chevron.down" : "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
                             }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text("Listened")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Text("(\(listened.count))")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.tertiary)
+                            .buttonStyle(.plain)
+
+                            if showListened {
+                                let doneSongs = listened.filter { $0.kind == .song }.map { $0.toTrackInput() }
+                                ForEach(listened) { item in
+                                    itemRow(item, listened: true, songPlaylist: doneSongs)
+                                        .opacity(0.55)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 4)
+                                }
                             }
                         }
+                        .padding(.top, 12)
                     }
                 }
             }
+            .padding(.bottom, 96)
         }
-        .listStyle(.plain)
-        .navigationTitle("Listen Later")
-        .toolbarTitleDisplayMode(.large)
-        .areaList()
+        .coordinateSpace(name: "ll-scroll")
+        .artworkAmbientBackground(
+            artURL: nil,
+            fallback: Color(red: 0.88, green: 0.34, blue: 0.24),
+            intensity: 0.50
+        )
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text("Listen Later")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .opacity(navTitleOpacity)
+            }
+        }
     }
 
     @ViewBuilder

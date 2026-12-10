@@ -1390,7 +1390,62 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 ui.set_max_width(full.min(760.0));
                 let kind = if is_album { tr!("ui-album") } else if c.is_show() { tr!("ui-podcast") } else { tr!("transfer-playlist") };
                 ui.label(RichText::new(kind.to_uppercase()).font(theme::semibold(12.0)).color(theme::text_dim()));
-                ui.label(RichText::new(&c.title).font(theme::weighted(look.app.header_title_weight, look.app.header_title_px)).color(theme::text()));
+                let ren_key = egui::Id::unique(("pl-inline-rename", id));
+                let mut editing_title: Option<String> = if editable { ui.ctx().data(|d| d.get_temp(ren_key)) } else { None };
+                if let Some(mut draft) = editing_title.take() {
+                    let te = egui::TextEdit::singleline(&mut draft)
+                        .font(theme::weighted(look.app.header_title_weight, look.app.header_title_px))
+                        .desired_width(ui.available_width().min(620.0));
+                    let resp = ui.add(te);
+                    let init_key = ren_key.with("init");
+                    if !ui.ctx().data(|d| d.get_temp::<bool>(init_key).unwrap_or(false)) {
+                        resp.request_focus();
+                        ui.ctx().data_mut(|d| d.insert_temp(init_key, true));
+                    }
+                    let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let commit = ui.input(|i| i.key_pressed(egui::Key::Enter)) || (resp.lost_focus() && !cancel);
+                    if cancel {
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<String>(ren_key);
+                            d.remove::<bool>(init_key);
+                        });
+                    } else if commit {
+                        let new_title = draft.trim().to_owned();
+                        if !new_title.is_empty() && new_title != c.title {
+                            app.backend.request(crate::backend::Req::EditPlaylist {
+                                id: id.to_owned(),
+                                title: new_title,
+                                description: c.description.clone().unwrap_or_default(),
+                                privacy: None,
+                                cover: None,
+                            });
+                        }
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<String>(ren_key);
+                            d.remove::<bool>(init_key);
+                        });
+                    } else {
+                        ui.ctx().data_mut(|d| d.insert_temp(ren_key, draft));
+                    }
+                } else {
+                    let lbl = ui.add(
+                        egui::Label::new(
+                            RichText::new(&c.title)
+                                .font(theme::weighted(look.app.header_title_weight, look.app.header_title_px))
+                                .color(theme::text()),
+                        )
+                        .sense(if editable { Sense::click() } else { Sense::hover() }),
+                    );
+                    if editable {
+                        let lbl = lbl.on_hover_text("Double-click to rename").on_hover_cursor(egui::CursorIcon::Text);
+                        if lbl.double_clicked() {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(ren_key, c.title.clone());
+                                d.insert_temp(ren_key.with("init"), false);
+                            });
+                        }
+                    }
+                }
                 ui.add_space(2.0);
                 let total: u32 = tracks.iter().filter_map(|t| t.duration).sum();
                 let by = if count_said_below(c.count, tracks.len(), total > 0) { c.subtitle.clone() } else { c.byline() };
