@@ -13,7 +13,7 @@ struct RadioView: View {
             case .onAir: "On air"
             case .stations: "Stations"
             case .tape: "Tape"
-            case .nts: "NTS"
+            case .nts: "Shows"
             }
         }
     }
@@ -31,7 +31,7 @@ struct RadioView: View {
                 case .onAir: RadioOnAirView()
                 case .stations: RadioStationsView()
                 case .tape: RadioTapeView { page = .stations }
-                case .nts: RadioNtsView()
+                case .nts: RadioShowsView()
                 }
             }
             .onChange(of: alerts.opened) { page = .onAir }

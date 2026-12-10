@@ -209,6 +209,10 @@ enum NtsFormat {
 struct NtsEpisodeView: View {
     let card: NtsCard
     @EnvironmentObject private var client: YTMClient
+    @EnvironmentObject private var alerts: RadioAlerts
+    @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var onDemand: OnDemandRadioPlayer
     @Environment(\.openURL) private var openURL
     @State private var episode: NtsEpisode?
     @State private var problem: String?
@@ -217,6 +221,7 @@ struct NtsEpisodeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                OnDemandMiniBar().padding(.horizontal, -20)
                 Color.clear
                     .aspectRatio(1, contentMode: .fit)
                     .overlay { ArtworkImage(url: (episode?.image ?? card.image).flatMap(URL.init(string:)), placeholder: "radio") }
@@ -291,6 +296,13 @@ struct NtsEpisodeView: View {
                         Text(verbatim: row.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     .foregroundStyle(named ? .primary : .tertiary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if let sec = row.offset_s, onDemand.current?.id == "nts:\(card.path)" {
+                        onDemand.seek(to: Double(sec))
+                    }
                 }
                 .padding(.vertical, 7)
                 .accessibilityElement(children: .combine)
@@ -298,19 +310,70 @@ struct NtsEpisodeView: View {
         }
     }
 
+    private func makeOnDemandEpisode(_ episode: NtsEpisode) -> OnDemandEpisode {
+        let slug = card.path.split(separator: "/").dropFirst().first.map(String.init)
+        return OnDemandEpisode(
+            id: "nts:\(card.path)",
+            source: .nts,
+            showTitle: episode.title,
+            episodeTitle: episode.title,
+            showKey: slug,
+            stationURL: OnDemandEpisode.ntsStationURL,
+            stationName: "NTS",
+            dateLabel: episode.date ?? "",
+            synopsis: episode.description,
+            imageURL: episode.image,
+            webURL: episode.listen.first.flatMap { URL(string: $0.url) },
+            streamHints: episode.listen.map(\.url),
+            durationSecs: nil
+        )
+    }
+
     @ViewBuilder private func actions(_ episode: NtsEpisode) -> some View {
+        let od = makeOnDemandEpisode(episode)
+        let isPlayingThis = onDemand.current?.id == od.id && onDemand.isPlaying
+        let followedId = alerts.follows.first(where: {
+            (od.showKey != nil && $0.key == od.showKey)
+                || $0.title.localizedCaseInsensitiveCompare(episode.title) == .orderedSame
+        })?.id
+
+        if !episode.listen.isEmpty {
+            Button {
+                if onDemand.current?.id == od.id {
+                    onDemand.togglePlayPause()
+                } else {
+                    onDemand.play(od, stopMusic: { player.pause() }, stopLiveRadio: { radio.stop() })
+                }
+            } label: {
+                Label(isPlayingThis ? "Pause episode" : "Play in Peach Music", systemImage: isPlayingThis ? "pause.fill" : "play.fill")
+                    .font(.body.weight(.semibold)).lineLimit(1).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent).tint(.accentColor)
+        }
+        Button {
+            if let followedId {
+                alerts.unfollow(followedId)
+            } else {
+                alerts.follow(od.toRadioShow(), on: od.toRadioStation())
+            }
+        } label: {
+            Label(followedId != nil ? "Following show" : "Follow show", systemImage: followedId != nil ? "bell.fill" : "bell")
+                .font(.body.weight(.semibold)).lineLimit(1).frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered).tint(followedId != nil ? .accentColor : .primary)
+
         if episode.songCount > 0 {
             Button { making = true } label: {
                 Label("Make playlist", systemImage: "text.badge.plus").font(.body.weight(.semibold)).lineLimit(1).frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent).tint(.primary).foregroundStyle(Color(.systemBackground))
+            .buttonStyle(.bordered).tint(.primary)
             .accessibilityHint("Finds these songs on YouTube Music to save as a private playlist")
         }
         if let listen = episode.listen.first, let url = URL(string: listen.url) {
             Button { openURL(url) } label: {
-                Label("Listen to the mix", systemImage: "headphones").font(.body.weight(.semibold)).lineLimit(1).frame(maxWidth: .infinity)
+                Label("Open in browser", systemImage: "safari").font(.body.weight(.semibold)).lineLimit(1).frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered).tint(.primary)
+            .buttonStyle(.bordered).tint(.secondary)
         }
     }
 
