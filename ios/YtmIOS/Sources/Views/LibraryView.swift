@@ -14,11 +14,16 @@ struct LibraryView: View {
     @Environment(\.openArtist) private var openArtist
 
     @State private var category: LibraryCategory = .playlists
-    @State private var sortMode: LibrarySort = .recents
+    @State private var sortMode: LibrarySort = .custom
     @State private var gridLayout = false
-    @AppStorage("pinnedPlaylistIds") private var pinnedIdsRaw: String = ""
+    @State private var reordering = false
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
+    @State private var showingNewDivider = false
+    @State private var newDividerLabel = ""
+    @State private var editingDivider: PlaylistDividerDTO?
+    @State private var editDividerLabel = ""
+    @State private var expandedFolders: Set<String> = []
     @State private var showingAudioPicker = false
     @State private var path = NavigationPath()
     @State private var showingSettings = false
@@ -40,8 +45,17 @@ struct LibraryView: View {
     }
 
     enum LibrarySort: String, CaseIterable {
+        case custom = "Custom order"
         case recents = "Recents"
         case alphabetical = "A–Z"
+
+        var next: LibrarySort {
+            switch self {
+            case .custom: .recents
+            case .recents: .alphabetical
+            case .alphabetical: .custom
+            }
+        }
     }
 
     private var likedCount: Int {
@@ -53,34 +67,34 @@ struct LibraryView: View {
         store.tracks.filter(\.is_upload)
     }
 
-    private var pinnedPlaylistIds: Set<String> {
-        Set(pinnedIdsRaw.split(separator: ",").map(String.init).filter { !$0.isEmpty })
-    }
-
     private func isPinned(_ id: String) -> Bool {
-        pinnedPlaylistIds.contains(id)
+        store.isPlaylistPinned(id)
     }
 
     private func togglePin(_ id: String) {
-        var set = pinnedPlaylistIds
-        if set.contains(id) { set.remove(id) } else { set.insert(id) }
-        pinnedIdsRaw = set.sorted().joined(separator: ",")
+        store.togglePinnedPlaylist(id)
     }
 
     private enum UnifiedPlaylistItem: Identifiable {
         case regular(YtmPlaylistSummary)
         case smart(SmartPlaylistDTO)
+        case folder(PlaylistFolderDTO)
+        case divider(PlaylistDividerDTO)
 
         var id: String {
             switch self {
             case .regular(let p): p.id
             case .smart(let sp): sp.id
+            case .folder(let f): "folder:\(f.id)"
+            case .divider(let d): "divider:\(d.id)"
             }
         }
         var title: String {
             switch self {
             case .regular(let p): p.title
             case .smart(let sp): sp.name
+            case .folder(let f): f.name
+            case .divider(let d): d.label
             }
         }
         var isSmart: Bool {
@@ -89,31 +103,82 @@ struct LibraryView: View {
         }
     }
 
-    /// Unified list of regular + smart playlists (never split into separate sections),
-    /// hiding YouTube Music mirror copies of smart playlists and putting pinned items first.
+    private var pinnedPlaylistItems: [UnifiedPlaylistItem] {
+        let mirrorIds = Set(store.smartPlaylists.compactMap(\.ytm_mirror_playlist_id))
+        let regById = Dictionary(uniqueKeysWithValues: client.playlists.filter { $0.id != "LM" && !mirrorIds.contains($0.id) }.map { ($0.id, $0) })
+        let smartById = Dictionary(uniqueKeysWithValues: store.smartPlaylists.map { ($0.id, $0) })
+        var out: [UnifiedPlaylistItem] = []
+        for id in store.libraryLayout.pinned_ids {
+            if let sp = smartById[id] {
+                out.append(.smart(sp))
+            } else if let pl = regById[id] {
+                out.append(.regular(pl))
+            }
+        }
+        return out
+    }
+
     private var unifiedPlaylists: [UnifiedPlaylistItem] {
         let mirrorIds = Set(store.smartPlaylists.compactMap(\.ytm_mirror_playlist_id))
-        let regular: [UnifiedPlaylistItem] = client.playlists
-            .filter { $0.id != "LM" && !mirrorIds.contains($0.id) }
-            .map { .regular($0) }
-        let smart: [UnifiedPlaylistItem] = store.smartPlaylists.map { .smart($0) }
-        let all = smart + regular
-        let pinned = pinnedPlaylistIds
-        return all.sorted { a, b in
-            let pa = pinned.contains(a.id)
-            let pb = pinned.contains(b.id)
-            if pa != pb { return pa }
-            switch sortMode {
-            case .recents: return false
-            case .alphabetical: return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+        let pinned = Set(store.libraryLayout.pinned_ids)
+        let assigned = Set(store.folders.flatMap(\.playlist_ids))
+
+        var pool: [String: UnifiedPlaylistItem] = [:]
+        var defaultKeys: [String] = []
+
+        for f in store.folders {
+            let k = "folder:\(f.id)"
+            defaultKeys.append(k)
+            pool[k] = .folder(f)
+        }
+        for d in store.libraryLayout.dividers {
+            let k = "divider:\(d.id)"
+            defaultKeys.append(k)
+            pool[k] = .divider(d)
+        }
+        for sp in store.smartPlaylists where !pinned.contains(sp.id) && !assigned.contains(sp.id) {
+            defaultKeys.append(sp.id)
+            pool[sp.id] = .smart(sp)
+        }
+        for pl in client.playlists where pl.id != "LM" && !mirrorIds.contains(pl.id) && !pinned.contains(pl.id) && !assigned.contains(pl.id) {
+            defaultKeys.append(pl.id)
+            pool[pl.id] = .regular(pl)
+        }
+
+        switch sortMode {
+        case .custom:
+            var out: [UnifiedPlaylistItem] = []
+            for k in store.libraryLayout.order {
+                if let item = pool.removeValue(forKey: k) { out.append(item) }
             }
+            for k in defaultKeys {
+                if let item = pool.removeValue(forKey: k) { out.append(item) }
+            }
+            return out
+        case .recents:
+            return defaultKeys.compactMap { pool[$0] }
+        case .alphabetical:
+            return defaultKeys.compactMap { pool[$0] }.sorted {
+                $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+        }
+    }
+
+    private func playlistsInFolder(_ folder: PlaylistFolderDTO) -> [UnifiedPlaylistItem] {
+        let mirrorIds = Set(store.smartPlaylists.compactMap(\.ytm_mirror_playlist_id))
+        let regById = Dictionary(uniqueKeysWithValues: client.playlists.filter { $0.id != "LM" && !mirrorIds.contains($0.id) }.map { ($0.id, $0) })
+        let smartById = Dictionary(uniqueKeysWithValues: store.smartPlaylists.map { ($0.id, $0) })
+        return folder.playlist_ids.compactMap { id in
+            if let sp = smartById[id] { return .smart(sp) }
+            if let pl = regById[id] { return .regular(pl) }
+            return nil
         }
     }
 
     private var sortedAlbums: [SavedAlbumDTO] {
         let saved = store.savedAlbums.filter { $0.saved_at != nil }
         switch sortMode {
-        case .recents: return saved.sorted { ($0.saved_at ?? 0) > ($1.saved_at ?? 0) }
+        case .custom, .recents: return saved.sorted { ($0.saved_at ?? 0) > ($1.saved_at ?? 0) }
         case .alphabetical: return saved.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         }
     }
@@ -121,14 +186,14 @@ struct LibraryView: View {
     private var libraryArtists: [PreferredArtistDTO] {
         let base = store.localHome.preferred_artists
         switch sortMode {
-        case .recents: return base
+        case .custom, .recents: return base
         case .alphabetical: return base.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
     }
 
     private var sortedLabels: [SavedLabelDTO] {
         switch sortMode {
-        case .recents: return store.savedLabels
+        case .custom, .recents: return store.savedLabels
         case .alphabetical: return store.savedLabels.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
     }
@@ -187,6 +252,9 @@ struct LibraryView: View {
                             Label("New Smart Album List", systemImage: "sparkles")
                         }
                         Divider()
+                        Button { showingNewDivider = true } label: {
+                            Label("New Divider / Group", systemImage: "minus")
+                        }
                         Button { showingAudioPicker = true } label: {
                             Label("Import Audio Files", systemImage: "waveform.badge.plus")
                         }
@@ -222,11 +290,37 @@ struct LibraryView: View {
                 Button("Create") {
                     let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
-                        store.upsertFolder(id: "folder-\(UUID().uuidString)", name: trimmed)
+                        let fid = "folder-\(UUID().uuidString)"
+                        store.upsertFolder(id: fid, name: trimmed)
+                        var next = store.libraryLayout
+                        let key = "folder:\(fid)"
+                        if !next.order.contains(key) { next.order.append(key) }
+                        store.saveLibraryLayout(next)
                         newFolderName = ""
                     }
                 }
                 Button("Cancel", role: .cancel) { newFolderName = "" }
+            }
+            .alert("New Divider / Group", isPresented: $showingNewDivider) {
+                TextField("Group label (optional)", text: $newDividerLabel)
+                Button("Create") {
+                    store.upsertDivider(label: newDividerLabel)
+                    newDividerLabel = ""
+                }
+                Button("Cancel", role: .cancel) { newDividerLabel = "" }
+            }
+            .alert("Rename Divider / Group", isPresented: Binding(
+                get: { editingDivider != nil },
+                set: { if !$0 { editingDivider = nil } }
+            )) {
+                TextField("Group label (blank = line)", text: $editDividerLabel)
+                Button("Save") {
+                    if let d = editingDivider {
+                        store.upsertDivider(id: d.id, label: editDividerLabel)
+                    }
+                    editingDivider = nil
+                }
+                Button("Cancel", role: .cancel) { editingDivider = nil }
             }
             .fileImporter(
                 isPresented: $showingAudioPicker,
@@ -296,7 +390,7 @@ struct LibraryView: View {
             if category != .downloaded {
                 HStack {
                     Button {
-                        sortMode = sortMode == .recents ? .alphabetical : .recents
+                        sortMode = sortMode.next
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.up.arrow.down")
@@ -310,9 +404,27 @@ struct LibraryView: View {
 
                     Spacer()
 
+                    if category == .playlists && !gridLayout {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if !reordering { sortMode = .custom }
+                                reordering.toggle()
+                            }
+                        } label: {
+                            Text(reordering ? "Done" : "Reorder")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(reordering ? Color.accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 10)
+                    }
+
                     if category == .playlists || category == .albums {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.16)) { gridLayout.toggle() }
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                reordering = false
+                                gridLayout.toggle()
+                            }
                         } label: {
                             Image(systemName: gridLayout ? "list.bullet" : "square.grid.2x2")
                                 .font(.subheadline)
@@ -363,7 +475,7 @@ struct LibraryView: View {
                     }
                     .buttonStyle(.plain)
 
-                    ForEach(unifiedPlaylists) { item in
+                    ForEach(pinnedPlaylistItems + unifiedPlaylists) { item in
                         switch item {
                         case .regular(let pl):
                             NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
@@ -391,6 +503,8 @@ struct LibraryView: View {
                             }
                             .buttonStyle(.plain)
                             .contextMenu { playlistContextMenu(item) }
+                        case .folder, .divider:
+                            EmptyView()
                         }
                     }
                 }
@@ -449,90 +563,109 @@ struct LibraryView: View {
                     .listRowSeparator(.hidden)
                 }
 
-                // Unified Playlists (regular + smart playlists together, mirrors hidden, sparkle icon on smart!)
+                // Synced Pinned Playlists (Mac <-> iOS)
+                ForEach(pinnedPlaylistItems) { item in
+                    playlistItemRow(item, pinned: true)
+                        .contextMenu { playlistContextMenu(item) }
+                }
+
+                // Unified Reorderable Playlists, Smart Playlists, Folders, and First-Class Dividers!
                 ForEach(unifiedPlaylists) { item in
                     switch item {
-                    case .regular(let pl):
-                        NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
-                            LibraryRow(
-                                title: pl.title,
-                                subtitle: pl.subtitle ?? "Playlist",
-                                pinned: isPinned(pl.id),
-                                isSmart: false,
-                                downloaded: downloads.isCollectionDownloaded(pl.id),
-                                downloading: downloads.isCollectionDownloading(pl.id)
-                            ) {
-                                ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 46, corner: 7)
-                            }
-                        }
-                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                        .listRowSeparator(.hidden)
-                        .contextMenu { playlistContextMenu(item) }
-                    case .smart(let sp):
-                        let preview = store.smartPlaylistPreviews[sp.id]
-                        NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
-                            LibraryRow(
-                                title: sp.name,
-                                subtitle: preview.map { "Playlist • \($0.count) songs" } ?? "Playlist",
-                                pinned: isPinned(sp.id),
-                                isSmart: true,
-                                downloaded: false,
-                                downloading: false
-                            ) {
-                                if let preview, !preview.covers.isEmpty {
-                                    MosaicArtwork(urls: preview.covers, size: 46, corner: 7)
-                                } else {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(Color.accentColor.opacity(0.15))
-                                            .frame(width: 46, height: 46)
-                                        Image(systemName: "sparkles")
-                                            .font(.body)
-                                            .foregroundStyle(Color.accentColor)
-                                    }
+                    case .regular, .smart:
+                        playlistItemRow(item, pinned: false)
+                            .contextMenu { playlistContextMenu(item) }
+                    case .divider(let div):
+                        Group {
+                            if div.label.isEmpty {
+                                Rectangle()
+                                    .fill(Color.secondary.opacity(0.25))
+                                    .frame(height: 1)
+                                    .padding(.vertical, 8)
+                            } else {
+                                HStack(spacing: 8) {
+                                    Text(div.label)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Rectangle()
+                                        .fill(Color.secondary.opacity(0.2))
+                                        .frame(height: 1)
                                 }
+                                .padding(.top, 10)
+                                .padding(.bottom, 4)
                             }
                         }
-                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
                         .listRowSeparator(.hidden)
-                        .contextMenu { playlistContextMenu(item) }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) { store.deleteSmartPlaylist(id: sp.id) } label: {
-                                Label("Delete", systemImage: "trash")
+                        .contextMenu {
+                            Button {
+                                editingDivider = div
+                                editDividerLabel = div.label
+                            } label: {
+                                Label("Rename Divider", systemImage: "pencil")
                             }
-                            Button { editingSmartPlaylist = sp } label: {
-                                Label("Edit", systemImage: "pencil")
+                            Button(role: .destructive) {
+                                store.deleteDivider(id: div.id)
+                            } label: {
+                                Label("Delete Divider", systemImage: "trash")
                             }
-                            .tint(.indigo)
+                        }
+                    case .folder(let folder):
+                        let isOpen = expandedFolders.contains(folder.id)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if isOpen { expandedFolders.remove(folder.id) } else { expandedFolders.insert(folder.id) }
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text(folder.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .contextMenu {
+                            Button {
+                                let cleanLabel = folder.name.allSatisfy { $0 == "~" || $0 == "-" || $0 == "─" || $0.isWhitespace } ? "" : folder.name
+                                store.deleteFolder(id: folder.id)
+                                store.upsertDivider(label: cleanLabel)
+                            } label: {
+                                Label("Convert to Divider", systemImage: "minus")
+                            }
+                            Button(role: .destructive) {
+                                store.deleteFolder(id: folder.id)
+                            } label: {
+                                Label("Delete Folder", systemImage: "trash")
+                            }
+                        }
+
+                        if isOpen && !reordering {
+                            ForEach(playlistsInFolder(folder)) { child in
+                                playlistItemRow(child, pinned: false)
+                                    .padding(.leading, 14)
+                                    .contextMenu { playlistContextMenu(child) }
+                            }
                         }
                     }
                 }
-
-                // Folders
-                if !store.folders.isEmpty {
-                    Section("Folders") {
-                        ForEach(store.folders) { folder in
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(Color.secondary.opacity(0.14))
-                                        .frame(width: 54, height: 54)
-                                    Image(systemName: "folder.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(.secondary)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(folder.name).font(.body.weight(.medium)).lineLimit(1)
-                                    Text("Folder • \(folder.playlist_ids.count) playlists")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
+                .onMove { from, to in
+                    var keys = unifiedPlaylists.map(\.id)
+                    keys.move(fromOffsets: from, toOffset: to)
+                    var next = store.libraryLayout
+                    next.order = keys
+                    store.saveLibraryLayout(next)
                 }
             }
             .listStyle(.plain)
+            .environment(\.editMode, .constant(reordering ? .active : .inactive))
             .refreshable { await client.syncLibrary(into: store) }
             .areaList()
         }
@@ -794,6 +927,65 @@ struct LibraryView: View {
 
 extension LibraryView {
     @ViewBuilder
+    private func playlistItemRow(_ item: UnifiedPlaylistItem, pinned: Bool) -> some View {
+        switch item {
+        case .regular(let pl):
+            NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
+                LibraryRow(
+                    title: pl.title,
+                    subtitle: pl.subtitle ?? "Playlist",
+                    pinned: pinned,
+                    isSmart: false,
+                    downloaded: downloads.isCollectionDownloaded(pl.id),
+                    downloading: downloads.isCollectionDownloading(pl.id)
+                ) {
+                    ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 44, corner: 7)
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+            .listRowSeparator(.hidden)
+        case .smart(let sp):
+            let preview = store.smartPlaylistPreviews[sp.id]
+            NavigationLink(value: SmartPlaylistRoute(id: sp.id)) {
+                LibraryRow(
+                    title: sp.name,
+                    subtitle: preview.map { "Playlist • \($0.count) songs" } ?? "Playlist",
+                    pinned: pinned,
+                    isSmart: true,
+                    downloaded: false,
+                    downloading: false
+                ) {
+                    if let preview, !preview.covers.isEmpty {
+                        MosaicArtwork(urls: preview.covers, size: 44, corner: 7)
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.15))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: "sparkles")
+                                .font(.body)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+            .listRowSeparator(.hidden)
+            .swipeActions(edge: .trailing) {
+                Button(role: .destructive) { store.deleteSmartPlaylist(id: sp.id) } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                Button { editingSmartPlaylist = sp } label: {
+                    Label("Edit", systemImage: "pencil")
+                }
+                .tint(.indigo)
+            }
+        case .folder, .divider:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
     private func playlistContextMenu(_ item: UnifiedPlaylistItem) -> some View {
         Button {
             togglePin(item.id)
@@ -855,6 +1047,8 @@ extension LibraryView {
             } label: {
                 Label("Delete Playlist", systemImage: "trash")
             }
+        case .folder, .divider:
+            EmptyView()
         }
     }
 

@@ -113,6 +113,32 @@ public struct TrackDisplayOverrideDTO: Codable, Equatable {
     public let updated_at: Int64
 }
 
+public struct PlaylistDividerDTO: Codable, Equatable, Identifiable, Hashable {
+    public var id: String
+    public var label: String
+    public var updated_at: Int64
+
+    public init(id: String, label: String, updated_at: Int64 = 0) {
+        self.id = id
+        self.label = label
+        self.updated_at = updated_at
+    }
+}
+
+public struct LibraryLayoutDTO: Codable, Equatable, Hashable {
+    public var pinned_ids: [String]
+    public var order: [String]
+    public var dividers: [PlaylistDividerDTO]
+    public var updated_at: Int64
+
+    public init(pinned_ids: [String] = [], order: [String] = [], dividers: [PlaylistDividerDTO] = [], updated_at: Int64 = 0) {
+        self.pinned_ids = pinned_ids
+        self.order = order
+        self.dividers = dividers
+        self.updated_at = updated_at
+    }
+}
+
 public struct SavedLabelDTO: Codable, Equatable, Identifiable, Hashable {
     public let id: String
     public let name: String
@@ -298,6 +324,7 @@ public final class YtmCoreStore: ObservableObject {
     @Published public private(set) var localHome: LocalHomeDTO = .empty
     @Published public private(set) var displayOverrides: [String: TrackDisplayOverrideDTO] = [:]
     @Published public private(set) var savedLabels: [SavedLabelDTO] = []
+    @Published public private(set) var libraryLayout: LibraryLayoutDTO = LibraryLayoutDTO()
     public private(set) var listenLaterUnlistenedCount: Int = 0
     public private(set) var listenLaterListenedAlbumTracks: Set<String> = []
     /// Invoked whenever Listen Later, followed labels, or display overrides change locally so Handoff pushes them live.
@@ -456,6 +483,7 @@ public final class YtmCoreStore: ObservableObject {
         refreshListenLater()
         refreshDisplayOverrides()
         refreshSavedLabels()
+        refreshLibraryLayout()
         refreshLocalHome()
         refreshSmartPlaylistPreviews()
     }
@@ -775,6 +803,64 @@ public final class YtmCoreStore: ObservableObject {
         listenLaterAlbumIndex = albums
         listenLaterListenedAlbumTracks = heardTracks
         listenLaterUnlistenedCount = unlistened
+    }
+
+    public func refreshLibraryLayout() {
+        guard let handle,
+              let json = takeString(ytm_core_get_library_layout_json(handle)),
+              let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(LibraryLayoutDTO.self, from: data)
+        else { return }
+        libraryLayout = decoded
+    }
+
+    public func saveLibraryLayout(_ layout: LibraryLayoutDTO) {
+        guard let handle,
+              let data = try? JSONEncoder().encode(layout),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        _ = json.withCString { ytm_core_save_library_layout_json(handle, $0) }
+        refreshLibraryLayout()
+        onLightSyncChanged?()
+    }
+
+    public func isPlaylistPinned(_ id: String) -> Bool {
+        libraryLayout.pinned_ids.contains(id)
+    }
+
+    public func togglePinnedPlaylist(_ id: String) {
+        var next = libraryLayout
+        if let idx = next.pinned_ids.firstIndex(of: id) {
+            next.pinned_ids.remove(at: idx)
+        } else {
+            next.pinned_ids.insert(id, at: 0)
+        }
+        saveLibraryLayout(next)
+    }
+
+    public func upsertDivider(id: String? = nil, label: String) {
+        var next = libraryLayout
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Int64(Date().timeIntervalSince1970)
+        if let id, let idx = next.dividers.firstIndex(where: { $0.id == id }) {
+            next.dividers[idx].label = trimmed
+            next.dividers[idx].updated_at = now
+        } else {
+            let newId = id ?? "div-\(UUID().uuidString)"
+            next.dividers.append(PlaylistDividerDTO(id: newId, label: trimmed, updated_at: now))
+            let key = "divider:\(newId)"
+            if !next.order.contains(key) {
+                next.order.append(key)
+            }
+        }
+        saveLibraryLayout(next)
+    }
+
+    public func deleteDivider(id: String) {
+        var next = libraryLayout
+        next.dividers.removeAll { $0.id == id }
+        next.order.removeAll { $0 == "divider:\(id)" }
+        saveLibraryLayout(next)
     }
 
     public func exportLightSyncSnapshotJSON() -> String? {
