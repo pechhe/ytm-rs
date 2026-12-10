@@ -254,10 +254,13 @@ pub fn chrome(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
     background_clock(app, now);
     let painter = ui.painter();
     let [top, bottom] = theme::chrome();
-    vgradient(painter, screen, top, bottom);
-    // A little light from the top left, as off brushed metal.
-    let glow = crate::preset::Overlay { color: "white".into(), alpha: if theme::light() { 0.35 } else { 0.035 }, x: 0.0, y: 0.0, rx: 0.9, ry: 0.6 };
-    overlay_light(painter, screen, &glow, Color32::WHITE);
+    let accent = app.accent_color();
+    let tinted_top = theme::lerp_color(top, accent, if theme::light() { 0.10 } else { 0.16 });
+    let tinted_bottom = theme::lerp_color(bottom, accent, if theme::light() { 0.03 } else { 0.05 });
+    vgradient(painter, screen, tinted_top, tinted_bottom);
+    // Ambient album-art glow radiating softly from the top-left behind the sidebar & chrome.
+    let glow = crate::preset::Overlay { color: "accent".into(), alpha: if theme::light() { 0.14 } else { 0.16 }, x: 0.12, y: 0.0, rx: 0.95, ry: 0.65 };
+    overlay_light(painter, screen, &glow, accent);
 }
 
 /// The chrome's colour at height `y` of `screen`, for what has to match it exactly.

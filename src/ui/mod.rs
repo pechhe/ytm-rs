@@ -2732,9 +2732,24 @@ impl eframe::App for App {
                         }
                         // What the page draws stays on the card.
                         ui.set_clip_rect(card);
-                        // The tint fills the card, under its top bar too, in its corners.
+                        // Ambient playing-track gradient wash across the top of the page card (silky & readable).
                         if let Some(c) = tint {
                             ui.painter().rect_filled(card, card_cr, c);
+                        } else {
+                            let accent = self.accent_color();
+                            let wash_h = (card.height() * 0.52).max(260.0);
+                            let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));
+                            let top_col = theme::with_alpha(accent, if light { 0.12 } else { 0.22 });
+                            shell::vgradient(ui.painter(), wash_rect, top_col, Color32::TRANSPARENT);
+                            let radial = crate::preset::Overlay {
+                                color: "accent".into(),
+                                alpha: if light { 0.08 } else { 0.12 },
+                                x: 0.35,
+                                y: 0.0,
+                                rx: 0.75,
+                                ry: 0.45,
+                            };
+                            shell::overlay_light(ui.painter(), card, &radial, accent);
                         }
                         self.page_insets = [0.0, if floating_bar { self.bar_height() } else { 0.0 }];
                         shell::top_bar(self, ui);
