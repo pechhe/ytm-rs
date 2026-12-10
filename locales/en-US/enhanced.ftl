@@ -467,3 +467,11 @@ track-find-album-version = Find album version
 track-find-album-searching = Looking for album version…
 track-find-album-found = Playing album version ({ $album })
 track-find-album-none = No official album version found — keeping original
+
+# Unified Home (Your Music + Discover)
+home-your-music = Your Music
+home-discover = Discover
+home-jump-back-in = Jump back in
+home-forgotten-favorites = Forgotten favorites
+home-recent-uploads = Recent uploads & grabs
+home-open-listen-later = Open Listen Later

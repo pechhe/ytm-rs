@@ -367,8 +367,7 @@ fn areas(app: &App, ui: &mut Ui, t: f32) -> Option<Page> {
     const BUTTON: Vec2 = vec2(44.0, 34.0);
     let p = &app.page;
     let items = [
-        (icon::HOUSE, crate::tr!("settings-home"), Page::Home, *p == Page::Home),
-        (icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::Mood(_))),
+        (icon::HOUSE, crate::tr!("settings-home"), Page::Home, matches!(p, Page::Home | Page::Explore | Page::Mood(_))),
         (icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_))),
         (icon::RADIO, crate::tr!("radio-title"), Page::Radio, *p == Page::Radio),
     ];
@@ -772,8 +771,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             }
         }
     } else {
-        nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
-        nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::Mood(_)), &mut go_to);
+        nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, matches!(p, Page::Home | Page::Explore | Page::Mood(_)), &mut go_to);
         nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
         let ll_rect = nav(ui, icon::LIST_CHECKS, &listen_later_label, Page::ListenLater, p == Page::ListenLater, &mut go_to);
         if let Some(over) = row_drag::target(ui, &mut app.row_drag, ll_rect) {

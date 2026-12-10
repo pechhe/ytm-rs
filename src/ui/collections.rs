@@ -550,8 +550,22 @@ impl App {
         self.backend.request(Req::Library);
     }
 
+    pub(super) fn refresh_local_home(&mut self) {
+        let now = ytm_core::library_db::now_unix();
+        if let Ok(lh) = self.library_db.local_home(now) {
+            self.local_home = Some(lh);
+        }
+    }
+
     pub(super) fn preferred_artist_ids(&self) -> Vec<String> {
         let mut ids = HashSet::new();
+        if let Some(lh) = &self.local_home {
+            for a in &lh.preferred_artists {
+                if let Some(id) = &a.artist_id {
+                    ids.insert(id.clone());
+                }
+            }
+        }
         if let Some(home) = &self.home {
             let picks = crate::model::quick_picks(&home.shelves, self.locale.hl);
             for (i, shelf) in home.shelves.iter().enumerate() {

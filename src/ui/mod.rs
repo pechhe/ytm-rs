@@ -650,6 +650,8 @@ pub struct App {
     // page data
     home: Option<HomeState>,
     home_loading: bool,
+    local_home: Option<ytm_core::home::LocalHome>,
+    local_home_at: f64,
     /// The Home last asked for is a mood's, not the plain feed (kept for the next launch).
     home_mood: bool,
     explore: Option<Explore>,
@@ -1290,6 +1292,8 @@ impl App {
             suggest_due: None,
             home: None,
             home_loading: true,
+            local_home: None,
+            local_home_at: -100.0,
             explore: None,
             mood: None,
             search: None,
@@ -1848,12 +1852,19 @@ impl App {
             self.lists.move_to_front(&id);
         }
         let req = match &self.page.clone() {
-            Page::Home if !self.home_loading => {
+            Page::Home | Page::Explore if !self.home_loading => {
+                self.refresh_local_home();
                 self.home_loading = true;
                 self.home_mood = false;
+                if self.explore.is_none() {
+                    self.backend.request(Req::Explore(self.preferred_artist_ids()));
+                }
                 Some(Req::Home(None))
             }
-            Page::Explore => Some(Req::Explore(self.preferred_artist_ids())),
+            Page::Explore => {
+                self.refresh_local_home();
+                Some(Req::Explore(self.preferred_artist_ids()))
+            }
             Page::Mood(p) if self.mood.as_ref().is_none_or(|m| &m.params != p) => Some(Req::Mood(p.clone())),
             Page::Search(q) if self.search.as_ref().is_none_or(|s| &s.query != q) => Some(Req::Search(q.clone())),
             Page::Album(id) | Page::Playlist(id) => {

@@ -60,8 +60,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             ui.add_space(18.0 * (1.0 - t) + insets[0]);
         }
         match &page {
-            Page::Home => home(app, ui, now),
-            Page::Explore => explore(app, ui, now),
+            Page::Home | Page::Explore => home(app, ui, now),
             Page::Mood(p) => mood(app, ui, p, now),
             Page::Search(q) => search(app, ui, q, now),
             Page::Album(id) | Page::Playlist(id) => collection(app, ui, id, now),
@@ -597,10 +596,77 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
 // ------------------------------------------------------------------ home
 
 fn home(app: &mut App, ui: &mut Ui, now: f64) {
+    // Keep local "Your Music" shelves fresh without querying SQLite every frame.
+    if app.local_home.is_none() || now - app.local_home_at > 15.0 {
+        app.refresh_local_home();
+        app.local_home_at = now;
+    }
+    // Kick off Explore alongside Home once so New releases & Moods are ready.
+    if app.explore.is_none() && app.home.is_some() && !app.loading {
+        app.backend.request(crate::backend::Req::Explore(app.preferred_artist_ids()));
+    }
+    let chip_selected = app.home.as_ref().is_some_and(|h| h.chips.iter().any(|c| c.selected));
+    let rows = Rows::new(app, now);
+
+    // ---- Part 1: Your Music (local library.db signals — full local control)
+    let mut showed_jump_back_in = false;
+    if !chip_selected {
+        let local_home = app.local_home.clone();
+        let has_new_albums = app.explore.as_ref().is_some_and(|e| !e.new_albums.is_empty());
+        let has_local = local_home.as_ref().is_some_and(|lh| {
+            !lh.jump_back_in.is_empty()
+                || !lh.listen_later.is_empty()
+                || !lh.forgotten_favorites.is_empty()
+                || !lh.recent_uploads.is_empty()
+        }) || has_new_albums;
+        if has_local {
+            page_title(ui, crate::tr!("home-your-music"));
+            if let Some(lh) = &local_home {
+                if !lh.jump_back_in.is_empty() {
+                    let tracks: Vec<Track> = lh.jump_back_in.iter().map(crate::library_db::TrackRecordExt::to_track).collect();
+                    let row_count = tracks.len().clamp(1, 4);
+                    song_grid(ui, &rows, &app.liked, &mut app.actions, "local-jump-back", crate::tr!("home-jump-back-in"), None, &tracks, row_count, false);
+                    showed_jump_back_in = true;
+                }
+                if !lh.listen_later.is_empty() {
+                    let cards: Vec<Card> = lh.listen_later.iter().map(listen_later_home_card).collect();
+                    let refs: Vec<&Card> = cards.iter().collect();
+                    let title = format!("{} ({})", crate::tr!("listen-later-title"), lh.listen_later_total);
+                    cards_shelf(ui, &app.liked, &mut app.actions, "local-listen-later", &title, None, None, &refs);
+                }
+                if !lh.forgotten_favorites.is_empty() {
+                    let tracks: Vec<Track> = lh.forgotten_favorites.iter().map(crate::library_db::TrackRecordExt::to_track).collect();
+                    let row_count = tracks.len().clamp(1, 4);
+                    song_grid(ui, &rows, &app.liked, &mut app.actions, "local-forgotten", crate::tr!("home-forgotten-favorites"), None, &tracks, row_count, false);
+                }
+            }
+            if let Some(e) = &app.explore
+                && !e.new_albums.is_empty()
+            {
+                let label = if app.logged_in {
+                    crate::tr!("nav-new-releases-for-you")
+                } else {
+                    crate::tr!("nav-new-releases")
+                };
+                card_row(ui, "home-new-releases", label, &e.new_albums, &mut app.actions);
+            }
+            if let Some(lh) = &local_home
+                && !lh.recent_uploads.is_empty()
+            {
+                let tracks: Vec<Track> = lh.recent_uploads.iter().map(crate::library_db::TrackRecordExt::to_track).collect();
+                let row_count = tracks.len().clamp(1, 4);
+                song_grid(ui, &rows, &app.liked, &mut app.actions, "local-uploads", crate::tr!("home-recent-uploads"), None, &tracks, row_count, false);
+            }
+            ui.add_space(18.0);
+        }
+    }
+
+    // ---- Part 2: Discover (YouTube Music's recommendation engine + Moods & Charts)
+    page_title(ui, crate::tr!("home-discover"));
     if let Some(h) = &app.home
         && !h.chips.is_empty()
     {
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let g = arrive::group(ui, "home-chips");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
@@ -617,7 +683,6 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
         placeholder(app, ui, now, 3, CARD);
         return;
     }
-    let rows = Rows::new(app, now);
     let Some(h) = &app.home else { return };
     if h.shelves.is_empty() {
         ui.add_space(40.0);
@@ -628,6 +693,10 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     // Each chip's feed scrolls on its own.
     let chip = h.chips.iter().find(|c| c.selected).map(|c| c.title.as_str());
     for (i, s) in h.shelves.iter().enumerate() {
+        // Avoid repeating YTM's "Listen again" right below our local "Jump back in".
+        if showed_jump_back_in && !chip_selected && s.title == "Listen again" {
+            continue;
+        }
         let id = format!("{:?}", ("home", i, &s.title, chip));
         let title = match s.title.as_str() {
             "Listen again" => tr!("nav-listen-again"),
@@ -662,6 +731,56 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     if loading_more {
         widgets::skeleton(ui, now, 1, CARD);
     }
+    if !chip_selected
+        && let Some(e) = &app.explore
+    {
+        if !e.top.is_empty() {
+            song_grid(ui, &rows, &app.liked, &mut app.actions, "home-top-songs", crate::tr!("nav-top-songs"), None, &e.top, 4, false);
+        }
+        if !e.charts.is_empty() {
+            card_row(ui, "home-charts", crate::tr!("nav-charts"), &e.charts, &mut app.actions);
+        }
+        for g in &e.moods {
+            mood_grid(ui, g, &mut app.actions);
+        }
+    }
+}
+
+fn listen_later_home_card(item: &ytm_core::listen_later::ListenLaterItem) -> Card {
+    let thumbs = item
+        .art_url
+        .as_ref()
+        .map(|u| vec![crate::model::Thumb { url: u.clone(), width: 226, height: 226 }])
+        .unwrap_or_default();
+    let target = match item.kind {
+        ytm_core::listen_later::ListenLaterKind::Album => Target::Album(item.item_id.clone()),
+        ytm_core::listen_later::ListenLaterKind::Song => Target::Song(Track {
+            id: item.item_id.clone(),
+            title: item.title.clone(),
+            artists: vec![crate::model::Link { name: item.artist.clone(), id: item.artist_id.clone() }],
+            album: item.album_name.as_ref().map(|n| crate::model::Link { name: n.clone(), id: item.album_id.clone() }),
+            duration: item.duration_secs,
+            thumbs: thumbs.clone(),
+            explicit: item.explicit,
+            ..Default::default()
+        }),
+    };
+    let subtitle = match item.kind {
+        ytm_core::listen_later::ListenLaterKind::Album if item.total_track_count() > 0 => {
+            format!("{} • {} tracks", item.artist, item.total_track_count())
+        }
+        _ => item.artist.clone(),
+    };
+    Card {
+        title: item.title.clone(),
+        subtitle,
+        thumbs,
+        cover_kind: Default::default(),
+        target,
+        round: false,
+        links: Vec::new(),
+        album: item.album_id.clone(),
+    }
 }
 
 /// Cards scrolling sideways under a shelf's title.
@@ -681,23 +800,7 @@ fn cards_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, id:
 
 // ------------------------------------------------------------------ explore
 
-fn explore(app: &mut App, ui: &mut Ui, now: f64) {
-    page_title(ui, crate::tr!("nav-explore"));
-    if app.explore.is_none() {
-        placeholder(app, ui, now, 2, CARD);
-        return;
-    }
-    let rows = Rows::new(app, now);
-    let Some(e) = &app.explore else { return };
-    card_row(ui, "ex-new", if app.logged_in { crate::tr!("nav-new-releases-for-you") } else { crate::tr!("nav-new-releases") }, &e.new_albums, &mut app.actions);
-    if !e.top.is_empty() {
-        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", crate::tr!("nav-top-songs"), None, &e.top, 4, false);
-    }
-    card_row(ui, "ex-charts", crate::tr!("nav-charts"), &e.charts, &mut app.actions);
-    for g in &e.moods {
-        mood_grid(ui, g, &mut app.actions);
-    }
-}
+
 
 /// Translate standard browse labels while keeping YouTube's titles and filter params intact.
 pub(super) fn browse_label(title: &str) -> &str {
