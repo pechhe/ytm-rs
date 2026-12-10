@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftUI
 
@@ -204,18 +205,43 @@ public final class OfflineDownloadManager: ObservableObject {
     private func performSingleDownload(track: TrackInputDTO, client: YTMClient) async -> Bool {
         do {
             let streamURL = try await client.streamURL(videoId: track.video_id)
-            let (tempURL, response) = try await URLSession.shared.download(from: streamURL)
+            let (data, response) = try await URLSession.shared.data(from: streamURL)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                try? FileManager.default.removeItem(at: tempURL)
                 return false
             }
             let mime = (response.mimeType ?? "").lowercased()
-            let ext: String = mime.contains("webm") ? "webm" : (mime.contains("mpeg") ? "mp3" : "m4a")
+            let isM3U8 = mime.contains("mpegurl")
+                || streamURL.absoluteString.lowercased().contains(".m3u8")
+                || data.starts(with: Data("#EXTM3U".utf8))
+
             let safeId = track.video_id.replacingOccurrences(of: "/", with: "_")
-            let filename = "\(safeId).\(ext)"
-            let dest = dir.appendingPathComponent(filename)
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.moveItem(at: tempURL, to: dest)
+            let dest: URL
+            let filename: String
+
+            if isM3U8 {
+                guard let playlistText = String(data: data, encoding: .utf8) else { return false }
+                let (assembled, ext) = try await downloadHlsAudio(manifest: playlistText, baseURL: streamURL)
+                guard assembled.count >= 16_384 else { return false }
+                filename = "\(safeId).\(ext)"
+                dest = dir.appendingPathComponent(filename)
+                try? FileManager.default.removeItem(at: dest)
+                try assembled.write(to: dest, options: .atomic)
+            } else {
+                guard data.count >= 16_384, !mime.contains("webm") else { return false }
+                let ext: String = mime.contains("mpeg") ? "mp3" : "m4a"
+                filename = "\(safeId).\(ext)"
+                dest = dir.appendingPathComponent(filename)
+                try? FileManager.default.removeItem(at: dest)
+                try data.write(to: dest, options: .atomic)
+            }
+
+            let asset = AVURLAsset(url: dest)
+            let playable = (try? await asset.load(.isPlayable)) ?? false
+            guard playable else {
+                try? FileManager.default.removeItem(at: dest)
+                return false
+            }
+
             let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
             let meta = DownloadedTrackMeta(
                 videoId: track.video_id,
@@ -243,15 +269,93 @@ public final class OfflineDownloadManager: ObservableObject {
               let idx = try? JSONDecoder().decode(DownloadsIndex.self, from: data)
         else { return }
         var liveTracks: [String: DownloadedTrackMeta] = [:]
+        var purgedAny = false
         for (vid, meta) in idx.tracks {
-            if FileManager.default.fileExists(atPath: dir.appendingPathComponent(meta.filename).path) {
+            let fileURL = dir.appendingPathComponent(meta.filename)
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { continue }
+            let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
+            let header = (try? FileHandle(forReadingFrom: fileURL).read(upToCount: 16)) ?? Data()
+            let looksBroken = size < 16_384 || header.starts(with: Data("#EXTM3U".utf8)) || meta.filename.hasSuffix(".webm")
+            if looksBroken {
+                try? FileManager.default.removeItem(at: fileURL)
+                purgedAny = true
+            } else {
                 liveTracks[vid] = meta
             }
         }
         tracks = liveTracks
-        collections = idx.collections
+        collections = idx.collections.filter { _, col in
+            !col.trackIds.isEmpty && col.trackIds.allSatisfy { liveTracks[$0] != nil }
+        }
         downloadedIds = Set(liveTracks.keys)
         recomputeTotalBytes()
+        if purgedAny { saveIndex() }
+    }
+
+    private func downloadHlsAudio(manifest: String, baseURL: URL) async throws -> (Data, String) {
+        var mediaText = manifest
+        var mediaBase = baseURL
+
+        if mediaText.contains("#EXT-X-STREAM-INF") || mediaText.contains("#EXT-X-MEDIA:") {
+            var nextURL: URL?
+            for line in mediaText.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.hasPrefix("#EXT-X-MEDIA:"), t.contains("TYPE=AUDIO"),
+                   let range = t.range(of: "URI=\"") {
+                    let rest = t[range.upperBound...]
+                    if let end = rest.firstIndex(of: "\"") {
+                        nextURL = URL(string: String(rest[..<end]), relativeTo: mediaBase)?.absoluteURL
+                        break
+                    }
+                }
+            }
+            if nextURL == nil {
+                for line in mediaText.components(separatedBy: .newlines) {
+                    let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty && !t.hasPrefix("#") {
+                        nextURL = URL(string: t, relativeTo: mediaBase)?.absoluteURL
+                        break
+                    }
+                }
+            }
+            guard let resolved = nextURL else { return (Data(), "m4a") }
+            let (subData, _) = try await URLSession.shared.data(from: resolved)
+            guard let subText = String(data: subData, encoding: .utf8) else { return (Data(), "m4a") }
+            mediaText = subText
+            mediaBase = resolved
+        }
+
+        var segmentURLs: [URL] = []
+        var isFmp4 = false
+        for line in mediaText.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.hasPrefix("#EXT-X-MAP:"), let range = t.range(of: "URI=\"") {
+                let rest = t[range.upperBound...]
+                if let end = rest.firstIndex(of: "\""),
+                   let initURL = URL(string: String(rest[..<end]), relativeTo: mediaBase)?.absoluteURL {
+                    isFmp4 = true
+                    segmentURLs.append(initURL)
+                }
+            } else if !t.isEmpty && !t.hasPrefix("#") {
+                if let segURL = URL(string: t, relativeTo: mediaBase)?.absoluteURL {
+                    segmentURLs.append(segURL)
+                }
+            }
+        }
+        guard !segmentURLs.isEmpty else { return (Data(), "m4a") }
+
+        var combined = Data()
+        for segURL in segmentURLs {
+            try Task.checkCancellation()
+            let (segData, segResp) = try await URLSession.shared.data(from: segURL)
+            if let http = segResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return (Data(), "m4a")
+            }
+            combined.append(segData)
+        }
+        let firstSeg = segmentURLs.last?.pathExtension.lowercased() ?? ""
+        let ext = (isFmp4 || firstSeg == "m4s" || firstSeg == "mp4" || firstSeg == "m4a") ? "m4a" : "ts"
+        return (combined, ext)
     }
 
     private func recomputeTotalBytes() {

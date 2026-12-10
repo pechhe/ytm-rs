@@ -129,13 +129,25 @@ public struct LibraryLayoutDTO: Codable, Equatable, Hashable {
     public var pinned_ids: [String]
     public var order: [String]
     public var dividers: [PlaylistDividerDTO]
+    public var dj_playlists: [String]
     public var updated_at: Int64
 
-    public init(pinned_ids: [String] = [], order: [String] = [], dividers: [PlaylistDividerDTO] = [], updated_at: Int64 = 0) {
+    public init(pinned_ids: [String] = [], order: [String] = [], dividers: [PlaylistDividerDTO] = [], dj_playlists: [String] = [], updated_at: Int64 = 0) {
         self.pinned_ids = pinned_ids
         self.order = order
         self.dividers = dividers
+        self.dj_playlists = dj_playlists
         self.updated_at = updated_at
+    }
+
+    enum CodingKeys: String, CodingKey { case pinned_ids, order, dividers, dj_playlists, updated_at }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pinned_ids = (try? c.decode([String].self, forKey: .pinned_ids)) ?? []
+        order = (try? c.decode([String].self, forKey: .order)) ?? []
+        dividers = (try? c.decode([PlaylistDividerDTO].self, forKey: .dividers)) ?? []
+        dj_playlists = (try? c.decode([String].self, forKey: .dj_playlists)) ?? []
+        updated_at = (try? c.decode(Int64.self, forKey: .updated_at)) ?? 0
     }
 }
 
@@ -860,6 +872,20 @@ public final class YtmCoreStore: ObservableObject {
         var next = libraryLayout
         next.dividers.removeAll { $0.id == id }
         next.order.removeAll { $0 == "divider:\(id)" }
+        saveLibraryLayout(next)
+    }
+
+    public func isDjPlaylist(_ id: String) -> Bool {
+        libraryLayout.dj_playlists.contains(id)
+    }
+
+    public func toggleDjPlaylist(_ id: String) {
+        var next = libraryLayout
+        if let idx = next.dj_playlists.firstIndex(of: id) {
+            next.dj_playlists.remove(at: idx)
+        } else {
+            next.dj_playlists.append(id)
+        }
         saveLibraryLayout(next)
     }
 

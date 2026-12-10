@@ -35,29 +35,30 @@ struct SongRow: View {
 
     var body: some View {
         let current = player.currentTrack?.video_id == song.video_id
-        HStack(spacing: 12) {
-            ArtworkView(url: song.art_url, placeholder: song.is_upload ? "arrow.up.circle.fill" : "music.note", size: 48, corner: 8)
+        HStack(spacing: 11) {
+            ArtworkView(url: song.art_url, placeholder: song.is_upload ? "arrow.up.circle.fill" : "music.note", size: 42, corner: 6)
                 .overlay {
                     if current { PlayingBars(playing: player.isPlaying) }
                 }
             VStack(alignment: .leading, spacing: 2) {
                 Text(store.displayTitle(for: song))
-                    .font(.body)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(current ? Color.accentColor : .primary)
                     .lineLimit(1)
                 HStack(spacing: 5) {
                     if downloads.isDownloaded(song.video_id) {
-                        DownloadedBadge(size: 12)
+                        DownloadedBadge(size: 11)
                     } else if downloads.isDownloading(song.video_id) {
                         ProgressView().controlSize(.mini)
                     }
                     Text(subtitle)
-                        .font(.subheadline)
+                        .font(.caption)
                         .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
                         .lineLimit(1)
                 }
             }
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
             Menu {
                 SongMenuItems(track: song, origin: origin)
                 Button {
@@ -67,9 +68,9 @@ struct SongRow: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.body)
+                    .font(.subheadline)
                     .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
-                    .frame(width: 32, height: 44)
+                    .frame(width: 30, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)

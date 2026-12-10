@@ -203,12 +203,12 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
+                libraryTopHeader
                 filterBar
                 Divider().opacity(0.4)
                 categoryBody
             }
-            .navigationTitle("")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: PlaylistRoute.self) { route in
                 PlaylistDetailView(playlistId: route.id, title: route.title)
             }
@@ -231,43 +231,7 @@ struct LibraryView: View {
             .navigationDestination(for: ListenLaterRoute.self) { _ in ListenLaterView() }
             .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
             .navigationDestination(for: LabelHitDTO.self) { LabelDetailView(hit: $0) }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text("Library")
-                        .font(.title2.bold())
-                }
-                if client.isSyncing {
-                    ToolbarItem(placement: .topBarTrailing) { ProgressView() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button { showingNewFolder = true } label: {
-                            Label("New Folder", systemImage: "folder.badge.plus")
-                        }
-                        Button { editingSmartPlaylist = .new() } label: {
-                            Label("New Smart Playlist", systemImage: "sparkles.rectangle.stack")
-                        }
-                        Button { newAlbumList(smart: false) } label: {
-                            Label("New Album List", systemImage: "square.stack.badge.plus")
-                        }
-                        Button { newAlbumList(smart: true) } label: {
-                            Label("New Smart Album List", systemImage: "sparkles")
-                        }
-                        Divider()
-                        Button { showingNewDivider = true } label: {
-                            Label("New Divider / Group", systemImage: "minus")
-                        }
-                        Button { showingAudioPicker = true } label: {
-                            Label("Import Audio Files", systemImage: "waveform.badge.plus")
-                        }
-                    } label: {
-                        Label("Add", systemImage: "plus")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    AccountButton { showingSettings = true }
-                }
-            }
+
             .sheet(isPresented: $showingSettings) { SettingsView() }
             .sheet(item: $newSmartAlbumList) { AlbumListEditorSheet(draft: $0, isNew: true) }
             .sheet(item: $editingSmartPlaylist) { sp in
@@ -357,7 +321,49 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: - Top Filter Chips + Sort/Grid Strip
+    // MARK: - Top Header + Filter Chips + Sort/Grid Strip
+
+    private var libraryTopHeader: some View {
+        HStack(spacing: 12) {
+            Text("Library")
+                .font(.title.bold())
+            Spacer()
+            if client.isSyncing {
+                ProgressView().controlSize(.small)
+            }
+            Menu {
+                Button { showingNewFolder = true } label: {
+                    Label("New Folder", systemImage: "folder.badge.plus")
+                }
+                Button { editingSmartPlaylist = .new() } label: {
+                    Label("New Smart Playlist", systemImage: "sparkles.rectangle.stack")
+                }
+                Button { newAlbumList(smart: false) } label: {
+                    Label("New Album List", systemImage: "square.stack.badge.plus")
+                }
+                Button { newAlbumList(smart: true) } label: {
+                    Label("New Smart Album List", systemImage: "sparkles")
+                }
+                Divider()
+                Button { showingNewDivider = true } label: {
+                    Label("New Divider / Group", systemImage: "minus")
+                }
+                Button { showingAudioPicker = true } label: {
+                    Label("Import Audio Files", systemImage: "waveform.badge.plus")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            AccountButton { showingSettings = true }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
+    }
 
     private var filterBar: some View {
         VStack(spacing: 10) {
@@ -1359,80 +1365,269 @@ struct PlaylistDetailView: View {
     let playlistId: String
     let title: String
 
+    @State private var scrollOffset: CGFloat = 0
+    @State private var showMixControls = false
+
     private var items: [QueueItem] {
         (client.playlistEntries[playlistId] ?? []).compactMap { entry in
             store.tracksById[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: playlistId, entry: entry)) }
         }
     }
 
+    private var isDjMix: Bool {
+        store.isDjPlaylist(playlistId)
+    }
+
+    private var coverURLs: [String] {
+        var urls: [String] = []
+        var seen = Set<String>()
+        for item in items {
+            if let u = item.track.art_url, !u.isEmpty, seen.insert(u).inserted {
+                urls.append(u)
+                if urls.count >= 4 { break }
+            }
+        }
+        return urls
+    }
+
+    private var navTitleOpacity: Double {
+        Double(min(max((scrollOffset - 160) / 50, 0), 1))
+    }
+
     var body: some View {
         let items = self.items
-        List {
-            if items.isEmpty {
-                ContentUnavailableView(
-                    "No Songs Yet",
-                    systemImage: "music.note.list",
-                    description: Text("Pull to sync this playlist from YouTube Music.")
-                )
-                .listRowSeparator(.hidden)
-            } else {
-                Section {
-                    PlayShuffleButtons {
-                        player.playList(items, startAt: 0, context: .playlist(playlistId, name: title))
-                    } shuffle: {
-                        player.playList(items.shuffled(), startAt: 0, context: .playlist(playlistId, name: title))
+        let isDone = downloads.isCollectionDownloaded(playlistId)
+        let progress = downloads.collectionProgress[playlistId]
+        let djOn = isDjMix
+
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                GeometryReader { geo in
+                    let minY = geo.frame(in: .named("pl-scroll")).minY
+                    let collapse = max(0, -minY)
+                    let scale = max(0.65, 1.0 - collapse / 360.0)
+                    let alpha = max(0.0, 1.0 - collapse / 170.0)
+                    HStack {
+                        Spacer()
+                        Group {
+                            if coverURLs.count >= 4 {
+                                MosaicArtwork(urls: coverURLs, size: 210, corner: 10)
+                            } else {
+                                ArtworkView(url: coverURLs.first, placeholder: "music.note.list", size: 210, corner: 10)
+                            }
+                        }
+                        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                        .scaleEffect(scale)
+                        .opacity(alpha)
+                        Spacer()
                     }
+                    .onChange(of: minY) { _, newY in
+                        scrollOffset = max(0, -newY)
+                    }
+                }
+                .frame(height: 222)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(title)
+                        .font(.title2.bold())
+                        .lineLimit(2)
+
+                    Text(songsSummary(items.map(\.track)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 14) {
+                        Button {
+                            if progress != nil {
+                                downloads.cancelCollection(playlistId)
+                            } else if isDone {
+                                downloads.removeCollection(playlistId)
+                                client.notice = "Removed playlist download"
+                            } else {
+                                let art = client.playlists.first(where: { $0.id == playlistId })?.artURL
+                                downloads.downloadCollection(
+                                    id: playlistId,
+                                    title: title,
+                                    kind: "playlist",
+                                    artURL: art,
+                                    tracks: items.map { $0.track.toInput() },
+                                    client: client
+                                )
+                                client.notice = "Downloading \(title)…"
+                            }
+                        } label: {
+                            if let p = progress {
+                                Text("\(p.done)/\(p.total)")
+                                    .font(.caption2.monospacedDigit())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .background(Color.secondary.opacity(0.18), in: Capsule())
+                            } else if isDone {
+                                DownloadedBadge(size: 22)
+                            } else {
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(items.isEmpty)
+
+                        Button {
+                            store.toggleDjPlaylist(playlistId)
+                            let nowOn = store.isDjPlaylist(playlistId)
+                            if nowOn {
+                                player.djMixEnabled = true
+                                showMixControls = true
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "opticaldisc.fill")
+                                    .font(.caption.weight(.semibold))
+                                Text("DJ Mix")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(djOn ? Color.pink.opacity(0.24) : Color.secondary.opacity(0.16), in: Capsule())
+                            .foregroundStyle(djOn ? Color.pink : .primary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if djOn {
+                            Button { showMixControls = true } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.pink)
+                                    .frame(width: 30, height: 30)
+                                    .background(Color.pink.opacity(0.14), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Mix controls")
+                        }
+
+                        Spacer()
+
+                        Button {
+                            if djOn { player.djMixEnabled = true }
+                            player.playList(items.shuffled(), startAt: 0, context: .playlist(playlistId, name: title))
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(items.isEmpty)
+
+                        Button {
+                            if djOn { player.djMixEnabled = true }
+                            player.playList(items, startAt: 0, context: .playlist(playlistId, name: title))
+                        } label: {
+                            Image(systemName: "play.fill")
+                                .font(.body.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color.accentColor, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(items.isEmpty)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+
+                if items.isEmpty {
+                    ContentUnavailableView(
+                        "No Songs Yet",
+                        systemImage: "music.note.list",
+                        description: Text("Pull to sync this playlist from YouTube Music.")
+                    )
+                    .padding(.top, 24)
+                } else {
                     ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                         SongRow(track: item.track, origin: item.origin)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 5)
+                            .contentShape(Rectangle())
                             .songRowActions(item.track.toInput(), from: item.origin) {
-                                player.pick(items, startAt: idx, context: .playlist(playlistId, name: title))
+                                if djOn { player.djMixEnabled = true }
+                                return player.pick(items, startAt: idx, context: .playlist(playlistId, name: title))
                             }
                     }
-                } footer: {
-                    Text(songsSummary(items.map(\.track)))
                 }
+            }
+            .padding(.bottom, 96)
+        }
+        .coordinateSpace(name: "pl-scroll")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .opacity(navTitleOpacity)
             }
         }
-        .listStyle(.plain)
-        .navigationTitle(title)
-        .toolbarTitleDisplayMode(.large)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                let isDone = downloads.isCollectionDownloaded(playlistId)
-                let progress = downloads.collectionProgress[playlistId]
-                Button {
-                    if progress != nil {
-                        downloads.cancelCollection(playlistId)
-                    } else if isDone {
-                        downloads.removeCollection(playlistId)
-                        client.notice = "Removed playlist download"
-                    } else {
-                        let art = client.playlists.first(where: { $0.id == playlistId })?.artURL
-                        downloads.downloadCollection(
-                            id: playlistId,
-                            title: title,
-                            kind: "playlist",
-                            artURL: art,
-                            tracks: items.map { $0.track.toInput() },
-                            client: client
-                        )
-                        client.notice = "Downloading \(title)…"
-                    }
-                } label: {
-                    if progress != nil {
-                        ProgressView().controlSize(.small)
-                    } else if isDone {
-                        DownloadedBadge(size: 18)
-                    } else {
-                        Image(systemName: "arrow.down.circle")
-                    }
-                }
-                .disabled(items.isEmpty)
-                .accessibilityLabel(isDone ? "Remove Download" : "Download Playlist")
-            }
+        .sheet(isPresented: $showMixControls) {
+            PlaylistDjMixSheet(playlistId: playlistId, title: title)
+                .presentationDetents([.medium])
         }
         .refreshable { await client.syncLibrary(into: store) }
-        .areaList()
+    }
+}
+
+private struct PlaylistDjMixSheet: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var player: DjAudioEngine
+    @Environment(\.dismiss) private var dismiss
+    let playlistId: String
+    let title: String
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Toggle("DJ Mix for \(title)", isOn: Binding(
+                        get: { store.isDjPlaylist(playlistId) },
+                        set: { on in
+                            if on != store.isDjPlaylist(playlistId) {
+                                store.toggleDjPlaylist(playlistId)
+                            }
+                            if on { player.djMixEnabled = true }
+                        }
+                    ))
+                    Toggle("Session DJ Mixing", isOn: $player.djMixEnabled)
+                } footer: {
+                    Text("Synced automatically between your iPhone and Mac. When on, tracks beat-match and blend seamlessly using the transition preset below.")
+                }
+
+                Section("Transition Style") {
+                    Picker("Preset", selection: $player.djPreset) {
+                        ForEach(DjPreset.allCases) { preset in
+                            Text(preset.shortLabel).tag(preset)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if let plan = player.activeTransitionPlan {
+                    Section("Next Transition") {
+                        LabeledContent("Length", value: "\(plan.spec.bars) bars (\(String(format: "%.1fs", plan.len_ms / 1000)))")
+                        LabeledContent("Entry Cue", value: String(format: "%.1fs", plan.mix_in_ms / 1000))
+                        LabeledContent("Beatmatch", value: plan.spec.beatmatch ? "On" : "Off")
+                    }
+                }
+            }
+            .navigationTitle("DJ Mix Controls")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
     }
 }
 

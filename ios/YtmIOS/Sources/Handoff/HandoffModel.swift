@@ -44,6 +44,10 @@ final class HandoffModel: ObservableObject {
     @Published private(set) var needsRepair = false
     /// Forget couldn't delete the pairing, so it's still paired.
     @Published var forgetFailed = false
+    /// Playback Handoff (remote control / transfer) is paused for now while keeping all
+    /// code intact and keeping silent encrypted LibraryDelta sync running in the background.
+    static let playbackHandoffEnabled = false
+
     @Published private(set) var status: Status = .offline
     weak var libraryStore: YtmCoreStore?
     private var lastLibraryPush: Date = .distantPast
@@ -330,6 +334,11 @@ final class HandoffModel: ObservableObject {
     }
 
     private func showRemote() {
+        guard Self.playbackHandoffEnabled else {
+            if remote != nil { remote = nil }
+            if remoteIsThePlayer { remoteIsThePlayer = false }
+            return
+        }
         guard var state = confirmed else {
             remote = nil
             refreshPlayer()
@@ -476,6 +485,17 @@ final class HandoffModel: ObservableObject {
     /// Carries out one effect, reading playback as it is now, not as it was when the
     /// effect was produced.
     func handle(_ effect: HandoffEffect, takeoverAtArrival: UInt64? = nil) {
+        if !Self.playbackHandoffEnabled {
+            switch effect {
+            case .peerState:
+                pushLibraryDelta(force: false)
+            case .applyLibraryDelta(let json):
+                _ = libraryStore?.mergeSyncSnapshotJSON(json)
+            default:
+                break
+            }
+            return
+        }
         switch effect {
         case .apply(let command):
             playback?.apply(command)

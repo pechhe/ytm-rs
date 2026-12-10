@@ -5,7 +5,7 @@ struct HandoffDevicesButton: View {
     @EnvironmentObject private var handoff: HandoffModel
 
     var body: some View {
-        if handoff.paired != nil {
+        if HandoffModel.playbackHandoffEnabled && handoff.paired != nil {
             Button { handoff.showPicker = true } label: {
                 Image(systemName: handoff.remoteIsThePlayer ? "laptopcomputer" : "laptopcomputer.and.iphone")
                     .font(.title3.weight(.semibold))

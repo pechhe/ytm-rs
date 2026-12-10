@@ -677,9 +677,14 @@ public final class DjAudioEngine: ObservableObject {
             return
         }
         if let offlineURL = OfflineDownloadManager.shared.localFileURL(for: track.video_id) {
-            playbackError = nil
-            attachAndPlay(url: offlineURL, token: token)
-            return
+            let size = (try? FileManager.default.attributesOfItem(atPath: offlineURL.path)[.size] as? Int64) ?? 0
+            if size >= 16_384 {
+                playbackError = nil
+                attachAndPlay(url: offlineURL, token: token)
+                return
+            } else {
+                OfflineDownloadManager.shared.removeDownload(videoId: track.video_id)
+            }
         }
 
         lookupToken = token
