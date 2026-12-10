@@ -38,47 +38,38 @@ extension YTMClient {
         }
     }
 
-    private static func extractCommentsToken(from watch: [String: Any]) -> String? {
-        let tabs = (((watch["contents"] as? [String: Any])?["singleColumnMusicWatchNextResultsRenderer"] as? [String: Any])?["tabbedRenderer"] as? [String: Any])?["watchNextTabbedResultsRenderer"] as? [String: Any]
-        guard let list = tabs?["tabs"] as? [[String: Any]] else { return nil }
-        for tab in list {
-            guard let tr = tab["tabRenderer"] as? [String: Any],
-                  let content = tr["content"] as? [String: Any],
-                  let sl = content["sectionListRenderer"] as? [String: Any],
-                  let sections = sl["contents"] as? [[String: Any]]
-            else { continue }
-            for sec in sections {
-                if let ir = sec["itemSectionRenderer"] as? [String: Any],
-                   let items = ir["contents"] as? [[String: Any]] {
-                    for it in items {
-                        if let cont = (((it["continuationItemRenderer"] as? [String: Any])?["continuationEndpoint"] as? [String: Any])?["continuationCommand"] as? [String: Any])?["token"] as? String {
-                            return cont
-                        }
-                    }
-                }
-                if let cont = (((sec["continuationItemRenderer"] as? [String: Any])?["continuationEndpoint"] as? [String: Any])?["continuationCommand"] as? [String: Any])?["token"] as? String {
-                    return cont
-                }
+    private static func firstString(in node: Any?, forKey key: String) -> String? {
+        if let dict = node as? [String: Any] {
+            if let s = dict[key] as? String, !s.isEmpty { return s }
+            for v in dict.values {
+                if let found = firstString(in: v, forKey: key) { return found }
+            }
+        } else if let arr = node as? [Any] {
+            for v in arr {
+                if let found = firstString(in: v, forKey: key) { return found }
             }
         }
-        // Fallback: scan engagementPanels for comments continuation
+        return nil
+    }
+
+    /// Matches Mac's working `src/ytm.rs::comments`: finds the Comments tab (by title or sectionListRenderer)
+    /// and extracts its continuation token (which YouTube Music stores under key `"continuation"` or `"token"`).
+    private static func extractCommentsToken(from watch: [String: Any]) -> String? {
+        let tabs = ((((watch["contents"] as? [String: Any])?["singleColumnMusicWatchNextResultsRenderer"] as? [String: Any])?["tabbedRenderer"] as? [String: Any])?["watchNextTabbedResultsRenderer"] as? [String: Any])?["tabs"] as? [[String: Any]] ?? []
+        let commentsTab = tabs.first(where: { ($0["tabRenderer"] as? [String: Any])?["title"] as? String == "Comments" })
+            ?? tabs.first(where: { (($0["tabRenderer"] as? [String: Any])?["content"] as? [String: Any])?["sectionListRenderer"] != nil })
+        if let content = (commentsTab?["tabRenderer"] as? [String: Any])?["content"] {
+            if let tok = firstString(in: content, forKey: "continuation") ?? firstString(in: content, forKey: "token") {
+                return tok
+            }
+        }
         if let panels = watch["engagementPanels"] as? [[String: Any]] {
             for p in panels {
                 if let ep = p["engagementPanelSectionListRenderer"] as? [String: Any],
                    let id = ep["panelIdentifier"] as? String,
                    id.localizedCaseInsensitiveContains("comment"),
-                   let sl = (ep["content"] as? [String: Any])?["sectionListRenderer"] as? [String: Any],
-                   let secs = sl["contents"] as? [[String: Any]] {
-                    for sec in secs {
-                        if let ir = sec["itemSectionRenderer"] as? [String: Any],
-                           let items = ir["contents"] as? [[String: Any]] {
-                            for it in items {
-                                if let cont = (((it["continuationItemRenderer"] as? [String: Any])?["continuationEndpoint"] as? [String: Any])?["continuationCommand"] as? [String: Any])?["token"] as? String {
-                                    return cont
-                                }
-                            }
-                        }
-                    }
+                   let tok = firstString(in: ep["content"], forKey: "continuation") ?? firstString(in: ep["content"], forKey: "token") {
+                    return tok
                 }
             }
         }
@@ -114,7 +105,8 @@ extension YTMClient {
                 totalLabel = extractRunsText(header["countText"]) ?? extractRunsText(header["commentsCount"])
                 if let sortItems = (((header["sortMenu"] as? [String: Any])?["sortFilterSubMenuRenderer"] as? [String: Any])?["subMenuItems"] as? [[String: Any]]) {
                     for (idx, s) in sortItems.enumerated() {
-                        let tok = ((s["serviceEndpoint"] as? [String: Any])?["continuationCommand"] as? [String: Any])?["token"] as? String
+                        let tok = firstString(in: s["continuation"] ?? s["serviceEndpoint"], forKey: "continuation")
+                            ?? firstString(in: s["serviceEndpoint"], forKey: "token")
                         if idx == 0 { topToken = tok }
                         if idx == 1 { newestToken = tok }
                     }
@@ -156,18 +148,22 @@ extension YTMClient {
             }
         }
 
-        if let endpoints = root["onResponseReceivedEndpoints"] as? [[String: Any]] {
-            for ep in endpoints {
-                if let reload = ep["reloadContinuationItemsCommand"] as? [String: Any],
-                   let items = reload["continuationItems"] as? [[String: Any]] {
-                    for it in items { appendFromItem(it) }
+        func walkTree(_ node: Any?) {
+            if let dict = node as? [String: Any] {
+                if dict["commentThreadRenderer"] != nil || dict["commentsHeaderRenderer"] != nil || dict["continuationItemRenderer"] != nil {
+                    appendFromItem(dict)
                 }
-                if let append = ep["appendContinuationItemsAction"] as? [String: Any],
-                   let items = append["continuationItems"] as? [[String: Any]] {
-                    for it in items { appendFromItem(it) }
+                if let nextCont = (dict["nextContinuationData"] as? [String: Any])?["continuation"] as? String, !nextCont.isEmpty {
+                    nextToken = nextCont
                 }
+                for (k, v) in dict where k != "frameworkUpdates" {
+                    walkTree(v)
+                }
+            } else if let arr = node as? [Any] {
+                for v in arr { walkTree(v) }
             }
         }
+        walkTree(root)
 
         // Fallback if entity payloads exist without thread wrappers
         if comments.isEmpty && !entityPayloads.isEmpty {

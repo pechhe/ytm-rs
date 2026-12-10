@@ -92,6 +92,8 @@ public final class DjAudioEngine: ObservableObject {
         }
     }
     private var lastNowPlayingTick: Date = .distantPast
+    /// Suppress stale AVPlayer periodic time ticks briefly while an async seek completes (prevents scrub bounce-back).
+    private var seekSuppressUntil: Date = .distantPast
     @Published public var djMixEnabled: Bool = true
     @Published public var djPreset: DjPreset = .blend
     @Published public var activeTransitionPlan: DjTransitionPlanDTO?
@@ -523,9 +525,17 @@ public final class DjAudioEngine: ObservableObject {
             priming = nil
             activePlayer?.cancelPendingPrerolls()
         }
-        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        activePlayer?.seek(to: target)
-        positionSecs = seconds
+        let clamped = max(0, seconds)
+        seekSuppressUntil = Date().addingTimeInterval(0.75)
+        clock.positionSecs = clamped
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        let tol = CMTime(seconds: 0.15, preferredTimescale: 600)
+        activePlayer?.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self, finished else { return }
+                self.seekSuppressUntil = .distantPast
+            }
+        }
         updateNowPlayingInfo()
     }
 
@@ -790,8 +800,8 @@ public final class DjAudioEngine: ObservableObject {
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
-                // Not mid-way to a carried-over start: that would show the song's beginning.
-                guard let self, token == self.playToken, self.seekingToken != token else { return }
+                // Not mid-way to a carried-over start or user scrub seek.
+                guard let self, token == self.playToken, self.seekingToken != token, Date() >= self.seekSuppressUntil else { return }
                 self.positionSecs = time.seconds.isFinite ? time.seconds : 0
                 if let dur = player.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
                     self.durationSecs = dur

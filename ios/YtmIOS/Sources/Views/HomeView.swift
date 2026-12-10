@@ -86,10 +86,11 @@ struct HomeView: View {
                 LocalTrackShelf(title: "Jump back in", tracks: lh.jump_back_in)
             }
 
-            if !lh.listen_later.isEmpty {
+            let openListenLater = store.listenLater.filter { !$0.isListened }
+            if !openListenLater.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("Listen Later (\(lh.listen_later_total))")
+                        Text("Listen Later (\(openListenLater.count))")
                             .font(.title3.bold())
                         Spacer()
                         NavigationLink("See All") { ListenLaterView() }
@@ -98,7 +99,7 @@ struct HomeView: View {
                     .padding(.horizontal, 16)
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 14) {
-                            ForEach(lh.listen_later) { item in
+                            ForEach(openListenLater.prefix(12)) { item in
                                 if item.kind == .album {
                                     NavigationLink(value: item.albumSongRoute()) {
                                         LocalListenLaterCard(item: item)

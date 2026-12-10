@@ -43,6 +43,9 @@ public final class OfflineDownloadManager: ObservableObject {
     @Published public private(set) var activeTrackIds: Set<String> = []
     @Published public private(set) var collectionProgress: [String: (done: Int, total: Int)] = [:]
     @Published public private(set) var totalBytes: Int64 = 0
+    @Published public var autoDownloadListenLater: Bool = UserDefaults.standard.bool(forKey: "autoDownloadListenLater") {
+        didSet { UserDefaults.standard.set(autoDownloadListenLater, forKey: "autoDownloadListenLater") }
+    }
 
     private let dir: URL
     private let indexURL: URL
@@ -146,6 +149,32 @@ public final class OfflineDownloadManager: ObservableObject {
             }
         }
         collectionTasks[id] = task
+    }
+
+    /// Keep all unlistened tracks in Listen Later downloaded when auto-download is enabled.
+    public func syncListenLaterAutoDownload(items: [ListenLaterItemDTO], client: YTMClient) {
+        guard autoDownloadListenLater else { return }
+        let tracks: [TrackInputDTO] = items
+            .filter { !$0.isListened }
+            .flatMap { item -> [TrackInputDTO] in
+                switch item.kind {
+                case .song:
+                    return [item.toTrackInput()]
+                case .album:
+                    return item.tracks.filter { !$0.isListened }.map { $0.toTrackInput(album: item) }
+                }
+            }
+        guard !tracks.isEmpty else { return }
+        let missing = tracks.filter { !downloadedIds.contains($0.video_id) && !activeTrackIds.contains($0.video_id) }
+        guard !missing.isEmpty else { return }
+        downloadCollection(
+            id: "listen-later",
+            title: "Listen Later",
+            kind: "playlist",
+            artURL: tracks.first?.art_url,
+            tracks: tracks,
+            client: client
+        )
     }
 
     public func cancelCollection(_ id: String) {

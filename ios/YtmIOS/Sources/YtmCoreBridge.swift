@@ -341,6 +341,8 @@ public final class YtmCoreStore: ObservableObject {
     public private(set) var listenLaterListenedAlbumTracks: Set<String> = []
     /// Invoked whenever Listen Later, followed labels, or display overrides change locally so Handoff pushes them live.
     public var onLightSyncChanged: (() -> Void)?
+    /// Invoked whenever Listen Later updates so auto-download can fetch newly saved tracks automatically.
+    public var onListenLaterChanged: (([ListenLaterItemDTO]) -> Void)?
     private var listenLaterSongIndex: [String: ListenLaterPresence] = [:]
     private var listenLaterAlbumIndex: [String: ListenLaterPresence] = [:]
     private var normalizedCache: [String: NormalizedTrackDTO] = [:]
@@ -791,6 +793,8 @@ public final class YtmCoreStore: ObservableObject {
     public func refreshListenLater() {
         guard let handle else { return }
         listenLater = decodeJSON([ListenLaterItemDTO].self, ytm_core_list_listen_later_json(handle)) ?? []
+        refreshLocalHome()
+        onListenLaterChanged?(listenLater)
     }
 
     private func rebuildListenLaterIndex() {

@@ -31,6 +31,10 @@ struct YtmIOSApp: App {
                     handoff.libraryStore = store
                     player.handoff = handoff
                     store.onLightSyncChanged = { [weak handoff] in handoff?.pushLibraryDelta(force: true) }
+                    store.onListenLaterChanged = { [weak client] items in
+                        guard let client else { return }
+                        OfflineDownloadManager.shared.syncListenLaterAutoDownload(items: items, client: client)
+                    }
                     handoff.setActive(phase != .background)
                     if phase == .active { handoff.pushLibraryDelta(force: false) }
                     // Back in the app: the followed shows' notifications are brought up to

@@ -21,6 +21,7 @@ struct NowPlayingView: View {
     @State private var pictured: String?
     @State private var showQueue = false
     @State private var showComments = false
+    @State private var dismissDragY: CGFloat = 0
     /// The artist page open over Now Playing, and one picked from the song menu or the
     /// queue's, opened once that sheet has gone (one sheet at a time).
     @State private var artistRoute: ArtistRoute?
@@ -45,6 +46,29 @@ struct NowPlayingView: View {
                 .accessibilityHidden(true)
         }
         .devicePicker()
+        .offset(y: dismissDragY)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onChanged { value in
+                    // Only respond to clear downward drags (never hijack horizontal seek drags).
+                    guard value.translation.height > 12,
+                          abs(value.translation.height) > abs(value.translation.width) * 1.4
+                    else { return }
+                    dismissDragY = value.translation.height
+                }
+                .onEnded { value in
+                    let dy = value.translation.height
+                    let pred = value.predictedEndTranslation.height
+                    let isDown = dy > 0 && abs(dy) > abs(value.translation.width) * 1.3
+                    if isDown && (dy > 90 || pred > 180) {
+                        dismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            dismissDragY = 0
+                        }
+                    }
+                }
+        )
         .environment(\.colorScheme, .dark)
         .task(id: player.currentTrack?.art_url) {
             let art = player.currentTrack?.art_url

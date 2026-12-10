@@ -62,6 +62,7 @@ struct ListenLaterView: View {
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var downloads: OfflineDownloadManager
 
     enum Filter: String, CaseIterable, Identifiable {
         case all, songs, albums
@@ -157,7 +158,57 @@ struct ListenLaterView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    HStack(spacing: 14) {
+                    HStack(spacing: 12) {
+                        // Auto-download toggle: keeps all unlistened Listen Later tracks downloaded automatically!
+                        let llProgress = downloads.collectionProgress["listen-later"]
+                        Button {
+                            if llProgress != nil {
+                                downloads.cancelCollection("listen-later")
+                            } else {
+                                downloads.autoDownloadListenLater.toggle()
+                                if downloads.autoDownloadListenLater {
+                                    downloads.syncListenLaterAutoDownload(items: store.listenLater, client: client)
+                                    client.notice = "Auto-downloading Listen Later…"
+                                } else {
+                                    downloads.removeCollection("listen-later")
+                                    client.notice = "Listen Later auto-download off"
+                                }
+                            }
+                        } label: {
+                            if let p = llProgress {
+                                Text("\(p.done)/\(p.total)")
+                                    .font(.caption2.monospacedDigit())
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                                    .background(Color.secondary.opacity(0.18), in: Capsule())
+                            } else {
+                                HStack(spacing: 5) {
+                                    if downloads.autoDownloadListenLater {
+                                        DownloadedBadge(size: 14)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    Text(downloads.autoDownloadListenLater ? "Auto-download" : "Download")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    downloads.autoDownloadListenLater
+                                        ? Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255).opacity(0.20)
+                                        : Color.secondary.opacity(0.16),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(
+                                    downloads.autoDownloadListenLater
+                                        ? Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255)
+                                        : .primary
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+
                         if !listened.isEmpty {
                             Button {
                                 let count = store.clearListenedListenLater()

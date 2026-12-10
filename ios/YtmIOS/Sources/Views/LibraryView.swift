@@ -14,6 +14,7 @@ struct LibraryView: View {
     @Environment(\.openArtist) private var openArtist
 
     @State private var category: LibraryCategory = .playlists
+    @State private var downloadedOnly = false
     @State private var sortMode: LibrarySort = .custom
     @State private var gridLayout = false
     @State private var reordering = false
@@ -31,7 +32,7 @@ struct LibraryView: View {
     @State private var editingSmartPlaylist: SmartPlaylistDTO?
 
     enum LibraryCategory: String, CaseIterable, Identifiable {
-        case playlists, albums, artists, labels, downloaded
+        case playlists, albums, artists, labels
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -39,7 +40,6 @@ struct LibraryView: View {
             case .albums: "Albums"
             case .artists: "Artists"
             case .labels: "Labels"
-            case .downloaded: "Downloaded"
             }
         }
     }
@@ -177,8 +177,52 @@ struct LibraryView: View {
         }
     }
 
+    private func playlistHasDownloads(_ id: String) -> Bool {
+        if downloads.isCollectionDownloaded(id) || downloads.isCollectionDownloading(id) { return true }
+        if id == "LM" {
+            return store.tracks.contains { $0.liked_at != nil && downloads.isDownloaded($0.video_id) }
+        }
+        if id == "listen-later" {
+            return downloads.autoDownloadListenLater || store.listenLater.contains { item in
+                item.kind == .song ? downloads.isDownloaded(item.item_id) : item.tracks.contains { downloads.isDownloaded($0.video_id) }
+            }
+        }
+        if id == "uploads" {
+            return uploadTracks.contains { downloads.isDownloaded($0.video_id) }
+        }
+        if let entries = client.playlistEntries[id] {
+            return entries.contains { downloads.isDownloaded($0.videoId) }
+        }
+        return false
+    }
+
+    private var filteredPinnedPlaylists: [UnifiedPlaylistItem] {
+        guard downloadedOnly else { return pinnedPlaylistItems }
+        return pinnedPlaylistItems.filter { item in
+            switch item {
+            case .regular(let pl): playlistHasDownloads(pl.id)
+            case .smart(let sp): downloads.isCollectionDownloaded(sp.id)
+            case .folder, .divider: false
+            }
+        }
+    }
+
+    private var filteredUnifiedPlaylists: [UnifiedPlaylistItem] {
+        guard downloadedOnly else { return unifiedPlaylists }
+        return unifiedPlaylists.filter { item in
+            switch item {
+            case .regular(let pl): playlistHasDownloads(pl.id)
+            case .smart(let sp): downloads.isCollectionDownloaded(sp.id)
+            case .folder, .divider: false
+            }
+        }
+    }
+
     private var sortedAlbums: [SavedAlbumDTO] {
-        let saved = store.savedAlbums.filter { $0.saved_at != nil }
+        var saved = store.savedAlbums.filter { $0.saved_at != nil }
+        if downloadedOnly {
+            saved = saved.filter { downloads.isCollectionDownloaded("album:\($0.browse_id)") }
+        }
         switch sortMode {
         case .custom, .recents: return saved.sorted { ($0.saved_at ?? 0) > ($1.saved_at ?? 0) }
         case .alphabetical: return saved.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
@@ -186,7 +230,11 @@ struct LibraryView: View {
     }
 
     private var libraryArtists: [PreferredArtistDTO] {
-        let base = store.localHome.preferred_artists
+        var base = store.localHome.preferred_artists
+        if downloadedOnly {
+            let dlArtists = Set(downloads.tracks.values.map { $0.artist.lowercased() })
+            base = base.filter { a in dlArtists.contains { $0.contains(a.name.lowercased()) } }
+        }
         switch sortMode {
         case .custom, .recents: return base
         case .alphabetical: return base.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -375,28 +423,65 @@ struct LibraryView: View {
                         Button {
                             withAnimation(.easeInOut(duration: 0.16)) { category = cat }
                         } label: {
-                            HStack(spacing: 5) {
-                                if cat == .downloaded && !downloads.downloadedIds.isEmpty {
-                                    DownloadedBadge(size: 12)
-                                }
-                                Text(cat.title)
-                                    .font(.subheadline.weight(.medium))
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(
-                                selected ? Color.accentColor : Color.secondary.opacity(0.14),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(selected ? .white : .primary)
+                            Text(cat.title)
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(
+                                    selected ? Color.accentColor : Color.secondary.opacity(0.14),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(selected ? .white : .primary)
                         }
                         .buttonStyle(.plain)
+                    }
+
+                    // Independent "Downloaded" filter chip — filters the current Library tab in place!
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { downloadedOnly.toggle() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            DownloadedBadge(size: 12)
+                            Text("Downloaded")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(
+                            downloadedOnly
+                                ? Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255).opacity(0.24)
+                                : Color.secondary.opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(
+                            downloadedOnly
+                                ? Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255)
+                                : .primary
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+            }
+
+            if downloadedOnly {
+                HStack(spacing: 8) {
+                    Text("\(downloads.downloadedIds.count) songs offline · \(downloads.formattedStorageSize)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !downloads.downloadedIds.isEmpty {
+                        Button("Clear all", role: .destructive) {
+                            downloads.clearAllDownloads()
+                            client.notice = "Cleared offline downloads"
+                        }
+                        .font(.caption.weight(.semibold))
                     }
                 }
                 .padding(.horizontal, 16)
             }
 
-            if category != .downloaded {
+            if true {
                 HStack {
                     Button {
                         sortMode = sortMode.next
@@ -455,7 +540,6 @@ struct LibraryView: View {
         case .albums: albumsContent
         case .artists: artistsContent
         case .labels: labelsContent
-        case .downloaded: downloadedContent
         }
     }
 
@@ -524,40 +608,44 @@ struct LibraryView: View {
         } else {
             List {
                 // Pinned special playlists: Liked Songs, Listen Later, and Uploads & Grabs
-                NavigationLink(value: SpecialPlaylistRoute.liked) {
-                    LibraryRow(
-                        title: "Liked Songs",
-                        subtitle: "Playlist • \(likedCount) songs",
-                        pinned: true,
-                        isSmart: false,
-                        downloaded: downloads.isCollectionDownloaded("LM"),
-                        downloading: downloads.isCollectionDownloading("LM")
-                    ) {
-                        LikedTileArtwork(size: 46, corner: 7)
+                if !downloadedOnly || playlistHasDownloads("LM") {
+                    NavigationLink(value: SpecialPlaylistRoute.liked) {
+                        LibraryRow(
+                            title: "Liked Songs",
+                            subtitle: "Playlist • \(likedCount) songs",
+                            pinned: true,
+                            isSmart: false,
+                            downloaded: downloads.isCollectionDownloaded("LM"),
+                            downloading: downloads.isCollectionDownloading("LM")
+                        ) {
+                            LikedTileArtwork(size: 46, corner: 7)
+                        }
                     }
+                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
                 }
-                .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
 
-                NavigationLink(value: ListenLaterRoute()) {
-                    let count = store.listenLaterUnlistenedCount
-                    LibraryRow(
-                        title: "Listen Later",
-                        subtitle: count > 0 ? "Queue • \(count) to listen" : "Queue • Up to date",
-                        pinned: true,
-                        isSmart: false,
-                        downloaded: false,
-                        downloading: false
-                    ) {
-                        ListenLaterTileArtwork(size: 46, corner: 7)
+                if !downloadedOnly || playlistHasDownloads("listen-later") {
+                    NavigationLink(value: ListenLaterRoute()) {
+                        let count = store.listenLaterUnlistenedCount
+                        LibraryRow(
+                            title: "Listen Later",
+                            subtitle: count > 0 ? "Queue • \(count) to listen" : "Queue • Up to date",
+                            pinned: true,
+                            isSmart: false,
+                            downloaded: downloads.autoDownloadListenLater || downloads.isCollectionDownloaded("listen-later"),
+                            downloading: downloads.isCollectionDownloading("listen-later")
+                        ) {
+                            ListenLaterTileArtwork(size: 46, corner: 7)
+                        }
                     }
+                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
                 }
-                .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
 
-                if !uploadTracks.isEmpty {
+                if !uploadTracks.isEmpty && (!downloadedOnly || playlistHasDownloads("uploads")) {
                     NavigationLink(value: SpecialPlaylistRoute.uploads) {
                         LibraryRow(
                             title: "Uploads & Grabs",
@@ -576,13 +664,13 @@ struct LibraryView: View {
                 }
 
                 // Synced Pinned Playlists (Mac <-> iOS)
-                ForEach(pinnedPlaylistItems) { item in
+                ForEach(filteredPinnedPlaylists) { item in
                     playlistItemRow(item, pinned: true)
                         .contextMenu { playlistContextMenu(item) }
                 }
 
                 // Unified Reorderable Playlists, Smart Playlists, Folders, and First-Class Dividers!
-                ForEach(unifiedPlaylists) { item in
+                ForEach(filteredUnifiedPlaylists) { item in
                     switch item {
                     case .regular, .smart:
                         playlistItemRow(item, pinned: false)
