@@ -2548,11 +2548,18 @@ impl eframe::App for App {
         });
         let floating_bar = !self.fullscreen && look.chrome.player_bar == crate::preset::PlayerBar::Floating;
         if floating_bar {
-            // Content and sidebar extend all the way to the bottom edge underneath the floating Liquid Glass pill bar.
+            // Center the floating Liquid Glass pill bar inside the main content viewport (to the right of the sidebar).
             let [x, y] = look.chrome.bar_margin;
             let h = look.chrome.bar_height;
+            let content_left = if covered {
+                screen.left()
+            } else {
+                let full_side = shell::sidebar_w(self, &ctx);
+                let sw = full_side - (full_side - shell::rail_w(self)) * shell::sidebar_collapse(self, &ctx);
+                screen.left() + sw
+            };
             floating_slot = Some(egui::Rect::from_min_max(
-                egui::pos2(screen.left() + x, screen.bottom() - h - y),
+                egui::pos2(content_left + x, screen.bottom() - h - y),
                 egui::pos2(screen.right() - x, screen.bottom() - y),
             ));
         } else if !self.fullscreen {

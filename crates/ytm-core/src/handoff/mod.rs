@@ -244,6 +244,9 @@ pub enum Command {
     SeekTo(u64),
     TransferTo { target_device_id: String },
     PullRequest,
+    PlayTrack { track: Track },
+    QueueNext { track: Track },
+    QueueLast { track: Track },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

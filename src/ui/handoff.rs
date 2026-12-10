@@ -246,6 +246,18 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
                                 app.apply(Action::Seek(Duration::from_millis(ms).min(duration).as_secs_f32()));
                             }
                         }
+                        Command::PlayTrack { track } => {
+                            let t = display_track(&track);
+                            app.apply(Action::Play(vec![t], 0));
+                        }
+                        Command::QueueNext { track } => {
+                            let t = display_track(&track);
+                            app.apply(Action::PlayNext(t));
+                        }
+                        Command::QueueLast { track } => {
+                            let t = display_track(&track);
+                            app.apply(Action::Enqueue(t));
+                        }
                         _ => (),
                     }
                 }

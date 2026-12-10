@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Command, Device, Error, Message, Pairing, State, pairing::hex, valid_id};
 
-const TRANSFER_MS: u64 = 10_000;
+const TRANSFER_MS: u64 = 20_000;
 const PRESENCE_MS: u64 = 20_000;
 const HELLO_MS: u64 = 10_000;
 const PLAYING_STATE_MS: u64 = 5_000;
@@ -201,6 +201,24 @@ impl Session {
                 message: Message::Command(Command::PullRequest | Command::TransferTo { .. }),
                 ..
             } => return Err(Error::InvalidCommand),
+            Event::SendCommand(
+                Command::PlayTrack { track }
+                | Command::QueueNext { track }
+                | Command::QueueLast { track },
+            )
+            | Event::Inbound {
+                message:
+                    Message::Command(
+                        Command::PlayTrack { track }
+                        | Command::QueueNext { track }
+                        | Command::QueueLast { track },
+                    ),
+                ..
+            } => {
+                if track.video_id.is_empty() || track.video_id.len() > 64 {
+                    return Err(Error::InvalidCommand);
+                }
+            }
             Event::Inbound {
                 message:
                     Message::HandoffStarted { transfer_id }

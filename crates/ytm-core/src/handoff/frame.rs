@@ -77,7 +77,10 @@ impl SequenceCheckpoint {
                     Command::Next
                     | Command::Prev
                     | Command::TransferTo { .. }
-                    | Command::PullRequest => None,
+                    | Command::PullRequest
+                    | Command::PlayTrack { .. }
+                    | Command::QueueNext { .. }
+                    | Command::QueueLast { .. } => None,
                 },
                 _ => None,
             };

@@ -960,6 +960,20 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 return;
             }
             let mut merged = app.smart_ui.with_smart(remote_cards.unwrap_or_default());
+            // Hide any remote YTM mirror playlist whose title duplicates an active local smart playlist.
+            let smart_titles: std::collections::HashSet<String> = merged
+                .iter()
+                .filter_map(|c| match &c.target {
+                    Target::Playlist(id) if crate::smart_playlist::is_smart_id(id) => Some(c.title.to_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            merged.retain(|c| match &c.target {
+                Target::Playlist(id) if !crate::smart_playlist::is_smart_id(id) && id != "LM" => {
+                    !smart_titles.contains(&c.title.to_lowercase())
+                }
+                _ => true,
+            });
             let first_album_list = merged.len();
             merged.extend(app.album_ui.cards().iter().cloned());
             let playlists = &merged;
