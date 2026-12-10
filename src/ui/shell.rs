@@ -273,8 +273,8 @@ pub fn chrome(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
             crate::splash::Look {
                 time: t,
                 dark: !theme::light(),
-                calm: if theme::light() { 0.55 } else { 0.35 },
-                alpha: if theme::light() { 0.35 } else { 0.45 },
+                calm: if theme::light() { 0.35 } else { 0.16 },
+                alpha: if theme::light() { 0.45 } else { 0.62 },
                 tint,
             },
         );

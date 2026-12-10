@@ -37,14 +37,7 @@ struct NowPlayingView: View {
                 local
             }
         }
-        // A grabber, as on a sheet: it drags down, back into the player.
-        .overlay(alignment: .top) {
-            Capsule()
-                .fill(.white.opacity(0.4))
-                .frame(width: 36, height: 5)
-                .padding(.top, 1)
-                .accessibilityHidden(true)
-        }
+
         .devicePicker()
         .offset(y: dismissDragY)
         .simultaneousGesture(
@@ -135,7 +128,7 @@ struct NowPlayingView: View {
         let backdrop = backdrop
         let activeColor = Color(uiColor: radio.isThePlayer(over: player) ? Self.radioBackdrop : backdrop)
         return ZStack {
-            AmbientGradientCanvas(color: activeColor, intensity: 0.62)
+            AmbientGradientCanvas(color: activeColor, intensity: 0.72, fullBleed: true)
                 .animation(.easeInOut(duration: 1.05), value: activeColor)
                 .ignoresSafeArea()
 

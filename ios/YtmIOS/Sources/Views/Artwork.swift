@@ -192,21 +192,26 @@ final class ArtworkLoader {
             avg.r += r; avg.g += g; avg.b += b
             var hue: CGFloat = 0, sat: CGFloat = 0, bri: CGFloat = 0
             UIColor(red: r, green: g, blue: b, alpha: 1).getHue(&hue, saturation: &sat, brightness: &bri, alpha: nil)
-            guard sat > 0.2, bri > 0.15 else { continue }
+            guard sat > 0.14, bri > 0.18 else { continue }
             let k = min(buckets - 1, Int(hue * CGFloat(buckets)))
-            let w = sat * bri
+            // Penalise muddy brown/olive-tan buckets slightly so clean cool/vibrant hues win (like Spotify!)
+            let muddyPenalty: CGFloat = (hue > 0.04 && hue < 0.16 && sat < 0.62) ? 0.42 : 1.0
+            let w = (0.35 + sat * 1.4) * bri * muddyPenalty
             weight[k] += w
             sums[k].r += r * w; sums[k].g += g * w; sums[k].b += b * w
         }
         let count = CGFloat(n * n)
         var color = UIColor(red: avg.r / count, green: avg.g / count, blue: avg.b / count, alpha: 1)
-        if let best = weight.indices.max(by: { weight[$0] < weight[$1] }), weight[best] > count * 0.04 {
+        if let best = weight.indices.max(by: { weight[$0] < weight[$1] }), weight[best] > count * 0.03 {
             let w = weight[best]
             color = UIColor(red: sums[best].r / w, green: sums[best].g / w, blue: sums[best].b / w, alpha: 1)
         }
         var hue: CGFloat = 0, sat: CGFloat = 0, bri: CGFloat = 0
         color.getHue(&hue, saturation: &sat, brightness: &bri, alpha: nil)
-        return UIColor(hue: hue, saturation: min(sat, 0.7), brightness: min(max(bri, 0.32), 0.5), alpha: 1)
+        // Spotify-clean luminance & chroma: luminous & airy, never dark or muddy, always legible under white text.
+        let cleanSat = min(max(sat * 0.88, sat > 0.08 ? 0.16 : sat), 0.56)
+        let cleanBri = min(max(bri * 0.92, 0.45), 0.58)
+        return UIColor(hue: hue, saturation: cleanSat, brightness: cleanBri, alpha: 1)
     }
 }
 

@@ -2812,21 +2812,28 @@ impl eframe::App for App {
                                 let flow_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), flow_h));
                                 let t = if welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 0.65 };
                                 let tint = [accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0];
+                                // First paint the rich Spotify-style gradient wash underneath
+                                let wash_h = (card.height() * 0.56).max(280.0);
+                                let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));
+                                let top_col = theme::with_alpha(accent, if light { 0.16 } else { 0.32 });
+                                shell::vgradient(ui.painter(), wash_rect, top_col, Color32::TRANSPARENT);
+                                // Then layer the flowing silk field noticeably ON TOP of the gradient
                                 crate::splash::field(
                                     ui.painter(),
                                     gpu,
                                     flow_rect,
-                                    crate::splash::Look { time: t, dark: !light, calm: if light { 0.65 } else { 0.45 }, alpha: if light { 0.16 } else { 0.26 }, tint },
+                                    crate::splash::Look { time: t, dark: !light, calm: if light { 0.42 } else { 0.20 }, alpha: if light { 0.24 } else { 0.36 }, tint },
                                 );
                                 // Feather the bottom edge cleanly into the card's base fill
                                 let fade_h = flow_h * 0.55;
                                 let fade_rect = egui::Rect::from_min_max(egui::pos2(card.left(), flow_rect.bottom() - fade_h), flow_rect.max);
                                 shell::vgradient(ui.painter(), fade_rect, Color32::TRANSPARENT, theme::card());
+                            } else {
+                                let wash_h = (card.height() * 0.56).max(280.0);
+                                let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));
+                                let top_col = theme::with_alpha(accent, if light { 0.16 } else { 0.32 });
+                                shell::vgradient(ui.painter(), wash_rect, top_col, Color32::TRANSPARENT);
                             }
-                            let wash_h = (card.height() * 0.52).max(260.0);
-                            let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));
-                            let top_col = theme::with_alpha(accent, if light { 0.10 } else { 0.18 });
-                            shell::vgradient(ui.painter(), wash_rect, top_col, Color32::TRANSPARENT);
                             let radial = crate::preset::Overlay {
                                 color: "accent".into(),
                                 alpha: if light { 0.08 } else { 0.12 },
