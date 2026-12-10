@@ -10,6 +10,7 @@ mod nts;
 pub(super) use follow::when as show_when;
 mod on_air;
 mod shows;
+mod shows_hub;
 mod stations;
 mod tape;
 mod timeline;
@@ -73,6 +74,9 @@ pub struct RadioUi {
     next_view: Option<View>,
     /// NTS's mixtapes and episodes.
     nts: nts::NtsUi,
+    /// On-demand radio episode browser (BBC 6 Music) and stream resolver (NTS + BBC 6).
+    on_demand: crate::radio::on_demand::OnDemand,
+    bbc6_query: String,
     /// Finding a station (the search and a stream's address) is open under Your stations.
     finding: bool,
     sample: Option<Sample>,
@@ -121,6 +125,7 @@ impl PendingCapture {
 /// Every frame, wherever the app is: the radio and the song player take turns, and the
 /// radio follows the volume slider.
 pub(super) fn logic(app: &mut App) {
+    shows_hub::poll_ready(app);
     let song = app.playing();
     let started = song && !app.radio_ui.song_playing;
     app.radio_ui.song_playing = song;
@@ -164,7 +169,9 @@ fn in_front(was: bool, song_started: bool, song_playing: bool, station_playing: 
 pub(super) enum View {
     #[default]
     OnAir,
+    Following,
     Nts,
+    Bbc6,
 }
 
 impl RadioUi {
@@ -202,7 +209,12 @@ pub(super) fn tabs(app: &mut App, ui: &mut Ui) -> View {
         ui.horizontal_wrapped(|ui| {
             heading(ui, crate::tr!("radio-title"));
             ui.add_space(12.0);
-            for (view, label) in [(View::OnAir, crate::tr!("radio-view-on-air")), (View::Nts, crate::tr!("radio-view-nts"))] {
+            for (view, label) in [
+                (View::OnAir, crate::tr!("radio-view-on-air")),
+                (View::Following, crate::tr!("radio-view-following")),
+                (View::Nts, crate::tr!("radio-view-nts")),
+                (View::Bbc6, crate::tr!("radio-view-bbc6")),
+            ] {
                 if widgets::chip(ui, label, app.radio_ui.view == view).clicked() {
                     app.radio_ui.view = view;
                     app.radio_ui.scrub = None;
@@ -243,7 +255,9 @@ pub(super) fn prepare(app: &mut App, ui: &Ui) -> Snapshot {
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     centered(ui, |ui| match app.radio_ui.view {
         View::OnAir => on_air::page(app, ui, snap),
+        View::Following => shows_hub::following_page(app, ui),
         View::Nts => nts::page(app, ui, snap),
+        View::Bbc6 => shows_hub::bbc6_page(app, ui),
     });
 }
 

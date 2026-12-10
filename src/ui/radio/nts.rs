@@ -30,6 +30,12 @@ impl NtsUi {
         self.browse = Some(browse);
         self.more = 0;
     }
+
+    pub(super) fn search_for(&mut self, query: String) {
+        self.episode = None;
+        self.query = query.clone();
+        self.pick(Browse::Search(query));
+    }
 }
 
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
@@ -242,10 +248,37 @@ fn episode_page(app: &mut App, ui: &mut Ui, path: &str) {
                 ui.label(RichText::new(&ep.description).font(theme::regular(14.0)).color(theme::text()));
             }
             ui.add_space(16.0);
-            ui.horizontal(|ui| {
+            let mut play_in_app = false;
+            let mut toggle_follow = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                if ep.listen_url().is_some()
+                    && pill(ui, crate::tr!("radio-play-in-app"), Some(icon::PLAY), true).clicked()
+                {
+                    play_in_app = true;
+                }
                 if songs > 0 {
-                    make = pill(ui, crate::tr!("nts-make-playlist"), Some(icon::LIST_PLUS), true).on_hover_text(crate::tr!("nts-make-playlist-tip")).clicked();
-                    ui.add_space(8.0);
+                    make = pill(ui, crate::tr!("nts-make-playlist"), Some(icon::LIST_PLUS), false).on_hover_text(crate::tr!("nts-make-playlist-tip")).clicked();
+                }
+                let slug = path.split('/').nth(1).map(str::to_owned);
+                let show = ytm_core::radio::shows::Show {
+                    title: ep.title.clone(),
+                    hosts: None,
+                    start_ms: crate::radio::now_ms(),
+                    end_ms: crate::radio::now_ms() + 3_600_000,
+                    about: (!ep.description.is_empty()).then(|| ep.description.clone()),
+                    image: ep.image.clone(),
+                    key: slug,
+                    details: None,
+                };
+                let followed_id = app.radio.alerts.followed(crate::radio::on_demand::NTS_STATION_URL, &show);
+                let (fl, fi) = if followed_id.is_some() {
+                    (crate::tr!("radio-following"), icon::CHECK)
+                } else {
+                    (crate::tr!("radio-follow"), icon::PLUS)
+                };
+                if pill(ui, fl, Some(fi), followed_id.is_some()).clicked() {
+                    toggle_follow = Some((show, followed_id));
                 }
                 if let Some(l) = ep.listen_url() {
                     let place = match l.source.as_str() {
@@ -258,12 +291,35 @@ fn episode_page(app: &mut App, ui: &mut Ui, path: &str) {
                     }
                 }
             });
+            if play_in_app {
+                let slug = path.split('/').nth(1).map(str::to_owned);
+                let od = crate::radio::on_demand::OnDemandEpisode {
+                    source: crate::radio::on_demand::EpisodeSource::Nts,
+                    show_title: ep.title.clone(),
+                    episode_title: ep.title.clone(),
+                    show_key: slug,
+                    station_name: "NTS".to_owned(),
+                    date_label: ep.date.clone().unwrap_or_default(),
+                    synopsis: (!ep.description.is_empty()).then(|| ep.description.clone()),
+                    image_url: ep.image.clone(),
+                    web_url: ep.listen.first().map(|l| l.url.clone()),
+                    stream_hints: ep.listen.iter().map(|l| l.url.clone()).collect(),
+                };
+                app.radio_ui.on_demand.start_play(&app.backend, od);
+            }
+            if let Some((show, id)) = toggle_follow {
+                match id {
+                    Some(id) => app.radio.alerts.unfollow(&id),
+                    None => app.radio.alerts.follow(crate::radio::on_demand::NTS_STATION_URL, "NTS", &show),
+                }
+            }
         });
     });
-    ui.add_space(28.0);
+    ui.add_space(12.0);
+    shows_hub::status_banner(app, ui);
+    ui.add_space(16.0);
     tracklist(ui, &ep);
     if let Some(url) = listen {
-        // In the browser: the app never plays SoundCloud or Mixcloud itself.
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
     if make {

@@ -484,3 +484,17 @@ labels-empty = No catalogue releases found for this label.
 labels-opening-release = Opening release on YouTube Music…
 labels-follow = Follow label
 labels-following = Following
+
+# Radio Following hub, BBC Radio 6 Music, and in-app on-demand episode streaming
+radio-view-following = Following
+radio-view-bbc6 = BBC 6 Music
+radio-following-hub-about = All your followed shows across NTS, BBC Radio 6 Music, and other stations — with upcoming live airings and catch-up episodes.
+radio-following-hub-empty = Follow shows from On Air, NTS, or BBC 6 Music to see them all here.
+radio-browse-nts-episodes = Browse NTS episodes
+radio-bbc6-about = Recent BBC Radio 6 Music broadcasts from the last 10 days, ready to stream in Peach Music or follow.
+radio-bbc6-search-hint = Search 6 Music shows and presenters…
+radio-bbc6-loading = Loading BBC Radio 6 Music shows…
+radio-bbc6-refresh = Refresh
+radio-play-in-app = Play in Peach Music
+radio-open-browser = Open in browser
+radio-ondemand-loading = Loading stream for { $title }…

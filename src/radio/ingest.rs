@@ -151,12 +151,13 @@ async fn hls(http: &reqwest::Client, url: &str, buffer: &Timeshift, live: &Mutex
     let mut next: Option<u64> = None;
     while !stop.load(Ordering::Relaxed) {
         let text = String::from_utf8_lossy(&get_bytes(http, url.clone()).await?).into_owned();
+        let vod = text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-PLAYLIST-TYPE:VOD");
         let pl = playlist(&url, &text)?;
         let last = pl.first + pl.segments.len() as u64;
-        // Start three segments behind the live edge, as players do.
-        let from = next.unwrap_or(last.saturating_sub(3)).max(pl.first);
+        // Live streams start three segments behind the live edge; VOD episodes start at the beginning.
+        let from = next.unwrap_or(if vod { pl.first } else { last.saturating_sub(3) }).max(pl.first);
         let new: Vec<_> = pl.segments.iter().enumerate().skip((from - pl.first) as usize).map(|(i, s)| (pl.first + i as u64, s.clone())).collect();
-        for (n, (dur, seg)) in new {
+        for (idx, (n, (dur, seg))) in new.into_iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -165,12 +166,29 @@ async fn hls(http: &reqwest::Client, url: &str, buffer: &Timeshift, live: &Mutex
             buffer.push(now_ms(), (dur * 1000.0) as i64, audio);
             buffer.note_segment((dur * 1000.0) as i64);
             next = Some(n + 1);
-            let mut l = live.lock().unwrap();
-            if l.health != Health::Live {
-                l.health = Health::Live;
-                drop(l);
+            let became_live = {
+                let mut l = live.lock().unwrap();
+                if l.health != Health::Live {
+                    l.health = Health::Live;
+                    true
+                } else {
+                    false
+                }
+            };
+            if became_live {
                 wake();
             }
+            // Pace VOD downloads gently after buffering the first few segments so we don't flood memory.
+            if vod && idx >= 4 {
+                let pace = Duration::from_secs_f64((dur * 0.5).clamp(0.5, 3.0));
+                let until = tokio::time::Instant::now() + pace;
+                while tokio::time::Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        }
+        if vod {
+            return Ok(());
         }
         if text.contains("#EXT-X-ENDLIST") {
             return Ok(());
