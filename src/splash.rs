@@ -21,6 +21,7 @@ uniform vec2 u_turn;
 uniform float u_dark;
 uniform float u_alpha;
 uniform float u_calm;
+uniform vec3 u_tint;
 IN vec2 v_uv;
 #if NEW_SHADER_INTERFACE
 out vec4 frag_color;
@@ -51,6 +52,14 @@ vec3 field(vec2 uv) {
   vec3 mid = mix(vec3(1.0, 0.835, 0.725), vec3(0.330, 0.100, 0.180), u_dark);
   vec3 hot = mix(vec3(0.980, 0.580, 0.440), vec3(0.700, 0.230, 0.190), u_dark);
   vec3 sun = mix(vec3(1.0, 0.850, 0.470), vec3(0.850, 0.480, 0.170), u_dark);
+  if (dot(u_tint, u_tint) > 0.0001) {
+    vec3 a = clamp(u_tint, 0.0, 1.0);
+    vec3 shift = vec3(a.b * 0.45 + a.r * 0.55, a.r * 0.25 + a.g * 0.75, a.g * 0.35 + a.b * 0.65);
+    base = mix(mix(vec3(0.96, 0.96, 0.97), a, 0.08), mix(vec3(0.055, 0.052, 0.068), a, 0.14), u_dark);
+    mid  = mix(mix(vec3(0.93, 0.93, 0.95), a, 0.28), mix(vec3(0.08, 0.075, 0.10), a, 0.38), u_dark);
+    hot  = mix(mix(vec3(0.95, 0.94, 0.96), shift, 0.45), mix(vec3(0.10, 0.09, 0.12), shift, 0.62), u_dark);
+    sun  = mix(mix(vec3(1.0, 0.99, 0.98), a, 0.35), mix(vec3(0.18, 0.16, 0.20), a * 1.15, 0.72), u_dark);
+  }
   vec3 c = mix(base, mid, smoothstep(0.0, 0.55, k));
   c = mix(c, hot, smoothstep(0.55, 1.0, k) * 0.85);
   c = mix(c, sun, smoothstep(0.45, 0.9, q.x) * smoothstep(0.2, 0.7, k) * 0.55);
@@ -161,9 +170,9 @@ struct U {
   dark: f32,
   alpha: f32,
   calm: f32,
-  pad0: f32,
-  pad1: f32,
-  pad2: f32,
+  tint_r: f32,
+  tint_g: f32,
+  tint_b: f32,
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -210,10 +219,19 @@ fn field(uv: vec2<f32>) -> vec3<f32> {
   let q = vec2<f32>(fbm(p + t * 0.30), fbm(p + vec2<f32>(5.2, 1.3) - t * 0.25));
   let f = fbm(p + 2.4 * q + t * 0.10);
   let k = smoothstep(0.30, 0.80, f);
-  let base = mix(vec3<f32>(0.988, 0.957, 0.918), vec3<f32>(0.110, 0.051, 0.098), u.dark);
-  let mid = mix(vec3<f32>(1.0, 0.835, 0.725), vec3<f32>(0.330, 0.100, 0.180), u.dark);
-  let hot = mix(vec3<f32>(0.980, 0.580, 0.440), vec3<f32>(0.700, 0.230, 0.190), u.dark);
-  let sun = mix(vec3<f32>(1.0, 0.850, 0.470), vec3<f32>(0.850, 0.480, 0.170), u.dark);
+  var base = mix(vec3<f32>(0.988, 0.957, 0.918), vec3<f32>(0.110, 0.051, 0.098), u.dark);
+  var mid = mix(vec3<f32>(1.0, 0.835, 0.725), vec3<f32>(0.330, 0.100, 0.180), u.dark);
+  var hot = mix(vec3<f32>(0.980, 0.580, 0.440), vec3<f32>(0.700, 0.230, 0.190), u.dark);
+  var sun = mix(vec3<f32>(1.0, 0.850, 0.470), vec3<f32>(0.850, 0.480, 0.170), u.dark);
+  let utint = vec3<f32>(u.tint_r, u.tint_g, u.tint_b);
+  if (dot(utint, utint) > 0.0001) {
+    let a = clamp(utint, vec3<f32>(0.0), vec3<f32>(1.0));
+    let shift = vec3<f32>(a.b * 0.45 + a.r * 0.55, a.r * 0.25 + a.g * 0.75, a.g * 0.35 + a.b * 0.65);
+    base = mix(mix(vec3<f32>(0.96, 0.96, 0.97), a, 0.08), mix(vec3<f32>(0.055, 0.052, 0.068), a, 0.14), u.dark);
+    mid  = mix(mix(vec3<f32>(0.93, 0.93, 0.95), a, 0.28), mix(vec3<f32>(0.08, 0.075, 0.10), a, 0.38), u.dark);
+    hot  = mix(mix(vec3<f32>(0.95, 0.94, 0.96), shift, 0.45), mix(vec3<f32>(0.10, 0.09, 0.12), shift, 0.62), u.dark);
+    sun  = mix(mix(vec3<f32>(1.0, 0.99, 0.98), a, 0.35), mix(vec3<f32>(0.18, 0.16, 0.20), a * 1.15, 0.72), u.dark);
+  }
   var c = mix(base, mid, smoothstep(0.0, 0.55, k));
   c = mix(c, hot, smoothstep(0.55, 1.0, k) * 0.85);
   c = mix(c, sun, smoothstep(0.45, 0.9, q.x) * smoothstep(0.2, 0.7, k) * 0.55);
@@ -316,7 +334,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-const UNIFORMS: [&str; 7] = ["u_res", "u_time", "u_mode", "u_turn", "u_dark", "u_alpha", "u_calm"];
+const UNIFORMS: [&str; 8] = ["u_res", "u_time", "u_mode", "u_turn", "u_dark", "u_alpha", "u_calm", "u_tint"];
 
 /// How the field and the mark are drawn this frame.
 #[derive(Clone, Copy, Debug, Default)]
@@ -328,6 +346,8 @@ pub struct Look {
     pub calm: f32,
     /// 0 to 1, over what was drawn before.
     pub alpha: f32,
+    /// Optional song-derived RGB tint (0..1); [0, 0, 0] keeps the signature peach splash palette.
+    pub tint: [f32; 3],
 }
 
 /// Which GPU the window draws with, from eframe's frame.
@@ -361,7 +381,7 @@ pub fn failed() -> bool {
 struct Gl {
     program: glow::Program,
     vao: glow::VertexArray,
-    loc: [Option<glow::UniformLocation>; 7],
+    loc: [Option<glow::UniformLocation>; 8],
 }
 
 static GL: Mutex<Option<Gl>> = Mutex::new(None);
@@ -398,7 +418,7 @@ fn paint(painter: &egui::Painter, gpu: Gpu, rect: egui::Rect, mode: f32, turn: [
                 }
                 let Some(s) = guard.as_ref() else { return };
                 let vp = info.viewport_in_pixels();
-                let [res, time, mode, turn, dark, alpha, calm] = s.loc.each_ref();
+                let [res, time, mode, turn, dark, alpha, calm, tint] = s.loc.each_ref();
                 // SAFETY: the program and vertex array were made on this context.
                 unsafe {
                     gl.use_program(Some(s.program));
@@ -410,6 +430,7 @@ fn paint(painter: &egui::Painter, gpu: Gpu, rect: egui::Rect, mode: f32, turn: [
                     gl.uniform_1_f32(dark.as_ref(), if u.look.dark { 1.0 } else { 0.0 });
                     gl.uniform_1_f32(alpha.as_ref(), u.look.alpha.clamp(0.0, 1.0));
                     gl.uniform_1_f32(calm.as_ref(), u.look.calm);
+                    gl.uniform_3_f32(tint.as_ref(), u.look.tint[0], u.look.tint[1], u.look.tint[2]);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 }
             });
@@ -553,7 +574,7 @@ impl eframe::egui_wgpu::CallbackTrait for WgpuPaint {
         self.draw.store(draw, Ordering::Relaxed);
         let u = &self.u;
         let px = self.rect.size() * screen.pixels_per_point;
-        let values = [px.x, px.y, u.look.time, u.mode, u.turn[0], u.turn[1], if u.look.dark { 1.0 } else { 0.0 }, u.look.alpha.clamp(0.0, 1.0), u.look.calm, 0.0, 0.0, 0.0];
+        let values = [px.x, px.y, u.look.time, u.mode, u.turn[0], u.turn[1], if u.look.dark { 1.0 } else { 0.0 }, u.look.alpha.clamp(0.0, 1.0), u.look.calm, u.look.tint[0], u.look.tint[1], u.look.tint[2]];
         queue.write_buffer(&s.draws[draw].0, 0, &values.iter().flat_map(|f| f.to_ne_bytes()).collect::<Vec<u8>>());
         Vec::new()
     }

@@ -44,7 +44,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64) {
     let still = super::reduce_motion();
     let dark = !theme::light();
     let time = if still { 0.0 } else { now as f32 };
-    splash::field(ui, gpu, screen, Look { time: 6.0 + time, dark, calm: if dark { 0.3 } else { 0.42 }, alpha: 1.0 });
+    splash::field(ui, gpu, screen, Look { time: 6.0 + time, dark, calm: if dark { 0.3 } else { 0.42 }, alpha: 1.0, ..Default::default() });
     titlebar::drag_area(ui, Rect::from_min_size(screen.min, vec2(screen.width(), titlebar::HEIGHT)), "welcome");
     let facts = super::facts(app);
     let mut go = None;
@@ -240,7 +240,7 @@ fn mark_spin(now: f64, opened: f64, still: bool) -> [f32; 2] {
 
 fn welcome(ui: &mut Ui, gpu: Option<Gpu>, now: f64, opened: f64, still: bool, dark: bool) {
     let (r, _) = ui.allocate_exact_size(vec2(176.0, 176.0), Sense::hover());
-    splash::mark(ui, gpu, r, mark_spin(now, opened, still), Look { time: now as f32, dark, calm: 0.0, alpha: ui.opacity() });
+    splash::mark(ui, gpu, r, mark_spin(now, opened, still), Look { time: now as f32, dark, calm: 0.0, alpha: ui.opacity(), ..Default::default() });
     ui.add_space(26.0);
     title(ui, &crate::tr!("welcome-title", app = crate::APP_NAME));
     line(ui, crate::tr!("welcome-line"));
@@ -460,7 +460,7 @@ fn show_rows(app: &App, ui: &mut Ui, lineups: &[(Station, Option<std::sync::Arc<
 fn done(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64, still: bool, dark: bool, facts: super::Facts) -> bool {
     let opened = app.welcome.opened.map_or(now, |o| o.0);
     let (r, _) = ui.allocate_exact_size(vec2(132.0, 132.0), Sense::hover());
-    splash::mark(ui, gpu, r, mark_spin(now, opened, still), Look { time: now as f32, dark, calm: 0.0, alpha: ui.opacity() });
+    splash::mark(ui, gpu, r, mark_spin(now, opened, still), Look { time: now as f32, dark, calm: 0.0, alpha: ui.opacity(), ..Default::default() });
     ui.add_space(22.0);
     title(ui, crate::tr!("welcome-done-title"));
     line(ui, crate::tr!("welcome-done-line"));

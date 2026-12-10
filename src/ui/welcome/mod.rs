@@ -210,7 +210,7 @@ fn dev_skip() -> bool {
 
 /// Whether motion is to be kept down: the system's Reduce Motion, or the app's animation
 /// speed Off. Dev hook: `YTM_REDUCE_MOTION=1`.
-fn reduce_motion() -> bool {
+pub(super) fn reduce_motion() -> bool {
     crate::theme::anim_off() || std::env::var_os("YTM_REDUCE_MOTION").is_some() || system_reduce_motion()
 }
 

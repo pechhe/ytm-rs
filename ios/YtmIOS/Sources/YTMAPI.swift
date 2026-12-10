@@ -707,51 +707,116 @@ public final class YTMAPI: @unchecked Sendable {
             lastReason = (json["playabilityStatus"] as? [String: Any])?["reason"] as? String
         }
 
-        // 2. Signed-in fallbacks (private YouTube Music uploads, Premium-only, age-restricted)
+        // 2. YouTube Videos / Music Videos / Made-for-Kids: IOS_PRODUCER + IOS (no JS solver needed!)
+        let iosProdUA = "com.google.ios.youtubeproducer/0.146.1 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+        let iosProdClient: [String: Any] = [
+            "clientName": "IOS_PRODUCER", "clientVersion": "0.146.1",
+            "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+            "osName": "iPhone", "osVersion": "18.3.2.22D82",
+            "hl": "en", "gl": "GB", "visitorData": visitor,
+        ]
+        if let json = try? await playerRequest(
+            videoId: videoId, origin: "https://www.youtube.com",
+            clientNameHeader: "92", clientVersion: "0.146.1",
+            clientObj: iosProdClient, userAgent: iosProdUA, authenticated: false
+        ), let url = try await extractAudioURL(from: json) {
+            return url
+        }
+
+        let iosUA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        let iosClient: [String: Any] = [
+            "clientName": "IOS", "clientVersion": "20.10.4",
+            "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+            "osName": "iPhone", "osVersion": "18.3.2.22D82",
+            "hl": "en", "gl": "GB", "visitorData": visitor,
+        ]
+        if let json = try? await playerRequest(
+            videoId: videoId, origin: "https://www.youtube.com",
+            clientNameHeader: "5", clientVersion: "20.10.4",
+            clientObj: iosClient, userAgent: iosUA, authenticated: false
+        ), let url = try await extractAudioURL(from: json) {
+            return url
+        }
+
+        // 3. Signed-in WEB_REMIX with signatureTimestamp + native JavaScriptCore EJS solver!
+        //    Exact same path Mac uses for private YouTube Music uploads, Premium 256 kbps, and restricted tracks.
         if hasCookie {
-            // 2a. Authenticated visionOS on music.youtube.com & www.youtube.com
-            for origin in ["https://music.youtube.com", "https://www.youtube.com"] {
-                if let json = try? await playerRequest(
-                    videoId: videoId, origin: origin,
-                    clientNameHeader: "101", clientVersion: "1.02",
-                    clientObj: visionClient, userAgent: ua, authenticated: true
-                ), let url = try await extractAudioURL(from: json) {
-                    return url
-                }
-            }
-
-            // 2b. Authenticated IOS_MUSIC (native iOS YouTube Music client — returns HLS or direct AAC for uploads!)
-            let iosMusicUA = "com.google.ios.youtubemusic/7.27 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)"
-            let iosMusicClient: [String: Any] = [
-                "clientName": "IOS_MUSIC", "clientVersion": "7.27",
-                "deviceMake": "Apple", "deviceModel": "iPhone16,2",
-                "osName": "iPhone", "osVersion": "18.3.1.22D72",
-                "hl": "en", "gl": "GB", "visitorData": visitor,
-            ]
-            if let json = try? await playerRequest(
-                videoId: videoId, origin: "https://music.youtube.com",
-                clientNameHeader: "26", clientVersion: "7.27",
-                clientObj: iosMusicClient, userAgent: iosMusicUA, authenticated: true
-            ), let url = try await extractAudioURL(from: json) {
+            if let url = try? await webMusicSolvedAudioURL(videoId: videoId, visitor: visitor, webVersion: webVer) {
                 return url
-            }
-
-            // 2c. Authenticated WEB_REMIX fallback
-            let webClient: [String: Any] = [
-                "clientName": "WEB_REMIX", "clientVersion": webVer,
-                "hl": "en", "gl": "GB", "visitorData": visitor,
-            ]
-            if let json = try? await playerRequest(
-                videoId: videoId, origin: "https://music.youtube.com",
-                clientNameHeader: "67", clientVersion: webVer,
-                clientObj: webClient, userAgent: ua, authenticated: true
-            ) {
-                if let url = try await extractAudioURL(from: json) { return url }
-                lastReason = (json["playabilityStatus"] as? [String: Any])?["reason"] as? String ?? lastReason
             }
         }
 
         throw YTMError.unplayable(lastReason ?? "YouTube Music won't play this song.")
+    }
+
+    /// Signed-in WEB_REMIX player call with `signatureTimestamp` (`sts`) + JavaScriptCore `n`/`sig` solver.
+    /// Plays private YouTube Music uploads, Premium tracks, and age/region-restricted videos natively on iOS.
+    private func webMusicSolvedAudioURL(videoId: String, visitor: String, webVersion: String) async throws -> URL? {
+        let player = try await WebMusicSolver.shared.preparePlayer()
+        let origin = "https://music.youtube.com"
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+        var req = URLRequest(url: URL(string: "\(origin)/youtubei/v1/player?prettyPrint=false")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(webVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue(origin, forHTTPHeaderField: "Origin")
+        req.setValue(origin, forHTTPHeaderField: "X-Origin")
+        req.setValue(visitor, forHTTPHeaderField: "X-Goog-Visitor-Id")
+
+        let (signedCookie, authUser, page) = lock.withLock { (cookie, sessionIndex, pageId) }
+        guard let c = signedCookie else { return nil }
+        req.setValue(c, forHTTPHeaderField: "Cookie")
+        if let auth = Self.authorization(cookie: c, origin: origin) {
+            req.setValue(auth, forHTTPHeaderField: "Authorization")
+        }
+        req.setValue(String(authUser), forHTTPHeaderField: "X-Goog-AuthUser")
+        if let page { req.setValue(page, forHTTPHeaderField: "X-Goog-PageId") }
+
+        let body: [String: Any] = [
+            "videoId": videoId,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "playbackContext": [
+                "contentPlaybackContext": [
+                    "html5Preference": "HTML5_PREF_WANTS",
+                    "signatureTimestamp": player.sts,
+                ]
+            ],
+            "context": [
+                "client": [
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": webVersion,
+                    "hl": "en",
+                    "gl": "GB",
+                    "visitorData": visitor,
+                ]
+            ],
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else { return nil }
+        let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        guard (json["playabilityStatus"] as? [String: Any])?["status"] as? String == "OK" else { return nil }
+        guard let sd = json["streamingData"] as? [String: Any] else { return nil }
+
+        // Prefer AAC-LC / M4A itags AVPlayer plays natively (141 = 256kbps Premium, 140 = 128kbps, 139 = 48kbps)
+        let formats = (sd["adaptiveFormats"] as? [[String: Any]] ?? []) + (sd["formats"] as? [[String: Any]] ?? [])
+        for itag in [141, 140, 139] {
+            if let f = formats.first(where: { ($0["itag"] as? Int) == itag }),
+               let solved = try await WebMusicSolver.shared.resolveFormatURL(f, player: player) {
+                return solved
+            }
+        }
+        if let f = formats.first(where: {
+            let m = ($0["mimeType"] as? String) ?? ""
+            return m.hasPrefix("audio/mp4") || m.hasPrefix("audio/mpeg") || m.hasPrefix("audio/aac")
+        }), let solved = try await WebMusicSolver.shared.resolveFormatURL(f, player: player) {
+            return solved
+        }
+        return nil
     }
 }
 

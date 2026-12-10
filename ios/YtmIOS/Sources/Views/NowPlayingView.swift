@@ -76,7 +76,7 @@ struct NowPlayingView: View {
             let color = await Artwork.url(art, px: Artwork.nowPlayingPx).asyncFlatMap { await ArtworkLoader.shared.backdropColor($0) }
             // A colour worked out after the song changed is the last song's.
             guard !Task.isCancelled, player.currentTrack?.art_url == art else { return }
-            withAnimation(.easeInOut(duration: 0.38)) {
+            withAnimation(.easeInOut(duration: 1.05)) {
                 worked = color ?? Self.defaultBackdrop
             }
         }
@@ -133,10 +133,10 @@ struct NowPlayingView: View {
     /// This iPhone's player: its song, its station or nothing.
     private var local: some View {
         let backdrop = backdrop
+        let activeColor = Color(uiColor: radio.isThePlayer(over: player) ? Self.radioBackdrop : backdrop)
         return ZStack {
-            Self.gradient(radio.isThePlayer(over: player) ? Self.radioBackdrop : backdrop)
-                .id(radio.isThePlayer(over: player) ? "radio" : backdrop.description)
-                .transition(.opacity)
+            AmbientGradientCanvas(color: activeColor, intensity: 0.62)
+                .animation(.easeInOut(duration: 1.05), value: activeColor)
                 .ignoresSafeArea()
 
             if radio.isThePlayer(over: player), let station = radio.currentStation {

@@ -262,6 +262,23 @@ pub fn chrome(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
     background_clock(app, now);
     let [tinted_top, tinted_bottom] = chrome_stops(app, ui.ctx());
     vgradient(ui.painter(), screen, tinted_top, tinted_bottom);
+    if app.flowing_bg && !app.flat_bg && let Some(gpu) = app.splash_gpu {
+        let accent = app.animated_accent(ui.ctx());
+        let tint = [accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0];
+        let t = if super::welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 0.55 };
+        crate::splash::field(
+            ui.painter(),
+            gpu,
+            screen,
+            crate::splash::Look {
+                time: t,
+                dark: !theme::light(),
+                calm: if theme::light() { 0.55 } else { 0.35 },
+                alpha: if theme::light() { 0.35 } else { 0.45 },
+                tint,
+            },
+        );
+    }
 }
 
 /// The chrome's exact colour at height `y` of `screen`, so rounded card corners blend

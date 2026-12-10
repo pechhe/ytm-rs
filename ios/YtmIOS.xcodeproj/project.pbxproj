@@ -24,6 +24,10 @@
 		A10000E80000000000000001 /* CommentsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E80000000000000001 /* CommentsSheet.swift */; };
 		A10000E90000000000000001 /* AmbientBackdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000E90000000000000001 /* AmbientBackdrop.swift */; };
 		A10000EA0000000000000001 /* Haptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000EA0000000000000001 /* Haptics.swift */; };
+		A10000EB0000000000000001 /* WebMusicSolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000EB0000000000000001 /* WebMusicSolver.swift */; };
+		A10000EC0000000000000001 /* PeachFlow.metal in Sources */ = {isa = PBXBuildFile; fileRef = A20000EC0000000000000001 /* PeachFlow.metal */; };
+		A10000ED0000000000000001 /* yt.solver.lib.min.js in Resources */ = {isa = PBXBuildFile; fileRef = A20000ED0000000000000001 /* yt.solver.lib.min.js */; };
+		A10000EE0000000000000001 /* yt.solver.core.min.js in Resources */ = {isa = PBXBuildFile; fileRef = A20000EE0000000000000001 /* yt.solver.core.min.js */; };
 		A10000010000000000000001 /* YtmCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* YtmCoreBridge.swift */; };
 		A10000020000000000000001 /* YTMClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* YTMClient.swift */; };
 		A100000A0000000000000001 /* YTMAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* YTMAPI.swift */; };
@@ -108,6 +112,10 @@
 		A20000E80000000000000001 /* CommentsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/CommentsSheet.swift; sourceTree = "<group>"; };
 		A20000E90000000000000001 /* AmbientBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Views/AmbientBackdrop.swift; sourceTree = "<group>"; };
 		A20000EA0000000000000001 /* Haptics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/Haptics.swift; sourceTree = "<group>"; };
+		A20000EB0000000000000001 /* WebMusicSolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/WebMusicSolver.swift; sourceTree = "<group>"; };
+		A20000EC0000000000000001 /* PeachFlow.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = YtmIOS/Sources/Views/PeachFlow.metal; sourceTree = "<group>"; };
+		A20000ED0000000000000001 /* yt.solver.lib.min.js */ = {isa = PBXFileReference; lastKnownFileType = text; path = YtmIOS/Resources/yt.solver.lib.min.js; sourceTree = "<group>"; };
+		A20000EE0000000000000001 /* yt.solver.core.min.js */ = {isa = PBXFileReference; lastKnownFileType = text; path = YtmIOS/Resources/yt.solver.core.min.js; sourceTree = "<group>"; };
 		A20000000000000000000001 /* YtmIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = YtmIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000010000000000000001 /* YtmCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YtmCoreBridge.swift; sourceTree = "<group>"; };
 		A20000020000000000000001 /* YTMClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YtmIOS/Sources/YTMClient.swift; sourceTree = "<group>"; };
@@ -186,6 +194,8 @@
 				A100000D0000000000000001 /* Localizable.xcstrings in Resources */,
 				A10000F10000000000000001 /* InfoPlist.xcstrings in Resources */,
 				A100000E0000000000000001 /* Assets.xcassets in Resources */,
+				A10000ED0000000000000001 /* yt.solver.lib.min.js in Resources */,
+				A10000EE0000000000000001 /* yt.solver.core.min.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -230,6 +240,10 @@
 				A20000E80000000000000001 /* CommentsSheet.swift */,
 				A20000E90000000000000001 /* AmbientBackdrop.swift */,
 				A20000EA0000000000000001 /* Haptics.swift */,
+				A20000EB0000000000000001 /* WebMusicSolver.swift */,
+				A20000EC0000000000000001 /* PeachFlow.metal */,
+				A20000ED0000000000000001 /* yt.solver.lib.min.js */,
+				A20000EE0000000000000001 /* yt.solver.core.min.js */,
 				A20000060000000000000001 /* SmartPlaylistsView.swift */,
 				A20000070000000000000001 /* SearchView.swift */,
 				A20000500000000000000001 /* HomeView.swift */,
@@ -385,6 +399,8 @@
 				A10000E80000000000000001 /* CommentsSheet.swift in Sources */,
 				A10000E90000000000000001 /* AmbientBackdrop.swift in Sources */,
 				A10000EA0000000000000001 /* Haptics.swift in Sources */,
+				A10000EB0000000000000001 /* WebMusicSolver.swift in Sources */,
+				A10000EC0000000000000001 /* PeachFlow.metal in Sources */,
 				A10000060000000000000001 /* SmartPlaylistsView.swift in Sources */,
 				A10000070000000000000001 /* SearchView.swift in Sources */,
 				A10000500000000000000001 /* HomeView.swift in Sources */,

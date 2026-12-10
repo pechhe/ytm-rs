@@ -4086,6 +4086,10 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.anim_bg, tr!("settings-animated-background"));
         });
         divider(ui);
+        setting_row(ui, tr!("settings-flowing-background"), Some(tr!("settings-flowing-background-desc")), |ui| {
+            toggle(ui, &mut app.flowing_bg, tr!("settings-flowing-background"));
+        });
+        divider(ui);
         setting_row(ui, tr!("settings-background-speed"), Some(tr!("settings-background-speed-desc")), |ui| {
             percent_stepper(ui, &mut app.bg_speed, super::shell::BG_SPEED, tr!("settings-faster"), tr!("settings-slower"));
         });

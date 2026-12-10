@@ -865,6 +865,10 @@ pub struct App {
     bg_brightness: f32,
     /// How fast the interface animates, as a multiple of the theme's.
     anim_speed: f32,
+    /// Subtle animated domain-warped silk flow field (from the startup splash) tinted to the playing song.
+    flowing_bg: bool,
+    /// GPU handle cached each frame for the continuous flowing background shader.
+    splash_gpu: Option<crate::splash::Gpu>,
     /// One colour behind the pages and Now playing, instead of the album art or gradient.
     flat_bg: bool,
     /// The colour, once picked. None uses the theme's own flat colour.
@@ -1494,6 +1498,8 @@ impl App {
             accent_source: AccentSource::from_key(&get("custom_accent").unwrap_or_default()),
             accent_controls: get("accent_controls").is_some_and(|v| v == "1"),
             anim_bg: get("anim_bg").is_none_or(|v| v == "1"),
+            flowing_bg: get("flowing_bg").is_none_or(|v| v == "1"),
+            splash_gpu: None,
             bg_speed: shell::load_factor(get("bg_speed"), shell::BG_SPEED),
             bg_brightness: shell::load_factor(get("bg_brightness"), shell::BG_BRIGHTNESS),
             anim_speed: shell::load_anim_speed(get("anim_speed")),
@@ -2082,7 +2088,7 @@ impl App {
         let id = egui::Id::unique("ambient-accent-rgb");
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         let cur = ctx.data(|d| d.get_temp::<[f32; 3]>(id)).unwrap_or(target_rgb);
-        let alpha = 1.0 - (-dt / 0.14).exp();
+        let alpha = 1.0 - (-dt / 0.42).exp();
         let next = [
             cur[0] + (target_rgb[0] - cur[0]) * alpha,
             cur[1] + (target_rgb[1] - cur[1]) * alpha,
@@ -2462,6 +2468,8 @@ impl eframe::App for App {
         } else if playing && widgets::equalizer_shown(ctx) {
             // The playing row's bars need a steady, full rate to read as smooth.
             pace::repaint_after(ctx, Duration::from_millis(16));
+        } else if self.flowing_bg && !self.flat_bg && !welcome::reduce_motion() {
+            pace::repaint_after(ctx, Duration::from_millis(33));
         } else if playing && self.anim_bg && !self.flat_bg && shell::pages_bg_moves(self.look()) {
             pace::repaint_after(ctx, Duration::from_millis(66));
         } else if playing || self.buffering {
@@ -2471,6 +2479,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.splash_gpu = crate::splash::Gpu::of(frame);
         radio::pass_begins(&mut self.radio_ui);
         self.shortcuts(&ctx);
         // Full screen is now playing's: whatever closes it (L, a link to a page, the queue
@@ -2798,9 +2807,25 @@ impl eframe::App for App {
                             ui.painter().rect_filled(card, card_cr, c);
                         } else {
                             let accent = self.animated_accent(ui.ctx());
+                            if self.flowing_bg && !self.flat_bg && let Some(gpu) = self.splash_gpu {
+                                let flow_h = (card.height() * 0.58).max(300.0);
+                                let flow_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), flow_h));
+                                let t = if welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 0.65 };
+                                let tint = [accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0];
+                                crate::splash::field(
+                                    ui.painter(),
+                                    gpu,
+                                    flow_rect,
+                                    crate::splash::Look { time: t, dark: !light, calm: if light { 0.65 } else { 0.45 }, alpha: if light { 0.16 } else { 0.26 }, tint },
+                                );
+                                // Feather the bottom edge cleanly into the card's base fill
+                                let fade_h = flow_h * 0.55;
+                                let fade_rect = egui::Rect::from_min_max(egui::pos2(card.left(), flow_rect.bottom() - fade_h), flow_rect.max);
+                                shell::vgradient(ui.painter(), fade_rect, Color32::TRANSPARENT, theme::card());
+                            }
                             let wash_h = (card.height() * 0.52).max(260.0);
                             let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));
-                            let top_col = theme::with_alpha(accent, if light { 0.12 } else { 0.22 });
+                            let top_col = theme::with_alpha(accent, if light { 0.10 } else { 0.18 });
                             shell::vgradient(ui.painter(), wash_rect, top_col, Color32::TRANSPARENT);
                             let radial = crate::preset::Overlay {
                                 color: "accent".into(),
@@ -3074,6 +3099,7 @@ impl eframe::App for App {
         }
         storage.set_string("accent_controls", b(self.accent_controls));
         storage.set_string("anim_bg", b(self.anim_bg));
+        storage.set_string("flowing_bg", b(self.flowing_bg));
         storage.set_string("queue_width", format!("{:.0}", self.queue_w));
         storage.set_string("bg_speed", format!("{:.2}", self.bg_speed));
         storage.set_string("bg_brightness", format!("{:.2}", self.bg_brightness));

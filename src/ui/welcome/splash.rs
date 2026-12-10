@@ -89,14 +89,14 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context, gpu: Option<Gpu>, now: f6
         let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
         skip = resp.clicked();
         let time = if still { 0.0 } else { phase.t as f32 };
-        field(ui, gpu, rect, Look { time: 6.0 + time, dark, calm: 0.0, alpha });
+        field(ui, gpu, rect, Look { time: 6.0 + time, dark, calm: 0.0, alpha, ..Default::default() });
         // The mark comes in quickly and grows a little as the splash goes.
         let arrive = if still { 1.0 } else { theme::ease_out(((phase.t / 0.4) as f32).min(1.0)) };
         let size = (rect.width().min(rect.height()) * 0.34).clamp(110.0, 280.0) * (0.94 + 0.06 * arrive) * (1.0 + 0.14 * out);
         let center = rect.center() - vec2(0.0, 22.0);
         let mark_rect = Rect::from_center_size(center, vec2(size, size));
         let turn = if still { [0.0, 0.0] } else { spin(phase.t as f32) };
-        mark(ui, gpu, mark_rect, turn, Look { time, dark, calm: 0.0, alpha: alpha * arrive });
+        mark(ui, gpu, mark_rect, turn, Look { time, dark, calm: 0.0, alpha: alpha * arrive, ..Default::default() });
         let name = egui::RichText::new(crate::APP_NAME).font(theme::semibold(22.0)).color(theme::with_alpha(theme::text(), alpha * arrive));
         let g = ui.painter().layout_no_wrap(name.text().to_owned(), theme::semibold(22.0), theme::with_alpha(theme::text(), alpha * arrive));
         ui.painter().galley(pos2(center.x - g.size().x / 2.0, mark_rect.bottom() + 14.0 - 14.0 * out), g, Color32::WHITE);
