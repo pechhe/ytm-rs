@@ -1207,7 +1207,26 @@ impl Transfer {
             if let Some(album) = spotify_album(sp, yt) {
                 let _ = self.db.add_spotify_genres(&album, &sp.genres);
             }
+            // If Spotify matched a messy YouTube/label upload (e.g. "Wallace - Tokyo Street [MULEMUSIQ288]"
+            // uploaded by "Electronic Love Collective"), preserve Spotify's clean metadata as a
+            // local display override without touching playback IDs.
+            let sp_artist = sp.artist_line();
+            if crate::display_meta::should_save_spotify_override(
+                &sp.name,
+                &sp_artist,
+                &yt.title,
+                &yt.artist_line(),
+                yt.album.is_some(),
+            ) {
+                let _ = self.db.set_display_override_if_absent(
+                    &yt.id,
+                    Some(&sp.name),
+                    Some(&sp_artist),
+                    sp.album.as_deref(),
+                );
+            }
         }
+        crate::display_meta::sync_from_db(&self.db);
     }
 
     /// Don't overlap app batches while transferring likes, but let them run during a

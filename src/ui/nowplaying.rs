@@ -969,9 +969,10 @@ fn corner_block(app: &mut App, ui: &mut Ui, r: Rect, track: &crate::model::Track
     let x = art.right() + 20.0;
     let w = (r.right() - x).max(40.0);
     let np = &look.now_playing;
-    text_at(ui, pos2(x, r.bottom() - np.title_px - np.artist_px - 18.0), &track.title, theme::bold(np.title_px), Color32::WHITE, w);
-    let line = track.artist_line();
-    widgets::linked_text(ui, pos2(x, r.bottom() - np.artist_px - 8.0), &line, &track.artists, theme::regular(np.artist_px), theme::text_dim(), w, &mut app.actions);
+    let disp = crate::display_meta::display_track(track);
+    text_at(ui, pos2(x, r.bottom() - np.title_px - np.artist_px - 18.0), &disp.title, theme::bold(np.title_px), Color32::WHITE, w);
+    let line = disp.artist_line();
+    widgets::linked_text(ui, pos2(x, r.bottom() - np.artist_px - 8.0), &line, &disp.artists, theme::regular(np.artist_px), theme::text_dim(), w, &mut app.actions);
 }
 
 /// The most room the theme's card takes in `content`: its text-only card is no wider or taller.

@@ -1533,6 +1533,12 @@ pub fn song_actions_rest(ui: &mut Ui, t: &Track, album: Option<&str>, acts: &mut
     {
         acts.push(go);
     }
+    if menu_action(ui, Some(icon::SPARKLES), crate::tr!("track-edit-info")) {
+        acts.push(Action::EditTrackInfo(t.clone()));
+    }
+    if crate::jam::is_video_id(&t.id) && !t.is_upload() && menu_action(ui, Some(icon::DISC_3), crate::tr!("track-find-album-version")) {
+        acts.push(Action::FindAlbumVersion(t.clone()));
+    }
     if crate::jam::is_video_id(&t.id) && menu_action(ui, Some(icon::MUSIC), crate::tr!("ui-song-info")) {
         acts.push(Action::SongInfo(t.clone()));
     }
@@ -1891,11 +1897,12 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     } else {
         theme::text()
     };
+    let disp = crate::display_meta::display_track(t);
     let sub = match (album_row, &plays, plays_x) {
         (true, Some(p), None) => Some(p.clone()),
         (true, _, _) => None,
-        (false, Some(p), None) => Some(format!("{} \u{2022} {p}", t.artist_line())),
-        (false, _, _) => Some(t.artist_line()),
+        (false, Some(p), None) => Some(format!("{} \u{2022} {p}", disp.artist_line())),
+        (false, _, _) => Some(disp.artist_line()),
     };
     // Who added it first: in a narrow queue the end of the line is cut off.
     let sub = match (sub, &o.added) {
@@ -1911,14 +1918,14 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     if marked {
         download_mark(ui, x, if sub.is_some() { cy + 10.0 } else { cy }, opacity);
     }
-    title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
+    title_at(ui, pos2(title_x, title_y), &disp.title, t.explicit, theme::semibold(14.5), title_col, title_room);
     if let Some(sub) = &sub {
-        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &t.artists, theme::regular(13.0), dim, title_w - mark_w, acts);
+        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &disp.artists, theme::regular(13.0), dim, title_w - mark_w, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
         ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), dim);
     }
-    if let (Some(ax), Some(album)) = (album_x, &t.album) {
+    if let (Some(ax), Some(album)) = (album_x, &disp.album) {
         let w = plays_x.unwrap_or(text_right) - ax - 10.0;
         let album_color = theme::with_alpha(theme::text_dim(), opacity);
         let g = galley(ui, &album.name, theme::regular(13.5), album_color, w);

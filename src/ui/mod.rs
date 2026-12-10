@@ -294,6 +294,8 @@ pub enum Action {
     Mix(Track, String),
     /// Its length and credits, in a dialog.
     SongInfo(Track),
+    EditTrackInfo(Track),
+    FindAlbumVersion(Track),
     Go(Page),
     QueueJump(usize),
     QueueRemove(usize),
@@ -448,6 +450,8 @@ enum Dialog {
     Collaborate { id: String, info: Option<crate::ytm::Collaboration>, busy: bool, confirm_off: bool },
     /// A song's length and credits (`track`).
     SongInfo { track: Track, credits: SongCredits },
+    /// Edit local display metadata (title, artist, album) for a track.
+    EditTrackInfo { track: Track, title: String, artist: String, album: String, has_override: bool },
 }
 
 /// Song info's credits: none to ask for (an upload), on their way, or as they came.
@@ -1200,6 +1204,7 @@ impl App {
         }
         let library_db = crate::library_db::LibraryDb::open(backend.data_dir())
             .expect("opening local library.db");
+        crate::display_meta::sync_from_db(&library_db);
         let suggest = suggest::Suggest::new(&library_db, offline_playlist_scope.as_ref());
         let folders_cache = library_db.list_folders().unwrap_or_default();
         let radio = crate::radio::Radio::new(backend.clone(), library_db.clone());

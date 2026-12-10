@@ -452,3 +452,18 @@ listen-later-resume-album = Continue album
 listen-later-play-from-start = Play from beginning
 listen-later-show-tracks = Show tracks
 listen-later-hide-tracks = Hide tracks
+
+# Track display metadata overrides & canonical album versions
+track-edit-info = Edit song info…
+track-edit-info-title = Edit song info
+track-edit-info-field-title = Title
+track-edit-info-field-artist = Artist
+track-edit-info-field-album = Album
+track-edit-info-original = Original on YouTube Music: { $raw }
+track-edit-info-reset = Reset to original
+track-edit-info-saved = Updated song info
+track-edit-info-cleared = Restored original song info
+track-find-album-version = Find album version
+track-find-album-searching = Looking for album version…
+track-find-album-found = Playing album version ({ $album })
+track-find-album-none = No official album version found — keeping original

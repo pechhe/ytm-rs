@@ -801,6 +801,20 @@ impl App {
                     *credits = found.map_or(SongCredits::Failed, SongCredits::Loaded);
                 }
             }
+            Resp::AlbumVersionFound(found) => match found {
+                Some(album_track) => {
+                    let alb_name = album_track
+                        .album
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| album_track.title.clone());
+                    self.toast(crate::tr!("track-find-album-found", album = alb_name));
+                    self.actions.push(Action::Play(vec![album_track], 0));
+                }
+                None => {
+                    self.toast(crate::tr!("track-find-album-none"));
+                }
+            },
             Resp::Collaboration(c) => {
                 if let Some(Dialog::Collaborate { id, info, busy, .. }) = &mut self.dialog
                     && *id == c.playlist_id

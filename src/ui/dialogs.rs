@@ -194,6 +194,7 @@ impl App {
             Dialog::ConfirmAddDuplicates { .. } => crate::tr!("dialog-add-duplicates-title"),
             Dialog::Collaborate { .. } => crate::tr!("ui-collaborate"),
             Dialog::SongInfo { .. } => crate::tr!("ui-song-info"),
+            Dialog::EditTrackInfo { .. } => crate::tr!("track-edit-info-title"),
         };
         // A distinct area id per dialog kind. egui keeps an area's previous size when its
         // content shrinks, so a small dialog opened after a big one (the duplicates
@@ -203,7 +204,7 @@ impl App {
         let modal_id = egui::Id::unique((
             "playlist-dialog",
             match &dialog {
-                Dialog::SongInfo { track, .. } => track.id.as_str(),
+                Dialog::SongInfo { track, .. } | Dialog::EditTrackInfo { track, .. } => track.id.as_str(),
                 _ => "",
             },
             match &dialog {
@@ -213,6 +214,7 @@ impl App {
                 Dialog::ConfirmAddDuplicates { .. } => 3,
                 Dialog::Collaborate { .. } => 5,
                 Dialog::SongInfo { .. } => 7,
+                Dialog::EditTrackInfo { .. } => 8,
                 Dialog::ConfirmDelete { .. } | Dialog::ConfirmDeleteMirrorDuplicates { .. } | Dialog::ConfirmDeleteUpload { .. } | Dialog::ConfirmClearCache => 6,
             },
         ));
@@ -380,6 +382,54 @@ impl App {
                     }
                     Dialog::Collaborate { info, busy, confirm_off, .. } => done = self.collaborate_dialog(ui, info, busy, confirm_off, accent),
                     Dialog::SongInfo { track, credits } => done = song_info_dialog(ui, track, credits),
+                    Dialog::EditTrackInfo { track, title, artist, album, has_override } => {
+                        let raw = if track.artist_line().is_empty() {
+                            track.title.clone()
+                        } else {
+                            format!("{} — {}", track.artist_line(), track.title)
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(crate::tr!("track-edit-info-original", raw = raw.as_str()))
+                                    .font(theme::regular(12.5))
+                                    .color(theme::text_dim()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(12.0);
+                        text_field(ui, crate::tr!("track-edit-info-field-title"), title, false, "");
+                        ui.add_space(10.0);
+                        text_field(ui, crate::tr!("track-edit-info-field-artist"), artist, false, "");
+                        ui.add_space(10.0);
+                        text_field(ui, crate::tr!("track-edit-info-field-album"), album, false, "");
+                        ui.add_space(20.0);
+                        let reset_label = (*has_override).then(|| crate::tr!("track-edit-info-reset"));
+                        let (save, reset, cancel) = dialog_buttons(
+                            ui,
+                            crate::tr!("settings-save"),
+                            reset_label,
+                            !title.trim().is_empty() || !artist.trim().is_empty() || !album.trim().is_empty(),
+                            accent,
+                        );
+                        if save {
+                            let _ = self.library_db.set_display_override(
+                                &track.id,
+                                Some(title.as_str()),
+                                Some(artist.as_str()),
+                                Some(album.as_str()),
+                            );
+                            crate::display_meta::sync_from_db(&self.library_db);
+                            self.toast(crate::tr!("track-edit-info-saved"));
+                            done = true;
+                        } else if reset {
+                            let _ = self.library_db.clear_display_override(&track.id);
+                            crate::display_meta::sync_from_db(&self.library_db);
+                            self.toast(crate::tr!("track-edit-info-cleared"));
+                            done = true;
+                        } else {
+                            done = cancel;
+                        }
+                    }
                     Dialog::ConfirmDelete { .. } | Dialog::ConfirmDeleteMirrorDuplicates { .. } | Dialog::ConfirmDeleteUpload { .. } | Dialog::ConfirmClearCache => unreachable!("drawn by confirm"),
                 }
             });

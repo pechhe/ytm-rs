@@ -418,6 +418,8 @@ pub enum Req {
     DeleteUpload { entity: String, title: String },
     /// A song's credits (its menu's Song info); a music video's are its song's.
     Credits(Track),
+    /// Look up the canonical studio album audio version of a song/video/upload.
+    FindAlbumVersion(Track),
     /// A playlist's collaboration settings and invite link.
     Collaboration(String),
     SetCollaboration { info: ytm::Collaboration, change: ytm::CollabChange },
@@ -479,6 +481,7 @@ impl Req {
             Req::DeletePlaylist(_) => crate::tr!("dialog-delete-playlist"),
             Req::DeleteUpload { .. } => crate::tr!("dialog-delete-upload"),
             Req::Credits(_) => crate::tr!("ui-song-info"),
+            Req::FindAlbumVersion(_) => crate::tr!("track-find-album-version"),
             Req::Collaboration(_) => crate::tr!("ui-collaborate"),
             Req::SetCollaboration { .. } => crate::tr!("ui-collaborate"),
             Req::SaveCollection { .. } => crate::tr!("ui-save-library"),
@@ -873,6 +876,8 @@ pub enum Resp {
     /// `video_id`: the track they were asked for; `credits` is None if they couldn't be
     /// loaded, which Song info says, as it still has the rest to show.
     Credits { video_id: String, credits: Option<Vec<ytm::Credit>> },
+    /// Canonical studio album lookup result for a track.
+    AlbumVersionFound(Option<Track>),
     Collaboration(ytm::Collaboration),
     /// Playback for `generation` failed before reaching the audio engine.
     PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration> },
@@ -2383,6 +2388,14 @@ impl Backend {
                         .ok();
                     Resp::Credits { video_id: t.id, credits }
                 }
+                Req::FindAlbumVersion(t) => {
+                    let found = crate::canonical::find_album_version(api, &t)
+                        .await
+                        .inspect_err(|e| log::warn!("find album version: {e:#}"))
+                        .ok()
+                        .flatten();
+                    Resp::AlbumVersionFound(found)
+                }
                 Req::Collaboration(id) => Resp::Collaboration(ytm::collaboration(api, &id).await?),
                 Req::SetCollaboration { info, change } => {
                     ytm::set_collaboration(api, &info, change).await?;
@@ -2457,7 +2470,8 @@ impl Backend {
             ytm::search_cards(api, &query, ytm::Filter::Community, me),
             podcasts,
         );
-        let (t, v) = (t?, v.unwrap_or_default());
+        let (mut t, v) = (t?, v.unwrap_or_default());
+        crate::canonical::prefer_canonical_in_search(&mut t.tracks);
         Ok(Resp::Search(SearchResults {
             tracks: t.tracks,
             tracks_more: t.continuation,

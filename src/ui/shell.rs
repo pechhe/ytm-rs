@@ -2451,7 +2451,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         return super::radio::bar(app, ui, &snap, now);
     }
     let status = app.audio.status.clone();
-    let track = app.current().cloned();
+    let track = app.current().map(crate::display_meta::display_track);
     let playing = app.playing();
     let total = status
         .duration()

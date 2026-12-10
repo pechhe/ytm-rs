@@ -484,6 +484,20 @@ impl App {
                     self.dialog = Some(Dialog::Collaborate { id, info: None, busy: true, confirm_off: false });
                 }
             }
+            Action::EditTrackInfo(t) => {
+                let res = crate::display_meta::resolve_track(&t);
+                self.dialog = Some(Dialog::EditTrackInfo {
+                    title: res.title,
+                    artist: res.artist,
+                    album: res.album.unwrap_or_default(),
+                    has_override: res.has_override,
+                    track: t,
+                });
+            }
+            Action::FindAlbumVersion(t) => {
+                self.toast(crate::tr!("track-find-album-searching"));
+                self.backend.request(Req::FindAlbumVersion(t));
+            }
             Action::SongInfo(mut t) => {
                 // Some home feed songs have no length until they play: then the stream's.
                 if t.duration.is_none() && self.playing_id() == Some(t.id.as_str()) {
