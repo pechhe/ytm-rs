@@ -265,7 +265,7 @@ pub fn chrome(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
     if app.flowing_bg && !app.flat_bg && let Some(gpu) = app.splash_gpu {
         let accent = app.animated_accent(ui.ctx());
         let tint = [accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0];
-        let t = if super::welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 0.55 };
+        let t = if super::welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 1.45 };
         crate::splash::field(
             ui.painter(),
             gpu,
@@ -273,11 +273,14 @@ pub fn chrome(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
             crate::splash::Look {
                 time: t,
                 dark: !theme::light(),
-                calm: if theme::light() { 0.35 } else { 0.16 },
-                alpha: if theme::light() { 0.45 } else { 0.62 },
+                calm: 0.0,
+                alpha: if theme::light() { 0.72 } else { 0.88 },
                 tint,
             },
         );
+        // Subtle calm shade over chrome so sidebar labels stay super crisp while the silk visibly flows behind them
+        let veil = if theme::light() { Color32::from_rgba_unmultiplied(255, 255, 255, 42) } else { Color32::from_black_alpha(78) };
+        ui.painter().rect_filled(screen, 0.0, veil);
     }
 }
 

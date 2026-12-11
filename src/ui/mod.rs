@@ -2469,7 +2469,7 @@ impl eframe::App for App {
             // The playing row's bars need a steady, full rate to read as smooth.
             pace::repaint_after(ctx, Duration::from_millis(16));
         } else if self.flowing_bg && !self.flat_bg && !welcome::reduce_motion() {
-            pace::repaint_after(ctx, Duration::from_millis(33));
+            pace::repaint_after(ctx, Duration::from_millis(20));
         } else if playing && self.anim_bg && !self.flat_bg && shell::pages_bg_moves(self.look()) {
             pace::repaint_after(ctx, Duration::from_millis(66));
         } else if playing || self.buffering {
@@ -2808,26 +2808,19 @@ impl eframe::App for App {
                         } else {
                             let accent = self.animated_accent(ui.ctx());
                             if self.flowing_bg && !self.flat_bg && let Some(gpu) = self.splash_gpu {
-                                let flow_h = (card.height() * 0.58).max(300.0);
-                                let flow_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), flow_h));
-                                let t = if welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 0.65 };
+                                let t = if welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 1.45 };
                                 let tint = [accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0];
-                                // First paint the rich Spotify-style gradient wash underneath
-                                let wash_h = (card.height() * 0.56).max(280.0);
-                                let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));
-                                let top_col = theme::with_alpha(accent, if light { 0.16 } else { 0.32 });
-                                shell::vgradient(ui.painter(), wash_rect, top_col, Color32::TRANSPARENT);
-                                // Then layer the flowing silk field noticeably ON TOP of the gradient
+                                // Full-card opening-splash silk field tinted dynamically to the current track
                                 crate::splash::field(
                                     ui.painter(),
                                     gpu,
-                                    flow_rect,
-                                    crate::splash::Look { time: t, dark: !light, calm: if light { 0.42 } else { 0.20 }, alpha: if light { 0.24 } else { 0.36 }, tint },
+                                    card,
+                                    crate::splash::Look { time: t, dark: !light, calm: 0.0, alpha: if light { 0.64 } else { 0.80 }, tint },
                                 );
-                                // Feather the bottom edge cleanly into the card's base fill
-                                let fade_h = flow_h * 0.55;
-                                let fade_rect = egui::Rect::from_min_max(egui::pos2(card.left(), flow_rect.bottom() - fade_h), flow_rect.max);
-                                shell::vgradient(ui.painter(), fade_rect, Color32::TRANSPARENT, theme::card());
+                                // Smooth readability scrim: vibrant & luminous across top header/hero, gently calmer behind track rows
+                                let top_veil = theme::with_alpha(theme::card(), if light { 0.14 } else { 0.16 });
+                                let bot_veil = theme::with_alpha(theme::card(), if light { 0.66 } else { 0.72 });
+                                shell::vgradient(ui.painter(), card, top_veil, bot_veil);
                             } else {
                                 let wash_h = (card.height() * 0.56).max(280.0);
                                 let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));

@@ -30,8 +30,14 @@ static inline float pf_fbm(float2 p) {
     return s;
 }
 
-/// Domain-warped fractal Brownian motion silk overlay blended ON TOP of the Spotify-style gradient.
-/// Adds visible, organic liquid light/shadow ribbons tinted harmoniously to the current song.
+static inline float3 pf_hue_shift(float3 c, float angle) {
+    float3 k = float3(0.57735027);
+    float cs = cos(angle);
+    return clamp(c * cs + cross(k, c) * sin(angle) + k * dot(k, c) * (1.0 - cs), 0.0, 1.0);
+}
+
+/// Opening-splash liquid silk flow field dynamically palette-shifted to the playing track,
+/// layered visibly over the Spotify-style ambient gradient.
 [[ stitchable ]] half4 peachFlowField(
     float2 position,
     half4 currentColor,
@@ -45,35 +51,40 @@ static inline float pf_fbm(float2 p) {
     float aspect = safeSize.x / safeSize.y;
     float2 p = float2(uv.x * aspect, uv.y) * 1.45;
 
-    float t = time * 0.14;
+    float t = time * 0.24;
     float2 q = float2(
-        pf_fbm(p + float2(t * 0.32, t * 0.20)),
-        pf_fbm(p + float2(5.2, 1.3) - float2(t * 0.27, t * 0.16))
+        pf_fbm(p + float2(t * 0.34, t * 0.16)),
+        pf_fbm(p + float2(5.2, 1.3) - float2(t * 0.28, t * 0.14))
     );
-    float f = pf_fbm(p + 2.55 * q + t * 0.11);
-    float k = smoothstep(0.24, 0.80, f);
-    float ridge = smoothstep(0.42, 0.88, q.x) * smoothstep(0.22, 0.76, k);
+    float f = pf_fbm(p + 2.65 * q + t * 0.14);
+    float k = smoothstep(0.24, 0.78, f);
+    float ridge = smoothstep(0.42, 0.88, q.x) * smoothstep(0.18, 0.70, k);
 
-    float3 a = clamp(accent, 0.0, 1.0);
-    // Warm/cool harmonic companion colour so silk bands shimmer subtly without turning muddy
-    float3 harmonic = clamp(float3(
-        a.b * 0.35 + a.r * 0.72 + 0.06,
-        a.r * 0.20 + a.g * 0.82 + 0.05,
-        a.g * 0.30 + a.b * 0.75 + 0.08
-    ), 0.0, 1.0);
-    float3 crest = clamp(mix(a, float3(1.0, 0.98, 0.96), 0.38), 0.0, 1.0);
+    float3 raw = clamp(accent, 0.0, 1.0);
+    float mx = max(raw.r, max(raw.g, raw.b));
+    float mn = min(raw.r, min(raw.g, raw.b));
+    float3 vivid = raw / max(mx, 0.001);
+    float lum = dot(vivid, float3(0.299, 0.587, 0.114));
+    vivid = clamp(mix(float3(lum), vivid, (mx - mn) < 0.08 ? 1.0 : 1.28), 0.0, 1.0);
 
-    // Modulate the underlying Spotify gradient with visible flowing silk bands & soft luminous crests
+    float3 deep  = pf_hue_shift(vivid, -0.42);
+    float3 warm  = pf_hue_shift(vivid,  0.55);
+    float3 crest = pf_hue_shift(vivid,  1.05);
+
+    float3 base = mix(float3(0.055, 0.042, 0.070), deep * 0.20, 0.72);
+    float3 mid  = mix(float3(0.090, 0.070, 0.110), vivid * 0.44, 0.86);
+    float3 hot  = mix(float3(0.130, 0.095, 0.145), warm * 0.78, 0.94);
+    float3 sun  = mix(crest * 0.92, float3(1.0, 0.96, 0.90), 0.16);
+
+    float3 silk = mix(base, mid, smoothstep(0.0, 0.52, k));
+    silk = mix(silk, hot, smoothstep(0.50, 0.96, k) * 0.90);
+    silk = mix(silk, sun, ridge * 0.72);
+
+    // Blend silk richly over the Spotify gradient, strongest up top & across Now Playing
     float3 under = float3(currentColor.rgb);
-    float3 deepened = under * mix(0.68, 1.18, k);
-    float3 tinted = mix(deepened, harmonic * 0.92, smoothstep(0.45, 0.95, k) * 0.42);
-    tinted = mix(tinted, crest, ridge * 0.34);
+    float vWeight = mix(1.0, 0.52, smoothstep(0.20, 0.95, uv.y));
+    float3 outCol = mix(under, silk, clamp(strength * vWeight, 0.0, 0.84));
 
-    // Gentle vertical weighting so Now Playing flows edge-to-edge while list pages stay calm near the bottom
-    float vWeight = mix(1.0, 0.58, smoothstep(0.25, 0.95, uv.y));
-    float3 outCol = mix(under, tinted, clamp(strength * vWeight, 0.0, 0.85));
-
-    // Subtle film dither so smooth gradients never band on OLED
     outCol += (pf_hash(position + fract(time)) - 0.5) / 255.0;
     return half4(half3(clamp(outCol, 0.0, 1.0)), currentColor.a);
 }

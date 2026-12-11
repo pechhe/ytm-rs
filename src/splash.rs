@@ -42,30 +42,44 @@ float fbm(vec2 p) {
   return s;
 }
 
+vec3 hue_shift(vec3 c, float a) {
+  vec3 k = vec3(0.57735027);
+  float cs = cos(a);
+  return clamp(c * cs + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - cs), 0.0, 1.0);
+}
+
 vec3 field(vec2 uv) {
-  vec2 p = vec2(uv.x * u_res.x / max(u_res.y, 1.0), uv.y) * 1.6;
-  float t = u_time * 0.14;
-  vec2 q = vec2(fbm(p + t * 0.30), fbm(p + vec2(5.2, 1.3) - t * 0.25));
-  float f = fbm(p + 2.4 * q + t * 0.10);
-  float k = smoothstep(0.30, 0.80, f);
+  bool tinted = dot(u_tint, u_tint) > 0.0001;
+  vec2 p = vec2(uv.x * u_res.x / max(u_res.y, 1.0), uv.y) * (tinted ? 1.45 : 1.6);
+  float t = u_time * (tinted ? 0.24 : 0.14);
+  vec2 q = vec2(fbm(p + vec2(t * 0.34, t * 0.16)), fbm(p + vec2(5.2, 1.3) - vec2(t * 0.28, t * 0.14)));
+  float f = fbm(p + (tinted ? 2.65 : 2.4) * q + t * 0.14);
+  float k = smoothstep(tinted ? 0.24 : 0.30, tinted ? 0.78 : 0.80, f);
   vec3 base = mix(vec3(0.988, 0.957, 0.918), vec3(0.110, 0.051, 0.098), u_dark);
   vec3 mid = mix(vec3(1.0, 0.835, 0.725), vec3(0.330, 0.100, 0.180), u_dark);
   vec3 hot = mix(vec3(0.980, 0.580, 0.440), vec3(0.700, 0.230, 0.190), u_dark);
   vec3 sun = mix(vec3(1.0, 0.850, 0.470), vec3(0.850, 0.480, 0.170), u_dark);
-  if (dot(u_tint, u_tint) > 0.0001) {
-    vec3 a = clamp(u_tint, 0.0, 1.0);
-    vec3 shift = vec3(a.b * 0.45 + a.r * 0.55, a.r * 0.25 + a.g * 0.75, a.g * 0.35 + a.b * 0.65);
-    base = mix(mix(vec3(0.96, 0.96, 0.97), a, 0.08), mix(vec3(0.055, 0.052, 0.068), a, 0.14), u_dark);
-    mid  = mix(mix(vec3(0.93, 0.93, 0.95), a, 0.28), mix(vec3(0.08, 0.075, 0.10), a, 0.38), u_dark);
-    hot  = mix(mix(vec3(0.95, 0.94, 0.96), shift, 0.45), mix(vec3(0.10, 0.09, 0.12), shift, 0.62), u_dark);
-    sun  = mix(mix(vec3(1.0, 0.99, 0.98), a, 0.35), mix(vec3(0.18, 0.16, 0.20), a * 1.15, 0.72), u_dark);
+  if (tinted) {
+    vec3 raw = clamp(u_tint, 0.0, 1.0);
+    float mx = max(raw.r, max(raw.g, raw.b));
+    float mn = min(raw.r, min(raw.g, raw.b));
+    vec3 vivid = raw / max(mx, 0.001);
+    float lum = dot(vivid, vec3(0.299, 0.587, 0.114));
+    vivid = clamp(mix(vec3(lum), vivid, (mx - mn) < 0.08 ? 1.0 : 1.28), 0.0, 1.0);
+    vec3 deep = hue_shift(vivid, -0.42);
+    vec3 warm = hue_shift(vivid, 0.55);
+    vec3 crest = hue_shift(vivid, 1.05);
+    base = mix(mix(vec3(0.988, 0.978, 0.968), deep, 0.08), mix(vec3(0.055, 0.042, 0.070), deep * 0.20, 0.72), u_dark);
+    mid  = mix(mix(vec3(0.985, 0.970, 0.958), vivid, 0.30), mix(vec3(0.090, 0.070, 0.110), vivid * 0.44, 0.86), u_dark);
+    hot  = mix(mix(vec3(0.992, 0.968, 0.955), warm, 0.58), mix(vec3(0.130, 0.095, 0.145), warm * 0.78, 0.94), u_dark);
+    sun  = mix(mix(vec3(1.000, 0.990, 0.975), crest, 0.52), mix(crest * 0.92, vec3(1.0, 0.96, 0.90), 0.16), u_dark);
   }
-  vec3 c = mix(base, mid, smoothstep(0.0, 0.55, k));
-  c = mix(c, hot, smoothstep(0.55, 1.0, k) * 0.85);
-  c = mix(c, sun, smoothstep(0.45, 0.9, q.x) * smoothstep(0.2, 0.7, k) * 0.55);
+  vec3 c = mix(base, mid, smoothstep(0.0, 0.52, k));
+  c = mix(c, hot, smoothstep(0.50, 0.96, k) * 0.90);
+  c = mix(c, sun, smoothstep(0.42, 0.88, q.x) * smoothstep(0.18, 0.70, k) * (tinted ? 0.72 : 0.55));
   c = mix(c, base, u_calm);
   vec2 d = uv - 0.5;
-  c *= 1.0 - dot(d, d) * mix(0.12, 0.6, u_dark);
+  c *= 1.0 - dot(d, d) * mix(0.10, tinted ? 0.38 : 0.60, u_dark);
   c += (h(uv * u_res + fract(u_time)) - 0.5) / 255.0;
   return c;
 }
@@ -213,31 +227,46 @@ fn fbm(q: vec2<f32>) -> f32 {
   return s;
 }
 
+fn hue_shift(c: vec3<f32>, a: f32) -> vec3<f32> {
+  let k = vec3<f32>(0.57735027);
+  let cs = cos(a);
+  return clamp(c * cs + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - cs), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn field(uv: vec2<f32>) -> vec3<f32> {
-  let p = vec2<f32>(uv.x * u.res.x / max(u.res.y, 1.0), uv.y) * 1.6;
-  let t = u.time * 0.14;
-  let q = vec2<f32>(fbm(p + t * 0.30), fbm(p + vec2<f32>(5.2, 1.3) - t * 0.25));
-  let f = fbm(p + 2.4 * q + t * 0.10);
-  let k = smoothstep(0.30, 0.80, f);
+  let utint = vec3<f32>(u.tint_r, u.tint_g, u.tint_b);
+  let tinted = dot(utint, utint) > 0.0001;
+  let scale = select(1.6, 1.45, tinted);
+  let p = vec2<f32>(uv.x * u.res.x / max(u.res.y, 1.0), uv.y) * scale;
+  let t = u.time * select(0.14, 0.24, tinted);
+  let q = vec2<f32>(fbm(p + vec2<f32>(t * 0.34, t * 0.16)), fbm(p + vec2<f32>(5.2, 1.3) - vec2<f32>(t * 0.28, t * 0.14)));
+  let f = fbm(p + select(2.4, 2.65, tinted) * q + t * 0.14);
+  let k = smoothstep(select(0.30, 0.24, tinted), select(0.80, 0.78, tinted), f);
   var base = mix(vec3<f32>(0.988, 0.957, 0.918), vec3<f32>(0.110, 0.051, 0.098), u.dark);
   var mid = mix(vec3<f32>(1.0, 0.835, 0.725), vec3<f32>(0.330, 0.100, 0.180), u.dark);
   var hot = mix(vec3<f32>(0.980, 0.580, 0.440), vec3<f32>(0.700, 0.230, 0.190), u.dark);
   var sun = mix(vec3<f32>(1.0, 0.850, 0.470), vec3<f32>(0.850, 0.480, 0.170), u.dark);
-  let utint = vec3<f32>(u.tint_r, u.tint_g, u.tint_b);
-  if (dot(utint, utint) > 0.0001) {
-    let a = clamp(utint, vec3<f32>(0.0), vec3<f32>(1.0));
-    let shift = vec3<f32>(a.b * 0.45 + a.r * 0.55, a.r * 0.25 + a.g * 0.75, a.g * 0.35 + a.b * 0.65);
-    base = mix(mix(vec3<f32>(0.96, 0.96, 0.97), a, 0.08), mix(vec3<f32>(0.055, 0.052, 0.068), a, 0.14), u.dark);
-    mid  = mix(mix(vec3<f32>(0.93, 0.93, 0.95), a, 0.28), mix(vec3<f32>(0.08, 0.075, 0.10), a, 0.38), u.dark);
-    hot  = mix(mix(vec3<f32>(0.95, 0.94, 0.96), shift, 0.45), mix(vec3<f32>(0.10, 0.09, 0.12), shift, 0.62), u.dark);
-    sun  = mix(mix(vec3<f32>(1.0, 0.99, 0.98), a, 0.35), mix(vec3<f32>(0.18, 0.16, 0.20), a * 1.15, 0.72), u.dark);
+  if (tinted) {
+    let raw = clamp(utint, vec3<f32>(0.0), vec3<f32>(1.0));
+    let mx = max(raw.r, max(raw.g, raw.b));
+    let mn = min(raw.r, min(raw.g, raw.b));
+    var vivid = raw / max(mx, 0.001);
+    let lum = dot(vivid, vec3<f32>(0.299, 0.587, 0.114));
+    vivid = clamp(mix(vec3<f32>(lum), vivid, select(1.28, 1.0, (mx - mn) < 0.08)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let deep = hue_shift(vivid, -0.42);
+    let warm = hue_shift(vivid, 0.55);
+    let crest = hue_shift(vivid, 1.05);
+    base = mix(mix(vec3<f32>(0.988, 0.978, 0.968), deep, 0.08), mix(vec3<f32>(0.055, 0.042, 0.070), deep * 0.20, 0.72), u.dark);
+    mid  = mix(mix(vec3<f32>(0.985, 0.970, 0.958), vivid, 0.30), mix(vec3<f32>(0.090, 0.070, 0.110), vivid * 0.44, 0.86), u.dark);
+    hot  = mix(mix(vec3<f32>(0.992, 0.968, 0.955), warm, 0.58), mix(vec3<f32>(0.130, 0.095, 0.145), warm * 0.78, 0.94), u.dark);
+    sun  = mix(mix(vec3<f32>(1.000, 0.990, 0.975), crest, 0.52), mix(crest * 0.92, vec3<f32>(1.0, 0.96, 0.90), 0.16), u.dark);
   }
-  var c = mix(base, mid, smoothstep(0.0, 0.55, k));
-  c = mix(c, hot, smoothstep(0.55, 1.0, k) * 0.85);
-  c = mix(c, sun, smoothstep(0.45, 0.9, q.x) * smoothstep(0.2, 0.7, k) * 0.55);
+  var c = mix(base, mid, smoothstep(0.0, 0.52, k));
+  c = mix(c, hot, smoothstep(0.50, 0.96, k) * 0.90);
+  c = mix(c, sun, smoothstep(0.42, 0.88, q.x) * smoothstep(0.18, 0.70, k) * select(0.55, 0.72, tinted));
   c = mix(c, base, u.calm);
   let d = uv - 0.5;
-  c = c * (1.0 - dot(d, d) * mix(0.12, 0.6, u.dark));
+  c = c * (1.0 - dot(d, d) * mix(0.10, select(0.60, 0.38, tinted), u.dark));
   c = c + (h(uv * u.res + fract(u.time)) - 0.5) / 255.0;
   return c;
 }
