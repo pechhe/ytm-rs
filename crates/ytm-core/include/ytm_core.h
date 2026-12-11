@@ -59,6 +59,13 @@ char *ytm_core_dj_plan_json(
     uint8_t preset,
     uint32_t base_crossfade_ms
 );
+char *ytm_core_dj_plan_now_json(
+    const YtmCoreHandle *handle,
+    const char *outgoing_video_id,
+    const char *incoming_video_id,
+    uint8_t preset,
+    double from_ms
+);
 char *ytm_core_dj_order_tracks_json(const char *tracks_json);
 char *ytm_core_dj_analyze_pcm_json(
     const YtmCoreHandle *handle,

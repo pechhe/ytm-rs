@@ -132,10 +132,13 @@ pub fn grids_trusted(out: &TrackAnalysis, inn: &TrackAnalysis) -> bool {
     out.grid_confidence >= MIN_GRID_CONFIDENCE && inn.grid_confidence >= MIN_GRID_CONFIDENCE
 }
 
-/// `plan` lays beats over each other on a grid that isn't trusted (only when it was
-/// picked by hand: Auto doesn't), so the kicks may drift apart.
+/// `plan` lines beats up where they can't be trusted to be where the grids say (only
+/// when it was picked by hand: Auto doesn't), so the kicks may drift apart.
 pub fn kicks_may_drift(plan: &Plan, out: &TrackAnalysis, inn: &TrackAnalysis) -> bool {
-    plan.spec.overlaps() && !grids_trusted(out, inn)
+    let in_len = plan.len_ms * inn.bar_ms() / out.bar_ms().max(1.0);
+    plan.spec.overlaps()
+        && plan.spec.beatmatch
+        && !(out.beats_trusted(plan.mix_out_ms, plan.mix_out_ms + plan.len_ms) && inn.beats_trusted(plan.mix_in_ms, plan.mix_in_ms + in_len))
 }
 
 /// Why Auto picked what it did, for tests and the log.
@@ -187,6 +190,8 @@ const BASS_SHARE: f32 = 0.3;
 const BREAKDOWN_BASS: f32 = 0.3;
 /// Tempos further apart than this prefer a tempo ramp or EchoOut.
 const FAR_TEMPO: f64 = 0.08;
+/// What a blend without its beats lined up costs (see `auto_plan`'s stretch cost).
+const UNMATCHED_COST: f32 = 0.95;
 
 /// Local harmonic clash in `[0.0, 1.0]` (0 = harmonically seamless, 1 = dissonant clash).
 /// Combines per-bar overlapping chroma cosine distance (shifted if varispeeded) with
@@ -265,6 +270,17 @@ fn harmonic_clash_score(
 /// × technique × tempo policy, simulates the actual EQ/volume/filter lanes bar-by-bar,
 /// and picks the lowest-cost musically coherent transition.
 pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason, PlanScore) {
+    auto_plan_in(out, inn, None)
+}
+
+/// Auto's pick for mixing out of `out` as soon as it suits both songs, from `from_ms` on
+/// it: the same search, over the phrase and four-bar turns of the next phrase or so
+/// rather than its outro, and the sooner the better.
+pub fn auto_plan_now(out: &TrackAnalysis, inn: &TrackAnalysis, from_ms: f64) -> (Plan, AutoReason, PlanScore) {
+    auto_plan_in(out, inn, Some(from_ms))
+}
+
+fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (Plan, AutoReason, PlanScore) {
     let ratio_raw = best_bpm_ratio(out.bpm, inn.bpm) as f64;
     let gap = (ratio_raw - 1.0).abs();
     let out_bar = out.bar_ms().max(500.0);
@@ -274,34 +290,53 @@ pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason,
     let keys_ok = out.key == inn.key || camelot_compatible(&out.key, &inn.key);
     let echo_delay_ms = (out.beat_ms() * 0.75).clamp(180.0, 900.0) as f32;
 
-    // 1. Outgoing candidate start points (phrase boundaries in the back 55% of the track,
-    //    not restricted only to `outro_start_ms`, plus outro & end-anchored fallbacks).
-    let earliest_out = (out.duration_ms as f64 * 0.45).max(out.intro_end_ms as f64);
+    // 1. Outgoing candidate start points: phrase boundaries in the back 55% of the track
+    //    (not only `outro_start_ms`) plus outro & end-anchored fallbacks; or, mixing now,
+    //    the phrase and four-bar turns of the next phrase or so.
     let mut out_cands: Vec<(f64, f32)> = Vec::new();
-    for (idx, &p) in out.phrases.iter().enumerate() {
-        let p = p as f64;
-        if p >= earliest_out - 1.0 && p + out_bar * 4.0 <= out_end + 1.0 {
-            let change = out.phrase_change.get(idx).copied().unwrap_or(0.5);
-            out_cands.push((p, change));
+    let fits = |at: f64| at + out_bar * 4.0 <= out_end + 1.0;
+    if let Some(from) = now {
+        let reach = from + out_bar * (PHRASE_BARS + 1.0);
+        for (idx, &p) in out.phrases.iter().enumerate() {
+            let p = p as f64;
+            if p >= from && p <= reach && fits(p) {
+                out_cands.push((p, out.phrase_change.get(idx).copied().unwrap_or(0.5)));
+            }
         }
-    }
-    // Always include outro_start_ms (snapped to downbeat) and natural 8/16/32-bar end anchors.
-    for extra in [
-        out.downbeat_at_or_before(out.outro_start_ms as f64),
-        out.downbeat_at_or_before(out_end - 8.0 * out_bar),
-        out.downbeat_at_or_before(out_end - 16.0 * out_bar),
-        out.downbeat_at_or_before(out_end - 32.0 * out_bar),
-    ] {
-        if extra >= earliest_out - 1.0
-            && extra + out_bar * 4.0 <= out_end + 1.0
-            && !out_cands.iter().any(|(x, _)| (x - extra).abs() < out_bar * 0.5)
-        {
-            out_cands.push((extra.max(0.0), 0.35));
+        // Half a phrase before each, and failing all else the next bar.
+        let halves: Vec<f64> = out.phrases.iter().map(|&p| p as f64 - out_bar * 4.0).filter(|&q| q >= from && q <= reach && fits(q)).collect();
+        for q in halves {
+            if !out_cands.iter().any(|(x, _)| (x - q).abs() < out_bar * 0.5) {
+                out_cands.push((q, 0.15));
+            }
         }
-    }
-    if out_cands.is_empty() {
-        let fallback = out.downbeat_at_or_before((out_end - 4.0 * out_bar).max(0.0)).max(0.0);
-        out_cands.push((fallback, 0.2));
+        if out_cands.is_empty() {
+            out_cands.push((out.downbeat_at_or_after(from), 0.0));
+        }
+    } else {
+        let earliest_out = (out.duration_ms as f64 * 0.45).max(out.intro_end_ms as f64);
+        for (idx, &p) in out.phrases.iter().enumerate() {
+            let p = p as f64;
+            if p >= earliest_out - 1.0 && fits(p) {
+                let change = out.phrase_change.get(idx).copied().unwrap_or(0.5);
+                out_cands.push((p, change));
+            }
+        }
+        // Always include outro_start_ms (snapped to downbeat) and natural 8/16/32-bar end anchors.
+        for extra in [
+            out.downbeat_at_or_before(out.outro_start_ms as f64),
+            out.downbeat_at_or_before(out_end - 8.0 * out_bar),
+            out.downbeat_at_or_before(out_end - 16.0 * out_bar),
+            out.downbeat_at_or_before(out_end - 32.0 * out_bar),
+        ] {
+            if extra >= earliest_out - 1.0 && fits(extra) && !out_cands.iter().any(|(x, _)| (x - extra).abs() < out_bar * 0.5) {
+                out_cands.push((extra.max(0.0), 0.35));
+            }
+        }
+        if out_cands.is_empty() {
+            let fallback = out.downbeat_at_or_before((out_end - 4.0 * out_bar).max(0.0)).max(0.0);
+            out_cands.push((fallback, 0.2));
+        }
     }
 
     // 2. Incoming candidate start points: first downbeat + early intro phrase boundaries
@@ -322,11 +357,12 @@ pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason,
     let mut templates: Vec<(TransitionSpec, bool)> = Vec::new();
     let mk = |bars, volume, eq, filter, beatmatch| TransitionSpec { preset: Preset::Auto, bars, volume, eq, filter, beatmatch };
 
-    let can_overlap_global = grids_trusted(out, inn) && gap <= MAX_RAMP_STRETCH;
-    if can_overlap_global {
+    // Beatmatched blends, wherever both songs' beats can be lined up (checked for each
+    // pair of windows below) and their tempos are near enough to bring together.
+    if gap <= MAX_RAMP_STRETCH {
         let allow_const = gap <= MAX_STRETCH;
         let allow_ramp = gap > 0.035 && gap <= MAX_RAMP_STRETCH;
-        let bar_opts: &[u8] = if gap > FAR_TEMPO { &[8, 16] } else { &[8, 16, 32] };
+        let bar_opts: &[u8] = if gap > FAR_TEMPO || now.is_some() { &[8, 16] } else { &[8, 16, 32] };
         for &bars in bar_opts {
             let eq_main = if bars <= 8 { EqLane::CenterBassSwap } else { EqLane::BassSwap };
             for ramp in [false, true] {
@@ -346,7 +382,12 @@ pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason,
             }
         }
     }
-    // Always include non-overlapping club exits (sample-exact entry on beat 1!).
+    // Where beats can't be lined up, the songs still blend into each other: a filtered
+    // crossfade with only one song's low end heard at a time, so two kicks never thump
+    // against each other.
+    templates.push((mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, false), false));
+    templates.push((mk(4, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, false), false));
+    // The last resorts, with no overlap at all (sample-exact entry on beat 1).
     templates.push((mk(4, VolumeLane::EchoOut, EqLane::None, FilterLane::None, false), false));
     templates.push((mk(4, VolumeLane::Cut, EqLane::None, FilterLane::LowPassOut, false), false));
 
@@ -367,7 +408,7 @@ pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason,
                 } else {
                     out_start
                 };
-                if mix_out_ms + len_ms > out_end + 1.0 {
+                if mix_out_ms + len_ms > out_end + 1.0 || now.is_some_and(|from| mix_out_ms < from) {
                     continue;
                 }
                 let in_len_ms = bars as f64 * in_bar;
@@ -375,13 +416,10 @@ pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason,
                     continue;
                 }
 
-                // Hard constraint: overlapping beats require local grid confidence on BOTH windows.
-                if spec.overlaps() {
-                    let oc = out.region_confidence(mix_out_ms, mix_out_ms + len_ms);
-                    let ic = inn.region_confidence(in_start, in_start + in_len_ms);
-                    if oc < MIN_GRID_CONFIDENCE - 0.05 || ic < MIN_GRID_CONFIDENCE - 0.05 {
-                        continue;
-                    }
+                // Hard constraint: beats laid over each other must be ones that can be lined
+                // up, in BOTH windows.
+                if spec.overlaps() && spec.beatmatch && !(out.beats_trusted(mix_out_ms, mix_out_ms + len_ms) && inn.beats_trusted(in_start, in_start + in_len_ms)) {
+                    continue;
                 }
 
                 let ratio = if spec.beatmatch && gap <= MAX_RAMP_STRETCH { ratio_raw } else { 1.0 };
@@ -455,14 +493,18 @@ pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason,
 
                 let harmonic_clash = if spec.overlaps() {
                     let h = harmonic_clash_score(out, inn, mix_out_ms, mix_out_ms + len_ms, in_start, in_start + in_len_ms, pitch_shift_st);
-                    // Longer overlaps expose harmonic clashes more strongly than short ones.
-                    h * (1.8 + (bars as f32 / 16.0) * 0.9)
+                    // Longer overlaps expose harmonic clashes more strongly than short ones,
+                    // and both filters closing leave less of either song to clash.
+                    h * (1.8 + (bars as f32 / 16.0) * 0.9) * if spec.filter == FilterLane::Both { 0.7 } else { 1.0 }
                 } else {
                     0.0
                 };
 
                 // Tempo stretch cost (and non-overlap penalty when tracks ARE beatmatchable).
-                let stretch_cost = if spec.overlaps() {
+                let stretch_cost = if spec.overlaps() && !spec.beatmatch {
+                    // Beats not lined up: always behind a beatmatched blend that's to be had.
+                    UNMATCHED_COST
+                } else if spec.overlaps() {
                     let g = gap as f32;
                     if varispeed {
                         g * 2.0
@@ -473,16 +515,18 @@ pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason,
                         (g * 16.0).powi(2) * 0.60
                     }
                 } else {
-                    // Non-overlapping exit (EchoOut / Cut): crisp dotted-eighth EchoOut beats
-                    // forced >9% clashing stretches while compatible pairs still choose beatmatched blends.
-                    let base = if spec.volume == VolumeLane::EchoOut { 1.55 } else { 1.95 };
-                    if !can_overlap_global { base * 0.25 } else { base }
+                    // No overlap (EchoOut / Cut): the song stops and the next starts, which is
+                    // heard as a jump, so only when a blend would be worse still.
+                    if spec.volume == VolumeLane::EchoOut { 1.9 } else { 2.3 }
                 };
 
                 // Position cost: stay close to the natural outro (don't leave 40% of the song unplayed)
                 // and near the start of the incoming track (only skip silent/non-rhythmic intros).
                 let outro_diff_bars = ((out.outro_start_ms as f64 - out_start) / out_bar) as f32;
-                let out_pos_cost = if outro_diff_bars > 0.0 {
+                let out_pos_cost = if let Some(from) = now {
+                    // Mixing now: the sooner the better, a phrase turn worth a few bars' wait.
+                    ((out_start - from) / out_bar) as f32 * 0.05
+                } else if outro_diff_bars > 0.0 {
                     // Leaving before outro costs gently per bar early
                     (outro_diff_bars * 0.045).min(1.8)
                 } else {
@@ -542,7 +586,7 @@ pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason,
 
                 let total = bass_clash + vocal_clash + harmonic_clash + energy_dip + stretch_cost + position_cost + phrase_bonus;
                 if best.as_ref().is_none_or(|(_, _, s)| total < s.total) {
-                    let reason = if !grids_trusted(out, inn) {
+                    let reason = if !spec.beatmatch && gap <= MAX_RAMP_STRETCH {
                         AutoReason::UncertainGrid
                     } else if gap > FAR_TEMPO && !keys_ok {
                         AutoReason::FarAndClashing
@@ -736,55 +780,38 @@ pub fn plan(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec) -> P
     }
 }
 
-/// Plan an immediate or re-armed beat-aligned transition starting on the next downbeat
-/// at or after `from_ms`. Used both for the user's "Mix Next" trigger (mid-song) and
-/// when scrubbing past the natural `mix_out_ms` so a smooth mix still happens instead of a cut.
-pub fn plan_from(
-    out: &TrackAnalysis,
-    inn: &TrackAnalysis,
-    spec: TransitionSpec,
-    from_ms: f64,
-    max_bars: u8,
-) -> Plan {
-    let base = if spec.preset == Preset::Auto { auto_plan(out, inn).0 } else { plan(out, inn, spec) };
-    let spec = base.spec;
-    let bar_ms = out.bar_ms().max(500.0);
-    let anchor = out.anchor_ms as f64;
-    let n = ((from_ms - anchor) / bar_ms).ceil().max(0.0);
-    let mut mix_out_ms = (anchor + n * bar_ms).max(0.0);
-    let end_ms = out.music_end_ms as f64;
-    if mix_out_ms + bar_ms * 2.0 > end_ms {
-        mix_out_ms = (end_ms - bar_ms * 4.0).max(from_ms.min(end_ms - bar_ms).max(0.0));
+/// The transition `spec` describes begun as soon as it suits from `from_ms` on the
+/// outgoing song, rather than in its outro: for Mix now, and after a seek past where it
+/// would have begun. Auto searches for it (`auto_plan_now`); a transition set by hand
+/// keeps its lanes and begins on the next phrase (failing that, the next bar), cut to
+/// the music that's left.
+pub fn plan_now(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec, from_ms: f64) -> Plan {
+    if spec.preset == Preset::Auto {
+        let (mut p, _, _) = auto_plan_now(out, inn, from_ms);
+        if !spec.beatmatch {
+            p.spec.beatmatch = false;
+            p.ratio = 1.0;
+            p.tempo_ramp = false;
+            p.varispeed = false;
+        }
+        return p;
     }
-    let remaining_bars = ((end_ms - mix_out_ms).max(bar_ms) / bar_ms).floor() as u8;
-    let target = spec.bars.min(max_bars.max(4)).max(4);
-    let bars = if remaining_bars >= target {
-        target
-    } else if remaining_bars >= 16 {
-        16
-    } else if remaining_bars >= 8 {
-        8
-    } else {
-        remaining_bars.max(4)
-    };
-    let len_ms = (bars as f64 * bar_ms).min((end_ms - mix_out_ms).max(bar_ms));
-    let raw_ratio = best_bpm_ratio(out.bpm, inn.bpm) as f64;
-    let gap = (raw_ratio - 1.0).abs();
-    let ratio = if spec.beatmatch && spec.overlaps() && gap <= MAX_RAMP_STRETCH { raw_ratio } else { 1.0 };
-    Plan {
-        spec: TransitionSpec { bars, ..spec },
-        mix_out_ms,
-        len_ms,
-        mix_in_ms: base.mix_in_ms,
-        out_beat_ms: out.beat_ms(),
-        out_anchor_ms: anchor,
-        in_beat_ms: inn.beat_ms(),
-        in_anchor_ms: inn.anchor_ms as f64,
-        ratio,
-        tempo_ramp: base.tempo_ramp && spec.overlaps(),
-        varispeed: base.varispeed && spec.overlaps(),
-        echo_delay_ms: base.echo_delay_ms,
-    }
+    let mut p = plan(out, inn, spec);
+    let bar = out.bar_ms().max(500.0);
+    let end = out.music_end_ms as f64;
+    let fits = |at: f64| at + bar * 4.0 <= end + 1.0;
+    let start = out
+        .phrases
+        .iter()
+        .map(|&at| at as f64)
+        .find(|&at| at >= from_ms && at <= from_ms + bar * (PHRASE_BARS + 1.0) && fits(at))
+        .unwrap_or_else(|| out.downbeat_at_or_after(from_ms));
+    let room = ((end - start) / bar).floor().max(1.0);
+    let bars = (p.len_ms / bar).round().min(room).max(1.0);
+    p.mix_out_ms = start;
+    p.len_ms = bars * bar;
+    p.spec.bars = bars as u8;
+    p
 }
 
 /// What one deck does at a point of the transition.
@@ -894,16 +921,25 @@ mod tests {
     use crate::dj::analysis::{ANALYSIS_VERSION, ENV_HZ, VOCAL_HZ};
 
     #[test]
-    fn plan_from_snaps_to_next_bar_and_fits_remaining_room() {
+    fn mix_now_begins_on_a_phrase_soon_and_blends() {
         let out = synthetic(120.0, "8A", 240.0, 16.0, 180.0, 0.85, 0.4, (30.0, 150.0));
         let inn = synthetic(124.0, "8A", 240.0, 16.0, 180.0, 0.85, 0.4, (30.0, 150.0));
-        let p = plan_from(&out, &inn, TransitionSpec::default(), 45_100.0, 12);
-        assert!((p.mix_out_ms - 46_000.0).abs() < 1.0, "mix_out_ms={}", p.mix_out_ms);
-        assert!(p.spec.bars <= 12 && p.spec.bars >= 4);
+        let bar = out.bar_ms();
+        // Asked a bar into a phrase: it waits for a turn of the music within the next
+        // phrase or so, and blends there with the beats matched, not in the outro.
+        let from = 3.0 * 8.0 * bar + bar + 100.0;
+        let p = plan_now(&out, &inn, TransitionSpec::default(), from);
+        assert!(p.mix_out_ms >= from && p.mix_out_ms <= from + 9.0 * bar, "begins at {} from {from}", p.mix_out_ms);
+        assert!(((p.mix_out_ms / (bar * 4.0)).round() * bar * 4.0 - p.mix_out_ms).abs() < 1.0, "on a four-bar turn: {}", p.mix_out_ms);
+        assert!(p.spec.overlaps() && p.spec.beatmatch, "{:?}", p.spec);
         assert!(p.mix_out_ms + p.len_ms <= out.music_end_ms as f64 + 1.0);
-        let late = plan_from(&out, &inn, TransitionSpec::default(), 230_000.0, 12);
-        assert!(late.mix_out_ms + late.len_ms <= out.music_end_ms as f64 + 1.0);
-        assert!(late.len_ms >= 2_000.0);
+        // With the song nearly over, whatever's found fits in what's left.
+        let late = plan_now(&out, &inn, TransitionSpec::default(), 230_000.0);
+        assert!(late.mix_out_ms + late.len_ms <= out.music_end_ms as f64 + 1.0, "{late:?}");
+        // A transition set by hand keeps its lanes and begins on the next phrase.
+        let hand = plan_now(&out, &inn, TransitionSpec::preset(Preset::Blend, true), from);
+        assert_eq!(hand.mix_out_ms, 4.0 * 8.0 * bar);
+        assert_eq!(hand.spec.volume, TransitionSpec::preset(Preset::Blend, true).volume);
     }
 
     fn synthetic(bpm: f32, key: &str, secs: f32, intro_end: f32, outro_start: f32, body_bass: f32, intro_bass: f32, vocal: (f32, f32)) -> TrackAnalysis {
@@ -937,6 +973,7 @@ mod tests {
             band_ref: [0.3, 0.1, 0.03],
             vocal,
             phrase_change: vec![0.5; phrases.len()],
+            grid_sections: Vec::new(),
             phrase_confidence: vec![1.0; phrases.len()],
             phrases,
             music_start_ms: 0.0,
@@ -970,36 +1007,35 @@ mod tests {
     }
 
     #[test]
-    fn far_tempos_and_clashing_keys_use_echo_out_or_cut_without_beatmatch_clash() {
+    fn far_tempos_and_clashing_keys_blend_without_their_beats_matched() {
         let (a, very_far) = (club(124.0, "8A"), club(145.0, "3B"));
         let (spec, why) = auto_spec(&a, &very_far);
         assert_eq!(why, AutoReason::FarAndClashing);
-        assert!(!spec.overlaps());
+        // One song into the other, not a stop and a start: neither sped up, and only one
+        // song's low end at a time.
+        assert!(spec.overlaps() && !spec.beatmatch, "{spec:?}");
+        assert_ne!(spec.eq, EqLane::None);
         assert_eq!(plan(&a, &very_far, TransitionSpec::default()).ratio, 1.0);
     }
 
     #[test]
-    fn an_untrusted_grid_gets_a_non_overlapping_phrase_exit_with_held_incoming() {
+    fn an_untrusted_grid_gets_a_blend_without_its_beats_matched() {
         let (a, mut b) = (club(124.0, "8A"), club(126.0, "9A"));
         b.grid_confidence = MIN_GRID_CONFIDENCE - 0.01;
         for (out, inn) in [(&a, &b), (&b, &a)] {
             let (spec, why) = auto_spec(out, inn);
             assert_eq!(why, AutoReason::UncertainGrid);
-            assert!(!spec.overlaps());
-            assert!(!spec.beatmatch);
+            assert!(spec.overlaps() && !spec.beatmatch, "{spec:?}");
             let p = plan(out, inn, TransitionSpec::default());
-            assert!(!p.spec.overlaps());
             assert_eq!(p.ratio, 1.0);
-            let cut = p.mix_out_ms + p.len_ms / 2.0;
-            assert!(out.phrases.iter().any(|&ph| (ph as f64 - cut).abs() < 1.0), "exit at {cut}");
+            assert!(!p.varispeed && !p.tempo_ramp);
+            assert!(out.phrases.iter().any(|&ph| (ph as f64 - p.mix_out_ms).abs() < 1.0) || p.mix_out_ms >= out.outro_start_ms as f64 - 1.0, "from {}", p.mix_out_ms);
             assert!(!kicks_may_drift(&p, out, inn));
-            // Before t=0.5, incoming is held at sample 0 so it enters sample-exact on the downbeat!
-            let pre = deck_params(&p.spec, 0.499, true);
-            assert_eq!(pre.gain, 0.0);
-            assert!(pre.hold_incoming);
-            let post = deck_params(&p.spec, 0.55, true);
-            assert!(!post.hold_incoming);
-            assert!(post.gain > 0.99);
+            // The two low ends are never heard together.
+            for t in [0.1f32, 0.3, 0.45, 0.55, 0.7, 0.9] {
+                let (o, i) = (deck_params(&p.spec, t, false), deck_params(&p.spec, t, true));
+                assert!(o.bass.min(i.bass) < 0.6, "both low ends at {t}");
+            }
         }
         b.grid_confidence = MIN_GRID_CONFIDENCE;
         assert_eq!(auto_spec(&a, &b).1, AutoReason::BothBassHeavy);

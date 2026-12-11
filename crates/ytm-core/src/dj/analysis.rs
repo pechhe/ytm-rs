@@ -12,7 +12,7 @@ use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the analysis changes enough that kept ones should be worked out again.
-pub const ANALYSIS_VERSION: u32 = 3;
+pub const ANALYSIS_VERSION: u32 = 4;
 
 /// Band envelopes are kept at this many values a second (one every 20 ms).
 pub const ENV_HZ: f32 = 50.0;
@@ -75,6 +75,39 @@ pub struct TrackAnalysis {
     /// Compact per-bar musical features aligned to `anchor_ms + k * bar_ms`.
     #[serde(default)]
     pub bars: Vec<BarFeature>,
+    /// Where the kicks fall against the grid in each 8-bar stretch of the music (see
+    /// `local_phase`).
+    #[serde(default)]
+    pub grid_sections: Vec<GridSection>,
+}
+
+/// An 8-bar stretch's kicks against the song's grid.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct GridSection {
+    pub start_ms: f32,
+    /// How far after the grid's beats its kicks fall (ms, within half a beat either way).
+    pub offset_ms: f32,
+    /// How sharply they pile up there, against the stretch's average (0 for a stretch
+    /// too quiet to say: a breakdown, a tail).
+    pub clarity: f32,
+}
+
+/// A stretch's kicks are unmistakable from this `GridSection::clarity` on: a drum alone,
+/// as in an intro or an outro made to be mixed.
+const CLEAR_KICKS: f32 = 4.5;
+/// Kicks this near the grid's beats (ms) are on them.
+const CLEAR_NEAR_MS: f64 = 12.0;
+
+impl GridSection {
+    /// Its kicks are unmistakable.
+    fn clear(&self) -> bool {
+        self.clarity >= CLEAR_KICKS
+    }
+
+    /// And on the grid's beats.
+    fn on_grid(&self) -> bool {
+        self.clear() && (self.offset_ms as f64).abs() <= CLEAR_NEAR_MS
+    }
 }
 
 /// Compact per-bar musical summary for candidate-search transition planning.
@@ -270,6 +303,31 @@ impl TrackAnalysis {
         if count == 0 { self.grid_confidence } else { (sum / count as f32).max(self.grid_confidence * 0.85) }
     }
 
+    /// The kicks over `[from_ms, to_ms]` are unmistakable and on the grid: so are most
+    /// of the 8-bar stretches there.
+    pub fn kicks_clear(&self, from_ms: f64, to_ms: f64) -> bool {
+        let section = self.beat_ms() * CONFIDENCE_SECTION_BEATS;
+        let least = section.min(to_ms - from_ms) * 0.25;
+        let (mut touched, mut clear) = (0usize, 0usize);
+        for s in &self.grid_sections {
+            let a = s.start_ms as f64;
+            let overlap = (a + section).min(to_ms) - a.max(from_ms);
+            if overlap < least || overlap <= 0.0 {
+                continue;
+            }
+            touched += 1;
+            clear += s.on_grid() as usize;
+        }
+        clear > 0 && clear * 2 >= touched
+    }
+
+    /// The kicks over `[from_ms, to_ms]` can be lined up with another song's: they're
+    /// unmistakable there and on the grid, or the song's grid is trusted, there too.
+    pub fn beats_trusted(&self, from_ms: f64, to_ms: f64) -> bool {
+        use super::transition::MIN_GRID_CONFIDENCE;
+        self.kicks_clear(from_ms, to_ms) || (self.grid_confidence >= MIN_GRID_CONFIDENCE && self.region_confidence(from_ms, to_ms) >= MIN_GRID_CONFIDENCE - 0.05)
+    }
+
     /// Mean kick presence (0..1) over `[from_ms, to_ms]`.
     pub fn region_kick(&self, from_ms: f64, to_ms: f64) -> f32 {
         if self.bars.is_empty() {
@@ -414,6 +472,13 @@ impl Analyzer {
         let frame_ms = 1000.0 / ENV_HZ;
         let music_start_ms = total.iter().position(|&e| loud(e)).map_or(0.0, |i| i as f32 * frame_ms);
         let music_end_ms = total.iter().rposition(|&e| loud(e)).map_or(duration_ms, |i| (i + 1) as f32 * frame_ms);
+        let music = (music_start_ms as f64, music_end_ms as f64);
+
+        // The grid sits where most of the song's low end does, which in a song whose body
+        // is all bassline isn't where its kick is. Where the kick's heard alone (an intro
+        // and an outro made to be mixed) there's no mistaking it: the grid goes by those
+        // stretches, when they agree.
+        let beat0 = beat0 + clear_kick_offset(&grid_sections(&onset_streams.kick_coinc, onset_hz, beat_ms, beat0, music), beat_ms).unwrap_or(0.0);
 
         let key_out = self.key.finish(self.n);
         let vocal = vocal_estimate(&bands, music_start_ms, music_end_ms);
@@ -425,9 +490,10 @@ impl Analyzer {
             onset_hz,
             beat0,
             beat_ms,
-            music_start_ms as f64,
-            music_end_ms as f64,
+            music.0,
+            music.1,
         );
+        let grid_sections = grid_sections(&onset_streams.kick_coinc, onset_hz, beat_ms, anchor, music);
 
         // Region-aware confidence (margin-based, breakdowns abstain, drift-aware).
         let primary_kicks = if use_kicks { &onset_streams.sub } else { &onset_streams.full };
@@ -437,9 +503,10 @@ impl Analyzer {
             onset_hz,
             beat_ms,
             anchor,
-            (music_start_ms as f64, music_end_ms as f64),
+            music,
             &sections.phrases,
         );
+        let grid_confidence = conf.global;
 
         let to_u8 = |env: &[f32]| -> (Vec<u8>, f32) {
             let amps: Vec<f32> = env.iter().map(|e| e.sqrt()).collect();
@@ -462,7 +529,7 @@ impl Analyzer {
             bar_ms,
             music_end_ms as f64,
             &conf.section_scores,
-            conf.global,
+            grid_confidence,
         );
 
         TrackAnalysis {
@@ -482,10 +549,11 @@ impl Analyzer {
             music_end_ms,
             intro_end_ms: sections.intro_end,
             outro_start_ms: sections.outro_start,
-            grid_confidence: conf.global,
+            grid_confidence,
             key_confidence: key_out.confidence,
             phrase_confidence: conf.phrase_scores,
             bars,
+            grid_sections,
         }
     }
 }
@@ -780,6 +848,36 @@ fn resultant_len(signal: &[f32], hz: f32, bpm: f64) -> f64 {
     sr.hypot(si)
 }
 
+/// How strongly `signal` pulses at `bpm`, 0..1: the length of its resultant over 20 s
+/// windows, summed, against all of it. Windowed, so a tempo a little off (an unrefined
+/// candidate, up to about a third of a BPM) still scores as itself, where a resultant
+/// over the whole song has long since drifted to nothing.
+fn tempo_strength(signal: &[f32], hz: f32, bpm: f64) -> f64 {
+    let win = (hz as f64 * 20.0) as usize;
+    if signal.is_empty() || win == 0 {
+        return 0.0;
+    }
+    let w = 2.0 * std::f64::consts::PI * bpm / 60.0 / hz as f64;
+    let (wr, wi) = (w.cos(), w.sin());
+    let (mut total, mut acc) = (0.0f64, 0.0f64);
+    for chunk in signal.chunks(win) {
+        let (mut zr, mut zi) = (1.0f64, 0.0f64);
+        let (mut sr, mut si) = (0.0f64, 0.0f64);
+        for &o in chunk {
+            if o > 0.0 {
+                sr += o as f64 * zr;
+                si += o as f64 * zi;
+                total += o as f64;
+            }
+            let r = zr * wr - zi * wi;
+            zi = zr * wi + zi * wr;
+            zr = r;
+        }
+        acc += sr.hypot(si);
+    }
+    if total > 1e-9 { acc / total } else { 0.0 }
+}
+
 /// Beat-grid v3: estimates tempo using full-band + kick-coincidence periodicity with
 /// explicit metrical-ratio (1/2, 2/3, 3/2, 2x) disambiguation, anchors beat phase on the
 /// steepest rise of the averaged kick attack (avoiding off-beat basslines and hats), and
@@ -827,31 +925,41 @@ fn beat_grid_v3(s: &OnsetStreams) -> (f32, f64, bool) {
     }
     let rough0 = 60.0 * hz as f64 / best.0 as f64;
 
-    // Disambiguate metrical multiples (0.5x, 1x, 1.5x, 2x) using scale-invariant
-    // normalized kick resultant (r_kick in 0..1: ~1.0 at the true 4/4 kick tempo, ~0.0 at 2/3
-    // or 3/2 subharmonics!). Never drop from a locked 1.0x tempo down to 2/3x.
-    let mut rough = rough0;
-    if kick_sum > 1e-6 {
-        let score_cand = |cand: f64| -> f64 {
-            let r_kick = resultant_len(&s.kick_coinc, hz, cand) / kick_sum.max(1e-9);
-            let r_full = resultant_len(&s.full, hz, cand) / full_sum.max(1e-9);
-            let prior = (-0.5 * ((cand / 128.0).log2() / 0.55).powi(2)).exp();
-            (r_kick * 2.0 + r_full * 0.6) * (0.7 + 0.3 * prior)
-        };
-        let mut best_cand = (rough0, score_cand(rough0));
-        for mult in [0.5, 1.5, 2.0] {
-            let cand = rough0 * mult;
-            if !(75.0..=185.0).contains(&cand) {
-                continue;
+    // The lag the autocorrelation likes best isn't always the tempo: a riff can repeat
+    // more strongly than the beat. So it competes against its metrical multiples and the
+    // tempo the kicks themselves pulse at most strongly (a scan of every tempo), each
+    // scored the same way, over windows so a rough candidate still scores as itself.
+    let strength = |bpm: f64| -> f64 {
+        let k = if kick_sum > 1e-6 { tempo_strength(&s.kick_coinc, hz, bpm) } else { 0.0 };
+        let f = tempo_strength(&s.full, hz, bpm);
+        let prior = (-0.5 * ((bpm / 128.0).log2() / 0.55).powi(2)).exp();
+        (2.0 * k + 0.6 * f) * (0.7 + 0.3 * prior)
+    };
+    let best_between = |from: f64, to: f64| -> (f64, f64) {
+        let mut best = (from, f64::MIN);
+        let mut bpm = from;
+        while bpm <= to {
+            let sc = strength(bpm);
+            if sc > best.1 {
+                best = (bpm, sc);
             }
-            let sc = score_cand(cand);
-            // Only switch away from ACF's primary tempo if the metrical multiple is clearly better.
-            if sc > best_cand.1 * 1.08 {
-                best_cand = (cand, sc);
-            }
+            bpm += 0.25;
         }
-        rough = best_cand.0;
+        best
+    };
+    let scanned = best_between(75.0, 185.0);
+    let mut picked = best_between(rough0 * 0.985, rough0 * 1.015);
+    for cand in [rough0 * 0.5, rough0 * 1.5, rough0 * 2.0, scanned.0] {
+        if !(75.0..=185.0).contains(&cand) {
+            continue;
+        }
+        let c = best_between(cand * 0.985, cand * 1.015);
+        // Only away from the first pick for one that's clearly better.
+        if c.1 > picked.1 * 1.08 {
+            picked = c;
+        }
     }
+    let rough = picked.0;
 
     // Refine BPM to 0.001 BPM using multi-harmonic resultant on combined + kick stream.
     let fit = |bpm: f64| -> f64 {
@@ -956,9 +1064,15 @@ fn fold_energy_at(o: &[f32], hz: f32, period_ms: f64, phase_ms: f64, window_ms: 
 /// and anchors on the leading edge (half-max of the steepest attack rise), giving a crisp,
 /// decoder-independent beat anchor within ±1–2 ms of the physical kick transient.
 fn refine_kick_attack(kicks: &[f32], hz: f32, period_ms: f64, peak_ms: f64) -> f64 {
+    refine_kick_attack_in(kicks, hz, period_ms, peak_ms, 0.0, f64::MAX)
+}
+
+/// `refine_kick_attack` from the kicks over `[from_ms, to_ms]` alone.
+fn refine_kick_attack_in(kicks: &[f32], hz: f32, period_ms: f64, peak_ms: f64, from_ms: f64, to_ms: f64) -> f64 {
     const HALF: i32 = 20;
     let mut prof = [0.0f64; (HALF * 2 + 1) as usize];
-    for (i, &v) in kicks.iter().enumerate() {
+    let frame = |ms: f64| ((ms * hz as f64 / 1000.0).max(0.0) as usize).min(kicks.len());
+    for (i, &v) in kicks.iter().enumerate().take(frame(to_ms)).skip(frame(from_ms)) {
         if v <= 0.0 {
             continue;
         }
@@ -1112,6 +1226,56 @@ fn fold_peak(o: &[f32], hz: f32, period: f64, from_ms: f64, to_ms: f64) -> (f64,
     (at, clarity)
 }
 
+/// Each whole 8-bar stretch of the music's kicks against the grid (`GridSection`), found
+/// as the grid's own anchor is, so one can stand in for the other.
+fn grid_sections(kicks: &[f32], hz: f32, beat_ms: f64, anchor: f64, (start, end): (f64, f64)) -> Vec<GridSection> {
+    let section = beat_ms * CONFIDENCE_SECTION_BEATS;
+    let frame = |ms: f64| ((ms * hz as f64 / 1000.0).max(0.0) as usize).min(kicks.len());
+    let mut out: Vec<(GridSection, f64)> = Vec::new();
+    let mut from = start.max(0.0);
+    while from + section <= end + 1.0 {
+        let energy: f64 = kicks[frame(from)..frame(from + section)].iter().map(|&v| v as f64).sum();
+        let (at, clarity, _) = fold_peak_with_margin(kicks, hz, beat_ms, from, from + section);
+        let at = refine_kick_attack_in(kicks, hz, beat_ms, at, from, from + section);
+        let mut off = (at - anchor).rem_euclid(beat_ms);
+        if off > beat_ms * 0.5 {
+            off -= beat_ms;
+        }
+        out.push((GridSection { start_ms: from as f32, offset_ms: off as f32, clarity: clarity as f32 }, energy));
+        from += section;
+    }
+    // A stretch with few kicks in it (a breakdown, a tail's last hits) says nothing,
+    // however sharply those few pile up.
+    let mut energies: Vec<f64> = out.iter().map(|o| o.1).collect();
+    energies.sort_by(f64::total_cmp);
+    let usual = energies.get(energies.len() / 2).copied().unwrap_or(0.0);
+    out.into_iter()
+        .map(|(mut s, e)| {
+            if e < usual * 0.5 {
+                s.clarity = 0.0;
+            }
+            s
+        })
+        .collect()
+}
+
+/// How far off the grid the song's unmistakable kicks are (ms), if it has them and
+/// they agree with each other.
+fn clear_kick_offset(sections: &[GridSection], beat_ms: f64) -> Option<f64> {
+    let clear: Vec<(f64, f64)> = sections.iter().filter(|g| g.clear()).map(|g| (g.offset_ms as f64, g.clarity as f64 - 2.0)).collect();
+    let apart = |a: f64, b: f64| {
+        let d = (a - b).rem_euclid(beat_ms);
+        if d > beat_ms * 0.5 { d - beat_ms } else { d }
+    };
+    let total: f64 = clear.iter().map(|c| c.1).sum();
+    let within = |at: f64| clear.iter().filter(move |c| apart(c.0, at).abs() <= CLEAR_NEAR_MS);
+    let (center, weight) = clear.iter().map(|c| (c.0, within(c.0).map(|m| m.1).sum::<f64>())).max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if within(center).count() < 2 || weight < total * 0.6 {
+        return None;
+    }
+    Some(center + within(center).map(|m| apart(m.0, center) * m.1).sum::<f64>() / weight)
+}
+
 /// Sections `compute_grid_confidence` checks the grid over, in beats (8 bars).
 const CONFIDENCE_SECTION_BEATS: f64 = 32.0;
 /// A section's kicks are on the grid within this share of a beat (~38 ms at 126 BPM).
@@ -1204,7 +1368,7 @@ fn compute_grid_confidence(
             let at_anchor = fold_energy_at(primary, hz, beat_ms, anchor + 3.0, 14.0);
             let at_peak = fold_energy_at(primary, hz, beat_ms, at, 14.0).max(1e-9);
             if at_anchor >= at_peak * 0.80 && clarity >= 2.2 {
-                signed_offsets.push(0.0);
+                // (Not a section whose kicks were found: it says nothing of drift.)
                 0.78
             } else {
                 0.0
@@ -1220,7 +1384,9 @@ fn compute_grid_confidence(
     if signed_offsets.len() >= 3 {
         let mut sorted = signed_offsets;
         sorted.sort_by(f64::total_cmp);
-        let spread = sorted[sorted.len() - 1] - sorted[0];
+        // Without the odd section out at either end: one doesn't make a drift.
+        let trim = sorted.len() / 8;
+        let spread = sorted[sorted.len() - 1 - trim] - sorted[trim];
         if spread > 30.0 {
             let pen = (1.0 - ((spread - 30.0) / 50.0)).clamp(0.25, 1.0) as f32;
             global *= pen;
@@ -1985,6 +2151,73 @@ pub(crate) mod tests {
         assert_eq!(short.grid_confidence, 0.0);
     }
 
+    /// Tempo candidates of each file in `YTM_DJ_RAW` (mono 44.1 kHz f32le), as the kick
+    /// and full onset streams pulse at them.
+    #[test]
+    #[ignore]
+    fn tempo_candidates_of_files() {
+        for path in std::env::var("YTM_DJ_RAW").expect("set YTM_DJ_RAW").split(',') {
+            let bytes = std::fs::read(path).unwrap();
+            let pcm: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let mut o = OnsetLevels::new(44_100);
+            o.push(&pcm);
+            let s = o.finish_streams();
+            let mut scan: Vec<(f64, f64, f64)> = Vec::new();
+            let mut bpm = 75.0;
+            while bpm <= 185.0 {
+                scan.push((bpm, tempo_strength(&s.kick_coinc, s.hz, bpm), tempo_strength(&s.full, s.hz, bpm)));
+                bpm += 0.25;
+            }
+            let mut by_kick = scan.clone();
+            by_kick.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut by_full = scan.clone();
+            by_full.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let (got, _, _) = beat_grid_v3(&s);
+            println!("{path}: picked {got:.2}");
+            println!("  kick: {}", by_kick.iter().take(8).map(|c| format!("{:.2}={:.3}", c.0, c.1)).collect::<Vec<_>>().join(" "));
+            println!("  full: {}", by_full.iter().take(8).map(|c| format!("{:.2}={:.3}", c.0, c.2)).collect::<Vec<_>>().join(" "));
+        }
+    }
+
+    /// Where each onset stream's energy falls in the beat against the grid's anchor, for
+    /// each file in `YTM_DJ_RAW`: 48 bins from the anchor on, each a share of the peak (0..9).
+    #[test]
+    #[ignore]
+    fn beat_profiles_of_files() {
+        for path in std::env::var("YTM_DJ_RAW").expect("set YTM_DJ_RAW").split(',') {
+            let bytes = std::fs::read(path).unwrap();
+            let pcm: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let a = analyze(&pcm, 44_100);
+            let mut o = OnsetLevels::new(44_100);
+            o.push(&pcm);
+            let s = o.finish_streams();
+            let beat = a.beat_ms();
+            println!("{path}: {:.3} BPM anchor {:.1} conf {:.2} beat {:.1} ms (bin {:.1} ms)", a.bpm, a.anchor_ms, a.grid_confidence, beat, beat / 48.0);
+            for (name, sig) in [("sub ", &s.sub), ("kick", &s.kick_coinc), ("full", &s.full)] {
+                let mut h = [0.0f64; 48];
+                for (i, &v) in sig.iter().enumerate() {
+                    let t = (i as f64 + 0.5) / s.hz as f64 * 1000.0;
+                    let ph = (t - a.anchor_ms as f64 + beat / 96.0).rem_euclid(beat) / beat;
+                    h[((ph * 48.0) as usize).min(47)] += v as f64;
+                }
+                let mx = h.iter().copied().fold(0.0, f64::max).max(1e-9);
+                println!("  {name} {}", h.iter().map(|v| char::from(b'0' + (v / mx * 9.0).round() as u8)).collect::<String>());
+            }
+            println!("  grid sections: {}", a.grid_sections.iter().map(|g| format!("{:+.0}/{:.1}", g.offset_ms, g.clarity)).collect::<Vec<_>>().join(" "));
+            for (name, sig) in [("sub ", &s.sub), ("kick", &s.kick_coinc), ("full", &s.full)] {
+                let mut secs = Vec::new();
+                let mut from = 0.0;
+                while from + beat * 16.0 <= a.duration_ms as f64 {
+                    let (at, c, _) = fold_peak_with_margin(sig, s.hz, beat, from, from + beat * CONFIDENCE_SECTION_BEATS);
+                    let off = (at - 3.0 - a.anchor_ms as f64 + beat / 2.0).rem_euclid(beat) - beat / 2.0;
+                    secs.push(format!("{off:+.0}/{c:.1}"));
+                    from += beat * CONFIDENCE_SECTION_BEATS;
+                }
+                println!("  {name} sections: {}", secs.join(" "));
+            }
+        }
+    }
+
     /// Each song's grid confidence and its sections' kick offsets: `YTM_DJ_RAW` is a
     /// comma-separated list of mono 44.1 kHz f32le files.
     #[test]
@@ -2034,6 +2267,7 @@ pub(crate) mod tests {
             key_confidence: 0.8,
             phrase_confidence: Vec::new(),
             bars: Vec::new(),
+            grid_sections: Vec::new(),
         }
     }
 

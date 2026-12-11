@@ -1252,6 +1252,19 @@ public final class YtmCoreStore: ObservableObject {
         return try? decoder.decode(DjTransitionPlanDTO.self, from: data)
     }
 
+    /// The transition out of the song playing as soon as it suits both songs from
+    /// `fromMs` on it (Mix now). Nil while either song isn't analyzed.
+    public func planDjTransitionNow(outgoingId: String, incomingId: String, preset: DjPreset, fromMs: Double) -> DjTransitionPlanDTO? {
+        guard let handle else { return nil }
+        let out = outgoingId.withCString { outPtr in
+            incomingId.withCString { inPtr in
+                takeString(ytm_core_dj_plan_now_json(handle, outPtr, inPtr, preset.rawValue, fromMs))
+            }
+        }
+        guard let out, let data = out.data(using: .utf8) else { return nil }
+        return try? decoder.decode(DjTransitionPlanDTO.self, from: data)
+    }
+
     public func orderForDjMix(_ list: [TrackRecordDTO]) -> [TrackRecordDTO] {
         guard let data = try? encoder.encode(list),
               let json = String(data: data, encoding: .utf8),

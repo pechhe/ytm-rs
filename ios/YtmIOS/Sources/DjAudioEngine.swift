@@ -99,6 +99,8 @@ public final class DjAudioEngine: ObservableObject {
     @Published public var djAutoMode: Bool = true
     @Published public var djPreset: DjPreset = .blend
     @Published public var activeTransitionPlan: DjTransitionPlanDTO?
+    /// Mix now, asked for and waiting for its point: the songs it's for.
+    @Published public private(set) var mixNowPending: (out: String, inn: String)?
     /// True while a dual-deck DJ transition is actively blending two songs together.
     @Published public private(set) var isMixing: Bool = false
     /// 0...1 progress of the active dual-deck blend (for the live "Mixing…" pill).
@@ -658,6 +660,11 @@ public final class DjAudioEngine: ObservableObject {
         if isMixing || fadingToken != nil {
             cancelActiveMix()
         }
+        // Mix now was for where the song was.
+        if mixNowPending != nil {
+            mixNowPending = nil
+            recomputeTransitionPlan()
+        }
         if durationSecs > 0 {
             let remaining = durationSecs - clamped
             let naturalWindow = autoMixDurationSecs(out: currentTrack, inn: upcomingTrack)
@@ -754,7 +761,13 @@ public final class DjAudioEngine: ObservableObject {
     public func recomputeTransitionPlan() {
         guard let store, mixesIntoNext, let current = currentTrack, let upcoming = upcomingTrack else {
             activeTransitionPlan = nil
+            mixNowPending = nil
             return
+        }
+        // Mix now's plan stands while it's for these two songs.
+        if let pending = mixNowPending {
+            if pending.out == current.video_id, pending.inn == upcoming.video_id, activeTransitionPlan != nil { return }
+            mixNowPending = nil
         }
         // Always use Rust ytm-core's v3 candidate-search Auto optimizer when DJ mix is enabled.
         activeTransitionPlan = store.planDjTransition(
@@ -1117,9 +1130,29 @@ public final class DjAudioEngine: ObservableObject {
     /// into the next queued track (when the user taps "Mix Next").
     public func mixNow() {
         guard djMixEnabled, !isMixing, mixesIntoNext,
-              let next = upcomingTrack
+              let current = currentTrack, let next = upcomingTrack
         else { return }
+        // A second tap while it waits for its point calls it off.
+        if mixNowPending != nil {
+            mixNowPending = nil
+            recomputeTransitionPlan()
+            return
+        }
         if !isPlaying { resume() }
+        // The first point from a few seconds on that suits both songs (a phrase turn, the
+        // next song's best way in), with the next song resolved by then.
+        prefetchUpcomingIfNeeded(next)
+        if let plan = store?.planDjTransitionNow(
+            outgoingId: current.video_id,
+            incomingId: next.video_id,
+            preset: .auto,
+            fromMs: (positionSecs + 3.0) * 1000.0
+        ) {
+            activeTransitionPlan = plan
+            mixNowPending = (current.video_id, next.video_id)
+            return
+        }
+        // Not analyzed yet: a plain blend from here.
         let remaining = durationSecs > 0 ? max(0, durationSecs - positionSecs) : 60.0
         let blendSecs = max(3.5, min(8.0, remaining - 0.4))
         beginDualDeckMix(token: playToken, nextTrack: next, durationSecs: blendSecs)
@@ -1175,12 +1208,18 @@ public final class DjAudioEngine: ObservableObject {
         guard fadingToken != token, !isMixing else { return }
         fadingToken = token
         isMixing = true
+        mixNowPending = nil
         mixProgress = 0
         let outgoing = activePlayer
         let outTrack = currentTrack
         let plan = activeTransitionPlan
         let overlaps = plan?.overlaps ?? true
-        let blendDuration = overlaps ? (plan.map { max(3.0, $0.len_ms / 1000.0) } ?? fallbackDuration) : 0.25
+        // Beats that aren't lined up are only crossfaded, and briefly: with no EQ here to
+        // keep two kicks apart, the less they're heard together the better.
+        let matched = plan?.spec.beatmatch ?? true
+        let crossfades = plan?.spec.volume == "FadeOutIn" || !matched
+        let planned = plan.map { max(3.0, $0.len_ms / 1000.0) } ?? fallbackDuration
+        let blendDuration = overlaps ? (matched ? planned : min(planned, 7.0)) : 0.25
         let startRatio: Float = {
             if let p = plan {
                 if !p.overlaps { return 1.0 }
@@ -1288,6 +1327,10 @@ public final class DjAudioEngine: ObservableObject {
                         let outGain = Float(cos(p * .pi / 2.0))
                         incoming.volume = max(0, min(1, inGain))
                         outgoing?.volume = max(0, min(1, outGain))
+                    } else if crossfades {
+                        // One song down as the other comes up, at even loudness.
+                        incoming.volume = max(0, min(1, Float(sin(p * .pi / 2.0))))
+                        outgoing?.volume = max(0, min(1, Float(cos(p * .pi / 2.0))))
                     } else {
                         // Club overlap curve: incoming rises smoothly over first 25%, both groove, outgoing leaves over last 25%.
                         let inPhase = min(1.0, p / 0.25)

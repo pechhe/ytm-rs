@@ -1447,6 +1447,37 @@ mod tests {
             return;
         }
 
+        if std::env::var("YTM_DJ_MIX_NOW").is_ok() {
+            // Mix now, asked for a little under half way through each song: where it
+            // begins, what with, and that the engine begins it there and hands over.
+            println!("\n=== MIX NOW ===");
+            let (mut waits, mut matched, mut n) = (Vec::new(), 0usize, 0usize);
+            for i in 0..tracks.len() {
+                let j = (i + 1) % tracks.len();
+                let (na, sa, aa) = &tracks[i];
+                let (nb, sb, ab) = &tracks[j];
+                let from = aa.duration_ms as f64 * 0.4;
+                let p = plan_now(aa, ab, TransitionSpec::default(), from);
+                let r = render_mix(sa, sb, 2, rate, &p, p.mix_out_ms - 1_500.0, 2_000.0);
+                let begun_ms = r.begun_at.map(|f| p.mix_out_ms - 1_500.0 + f as f64 * 1000.0 / rate as f64);
+                let on_phrase = aa.phrases.iter().any(|&ph| (ph as f64 - p.mix_out_ms).abs() < 2.0 || (ph as f64 - aa.bar_ms() * 4.0 - p.mix_out_ms).abs() < 2.0);
+                println!(
+                    "  {} -> {}: wait {:.1}s, {:?}/{:?}/{:?} {}b x{:.4}{} beatmatch={} in={:.1}s | began {:+.1}ms from plan, out ended {}, phrase turn {}",
+                    &na[..6], &nb[..6], (p.mix_out_ms - from) / 1000.0, p.spec.volume, p.spec.eq, p.spec.filter, p.spec.bars, p.ratio,
+                    if p.tempo_ramp { " RAMP" } else if p.varispeed { " VARI" } else { "" }, p.spec.beatmatch, p.mix_in_ms / 1000.0,
+                    begun_ms.map_or(f64::NAN, |b| b - p.mix_out_ms), r.out_ended_at.is_some(), on_phrase
+                );
+                assert!(p.mix_out_ms >= from && p.spec.overlaps(), "{p:?}");
+                assert!(begun_ms.is_some_and(|b| (b - p.mix_out_ms).abs() < 5.0), "began at {begun_ms:?}");
+                waits.push((p.mix_out_ms - from) / 1000.0);
+                matched += p.spec.beatmatch as usize;
+                n += 1;
+            }
+            waits.sort_by(f64::total_cmp);
+            println!("  {n} pairs: beatmatched {matched}, wait median {:.1}s longest {:.1}s", waits[waits.len() / 2], waits[waits.len() - 1]);
+            return;
+        }
+
         let mut total_pairs = 0usize;
         let mut beatmatched_pairs = 0usize;
         let mut overlap_pairs = 0usize;

@@ -344,6 +344,27 @@ pub unsafe extern "C" fn ytm_core_dj_plan_json(
     json_c_string(&dj::plan(&a, &b, preset_of(preset)))
 }
 
+/// Plan a DJ transition out of the song playing as soon as it suits both songs from
+/// \`from_ms\` on it (Mix now), rather than in its outro. Null while either isn't analyzed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_dj_plan_now_json(
+    handle: *const YtmCoreHandle,
+    outgoing_video_id: *const c_char,
+    incoming_video_id: *const c_char,
+    preset: u8,
+    from_ms: f64,
+) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let out_a = cstr_to_str(outgoing_video_id).and_then(|id| h.db.track_analysis(id).ok().flatten());
+    let in_b = cstr_to_str(incoming_video_id).and_then(|id| h.db.track_analysis(id).ok().flatten());
+    let (Some(a), Some(b)) = (out_a, in_b) else {
+        return std::ptr::null_mut();
+    };
+    json_c_string(&dj::plan_now(&a, &b, preset_of(preset), from_ms))
+}
+
 /// Reorder a JSON array of \`TrackRecord\` for harmonic + BPM DJ mixing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ytm_core_dj_order_tracks_json(tracks_json: *const c_char) -> *mut c_char {

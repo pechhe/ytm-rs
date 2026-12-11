@@ -11,7 +11,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2
 use super::widgets::{self, icon_at, icon_button, named, text_at_elided};
 use super::{Action, App, Repeat};
 use crate::audio::{AudioCmd, DjMode};
-use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, auto_plan, deck_params, kicks_may_drift, plan, plan_from};
+use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, auto_plan, deck_params, kicks_may_drift, plan, plan_now};
 use crate::backend::Req;
 use crate::model::{Target, Track};
 use crate::theme::{self, icon};
@@ -27,6 +27,9 @@ const FILTER: Color32 = Color32::from_rgb(226, 140, 240);
 
 /// Bars heard either side of a transition in its preview.
 const PREVIEW_BARS: f64 = 2.0;
+/// Mix now looks for its point from this far ahead (ms): the next song is asked for
+/// `LEAD` before the transition, and has to be open and waiting by then.
+const MIX_NOW_AHEAD_MS: f64 = 3_800.0;
 
 enum Analysis {
     Pending,
@@ -50,6 +53,9 @@ pub(super) struct Dj {
     /// When the user scrubs past the natural mix_out_ms, holds (out_gen, from_ms) so Auto DJ
     /// re-arms a smooth transition cleanly without frame-by-frame jitter.
     scrub_rearm: Option<(u64, f64)>,
+    /// Mix now, asked for and not yet begun: the playing generation, the next song and
+    /// the plan found for them, which is armed in place of the outro's.
+    mix_now: Option<(u64, String, Plan)>,
     /// The Edit transition panel, while it's open.
     pub(super) panel: Option<Panel>,
     preview: Option<Preview>,
@@ -172,53 +178,42 @@ impl App {
         }
     }
 
-    /// Trigger an immediate beat-aligned Auto DJ mix from the current playback position
-    /// into the next queued track (when you're ready to move on without waiting for the outro).
+    /// Mix now: the song playing mixes into the next from the first point that suits
+    /// them both (a phrase turn in the next few bars, the incoming song's best way in),
+    /// rather than waiting for its outro. A second click before it's begun calls it off.
     pub(super) fn mix_now(&mut self) {
         if self.mixing_in.is_some() || !self.dj_on() {
             return;
         }
-        let Some(cur) = self.current().cloned() else { return };
-        let Some(next_entry) = self.queue.upcoming_entry().cloned() else { return };
-        if next_entry.track.id == cur.id {
+        if self.dj.mix_now.take().is_some() {
             return;
         }
-        let pos_ms = self.audio.status.position_smooth().as_secs_f64() * 1000.0;
-        let from_ms = pos_ms + 2_200.0;
-        let out = self.dj_analysis(&cur, false);
-        let inn = self.dj_analysis(&next_entry.track, true);
-        if let (Some(a), Some(b)) = (out, inn) {
-            let spec = self.dj_spec(&cur.id, &next_entry.track.id);
-            let immediate_plan = plan_from(&a, &b, spec, from_ms, 12);
-            log::info!(
-                "dj: mix_now {} into {}: {:?} from {:.0} ms over {:.0} ms, ×{:.3}",
-                cur.id,
-                next_entry.track.id,
-                immediate_plan.spec,
-                immediate_plan.mix_out_ms,
-                immediate_plan.len_ms,
-                immediate_plan.ratio
-            );
-            let armed = crate::audio::dj::Armed {
-                out_gen: self.generation,
-                in_id: next_entry.track.id.clone(),
-                in_gen: 0,
-                plan: immediate_plan,
-                out_end_ms: a.music_end_ms as f64,
-            };
-            self.audio.set_dj_armed(Some(armed));
-            self.dj.armed = Some((self.generation, next_entry.track.id.clone(), immediate_plan));
-        }
-        let prev_handoff = self.handoff;
-        self.handoff = true;
-        self.mix_into(next_entry);
-        self.handoff = prev_handoff;
+        let Some(cur) = self.current().cloned() else { return };
+        let Some(next) = self.queue.upcoming().cloned().filter(|n| n.id != cur.id) else { return };
+        let (Some(a), Some(b)) = (self.dj_analysis(&cur, false), self.dj_analysis(&next, true)) else {
+            self.toast(crate::tr!("dj-mix-now-analyzing"));
+            return;
+        };
+        // Far enough ahead for the next song to be asked for and waiting (see `LEAD`).
+        let from_ms = self.audio.status.position_smooth().as_secs_f64() * 1000.0 + MIX_NOW_AHEAD_MS;
+        let spec = self.dj_spec(&cur.id, &next.id);
+        let plan = plan_now(&a, &b, spec, from_ms);
+        self.dj.mix_now = Some((self.generation, next.id.clone(), plan));
         self.recoveries = 0;
+    }
+
+    /// Mix now is asked for and waiting for its point: how long until it begins.
+    pub(super) fn mix_now_in(&self) -> Option<std::time::Duration> {
+        let (_, _, plan) = self.dj.mix_now.as_ref().filter(|m| m.0 == self.generation && self.mixing_in.is_none())?;
+        let pos_ms = self.audio.status.position_smooth().as_secs_f64() * 1000.0;
+        Some(std::time::Duration::from_secs_f64((plan.mix_out_ms - pos_ms).max(0.0) / 1000.0))
     }
 
     /// Called after a user scrub: if they scrubbed past the natural mix-out point with room left,
     /// remember the new start position so Auto DJ re-arms a smooth mix instead of a hard cut.
     pub(super) fn dj_note_scrub(&mut self, at: std::time::Duration) {
+        // Mix now was for where the song was.
+        self.dj.mix_now = None;
         if !self.dj_on() {
             self.dj.scrub_rearm = None;
             return;
@@ -457,10 +452,14 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
                 (plan(&a, &b, spec), None)
             };
             let end_ms = a.music_end_ms as f64;
-            let chosen = match app.dj.scrub_rearm {
-                Some((g, from_ms)) if g == app.generation && from_ms > natural.mix_out_ms && from_ms + 3_500.0 < end_ms => {
-                    plan_from(&a, &b, spec, from_ms, 12)
-                }
+            // Mix now's plan stands while it's for these two songs and still ahead.
+            let pos_ms = app.audio.status.position_smooth().as_secs_f64() * 1000.0;
+            if app.dj.mix_now.as_ref().is_some_and(|(g, id, p)| *g != app.generation || *id != next.id || p.mix_out_ms + p.len_ms < pos_ms) {
+                app.dj.mix_now = None;
+            }
+            let chosen = match (&app.dj.mix_now, app.dj.scrub_rearm) {
+                (Some((_, _, p)), _) => *p,
+                (None, Some((g, from_ms))) if g == app.generation && from_ms > natural.mix_out_ms && from_ms + 3_500.0 < end_ms => plan_now(&a, &b, spec, from_ms),
                 _ => {
                     if app.dj.scrub_rearm.is_some_and(|(g, _)| g != app.generation) {
                         app.dj.scrub_rearm = None;
@@ -468,6 +467,7 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
                     natural
                 }
             };
+            let auto_diag = auto_diag.filter(|_| chosen == natural);
             Some((chosen, end_ms, auto_diag))
         }
         _ => None,

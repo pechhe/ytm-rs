@@ -382,6 +382,7 @@ struct NowPlayingView: View {
 
     private var mixNowPill: some View {
         let nextTitle = player.upcomingTrack?.title ?? ""
+        let waiting = player.mixNowPending != nil
         return Button {
             guard !player.isMixing else { return }
             Haptics.medium()
@@ -401,14 +402,14 @@ struct NowPlayingView: View {
                     Image(systemName: "opticaldisc.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(player.isMixing ? .white : Color.pink)
-                        .symbolEffect(.pulse, isActive: player.isMixing)
-                    Text(player.isMixing ? "Mixing into \(nextTitle)…" : "Mix into \(nextTitle)")
+                        .symbolEffect(.pulse, isActive: player.isMixing || waiting)
+                    Text(player.isMixing ? "Mixing into \(nextTitle)…" : (waiting ? "Finding the moment for \(nextTitle)…" : "Mix into \(nextTitle)"))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Spacer(minLength: 0)
                     if !player.isMixing {
-                        Image(systemName: "arrow.right")
+                        Image(systemName: waiting ? "xmark" : "arrow.right")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white.opacity(0.75))
                     }
