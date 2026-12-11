@@ -326,18 +326,18 @@ fn harmonic_clash_score(
 /// × technique × tempo policy, simulates the actual EQ/volume/filter lanes bar-by-bar,
 /// and picks the lowest-cost musically coherent transition.
 pub fn auto_plan(out: &TrackAnalysis, inn: &TrackAnalysis) -> (Plan, AutoReason, PlanScore) {
-    auto_plan_in(out, inn, None)
+    auto_plan_in(out, inn, None, false)
 }
 
 /// Auto's pick for mixing out of `out` as soon as it suits both songs, from `from_ms` on
 /// it: the same search, over the phrase and four-bar turns of the next phrase or so
 /// rather than its outro, and the sooner the better.
 pub fn auto_plan_now(out: &TrackAnalysis, inn: &TrackAnalysis, from_ms: f64) -> (Plan, AutoReason, PlanScore) {
-    auto_plan_in(out, inn, Some(from_ms))
+    auto_plan_in(out, inn, Some(from_ms), false)
 }
 
-fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (Plan, AutoReason, PlanScore) {
-    pick_move(auto_moves_in(out, inn, now), pair_seed(out, inn)).unwrap_or_else(|| {
+fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>, pinned: bool) -> (Plan, AutoReason, PlanScore) {
+    pick_move(auto_moves_in(out, inn, now, pinned), pair_seed(out, inn)).unwrap_or_else(|| {
         let out_bar = out.bar_ms().max(500.0);
         let out_end = out.music_end_ms as f64;
         let spec = TransitionSpec { preset: Preset::Auto, bars: 4, volume: VolumeLane::EchoOut, eq: EqLane::None, filter: FilterLane::None, beatmatch: false, fx: FxLane::None };
@@ -364,10 +364,11 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
 /// Every way Auto could mix `out` into `inn` (see `TransitionSpec::mov`), each at its
 /// best: where, how long and at what cost. Auto plays one of the best of them.
 pub fn auto_moves(out: &TrackAnalysis, inn: &TrackAnalysis) -> Vec<(Plan, AutoReason, PlanScore)> {
-    auto_moves_in(out, inn, None)
+    auto_moves_in(out, inn, None, false)
 }
 
-fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> Vec<(Plan, AutoReason, PlanScore)> {
+/// From `now` on the outgoing song rather than in its outro; `pinned`, begun exactly there.
+fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>, pinned: bool) -> Vec<(Plan, AutoReason, PlanScore)> {
     let ratio_raw = best_bpm_ratio(out.bpm, inn.bpm) as f64;
     let gap = (ratio_raw - 1.0).abs();
     let out_bar = out.bar_ms().max(500.0);
@@ -382,7 +383,9 @@ fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> 
     //    the phrase and four-bar turns of the next phrase or so.
     let mut out_cands: Vec<(f64, f32)> = Vec::new();
     let fits = |at: f64| at + out_bar * 4.0 <= out_end + 1.0;
-    if let Some(from) = now {
+    if let Some(at) = now.filter(|&at| pinned && fits(at)) {
+        out_cands.push((at, 0.5));
+    } else if let Some(from) = now {
         let reach = from + out_bar * (PHRASE_BARS + 1.0);
         for (idx, &p) in out.phrases.iter().enumerate() {
             let p = p as f64;
@@ -981,8 +984,38 @@ pub fn plan(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec) -> P
 /// keeps its lanes and begins on the next phrase (failing that, the next bar), cut to
 /// the music that's left.
 pub fn plan_now(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec, from_ms: f64) -> Plan {
+    plan_from(out, inn, spec, from_ms, false)
+}
+
+/// The transition `spec` describes begun at `at_ms` on the outgoing song, where the
+/// listener put it (one of `mix_points`), rather than wherever suits from there on.
+pub fn plan_at(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec, at_ms: f64) -> Plan {
+    plan_from(out, inn, spec, at_ms, true)
+}
+
+/// Where on the outgoing song a transition can be moved to from `from_ms` on: its
+/// phrase turns with room left after them (failing phrases, every eighth bar).
+pub fn mix_points(out: &TrackAnalysis, from_ms: f64) -> Vec<f64> {
+    let bar = out.bar_ms().max(500.0);
+    let ok = |at: f64| at >= from_ms && at + bar * 4.0 <= out.music_end_ms as f64 + 1.0;
+    let mut points: Vec<f64> = out.phrases.iter().map(|&p| p as f64).filter(|&p| ok(p)).collect();
+    if out.phrases.len() < 4 {
+        let phrase = bar * PHRASE_BARS;
+        let mut at = out.first_downbeat();
+        while at <= out.music_end_ms as f64 {
+            if ok(at) && !points.iter().any(|p| (p - at).abs() < bar) {
+                points.push(at);
+            }
+            at += phrase;
+        }
+        points.sort_by(f64::total_cmp);
+    }
+    points
+}
+
+fn plan_from(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec, from_ms: f64, pinned: bool) -> Plan {
     if spec.preset == Preset::Auto {
-        let (mut p, _, _) = auto_plan_now(out, inn, from_ms);
+        let (mut p, _, _) = auto_plan_in(out, inn, Some(from_ms), pinned);
         if !spec.beatmatch {
             p.spec.beatmatch = false;
             p.ratio = 1.0;
@@ -995,12 +1028,15 @@ pub fn plan_now(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec, 
     let bar = out.bar_ms().max(500.0);
     let end = out.music_end_ms as f64;
     let fits = |at: f64| at + bar * 4.0 <= end + 1.0;
-    let start = out
-        .phrases
-        .iter()
-        .map(|&at| at as f64)
-        .find(|&at| at >= from_ms && at <= from_ms + bar * (PHRASE_BARS + 1.0) && fits(at))
-        .unwrap_or_else(|| out.downbeat_at_or_after(from_ms));
+    let start = if pinned && fits(from_ms) {
+        from_ms
+    } else {
+        out.phrases
+            .iter()
+            .map(|&at| at as f64)
+            .find(|&at| at >= from_ms && at <= from_ms + bar * (PHRASE_BARS + 1.0) && fits(at))
+            .unwrap_or_else(|| out.downbeat_at_or_after(from_ms))
+    };
     let room = ((end - start) / bar).floor().max(1.0);
     let bars = (p.len_ms / bar).round().min(room).max(1.0);
     p.mix_out_ms = start;
@@ -1229,6 +1265,33 @@ mod tests {
         let hand = plan_now(&out, &inn, TransitionSpec::preset(Preset::Blend, true), from);
         assert_eq!(hand.mix_out_ms, 4.0 * 8.0 * bar);
         assert_eq!(hand.spec.volume, TransitionSpec::preset(Preset::Blend, true).volume);
+    }
+
+    #[test]
+    fn a_transition_moved_by_hand_begins_on_the_phrase_turn_it_was_put_on() {
+        let out = synthetic(120.0, "8A", 240.0, 16.0, 180.0, 0.85, 0.4, (30.0, 150.0));
+        let inn = synthetic(124.0, "8A", 240.0, 16.0, 180.0, 0.85, 0.4, (30.0, 150.0));
+        let bar = out.bar_ms();
+        // Where it can go: phrase turns from here on that leave room to mix.
+        let points = mix_points(&out, 40_000.0);
+        assert!(points.len() >= 8, "{points:?}");
+        for &at in &points {
+            assert!(at >= 40_000.0 && at + 4.0 * bar <= out.music_end_ms as f64 + 1.0);
+            assert!(((at - out.first_downbeat()) / (bar * 8.0)).fract().abs() < 1e-3, "{at} isn't a phrase turn");
+            // Put there, that's where it begins, whatever Auto would rather: blended, and
+            // inside the song. So does a transition set by hand, with its own lanes.
+            for spec in [TransitionSpec::default(), TransitionSpec::preset(Preset::Blend, true)] {
+                let p = plan_at(&out, &inn, spec, at);
+                assert_eq!(p.mix_out_ms, at, "{:?}", p.spec);
+                assert!(p.spec.overlaps() && p.mix_out_ms + p.len_ms <= out.music_end_ms as f64 + 1.0, "{p:?}");
+            }
+        }
+        // Mid-song, well before where it would have been left to itself.
+        assert!(points[0] + 30_000.0 < auto_plan(&out, &inn).0.mix_out_ms);
+        // A song whose phrases weren't found still has somewhere to put it: every eighth bar.
+        let unphrased = TrackAnalysis { phrases: Vec::new(), ..out.clone() };
+        let every = mix_points(&unphrased, 40_000.0);
+        assert!(every.len() >= 8 && every.windows(2).all(|w| (w[1] - w[0] - bar * 8.0).abs() < 1.0), "{every:?}");
     }
 
     fn synthetic(bpm: f32, key: &str, secs: f32, intro_end: f32, outro_start: f32, body_bass: f32, intro_bass: f32, vocal: (f32, f32)) -> TrackAnalysis {
