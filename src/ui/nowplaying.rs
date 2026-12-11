@@ -1138,8 +1138,13 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
     }
 
     let at = |k: f32| pos2(c.x + gap * k, row_y);
-    if cover_glyph(ui, at(-2.0), icon::SHUFFLE, 20.0 * s, "shuffle", crate::tr!("ui-shuffle"), app.queue.shuffled()).clicked() {
+    let smart_shuf = app.smart_shuffle_active();
+    let shuf_label = if smart_shuf { crate::tr!("settings-smart-shuffle") } else { crate::tr!("ui-shuffle") };
+    if cover_glyph(ui, at(-2.0), icon::SHUFFLE, 20.0 * s, "shuffle", shuf_label, app.queue.shuffled()).clicked() {
         app.toggle_shuffle();
+    }
+    if smart_shuf {
+        widgets::icon_at(ui, at(-2.0) + vec2(11.0 * s, -9.0 * s), icon::SPARKLES, 11.0 * s, Color32::WHITE);
     }
     if cover_glyph(ui, at(-1.0), icon::SKIP_BACK, 26.0 * s, "prev", crate::tr!("ui-previous"), true).clicked() {
         app.prev();

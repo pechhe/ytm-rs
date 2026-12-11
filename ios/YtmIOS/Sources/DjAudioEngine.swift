@@ -108,7 +108,14 @@ public final class DjAudioEngine: ObservableObject {
     @Published public private(set) var contextName: String?
     @Published public private(set) var repeatMode: RepeatMode = .off
     /// Whether "Next from" plays in a random order ("Next in queue" keeps its own).
+    public enum ShuffleMode: Int, Sendable { case off, normal, smart }
     @Published public private(set) var shuffleEnabled = false
+    @Published public private(set) var shuffleMode: ShuffleMode = .off
+    /// Video IDs woven into the queue by Smart Shuffle (so Queue & Now Playing can badge them, and turning Smart Shuffle off removes them).
+    @Published public private(set) var smartPickIds: Set<String> = []
+    @Published public private(set) var isLoadingSmartPicks: Bool = false
+    private var currentContext: QueueContextDTO?
+    private var smartShuffleTask: Task<Void, Never>?
     private let core = YtmQueue()
     /// Each song given to the queue, by id: the model holds what plays it; this, the rest
     /// (its library record, the playlist entry it was picked from).
@@ -266,8 +273,13 @@ public final class DjAudioEngine: ObservableObject {
             handoff.send(.playTrack(HandoffTrack(from: items[clamped].track)))
             return
         }
+        smartShuffleTask?.cancel()
+        smartPickIds.removeAll()
+        isLoadingSmartPicks = false
+        currentContext = context
         remember(items)
         core.playNow(context, items.map { $0.track.toInput() }, at: clamped)
+        if shuffleMode == .smart { shuffleMode = shuffleEnabled ? .normal : .off }
         sync(fresh: items)
         startCurrentTrack()
     }
@@ -475,12 +487,114 @@ public final class DjAudioEngine: ObservableObject {
         recomputeTransitionPlan()
     }
 
-    /// Shuffles "Next from", or puts it back in the list's order from the song playing on;
-    /// "Next in queue" keeps its order.
+    /// Spotify-style 3-state Shuffle cycle: Off -> Shuffle -> Smart Shuffle (YTM recommendations) -> Off.
     public func toggleShuffle() {
-        core.setShuffle(!shuffleEnabled)
-        sync()
-        recomputeTransitionPlan()
+        switch shuffleMode {
+        case .off:
+            core.setShuffle(true)
+            shuffleMode = .normal
+            sync()
+            recomputeTransitionPlan()
+        case .normal:
+            shuffleMode = .smart
+            if !shuffleEnabled {
+                core.setShuffle(true)
+                sync()
+            }
+            client?.notice = "Smart Shuffle on — mixing in YouTube Music picks"
+            weaveSmartShufflePicks()
+        case .smart:
+            smartShuffleTask?.cancel()
+            isLoadingSmartPicks = false
+            removeUnplayedSmartPicks()
+            smartPickIds.removeAll()
+            core.setShuffle(false)
+            shuffleMode = .off
+            sync()
+            recomputeTransitionPlan()
+        }
+    }
+
+    public func isSmartPick(_ videoId: String) -> Bool {
+        smartPickIds.contains(videoId)
+    }
+
+    private func removeUnplayedSmartPicks() {
+        guard !smartPickIds.isEmpty else { return }
+        for idx in nextFrom.indices.reversed() {
+            if smartPickIds.contains(nextFrom[idx].track.video_id) {
+                core.removeAuto(idx)
+            }
+        }
+    }
+
+    private func weaveSmartShufflePicks() {
+        guard let client else { return }
+        smartShuffleTask?.cancel()
+        let playlistId = currentContext?.kind == .playlist ? currentContext?.id : nil
+        let existingTracks = ([currentTrack].compactMap { $0 }) + upNext.map(\.track) + nextFrom.map(\.track)
+        guard !existingTracks.isEmpty else { return }
+        let excludingIds = Set(existingTracks.map(\.video_id))
+        let excludingKeys = Set(existingTracks.map { "\($0.title.lowercased().trimmingCharacters(in: .whitespaces))|\($0.artist.lowercased().trimmingCharacters(in: .whitespaces))" })
+        let token = playToken
+        isLoadingSmartPicks = true
+
+        smartShuffleTask = Task { [weak self] in
+            guard let self else { return }
+            let picks = await client.smartShufflePicks(
+                seeds: existingTracks,
+                playlistId: playlistId,
+                excluding: excludingIds,
+                excludingKeys: excludingKeys
+            )
+            guard !Task.isCancelled, self.shuffleMode == .smart else {
+                self.isLoadingSmartPicks = false
+                return
+            }
+            self.isLoadingSmartPicks = false
+            guard !picks.isEmpty else { return }
+
+            let freshItems = picks.map { QueueItem(TrackRecordDTO(queued: $0)) }
+            self.remember(freshItems)
+
+            let beforeCount = self.nextFrom.count
+            let ctxId = self.currentContext?.id ?? ""
+            guard self.core.appendToContext(ctxId, picks) else { return }
+            self.sync(fresh: freshItems)
+            let afterCount = self.nextFrom.count
+            let addedCount = afterCount - beforeCount
+            guard addedCount > 0 else { return }
+
+            for p in picks { self.smartPickIds.insert(p.video_id) }
+
+            // Interleave 1 Smart Shuffle pick after every 3 playlist tracks (Spotify 1:3 cadence)!
+            var order: [Int] = []
+            order.reserveCapacity(afterCount)
+            var origIdx = 0
+            var pickIdx = beforeCount
+            var streak = 0
+            while origIdx < beforeCount || pickIdx < afterCount {
+                if streak >= 3 && pickIdx < afterCount {
+                    order.append(pickIdx)
+                    pickIdx += 1
+                    streak = 0
+                } else if origIdx < beforeCount {
+                    order.append(origIdx)
+                    origIdx += 1
+                    streak += 1
+                } else if pickIdx < afterCount {
+                    order.append(pickIdx)
+                    pickIdx += 1
+                }
+            }
+            if order.count == afterCount {
+                _ = self.core.reorderAuto(order)
+                self.sync()
+                if token == self.playToken {
+                    self.recomputeTransitionPlan()
+                }
+            }
+        }
     }
 
     public func togglePlayPause() {

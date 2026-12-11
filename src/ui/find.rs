@@ -28,14 +28,60 @@ pub enum Sort {
     Default,
     /// A to Z.
     Title,
-    /// Z to A (the Library grids).
+    /// Z to A.
     TitleDesc,
     Artist,
+    ArtistDesc,
     Album,
+    AlbumDesc,
     /// Shortest first.
     Duration,
+    /// Longest first.
+    DurationDesc,
     /// The list's own order turned around: oldest first, where it comes newest first.
     Reversed,
+}
+
+/// Clickable column headers on song lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortCol {
+    Order,
+    Title,
+    Artist,
+    Album,
+    Duration,
+}
+
+impl Sort {
+    /// Click a column header: sorts ascending on first click, flips ascending/descending on repeat.
+    pub fn toggle_column(self, col: SortCol, newest_first: bool) -> Self {
+        match col {
+            SortCol::Order => match self {
+                Self::Default if newest_first => Self::Reversed,
+                _ => Self::Default,
+            },
+            SortCol::Title => if self == Self::Title { Self::TitleDesc } else { Self::Title },
+            SortCol::Artist => if self == Self::Artist { Self::ArtistDesc } else { Self::Artist },
+            SortCol::Album => if self == Self::Album { Self::AlbumDesc } else { Self::Album },
+            SortCol::Duration => if self == Self::Duration { Self::DurationDesc } else { Self::Duration },
+        }
+    }
+
+    /// Which column header is currently active and whether it is ascending (true = ▲, false = ▼).
+    pub fn column(self, newest_first: bool) -> (SortCol, bool) {
+        match self {
+            Self::Default => (SortCol::Order, !newest_first),
+            Self::Reversed => (SortCol::Order, newest_first),
+            Self::Title => (SortCol::Title, true),
+            Self::TitleDesc => (SortCol::Title, false),
+            Self::Artist => (SortCol::Artist, true),
+            Self::ArtistDesc => (SortCol::Artist, false),
+            Self::Album => (SortCol::Album, true),
+            Self::AlbumDesc => (SortCol::Album, false),
+            Self::Duration => (SortCol::Duration, true),
+            Self::DurationDesc => (SortCol::Duration, false),
+        }
+    }
 }
 
 /// What's being looked for, in one list at a time: another list starts empty. Sorts
@@ -255,8 +301,19 @@ fn sort_rows(rows: &mut [usize], tracks: &[Track], sort: Sort) {
     match sort {
         Sort::Default => {}
         Sort::Reversed => rows.reverse(),
-        Sort::Duration => rows.sort_by_key(|&i| tracks[i].duration.unwrap_or(u32::MAX)),
+        Sort::Duration => rows.sort_by_key(|&i| (tracks[i].duration.is_none(), tracks[i].duration.unwrap_or(u32::MAX))),
+        Sort::DurationDesc => rows.sort_by_key(|&i| (tracks[i].duration.is_none(), std::cmp::Reverse(tracks[i].duration.unwrap_or(0)))),
         Sort::TitleDesc => rows.sort_by_cached_key(|&i| std::cmp::Reverse(fold(&tracks[i].title))),
+        Sort::ArtistDesc => rows.sort_by_cached_key(|&i| {
+            let t = &tracks[i];
+            let by = t.artists.first().map(|a| fold(&a.name));
+            (by.is_none(), std::cmp::Reverse(by), std::cmp::Reverse(fold(&t.title)))
+        }),
+        Sort::AlbumDesc => rows.sort_by_cached_key(|&i| {
+            let t = &tracks[i];
+            let by = t.album.as_ref().map(|a| fold(&a.name));
+            (by.is_none(), std::cmp::Reverse(by), std::cmp::Reverse(fold(&t.title)))
+        }),
         Sort::Title | Sort::Artist | Sort::Album => rows.sort_by_cached_key(|&i| {
             let t = &tracks[i];
             let by = match sort {
@@ -307,6 +364,21 @@ mod tests {
     use crate::model::{Card, Link, Target};
 
     /// The playlist picker's search: each word anywhere in the name, case and accents aside.
+    #[test]
+    fn column_header_toggle_flips_direction_and_sorts_descending() {
+        use super::SortCol;
+        assert_eq!(Sort::Default.toggle_column(SortCol::Order, true), Sort::Reversed);
+        assert_eq!(Sort::Reversed.toggle_column(SortCol::Order, true), Sort::Default);
+        assert_eq!(Sort::Default.toggle_column(SortCol::Title, true), Sort::Title);
+        assert_eq!(Sort::Title.toggle_column(SortCol::Title, true), Sort::TitleDesc);
+        assert_eq!(Sort::Default.toggle_column(SortCol::Artist, true), Sort::Artist);
+        assert_eq!(Sort::Artist.toggle_column(SortCol::Artist, true), Sort::ArtistDesc);
+        assert_eq!(Sort::Default.toggle_column(SortCol::Album, true), Sort::Album);
+        assert_eq!(Sort::Album.toggle_column(SortCol::Album, true), Sort::AlbumDesc);
+        assert_eq!(Sort::Default.toggle_column(SortCol::Duration, true), Sort::Duration);
+        assert_eq!(Sort::Duration.toggle_column(SortCol::Duration, true), Sort::DurationDesc);
+    }
+
     #[test]
     fn a_playlist_is_found_by_any_of_its_words() {
         assert!(has_words("Chill Évening Mix", ""));

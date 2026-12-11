@@ -3307,8 +3307,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     };
     let outer = transport_outer(tight);
     let inner = if tight { 56.0 } else { 64.0 };
-    if ctl(ui, -outer, icon::SHUFFLE, crate::tr!("ui-shuffle"), app.queue.shuffled(), 18.0) {
+    let smart_shuf = app.smart_shuffle_active();
+    let shuf_label = if smart_shuf { crate::tr!("settings-smart-shuffle") } else { crate::tr!("ui-shuffle") };
+    if ctl(ui, -outer, icon::SHUFFLE, shuf_label, app.queue.shuffled(), 18.0) {
         app.toggle_shuffle();
+    }
+    if smart_shuf {
+        let at = center + vec2(-outer * chrome.transport_gap.clamp(0.7, 1.5) + 10.0, -9.0);
+        icon_at(ui, at, icon::SPARKLES, 10.0, accent);
     }
     if ctl(ui, -inner, icon::SKIP_BACK, crate::tr!("ui-previous"), false, 22.0) {
         app.prev();

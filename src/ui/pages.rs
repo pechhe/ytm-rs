@@ -307,7 +307,7 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
 /// playlist (so songs can be taken out of it).
 struct ListCtx<'a> {
     sel: &'a mut Selection,
-    find: &'a ListFind,
+    find: &'a mut ListFind,
     drag: &'a mut Option<RowDrag>,
     /// Rows can be dragged into another order.
     movable: bool,
@@ -331,6 +331,9 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
     let reordered = find.reordered(page);
     let movable = movable && !selecting && !find.searching(page) && !reordered;
     let n = shown.as_ref().map_or(tracks.len(), Vec::len);
+    // Reserve a 32px slot for the frozen clickable column headers on sortable song lists.
+    let show_col_head = !tracks.is_empty() && !sort_options(page).is_empty() && !find.holding(page);
+    let head_slot = show_col_head.then(|| ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover()).0);
     // Rows on show changing mid-drag (find typed into) make it another list: the drag ends.
     let (drag_list, top) = (egui::Id::unique(("list", page)).with(&shown), ui.cursor().top());
     let g = arrive::group(ui, ("list", page));
@@ -369,6 +372,127 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
         let whole = |r: usize| shown.as_ref().map_or(r, |s| s.get(r).copied().unwrap_or(tracks.len()));
         acts.push(Action::PlaylistMove { from: whole(d.from), gap: whole(d.gap), id: d.id });
     }
+    if let Some(slot) = head_slot {
+        sticky_sort_header(ui, slot, find, page, show_album, plays_col, selecting, rows.accent);
+    }
+}
+
+/// Frozen, clickable table column headers aligned pixel-for-pixel with `track_row`.
+/// Stays pinned at the top edge of the scroll viewport while scrolling through long lists.
+#[allow(clippy::too_many_arguments)]
+fn sticky_sort_header(ui: &mut Ui, slot: Rect, find: &mut ListFind, page: &Page, show_album: bool, plays_col: bool, selecting: bool, accent: Color32) {
+    use super::find::SortCol;
+    let clip = ui.clip_rect();
+    if clip.bottom() <= slot.top() {
+        return;
+    }
+    let stuck = slot.top() < clip.top();
+    let rect = if stuck {
+        Rect::from_min_size(pos2(slot.left(), clip.top()), slot.size())
+    } else {
+        slot
+    };
+    let rl = &crate::preset::active().app.row_look;
+    let light = theme::light();
+    let painter = ui.painter().with_clip_rect(clip);
+
+    if stuck {
+        // Frosted solid backdrop when frozen over scrolling rows so text underneath never bleeds through.
+        let bg = theme::with_alpha(theme::card(), if light { 0.94 } else { 0.92 });
+        painter.rect_filled(rect.expand2(vec2(6.0, 0.0)), 0.0, bg);
+    }
+    // Crisp bottom hairline separating the column header from the rows.
+    painter.line_segment(
+        [pos2(rect.left() + rl.pad, rect.bottom() - 0.5), pos2(rect.right() - rl.pad, rect.bottom() - 0.5)],
+        egui::Stroke::new(1.0, theme::with_alpha(theme::text_dim(), if stuck { 0.22 } else { 0.14 })),
+    );
+
+    let (own_label, newest_first) = match page {
+        Page::Playlist(id) if id == super::LIKED_MUSIC => (crate::tr!("ui-recently-liked"), true),
+        Page::Playlist(_) => ("#", false),
+        Page::Library(LibTab::Songs) => (crate::tr!("ui-recently-liked"), true),
+        Page::Library(LibTab::Saved | LibTab::Uploads) => (crate::tr!("ui-recently-added"), true),
+        Page::Library(LibTab::History) => (crate::tr!("ui-recently-played"), true),
+        Page::Library(LibTab::Downloads) => (crate::tr!("ui-newest-first"), true),
+        _ => ("#", false),
+    };
+    let cur = find.sort(page);
+    let (active_col, asc) = cur.column(newest_first);
+    let cy = rect.center().y;
+
+    // Match `track_row` exact horizontal geometry.
+    let lead_x = rect.left() + rl.pad + if selecting { 30.0 } else { 0.0 };
+    let cover_w = rl.thumb_px + 14.0;
+    let x = lead_x + cover_w;
+    let right = rect.right() - 41.0 - rl.pad;
+    let dur_w = 56.0;
+    let rating_w = 40.0;
+    let text_right = right - dur_w - rating_w;
+    let avail = (text_right - x).max(120.0);
+    let wide = avail > 520.0;
+    let album_x = if wide && show_album {
+        Some(if plays_col { x + avail * 0.5 } else { x + avail * 0.6 })
+    } else {
+        None
+    };
+
+    let mut draw_col = |id_salt: &str, label: &str, col: SortCol, hit: Rect, align_right: bool, tooltip: &str| {
+        let resp = ui.interact(hit, ui.scope_id().with(("col-head", id_salt, page)), Sense::click())
+            .on_hover_text(tooltip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let active = active_col == col;
+        let color = if active {
+            if light { theme::deepen(accent, theme::card(), 4.5) } else { accent }
+        } else if resp.hovered() {
+            theme::text()
+        } else {
+            theme::with_alpha(theme::text_dim(), 0.85)
+        };
+        let arrow = if active { if asc { " ▲" } else { " ▼" } } else { "" };
+        let text = format!("{label}{arrow}");
+        let font = if active { theme::semibold(12.0) } else { theme::regular(12.0) };
+        let (pos, align) = if align_right {
+            (pos2(hit.right(), cy), egui::Align2::RIGHT_CENTER)
+        } else {
+            (pos2(hit.left(), cy), egui::Align2::LEFT_CENTER)
+        };
+        painter.text(pos, align, text, font, color);
+        if resp.clicked() {
+            let next = cur.toggle_column(col, newest_first);
+            find.set_sort(page, next);
+        }
+    };
+
+    // 1. Order / Recent column (over thumbnail gutter)
+    let order_label = if newest_first {
+        if cur == Sort::Reversed { crate::tr!("ui-oldest-first") } else { "#" }
+    } else {
+        "#"
+    };
+    let order_hit = Rect::from_min_max(pos2(lead_x, rect.top()), pos2(lead_x + cover_w - 6.0, rect.bottom()));
+    let order_tip = if newest_first {
+        format!("{own_label} / {}", crate::tr!("ui-oldest-first"))
+    } else {
+        crate::tr!("ui-custom-order").to_owned()
+    };
+    draw_col("order", order_label, SortCol::Order, order_hit, false, &order_tip);
+
+    // 2. Title & Artist columns side-by-side in the primary track column
+    let title_hit = Rect::from_min_max(pos2(x, rect.top()), pos2(x + 56.0, rect.bottom()));
+    draw_col("title", crate::tr!("ui-title"), SortCol::Title, title_hit, false, crate::tr!("ui-title"));
+    painter.text(pos2(x + 60.0, cy), egui::Align2::CENTER_CENTER, "·", theme::regular(12.0), theme::with_alpha(theme::text_dim(), 0.45));
+    let artist_hit = Rect::from_min_max(pos2(x + 68.0, rect.top()), pos2(x + 136.0, rect.bottom()));
+    draw_col("artist", crate::tr!("ui-artist"), SortCol::Artist, artist_hit, false, crate::tr!("ui-artist"));
+
+    // 3. Album column (when wide & shown)
+    if let Some(ax) = album_x {
+        let album_hit = Rect::from_min_max(pos2(ax, rect.top()), pos2((ax + 120.0).min(text_right), rect.bottom()));
+        draw_col("album", crate::tr!("ui-album"), SortCol::Album, album_hit, false, crate::tr!("ui-album"));
+    }
+
+    // 4. Duration column (right-aligned directly over track durations)
+    let dur_hit = Rect::from_min_max(pos2(right - 76.0, rect.top()), pos2(right, rect.bottom()));
+    draw_col("duration", crate::tr!("ui-duration"), SortCol::Duration, dur_hit, true, crate::tr!("ui-duration"));
 }
 
 /// The Sort button and the box that narrow a page's song list, against the right edge of
@@ -391,7 +515,9 @@ fn find_tools(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page
         }
         match page {
             Page::Playlist(id) if !saved.is_empty() => saved_sort_pill(ui, find, page, id, saved, busy, sorting, acts),
-            _ => sort_pill(ui, find, page),
+            // Song lists now sort directly via frozen clickable column headers; keep sort_pill for card grids only.
+            Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts) => sort_pill(ui, find, page),
+            _ => {}
         }
         if !right {
             find_field(ui, find, sel, page, tracks);
@@ -1678,7 +1804,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // Only with all of it here and no load that would bring the old order back.
     // And in the custom order, not one of YouTube Music's sorts.
     let movable = own && o.complete && !app.lists.loading(id) && !matches!(id, "LM" | "SE") && c.sorts.iter().all(|s| !s.on || s.manual);
-    list(ui, &rows, &app.liked, tracks, !is_album, number, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable, page: &app.page, own }, acts);
+    list(ui, &rows, &app.liked, tracks, !is_album, number, ListCtx { sel: &mut app.selection, find: &mut app.find, drag: &mut app.row_drag, movable, page: &app.page, own }, acts);
     if !is_album {
         let placeholders = app.library_db.list_playlist_placeholders(id, &c.title).unwrap_or_default();
         if !placeholders.is_empty() {
@@ -2464,7 +2590,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             let Some(h) = &app.history else { return };
             ui.horizontal(|ui| find_box_right(ui, &mut app.find, &mut app.selection, &app.page, h));
             ui.add_space(8.0);
-            list(ui, &rows, &app.liked, h, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+            list(ui, &rows, &app.liked, h, true, plain, ListCtx { sel: &mut app.selection, find: &mut app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
         }
         LibTab::Uploads => {
             ui.horizontal(|ui| {
@@ -2493,7 +2619,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 ui.add_space(20.0);
                 ui.label(RichText::new(crate::tr!("nav-no-uploads")).color(theme::text_dim()));
             }
-            list(ui, &rows, &app.liked, up, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+            list(ui, &rows, &app.liked, up, true, plain, ListCtx { sel: &mut app.selection, find: &mut app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
         }
         LibTab::Downloads => {
             if super::offline_playlists::draw(app, ui, &rows) {
@@ -2548,7 +2674,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 ui.label(RichText::new(crate::tr!("nav-no-downloads")).color(theme::text_dim()));
                 return;
             }
-            list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+            list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &mut app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
         }
         LibTab::ToSort => super::suggest::page(app, ui, now),
         // Liked Music, and the songs saved to the library: kept like any playlist.
@@ -2579,7 +2705,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 });
                 ui.add_space(10.0);
             }
-            list(ui, &rows, &app.liked, liked, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+            list(ui, &rows, &app.liked, liked, true, plain, ListCtx { sel: &mut app.selection, find: &mut app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
             if more {
                 widgets::skeleton_rows(ui, now, 3);
             }
@@ -2692,7 +2818,7 @@ fn album_stars(ui: &mut Ui, stars: u8) -> Option<u8> {
 /// A smart playlist's songs, listed as any playlist's are.
 pub(super) fn song_list(app: &mut App, ui: &mut Ui, tracks: &[Track], now: f64) {
     let rows = Rows::new(app, now);
-    list(ui, &rows, &app.liked, tracks, true, |_, _| None, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+    list(ui, &rows, &app.liked, tracks, true, |_, _| None, ListCtx { sel: &mut app.selection, find: &mut app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
 }
 
 // ------------------------------------------------------------------ settings

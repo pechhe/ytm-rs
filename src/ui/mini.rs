@@ -1982,8 +1982,13 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let cy = top + 192.0;
     let cx = cr.center().x;
     let spos = pos2(cx - 104.0, cy);
-    if button(ui, spos, icon::SHUFFLE, 16.0, crate::tr!("ui-shuffle"), app.queue.shuffled()) {
+    let smart_shuf = app.smart_shuffle_active();
+    let shuf_label = if smart_shuf { crate::tr!("settings-smart-shuffle") } else { crate::tr!("ui-shuffle") };
+    if button(ui, spos, icon::SHUFFLE, 16.0, shuf_label, app.queue.shuffled()) {
         app.toggle_shuffle();
+    }
+    if smart_shuf {
+        widgets::icon_at(ui, spos + vec2(9.0, -8.0), icon::SPARKLES, 9.0, app.accent_color());
     }
     if app.queue.shuffled() {
         ui.painter().circle_filled(spos + vec2(0.0, 15.0), 2.0, app.accent_color());

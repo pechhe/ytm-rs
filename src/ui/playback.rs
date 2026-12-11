@@ -238,15 +238,25 @@ impl App {
         self.smart_mix();
     }
 
-    /// Smart shuffle: with shuffle on, a radio from the song playing, to mix into the
-    /// queue (see `Queue::mix_in`) when it comes.
+    /// Whether Spotify-style Smart Shuffle is actively mixing YTM recommendations into the queue.
+    pub(super) fn smart_shuffle_active(&self) -> bool {
+        self.queue.shuffled() && self.smart_shuffle
+    }
+
+    /// Smart shuffle: with shuffle on, ask YouTube Music's algorithm (playlist radio `RDAMPL`
+    /// when playing a playlist with a mix, otherwise track radio `RDAMVM`) for discovery tracks
+    /// to weave 1-in-3 into the shuffled queue (see `Queue::mix_in`).
     pub(super) fn smart_mix(&mut self) {
         if !self.smart_shuffle || !self.queue.shuffled() || self.jam.guest() {
             return;
         }
         let Some(t) = self.current().cloned() else { return };
+        let mix = match &self.queue_source {
+            Some(crate::model::Target::Playlist(pid)) => self.opened(pid).and_then(|o| o.c.mix.clone()),
+            _ => None,
+        };
         self.smart_seed = Some(t.id.clone());
-        self.backend.request(Req::Radio { song_of: self.song_of(&t), seed: t.id, smart: true, mix: None, ask: 0 });
+        self.backend.request(Req::Radio { song_of: self.song_of(&t), seed: t.id, smart: true, mix, ask: 0 });
     }
 
     /// The queue was replaced (`played`): its song starts.
@@ -1251,15 +1261,28 @@ impl App {
         self.audio.send(AudioCmd::SetPlayingFor { generation: self.generation, playing });
     }
 
-    /// The Shuffle button: on, or off putting the queue back in order (see `Queue::toggle_shuffle`).
+    /// Spotify-style 3-state Shuffle cycle: Off -> Shuffle -> Smart Shuffle (YTM discovery picks) -> Off.
     pub(super) fn toggle_shuffle(&mut self) {
         if self.jam.guest() {
             return self.toast(crate::tr!("jam-host-only-shuffle"));
         }
         // An order of the host's own, which By listener would undo.
         self.jam.order = super::jam::Order::Added;
-        self.queue.toggle_shuffle();
-        self.smart_mix();
+        if !self.queue.shuffled() {
+            // Off -> Normal Shuffle
+            self.smart_shuffle = false;
+            self.queue.toggle_shuffle();
+        } else if !self.smart_shuffle {
+            // Normal Shuffle -> Smart Shuffle (keeps current shuffled order and weaves in YTM picks)
+            self.smart_shuffle = true;
+            self.smart_mix();
+            self.toast("Smart Shuffle on — mixing in YouTube Music picks");
+            return;
+        } else {
+            // Smart Shuffle -> Off (restores playlist order & removes unplayed Smart Shuffle picks)
+            self.smart_shuffle = false;
+            self.queue.toggle_shuffle();
+        }
         // Waiting at the end for a playlist's next page, with songs after this one now.
         if !self.queue.at_end() && self.queue.fill.as_mut().is_some_and(|f| std::mem::take(&mut f.ran_out)) {
             return self.next();

@@ -445,6 +445,53 @@ public final class YTMClient: ObservableObject {
         return try await api.station(playlistId: radio.playlistId, videoId: radio.videoId, params: radio.params).map { Self.input($0) }
     }
 
+    /// Fetch fresh YouTube Music algorithm recommendations for Spotify-style Smart Shuffle,
+    /// seeded from the playlist's YTM mix (`RDAMPL`) and/or up to two seed songs (`RDAMVM`),
+    /// excluding every track already in the playlist or queue.
+    public func smartShufflePicks(
+        seeds: [TrackRecordDTO],
+        playlistId: String?,
+        excluding: Set<String>,
+        excludingKeys: Set<String>
+    ) async -> [TrackInputDTO] {
+        var seenIds = excluding
+        var seenKeys = excludingKeys
+        var picks: [TrackInputDTO] = []
+
+        func collect(_ raw: [YtmTrack]) {
+            for t in raw {
+                guard !t.videoId.isEmpty, !seenIds.contains(t.videoId) else { continue }
+                let key = "\(t.title.lowercased().trimmingCharacters(in: .whitespaces))|\(t.artist.lowercased().trimmingCharacters(in: .whitespaces))"
+                guard !seenKeys.contains(key) else { continue }
+                seenIds.insert(t.videoId)
+                seenKeys.insert(key)
+                picks.append(Self.input(t))
+            }
+        }
+
+        // 1. Try YouTube Music's Playlist Radio algorithm first when playing a YTM playlist.
+        if let pid = playlistId,
+           !pid.isEmpty,
+           pid != "LM",
+           !pid.hasPrefix("smart-"),
+           !pid.hasPrefix("listen-later") {
+            let radioId = pid.hasPrefix("RDAMPL") ? pid : "RDAMPL\(pid)"
+            if let plRadio = try? await api.station(playlistId: radioId, videoId: seeds.first?.video_id, params: nil) {
+                collect(plRadio)
+            }
+        }
+
+        // 2. Seed track radio (RDAMVM) from up to 2 songs in the playlist/queue for rich discovery.
+        let chosenSeeds = Array(seeds.filter { !$0.video_id.hasPrefix("file://") }.shuffled().prefix(2))
+        for seed in chosenSeeds where picks.count < 16 {
+            if let trackRadio = try? await api.station(playlistId: "RDAMVM\(seed.video_id)", videoId: seed.video_id, params: nil) {
+                collect(trackRadio)
+            }
+        }
+
+        return Array(picks.shuffled().prefix(16))
+    }
+
     /// Subscribes to an artist (their page's star), or stops. Whether YouTube Music made
     /// the change; when it didn't, a notice says so.
     public func setSubscribed(_ artist: YtmArtist, _ on: Bool) async -> Bool {

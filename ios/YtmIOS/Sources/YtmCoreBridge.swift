@@ -1424,5 +1424,8 @@ final class YtmQueue {
     /// 0 off, 1 all, 2 one.
     func setRepeat(_ mode: UInt8) { _ = ytm_core_queue_set_repeat(raw, mode) }
     /// "Next from" in `order` (indices into it, each once); "Next in queue" stays.
+    func appendToContext(_ contextId: String, _ tracks: [TrackInputDTO]) -> Bool {
+        contextId.withCString { cid in json(tracks) { ytm_core_queue_append_to_context_json(raw, cid, $0) } }
+    }
     func reorderAuto(_ order: [Int]) -> Bool { json(order) { ytm_core_queue_reorder_auto_json(raw, $0) } }
 }

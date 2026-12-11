@@ -429,12 +429,24 @@ struct NowPlayingView: View {
                 Haptics.selection()
                 player.toggleShuffle()
             } label: {
-                Image(systemName: "shuffle")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(player.shuffleEnabled ? Color.pink : .white)
-                    .frame(width: 44, height: 44)
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "shuffle")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(player.shuffleMode != .off ? Color.pink : .white)
+                    if player.shuffleMode == .smart {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Color.pink)
+                            .offset(x: 6, y: -5)
+                            .symbolEffect(.pulse, isActive: player.isLoadingSmartPicks)
+                    }
+                }
+                .frame(width: 44, height: 44)
             }
-            .accessibilityLabel(player.shuffleEnabled ? "Shuffle on" : "Shuffle off")
+            .accessibilityLabel(
+                player.shuffleMode == .smart ? "Smart Shuffle on" :
+                (player.shuffleMode == .normal ? "Shuffle on" : "Shuffle off")
+            )
             Spacer()
             Button {
                 Haptics.tap()
@@ -811,11 +823,19 @@ struct QueueSheet: View {
                 if !player.nextFrom.isEmpty {
                     Section {
                         ForEach(Array(player.nextFrom.enumerated()), id: \.element.id) { i, item in
-                            SongRow(track: item.track, origin: item.origin)
-                                .songRowActions(item.track.toInput(), from: item.origin, remove: { player.remove(nextFrom: i) }) {
-                                    player.jump(toNextFrom: i)
-                                    return nil
+                            HStack(spacing: 6) {
+                                SongRow(track: item.track, origin: item.origin)
+                                if player.isSmartPick(item.track.video_id) {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.pink)
+                                        .accessibilityLabel("Smart Shuffle pick")
                                 }
+                            }
+                            .songRowActions(item.track.toInput(), from: item.origin, remove: { player.remove(nextFrom: i) }) {
+                                player.jump(toNextFrom: i)
+                                return nil
+                            }
                         }
                     } header: {
                         if let name = player.contextName {

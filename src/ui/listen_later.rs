@@ -588,8 +588,16 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
                     for t in &playable_tracks {
                         acts.push(Action::Enqueue(t.clone()));
                     }
-                } else if let Some(target) = first_unloaded_album {
+                } else if let Some(target) = first_unloaded_album.clone() {
                     acts.push(Action::QueueCollection(target, false));
+                }
+            }
+            if !playable_tracks.is_empty() {
+                let all_dl = playable_tracks.iter().all(crate::downloads::is_listed);
+                let dl_label = if all_dl { crate::tr!("ui-downloaded") } else { crate::tr!("settings-download") };
+                let dl_icon = if all_dl { icon::CHECK } else { icon::DOWNLOAD };
+                if pill(ui, dl_label, Some(dl_icon), false).clicked() {
+                    acts.push(Action::DownloadMany(None, crate::tr!("listen-later-title").to_owned(), Some(playable_tracks.clone())));
                 }
             }
         });
