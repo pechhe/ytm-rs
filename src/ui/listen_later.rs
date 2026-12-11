@@ -546,62 +546,126 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     let mut acts: Vec<Action> = Vec::new();
     let mut toggle_expand: Option<String> = None;
 
-    // ---- Header ----
-    ui.label(RichText::new(crate::tr!("listen-later-title")).font(theme::bold(30.0)).color(theme::text()));
-    ui.add_space(4.0);
-    let summary = if total_unlistened == 0 && total_listened == 0 {
-        crate::tr!("listen-later-empty-sub").to_owned()
-    } else if total_listened == 0 {
-        crate::tr!("listen-later-summary-open", count = total_unlistened)
-    } else {
-        crate::tr!("listen-later-summary", open = total_unlistened, listened = total_listened)
-    };
-    ui.label(RichText::new(summary).font(theme::regular(14.0)).color(theme::text_dim()));
-
-    // Action pills when there is anything unlistened.
+    // ---- Playlist-style Hero Header (2×2 cover mosaic + title + unified action bar) ----
     let playable_tracks = collect_unlistened_tracks(&unlistened);
     let first_unloaded_album = unlistened
         .iter()
         .find(|i| i.kind == ListenLaterKind::Album && i.tracks.is_empty())
         .map(|i| Target::Album(i.item_id.clone()));
 
-    if !unlistened.is_empty() {
-        ui.add_space(14.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-            if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
-                if !playable_tracks.is_empty() {
-                    acts.push(Action::Play(playable_tracks.clone(), 0));
-                } else if let Some(target) = first_unloaded_album.clone() {
-                    acts.push(Action::PlayCollection(target, false));
-                }
+    let mut hero_covers: Vec<Vec<Thumb>> = Vec::new();
+    let mut seen_art: HashSet<String> = HashSet::new();
+    for item in items.iter().filter(|i| !i.is_listened()).chain(items.iter().filter(|i| i.is_listened())) {
+        if let Some(url) = item.art_url.as_deref().filter(|u| !u.is_empty())
+            && seen_art.insert(url.to_owned())
+        {
+            hero_covers.push(item_thumbs(Some(url)));
+            if hero_covers.len() == 4 {
+                break;
             }
-            if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
-                if !playable_tracks.is_empty() {
-                    acts.push(Action::Shuffle(playable_tracks.clone()));
-                } else if let Some(target) = first_unloaded_album.clone() {
-                    acts.push(Action::PlayCollection(target, true));
-                }
+        }
+    }
+
+    let look = &crate::preset::active();
+    ui.add_space(12.0);
+    ui.horizontal_top(|ui| {
+        let art_size = 184.0;
+        let (img, _) = ui.allocate_exact_size(Vec2::splat(art_size), Sense::hover());
+        let radius = theme::card_radius() + 2.0;
+        let [sy, sb, sa] = look.app.header_art_shadow.unwrap_or([0.0, 32.0, 0.42]);
+        widgets::soft_shadow(ui, img.translate(vec2(0.0, sy)), 10.0, sb, sa);
+        if hero_covers.len() >= 4 {
+            let half = art_size * 0.5;
+            let cells = [
+                Rect::from_min_size(img.min, Vec2::splat(half)),
+                Rect::from_min_size(pos2(img.min.x + half, img.min.y), Vec2::splat(half)),
+                Rect::from_min_size(pos2(img.min.x, img.min.y + half), Vec2::splat(half)),
+                Rect::from_min_size(pos2(img.min.x + half, img.min.y + half), Vec2::splat(half)),
+            ];
+            for (cell, thumbs) in cells.into_iter().zip(hero_covers.iter()) {
+                widgets::paint_cover(ui, cell, thumbs, 4.0, 1.0);
             }
-            if pill(ui, crate::tr!("ui-add-queue"), Some(icon::LIST_MUSIC), false).clicked() {
-                if !playable_tracks.is_empty() {
-                    for t in &playable_tracks {
-                        acts.push(Action::Enqueue(t.clone()));
+            ui.painter().rect_stroke(img, radius, egui::Stroke::new(1.0, theme::glass(0.16)), egui::StrokeKind::Inside);
+        } else if let Some(first) = hero_covers.first() {
+            widgets::paint_cover(ui, img, first, radius, 1.0);
+        } else {
+            ui.painter().rect_filled(img, radius, theme::with_alpha(accent, if theme::light() { 0.16 } else { 0.24 }));
+            super::shell::vgradient(
+                ui.painter(),
+                img,
+                theme::with_alpha(accent, if theme::light() { 0.22 } else { 0.34 }),
+                theme::with_alpha(theme::card(), 0.25),
+            );
+            icon_at(ui, img.center(), icon::LIST_CHECKS, 52.0, if theme::light() { theme::deepen(accent, theme::card(), 4.0) } else { Color32::WHITE });
+        }
+
+        ui.add_space(24.0);
+        ui.vertical(|ui| {
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new(crate::tr!("transfer-playlist").to_uppercase())
+                    .font(theme::semibold(12.0))
+                    .color(theme::text_dim()),
+            );
+            ui.label(
+                RichText::new(crate::tr!("listen-later-title"))
+                    .font(theme::weighted(look.app.header_title_weight, look.app.header_title_px.min(44.0)))
+                    .color(theme::text()),
+            );
+            ui.add_space(4.0);
+            let total_secs: u32 = playable_tracks.iter().filter_map(|t| t.duration).sum();
+            let base_summary = if total_unlistened == 0 && total_listened == 0 {
+                crate::tr!("listen-later-empty-sub").to_owned()
+            } else if total_listened == 0 {
+                crate::tr!("listen-later-summary-open", count = total_unlistened)
+            } else {
+                crate::tr!("listen-later-summary", open = total_unlistened, listened = total_listened)
+            };
+            let summary = if total_secs >= 60 {
+                format!("{base_summary} • {}", crate::tr!("transfer-minutes", count = total_secs / 60))
+            } else {
+                base_summary
+            };
+            ui.label(RichText::new(summary).font(theme::regular(14.0)).color(theme::text_dim()));
+
+            if !unlistened.is_empty() {
+                ui.add_space(16.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+                        if !playable_tracks.is_empty() {
+                            acts.push(Action::Play(playable_tracks.clone(), 0));
+                        } else if let Some(target) = first_unloaded_album.clone() {
+                            acts.push(Action::PlayCollection(target, false));
+                        }
                     }
-                } else if let Some(target) = first_unloaded_album.clone() {
-                    acts.push(Action::QueueCollection(target, false));
-                }
-            }
-            if !playable_tracks.is_empty() {
-                let all_dl = playable_tracks.iter().all(crate::downloads::is_listed);
-                let dl_label = if all_dl { crate::tr!("ui-downloaded") } else { crate::tr!("settings-download") };
-                let dl_icon = if all_dl { icon::CHECK } else { icon::DOWNLOAD };
-                if pill(ui, dl_label, Some(dl_icon), false).clicked() {
-                    acts.push(Action::DownloadMany(None, crate::tr!("listen-later-title").to_owned(), Some(playable_tracks.clone())));
-                }
+                    if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                        if !playable_tracks.is_empty() {
+                            acts.push(Action::Shuffle(playable_tracks.clone()));
+                        } else if let Some(target) = first_unloaded_album.clone() {
+                            acts.push(Action::PlayCollection(target, true));
+                        }
+                    }
+                    if !playable_tracks.is_empty() {
+                        let all_dl = playable_tracks.iter().all(crate::downloads::is_listed);
+                        let tip = if all_dl { crate::tr!("ui-downloaded") } else { crate::tr!("settings-download") };
+                        if widgets::download_circle(ui, all_dl, tip).clicked() {
+                            acts.push(Action::DownloadMany(None, crate::tr!("listen-later-title").to_owned(), Some(playable_tracks.clone())));
+                        }
+                    }
+                    if pill(ui, crate::tr!("ui-add-queue"), Some(icon::LIST_MUSIC), false).clicked() {
+                        if !playable_tracks.is_empty() {
+                            for t in &playable_tracks {
+                                acts.push(Action::Enqueue(t.clone()));
+                            }
+                        } else if let Some(target) = first_unloaded_album.clone() {
+                            acts.push(Action::QueueCollection(target, false));
+                        }
+                    }
+                });
             }
         });
-    }
+    });
 
     // Filter chips (only when both songs and albums are present).
     if has_songs && has_albums {

@@ -629,6 +629,7 @@ impl App {
     /// background art, lyrics and the queue's top-up follow it.
     fn show_playing(&mut self, shown: Track, from: Duration) {
         let _ = self.library_db.record_play(&shown);
+        self.track_dates_dirty = true;
         super::handoff::push_library_delta(self);
         Self::write_icloud_backup(&self.library_db);
         self.show_in_media(&shown);

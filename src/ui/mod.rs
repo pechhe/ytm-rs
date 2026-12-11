@@ -1005,6 +1005,9 @@ pub struct App {
     pub(super) smart_ui: smart_playlists::SmartPlaylistsState,
     pub(super) album_ui: album_lists::AlbumListsState,
     pub(super) listen_later: listen_later::ListenLaterState,
+    pub(super) track_dates: std::sync::Arc<find::TrackDateIndex>,
+    pub(super) track_dates_dirty: bool,
+    track_dates_version: u64,
     /// Playlists to sort liked songs into, and what's suggested for them.
     pub(super) suggest: suggest::Suggest,
     /// Songs loved (the heart's second click): liked, and marked here.
@@ -1593,6 +1596,9 @@ impl App {
             smart_ui: smart_playlists::SmartPlaylistsState::new(&library_db),
             album_ui: Default::default(),
             listen_later: listen_later::ListenLaterState::default(),
+            track_dates: std::sync::Arc::new(find::TrackDateIndex::default()),
+            track_dates_dirty: true,
+            track_dates_version: 0,
             suggest,
             library_db,
             radio,
@@ -2420,6 +2426,12 @@ impl eframe::App for App {
         self.sync_scrobbles();
         listen_later::sync_index(self, ctx);
         listen_later::sync_playback(self);
+        if self.track_dates_dirty {
+            self.track_dates_version = self.track_dates_version.wrapping_add(1);
+            self.track_dates = std::sync::Arc::new(find::TrackDateIndex::from_db(&self.library_db, self.track_dates_version));
+            self.track_dates_dirty = false;
+        }
+        ctx.data_mut(|d| d.insert_temp(find::TrackDateIndex::id(), self.track_dates.clone()));
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
         let np = widgets::NowPlaying {

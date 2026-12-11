@@ -1698,12 +1698,82 @@ pub fn equalizer_shown(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(equalizer_id())).is_some_and(|f| f + 1 >= now)
 }
 
+/// Shared horizontal column positions for `track_row` and `sticky_sort_header`
+/// so headers align pixel-for-pixel with every row at every window width.
+pub struct TrackCols {
+    pub title_w: f32,
+    pub album_x: Option<f32>,
+    pub plays_x: Option<f32>,
+    pub added_x: Option<f32>,
+    pub played_x: Option<f32>,
+}
+
+pub fn track_col_layout(x: f32, text_right: f32, show_album: bool, plays_col: bool, show_dates: bool) -> TrackCols {
+    let avail = (text_right - x).max(120.0);
+    if show_dates && !plays_col {
+        if avail > 700.0 && show_album {
+            return TrackCols {
+                title_w: avail * 0.36,
+                album_x: Some(x + avail * 0.38),
+                plays_x: None,
+                added_x: Some(x + avail * 0.63),
+                played_x: Some(x + avail * 0.81),
+            };
+        }
+        if avail > 540.0 {
+            return TrackCols {
+                title_w: avail * 0.44,
+                album_x: show_album.then_some(x + avail * 0.46),
+                plays_x: None,
+                added_x: (!show_album).then_some(x + avail * 0.56),
+                played_x: Some(x + avail * 0.78),
+            };
+        }
+        return TrackCols { title_w: avail, album_x: None, plays_x: None, added_x: None, played_x: None };
+    }
+    let wide = avail > 520.0;
+    let (title_w, plays_x, album_x) = match (wide, show_album, plays_col) {
+        (true, true, true) => (avail * 0.45, Some(x + avail * 0.82), Some(x + avail * 0.5)),
+        (true, true, false) => (avail * 0.55, None, Some(x + avail * 0.6)),
+        (true, false, true) => (avail * 0.78, Some(x + avail * 0.82), None),
+        _ => (avail, None, None),
+    };
+    TrackCols { title_w, album_x, plays_x, added_x: None, played_x: None }
+}
+
+/// Compact 38×38 circular download button for playlist / album headers:
+/// shows a Spotify-style green circle with a checkmark when downloaded, or a clean circular
+/// download icon button when not yet downloaded.
+pub fn download_circle(ui: &mut Ui, downloaded: bool, tip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+    let resp = named(resp, tip).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("dl-circle"), resp.hovered() || resp.has_focus(), 0.14);
+    let c = rect.center();
+    let r = 17.5 + h * 1.0;
+    if downloaded {
+        let green = if theme::light() { Color32::from_rgb(22, 168, 74) } else { Color32::from_rgb(30, 215, 96) };
+        ui.painter().circle_filled(c, r, green);
+        let check_col = if theme::light() { Color32::WHITE } else { Color32::from_rgb(10, 14, 12) };
+        icon_at(ui, c, icon::CHECK, 16.0, check_col);
+    } else {
+        let bg = theme::lerp_color(theme::glass(0.08), theme::glass(0.18), h);
+        ui.painter().circle_filled(c, r, bg);
+        ui.painter().circle_stroke(c, r, egui::Stroke::new(1.0, theme::glass(0.18 + h * 0.14)));
+        let ink = theme::lerp_color(theme::text_dim(), theme::text(), h);
+        icon_at(ui, c, icon::DOWNLOAD, 16.0, ink);
+    }
+    focus_ring(ui, &resp, rect, r);
+    resp
+}
+
 pub struct RowOpts {
     pub number: Option<usize>,
     pub show_album: bool,
     /// Leave room for a plays column, whether or not this song has a count: set for a
     /// whole list, so its album and plays columns line up from row to row.
     pub plays_col: bool,
+    /// Show Date added & Last played columns when wide enough (playlists & library lists).
+    pub show_dates: bool,
     pub current: bool,
     pub playing: bool,
     pub accent: Color32,
@@ -1876,17 +1946,11 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let right = rect.right() - 41.0 - rl.pad;
     let dim = theme::with_alpha(theme::text_dim(), rl.byline_alpha * opacity);
     let text_right = right - dur_w - rating_w;
-    let avail = text_right - x;
-    let wide = avail > 520.0;
     // Album rows (numbered) are just song name and plays; other rows are
-    // title + artists, then album, then plays when there's room.
+    // title + artists, album, optional Date added / Last played, or plays.
     let album_row = o.number.is_some();
-    let (title_w, plays_x, album_x) = match (wide, o.show_album, o.plays_col) {
-        (true, true, true) => (avail * 0.45, Some(x + avail * 0.82), Some(x + avail * 0.5)),
-        (true, true, false) => (avail * 0.55, None, Some(x + avail * 0.6)),
-        (true, false, true) => (avail * 0.78, Some(x + avail * 0.82), None),
-        _ => (avail, None, None),
-    };
+    let cols = track_col_layout(x, text_right, o.show_album, o.plays_col, o.show_dates && !album_row);
+    let (title_w, plays_x, album_x, added_x, played_x) = (cols.title_w, cols.plays_x, cols.album_x, cols.added_x, cols.played_x);
     let plays = t.plays.map(|n| crate::tr!("status-plays", count = n, shown = crate::i18n::decimal(&crate::backend::compact(n))));
     // On light pages the accent is deepened against the page, not the playing row's darker
     // fill: a pale one fell to 2:1 there.
@@ -1938,7 +2002,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), dim);
     }
     if let (Some(ax), Some(album)) = (album_x, &disp.album) {
-        let w = plays_x.unwrap_or(text_right) - ax - 10.0;
+        let next_col = added_x.or(played_x).or(plays_x).unwrap_or(text_right);
+        let w = (next_col - ax - 10.0).max(40.0);
         let album_color = theme::with_alpha(theme::text_dim(), opacity);
         let g = galley(ui, &album.name, theme::regular(13.5), album_color, w);
         let ar = Rect::from_min_size(pos2(ax, cy - 9.0), g.size());
@@ -1955,6 +2020,24 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
             }
         }
         tip_if_elided(ui, ar, &g, &album.name);
+    }
+    if added_x.is_some() || played_x.is_some() {
+        let date_idx = super::find::date_index(ui.ctx());
+        let now_unix = date_idx.as_ref().map_or(0, |d| d.now_unix);
+        if let Some(dx) = added_x {
+            let text = date_idx
+                .as_ref()
+                .and_then(|d| d.added_at(&t.id))
+                .map_or_else(|| "—".to_owned(), |ts| super::find::fmt_short_date(ts, now_unix));
+            ui.painter().text(pos2(dx, cy), Align2::LEFT_CENTER, text, theme::regular(12.5), dim);
+        }
+        if let Some(lx) = played_x {
+            let text = date_idx
+                .as_ref()
+                .and_then(|d| d.last_played_at(&t.id))
+                .map_or_else(|| "—".to_owned(), |ts| super::find::fmt_short_date(ts, now_unix));
+            ui.painter().text(pos2(lx, cy), Align2::LEFT_CENTER, text, theme::regular(12.5), dim);
+        }
     }
     if let Some(rating) = rating {
         // The heart goes not liked -> liked -> loved -> not liked, a click at a time.

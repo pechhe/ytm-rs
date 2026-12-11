@@ -3,8 +3,10 @@
 //! removing. Explicit songs, when hidden, are left out here too.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
 
@@ -34,6 +36,14 @@ pub enum Sort {
     ArtistDesc,
     Album,
     AlbumDesc,
+    /// Date added: oldest first.
+    DateAdded,
+    /// Date added: newest first.
+    DateAddedDesc,
+    /// Last played: oldest first.
+    LastPlayed,
+    /// Last played: newest first.
+    LastPlayedDesc,
     /// Shortest first.
     Duration,
     /// Longest first.
@@ -49,39 +59,156 @@ pub enum SortCol {
     Title,
     Artist,
     Album,
+    DateAdded,
+    LastPlayed,
     Duration,
 }
 
 impl Sort {
-    /// Click a column header: sorts ascending on first click, flips ascending/descending on repeat.
+    /// Click a column header: 3-state cycle — Ascending -> Descending -> Sort off (Default).
     pub fn toggle_column(self, col: SortCol, newest_first: bool) -> Self {
         match col {
             SortCol::Order => match self {
                 Self::Default if newest_first => Self::Reversed,
                 _ => Self::Default,
             },
-            SortCol::Title => if self == Self::Title { Self::TitleDesc } else { Self::Title },
-            SortCol::Artist => if self == Self::Artist { Self::ArtistDesc } else { Self::Artist },
-            SortCol::Album => if self == Self::Album { Self::AlbumDesc } else { Self::Album },
-            SortCol::Duration => if self == Self::Duration { Self::DurationDesc } else { Self::Duration },
+            SortCol::Title => match self {
+                Self::Title => Self::TitleDesc,
+                Self::TitleDesc => Self::Default,
+                _ => Self::Title,
+            },
+            SortCol::Artist => match self {
+                Self::Artist => Self::ArtistDesc,
+                Self::ArtistDesc => Self::Default,
+                _ => Self::Artist,
+            },
+            SortCol::Album => match self {
+                Self::Album => Self::AlbumDesc,
+                Self::AlbumDesc => Self::Default,
+                _ => Self::Album,
+            },
+            SortCol::DateAdded => match self {
+                Self::DateAdded => Self::DateAddedDesc,
+                Self::DateAddedDesc => Self::Default,
+                _ => Self::DateAdded,
+            },
+            SortCol::LastPlayed => match self {
+                Self::LastPlayed => Self::LastPlayedDesc,
+                Self::LastPlayedDesc => Self::Default,
+                _ => Self::LastPlayed,
+            },
+            SortCol::Duration => match self {
+                Self::Duration => Self::DurationDesc,
+                Self::DurationDesc => Self::Default,
+                _ => Self::Duration,
+            },
         }
     }
 
-    /// Which column header is currently active and whether it is ascending (true = ▲, false = ▼).
-    pub fn column(self, newest_first: bool) -> (SortCol, bool) {
+    /// Which column header is actively sorted and whether it is ascending (true = ▲, false = ▼).
+    /// Returns `None` when sort is off (`Default`).
+    pub fn column(self, newest_first: bool) -> Option<(SortCol, bool)> {
         match self {
-            Self::Default => (SortCol::Order, !newest_first),
-            Self::Reversed => (SortCol::Order, newest_first),
-            Self::Title => (SortCol::Title, true),
-            Self::TitleDesc => (SortCol::Title, false),
-            Self::Artist => (SortCol::Artist, true),
-            Self::ArtistDesc => (SortCol::Artist, false),
-            Self::Album => (SortCol::Album, true),
-            Self::AlbumDesc => (SortCol::Album, false),
-            Self::Duration => (SortCol::Duration, true),
-            Self::DurationDesc => (SortCol::Duration, false),
+            Self::Default => None,
+            Self::Reversed => Some((SortCol::Order, newest_first)),
+            Self::Title => Some((SortCol::Title, true)),
+            Self::TitleDesc => Some((SortCol::Title, false)),
+            Self::Artist => Some((SortCol::Artist, true)),
+            Self::ArtistDesc => Some((SortCol::Artist, false)),
+            Self::Album => Some((SortCol::Album, true)),
+            Self::AlbumDesc => Some((SortCol::Album, false)),
+            Self::DateAdded => Some((SortCol::DateAdded, true)),
+            Self::DateAddedDesc => Some((SortCol::DateAdded, false)),
+            Self::LastPlayed => Some((SortCol::LastPlayed, true)),
+            Self::LastPlayedDesc => Some((SortCol::LastPlayed, false)),
+            Self::Duration => Some((SortCol::Duration, true)),
+            Self::DurationDesc => Some((SortCol::Duration, false)),
         }
     }
+}
+
+/// Fast per-frame index of track timestamps from `library_db`:
+/// `video_id -> (date_added_unix, last_played_unix)`.
+#[derive(Clone, Default)]
+pub struct TrackDateIndex {
+    pub dates: HashMap<String, (Option<i64>, Option<i64>)>,
+    pub version: u64,
+    pub now_unix: i64,
+}
+
+impl TrackDateIndex {
+    pub fn id() -> egui::Id {
+        egui::Id::unique("track-date-index")
+    }
+
+    pub fn from_db(db: &crate::library_db::LibraryDb, version: u64) -> Self {
+        let now_unix = crate::library_db::now_unix();
+        let mut dates = HashMap::new();
+        if let Ok(all) = db.all_tracks() {
+            for t in all {
+                let added = t.liked_at.or((t.first_seen_at > 0).then_some(t.first_seen_at));
+                dates.insert(t.video_id, (added, t.last_played_at));
+            }
+        }
+        Self { dates, version, now_unix }
+    }
+
+    pub fn added_at(&self, video_id: &str) -> Option<i64> {
+        self.dates.get(video_id).and_then(|(a, _)| *a)
+    }
+
+    pub fn last_played_at(&self, video_id: &str) -> Option<i64> {
+        self.dates.get(video_id).and_then(|(_, lp)| *lp)
+    }
+}
+
+/// Look up the published `TrackDateIndex` from `egui::Context`.
+pub fn date_index(ctx: &egui::Context) -> Option<Arc<TrackDateIndex>> {
+    ctx.data(|d| d.get_temp::<Arc<TrackDateIndex>>(TrackDateIndex::id()))
+}
+
+/// Concise human-readable relative/calendar date for table columns ("3d ago", "Mar 14", "Nov 2024").
+pub fn fmt_short_date(ts: i64, now: i64) -> String {
+    if ts <= 0 {
+        return "—".to_owned();
+    }
+    let delta = now.saturating_sub(ts);
+    if delta < 60 {
+        return "Just now".to_owned();
+    }
+    if delta < 3600 {
+        return format!("{}m ago", delta / 60);
+    }
+    if delta < 86_400 {
+        return format!("{}h ago", delta / 3600);
+    }
+    if delta < 7 * 86_400 {
+        return format!("{}d ago", delta / 86_400);
+    }
+    let (y, m, d) = civil_from_unix(ts);
+    let (ny, _, _) = civil_from_unix(now);
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mon = MONTHS.get((m.saturating_sub(1)) as usize).copied().unwrap_or("");
+    if y == ny {
+        format!("{mon} {d}")
+    } else {
+        format!("{mon} {y}")
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (UTC calendar date from Unix seconds).
+fn civil_from_unix(ts: i64) -> (i32, u32, u32) {
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m, d)
 }
 
 /// What's being looked for, in one list at a time: another list starts empty. Sorts
@@ -106,6 +233,7 @@ struct Memo {
     hide_explicit: bool,
     sort: Sort,
     list: ListKey,
+    dates_version: u64,
     rows: Vec<usize>,
 }
 
@@ -125,31 +253,43 @@ impl ListFind {
     /// The rows of `tracks` to show on `page`, in the order shown; `None` when it's
     /// neither narrowed nor sorted.
     pub fn rows(&self, page: &Page, tracks: &[Track]) -> Option<Vec<usize>> {
+        self.rows_with_dates(page, tracks, None)
+    }
+
+    pub fn rows_with_dates(&self, page: &Page, tracks: &[Track], dates: Option<&TrackDateIndex>) -> Option<Vec<usize>> {
         let asked = if self.page.as_ref() == Some(page) { self.query.as_str() } else { "" };
         let sort = self.sort(page);
         if asked.trim().is_empty() && sort == Sort::Default && !(self.hide_explicit && tracks.iter().any(|t| t.explicit)) {
             return None;
         }
         let list = list_key(tracks);
+        let dates_version = dates.map_or(0, |d| d.version);
         let mut memo = self.memo.borrow_mut();
-        if let Some(m) = memo.as_ref().filter(|m| m.query == asked && m.hide_explicit == self.hide_explicit && m.sort == sort && m.list == list) {
+        if let Some(m) = memo.as_ref().filter(|m| {
+            m.query == asked && m.hide_explicit == self.hide_explicit && m.sort == sort && m.list == list && m.dates_version == dates_version
+        }) {
             return Some(m.rows.clone());
         }
         let query = fold(asked);
         let words: Vec<&str> = query.split_whitespace().collect();
         let mut rows: Vec<usize> = tracks.iter().enumerate().filter(|(_, t)| !(self.hide_explicit && t.explicit) && matches(t, &words)).map(|(i, _)| i).collect();
-        sort_rows(&mut rows, tracks, sort);
-        *memo = Some(Memo { query: asked.to_owned(), hide_explicit: self.hide_explicit, sort, list, rows: rows.clone() });
+        sort_rows(&mut rows, tracks, sort, dates);
+        *memo = Some(Memo { query: asked.to_owned(), hide_explicit: self.hide_explicit, sort, list, dates_version, rows: rows.clone() });
         Some(rows)
     }
 
     /// All of `tracks` in the order `page` sorts them, for its Play button; `None` when
     /// it isn't sorted.
+    #[cfg(test)]
     pub fn sorted(&self, page: &Page, tracks: &[Track]) -> Option<Vec<usize>> {
+        self.sorted_with_dates(page, tracks, None)
+    }
+
+    pub fn sorted_with_dates(&self, page: &Page, tracks: &[Track], dates: Option<&TrackDateIndex>) -> Option<Vec<usize>> {
         let sort = self.sort(page);
         (sort != Sort::Default).then(|| {
             let mut rows: Vec<usize> = (0..tracks.len()).collect();
-            sort_rows(&mut rows, tracks, sort);
+            sort_rows(&mut rows, tracks, sort, dates);
             rows
         })
     }
@@ -297,12 +437,28 @@ fn list_id(page: &Page) -> Option<String> {
 
 /// Put `rows` of `tracks` in `sort`'s order. Each song's key is made once, and songs
 /// alike keep the list's own order. Songs without an artist, album or length go last.
-fn sort_rows(rows: &mut [usize], tracks: &[Track], sort: Sort) {
+fn sort_rows(rows: &mut [usize], tracks: &[Track], sort: Sort, dates: Option<&TrackDateIndex>) {
     match sort {
         Sort::Default => {}
         Sort::Reversed => rows.reverse(),
         Sort::Duration => rows.sort_by_key(|&i| (tracks[i].duration.is_none(), tracks[i].duration.unwrap_or(u32::MAX))),
         Sort::DurationDesc => rows.sort_by_key(|&i| (tracks[i].duration.is_none(), std::cmp::Reverse(tracks[i].duration.unwrap_or(0)))),
+        Sort::DateAdded => rows.sort_by_key(|&i| {
+            let ts = dates.and_then(|d| d.added_at(&tracks[i].id));
+            (ts.is_none(), ts.unwrap_or(i64::MAX))
+        }),
+        Sort::DateAddedDesc => rows.sort_by_key(|&i| {
+            let ts = dates.and_then(|d| d.added_at(&tracks[i].id));
+            (ts.is_none(), std::cmp::Reverse(ts.unwrap_or(i64::MIN)))
+        }),
+        Sort::LastPlayed => rows.sort_by_key(|&i| {
+            let ts = dates.and_then(|d| d.last_played_at(&tracks[i].id));
+            (ts.is_none(), ts.unwrap_or(i64::MAX))
+        }),
+        Sort::LastPlayedDesc => rows.sort_by_key(|&i| {
+            let ts = dates.and_then(|d| d.last_played_at(&tracks[i].id));
+            (ts.is_none(), std::cmp::Reverse(ts.unwrap_or(i64::MIN)))
+        }),
         Sort::TitleDesc => rows.sort_by_cached_key(|&i| std::cmp::Reverse(fold(&tracks[i].title))),
         Sort::ArtistDesc => rows.sort_by_cached_key(|&i| {
             let t = &tracks[i];
@@ -365,18 +521,21 @@ mod tests {
 
     /// The playlist picker's search: each word anywhere in the name, case and accents aside.
     #[test]
-    fn column_header_toggle_flips_direction_and_sorts_descending() {
+    fn column_header_toggle_cycles_asc_desc_off() {
         use super::SortCol;
-        assert_eq!(Sort::Default.toggle_column(SortCol::Order, true), Sort::Reversed);
-        assert_eq!(Sort::Reversed.toggle_column(SortCol::Order, true), Sort::Default);
+        assert_eq!(Sort::Default.column(true), None);
         assert_eq!(Sort::Default.toggle_column(SortCol::Title, true), Sort::Title);
         assert_eq!(Sort::Title.toggle_column(SortCol::Title, true), Sort::TitleDesc);
-        assert_eq!(Sort::Default.toggle_column(SortCol::Artist, true), Sort::Artist);
-        assert_eq!(Sort::Artist.toggle_column(SortCol::Artist, true), Sort::ArtistDesc);
-        assert_eq!(Sort::Default.toggle_column(SortCol::Album, true), Sort::Album);
-        assert_eq!(Sort::Album.toggle_column(SortCol::Album, true), Sort::AlbumDesc);
-        assert_eq!(Sort::Default.toggle_column(SortCol::Duration, true), Sort::Duration);
-        assert_eq!(Sort::Duration.toggle_column(SortCol::Duration, true), Sort::DurationDesc);
+        assert_eq!(Sort::TitleDesc.toggle_column(SortCol::Title, true), Sort::Default);
+        assert_eq!(Sort::Default.toggle_column(SortCol::DateAdded, false), Sort::DateAdded);
+        assert_eq!(Sort::DateAdded.toggle_column(SortCol::DateAdded, false), Sort::DateAddedDesc);
+        assert_eq!(Sort::DateAddedDesc.toggle_column(SortCol::DateAdded, false), Sort::Default);
+        assert_eq!(Sort::Default.toggle_column(SortCol::LastPlayed, false), Sort::LastPlayed);
+        assert_eq!(Sort::LastPlayed.toggle_column(SortCol::LastPlayed, false), Sort::LastPlayedDesc);
+        assert_eq!(Sort::LastPlayedDesc.toggle_column(SortCol::LastPlayed, false), Sort::Default);
+        assert_eq!(Sort::Default.toggle_column(SortCol::Duration, false), Sort::Duration);
+        assert_eq!(Sort::Duration.toggle_column(SortCol::Duration, false), Sort::DurationDesc);
+        assert_eq!(Sort::DurationDesc.toggle_column(SortCol::Duration, false), Sort::Default);
     }
 
     #[test]

@@ -129,6 +129,7 @@ impl Rows {
             number,
             show_album,
             plays_col: t.plays.is_some(),
+            show_dates: false,
             current: self.current.is(&t.id),
             playing: self.playing,
             accent: self.accent,
@@ -229,14 +230,15 @@ fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Tra
         if active.is_some() {
             acts.push(Action::TogglePlay);
         } else if !tracks.is_empty() {
-            acts.push(play_all(find, page, tracks));
+            acts.push(play_all(ui.ctx(), find, page, tracks));
         }
     }
 }
 
 /// A list's Play button: all of it from the top, in the order it's sorted on `page`.
-fn play_all(find: &ListFind, page: &Page, tracks: &[Track]) -> Action {
-    match find.sorted(page, tracks) {
+fn play_all(ctx: &egui::Context, find: &ListFind, page: &Page, tracks: &[Track]) -> Action {
+    let dates = super::find::date_index(ctx);
+    match find.sorted_with_dates(page, tracks, dates.as_deref()) {
         Some(order) => Action::PlayFound(order.iter().map(|&i| tracks[i].clone()).collect(), 0),
         None => Action::Play(tracks.to_vec(), 0),
     }
@@ -322,10 +324,12 @@ struct ListCtx<'a> {
 #[allow(clippy::too_many_arguments)]
 fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], show_album: bool, number: impl Fn(usize, &Track) -> Option<usize>, cx: ListCtx, acts: &mut Vec<Action>) {
     let ListCtx { sel, find, drag, movable, page, own } = cx;
-    let shown = find.rows(page, tracks);
+    let dates = super::find::date_index(ui.ctx());
+    let shown = find.rows_with_dates(page, tracks, dates.as_deref());
     let selecting = sel.on(page);
     let mods = ui.input(|i| i.modifiers);
     let plays_col = tracks.iter().any(|t| t.plays.is_some());
+    let show_dates = !plays_col && !sort_options(page).is_empty();
     // Only the whole list in its own order has an order to change. Hidden explicit songs
     // aside: rows are dragged among the ones on show, then counted back in the whole list.
     let reordered = find.reordered(page);
@@ -349,6 +353,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
                 selected: selecting.then(|| sel.rows.contains(&i)),
                 remove: own.then_some(i),
                 plays_col,
+                show_dates,
                 ..rows.opts(liked, t, number(i, t), show_album)
             };
             if arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
@@ -373,14 +378,14 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
         acts.push(Action::PlaylistMove { from: whole(d.from), gap: whole(d.gap), id: d.id });
     }
     if let Some(slot) = head_slot {
-        sticky_sort_header(ui, slot, find, page, show_album, plays_col, selecting, rows.accent);
+        sticky_sort_header(ui, slot, find, page, show_album, plays_col, show_dates, selecting, rows.accent);
     }
 }
 
 /// Frozen, clickable table column headers aligned pixel-for-pixel with `track_row`.
 /// Stays pinned at the top edge of the scroll viewport while scrolling through long lists.
 #[allow(clippy::too_many_arguments)]
-fn sticky_sort_header(ui: &mut Ui, slot: Rect, find: &mut ListFind, page: &Page, show_album: bool, plays_col: bool, selecting: bool, accent: Color32) {
+fn sticky_sort_header(ui: &mut Ui, slot: Rect, find: &mut ListFind, page: &Page, show_album: bool, plays_col: bool, show_dates: bool, selecting: bool, accent: Color32) {
     use super::find::SortCol;
     let clip = ui.clip_rect();
     if clip.bottom() <= slot.top() {
@@ -417,10 +422,10 @@ fn sticky_sort_header(ui: &mut Ui, slot: Rect, find: &mut ListFind, page: &Page,
         _ => ("#", false),
     };
     let cur = find.sort(page);
-    let (active_col, asc) = cur.column(newest_first);
+    let active_sort = cur.column(newest_first);
     let cy = rect.center().y;
 
-    // Match `track_row` exact horizontal geometry.
+    // Match `track_row` exact horizontal geometry via shared `track_col_layout`.
     let lead_x = rect.left() + rl.pad + if selecting { 30.0 } else { 0.0 };
     let cover_w = rl.thumb_px + 14.0;
     let x = lead_x + cover_w;
@@ -428,19 +433,14 @@ fn sticky_sort_header(ui: &mut Ui, slot: Rect, find: &mut ListFind, page: &Page,
     let dur_w = 56.0;
     let rating_w = 40.0;
     let text_right = right - dur_w - rating_w;
-    let avail = (text_right - x).max(120.0);
-    let wide = avail > 520.0;
-    let album_x = if wide && show_album {
-        Some(if plays_col { x + avail * 0.5 } else { x + avail * 0.6 })
-    } else {
-        None
-    };
+    let cols = widgets::track_col_layout(x, text_right, show_album, plays_col, show_dates);
 
     let mut draw_col = |id_salt: &str, label: &str, col: SortCol, hit: Rect, align_right: bool, tooltip: &str| {
         let resp = ui.interact(hit, ui.scope_id().with(("col-head", id_salt, page)), Sense::click())
             .on_hover_text(tooltip)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let active = active_col == col;
+        let active_dir = active_sort.filter(|(c, _)| *c == col).map(|(_, asc)| asc);
+        let active = active_dir.is_some();
         let color = if active {
             if light { theme::deepen(accent, theme::card(), 4.5) } else { accent }
         } else if resp.hovered() {
@@ -448,7 +448,11 @@ fn sticky_sort_header(ui: &mut Ui, slot: Rect, find: &mut ListFind, page: &Page,
         } else {
             theme::with_alpha(theme::text_dim(), 0.85)
         };
-        let arrow = if active { if asc { " ▲" } else { " ▼" } } else { "" };
+        let arrow = match active_dir {
+            Some(true) => " ▲",
+            Some(false) => " ▼",
+            None => "",
+        };
         let text = format!("{label}{arrow}");
         let font = if active { theme::semibold(12.0) } else { theme::regular(12.0) };
         let (pos, align) = if align_right {
@@ -485,12 +489,26 @@ fn sticky_sort_header(ui: &mut Ui, slot: Rect, find: &mut ListFind, page: &Page,
     draw_col("artist", crate::tr!("ui-artist"), SortCol::Artist, artist_hit, false, crate::tr!("ui-artist"));
 
     // 3. Album column (when wide & shown)
-    if let Some(ax) = album_x {
-        let album_hit = Rect::from_min_max(pos2(ax, rect.top()), pos2((ax + 120.0).min(text_right), rect.bottom()));
+    if let Some(ax) = cols.album_x {
+        let max_x = cols.added_x.or(cols.played_x).unwrap_or(text_right) - 8.0;
+        let album_hit = Rect::from_min_max(pos2(ax, rect.top()), pos2((ax + 110.0).min(max_x), rect.bottom()));
         draw_col("album", crate::tr!("ui-album"), SortCol::Album, album_hit, false, crate::tr!("ui-album"));
     }
 
-    // 4. Duration column (right-aligned directly over track durations)
+    // 4. Date added column
+    if let Some(dx) = cols.added_x {
+        let max_x = cols.played_x.unwrap_or(text_right) - 6.0;
+        let added_hit = Rect::from_min_max(pos2(dx, rect.top()), pos2((dx + 108.0).min(max_x), rect.bottom()));
+        draw_col("date-added", "Date added", SortCol::DateAdded, added_hit, false, "Sort by date added (Asc → Desc → Off)");
+    }
+
+    // 5. Last played column
+    if let Some(lx) = cols.played_x {
+        let played_hit = Rect::from_min_max(pos2(lx, rect.top()), pos2((lx + 108.0).min(text_right), rect.bottom()));
+        draw_col("last-played", "Last played", SortCol::LastPlayed, played_hit, false, "Sort by last played (Asc → Desc → Off)");
+    }
+
+    // 6. Duration column (right-aligned directly over track durations)
     let dur_hit = Rect::from_min_max(pos2(right - 76.0, rect.top()), pos2(right, rect.bottom()));
     draw_col("duration", crate::tr!("ui-duration"), SortCol::Duration, dur_hit, true, crate::tr!("ui-duration"));
 }
@@ -643,7 +661,8 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
     }
     let Some((tracks, own)) = selectable(app, page) else { return };
     // With a list narrowed by find, "all" is what's on show.
-    let shown = app.find.rows(page, tracks);
+    let dates = super::find::date_index(ctx);
+    let shown = app.find.rows_with_dates(page, tracks, dates.as_deref());
     let n = shown.as_ref().map_or(tracks.len(), Vec::len);
     // In the order on screen.
     let picked: Vec<Track> = match &shown {
@@ -1674,9 +1693,9 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                             acts.push(Action::CancelDownload(id.to_owned()));
                         }
                     } else if downloaded {
-                        let tip = if c.is_show() { tr!("ui-all-episodes-downloaded") } else { tr!("ui-all-downloaded") };
-                        pill(ui, crate::tr!("ui-downloaded"), Some(icon::CHECK), false).on_hover_text(tip);
-                    } else if !tracks.is_empty() && pill(ui, crate::tr!("settings-download"), Some(icon::DOWNLOAD), false).clicked() {
+                        let tip = format!("{} — {}", crate::tr!("ui-downloaded"), if c.is_show() { tr!("ui-all-episodes-downloaded") } else { tr!("ui-all-downloaded") });
+                        widgets::download_circle(ui, true, &tip);
+                    } else if !tracks.is_empty() && widgets::download_circle(ui, false, crate::tr!("settings-download")).clicked() {
                         // A whole list goes as it is; a partial one is fetched in full by the backend.
                         acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
                     }
@@ -2147,7 +2166,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             } else if let Some(full) = full {
                 acts.push(Action::PlayCollection(full, false));
             } else if !header_tracks.is_empty() {
-                acts.push(play_all(&app.find, &app.page, &header_tracks));
+                acts.push(play_all(ui.ctx(), &app.find, &app.page, &header_tracks));
             }
         }
         if let Some(first) = header_tracks.first()
@@ -2629,7 +2648,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             ui.horizontal(|ui| {
                 if !songs.is_empty() {
                     if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
-                        app.actions.push(play_all(&app.find, &app.page, songs));
+                        app.actions.push(play_all(ui.ctx(), &app.find, &app.page, songs));
                     }
                     if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                         app.actions.push(Action::Shuffle(songs.clone()));
@@ -2695,7 +2714,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             if !liked.is_empty() {
                 ui.horizontal(|ui| {
                     if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
-                        app.actions.push(play_all(&app.find, &app.page, liked));
+                        app.actions.push(play_all(ui.ctx(), &app.find, &app.page, liked));
                     }
                     if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                         app.actions.push(Action::Shuffle(liked.clone()));
