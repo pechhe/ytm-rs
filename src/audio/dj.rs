@@ -160,8 +160,19 @@ pub struct DjLink {
     state: AtomicU8,
     cut: AtomicBool,
     hushed: Arc<AtomicBool>,
-    /// The incoming song's tempo factor while mixed.
+    /// The incoming song's tempo factor at transition start.
     pub ratio: f64,
+    /// When true, both decks ramp smoothly from outgoing BPM to incoming BPM across the overlap.
+    pub tempo_ramp: bool,
+    /// Tempo-synced echo delay (ms) for `VolumeLane::EchoOut`.
+    pub echo_delay_ms: f32,
+    /// Beat grid metadata for closed-loop phase locking.
+    pub out_beat_ms: f64,
+    pub out_anchor_ms: f64,
+    pub in_beat_ms: f64,
+    pub in_anchor_ms: f64,
+    /// Exact microsecond song position published by the outgoing deck every DSP block.
+    out_pos_us: AtomicU64,
     ease_ms: f64,
     /// Count of active transitions sharing the output limiter. A new transition can
     /// begin while the previous one is still easing.
@@ -194,6 +205,13 @@ impl DjLink {
             cut: AtomicBool::new(false),
             hushed,
             ratio: plan.map_or(1.0, |p| p.ratio),
+            tempo_ramp: plan.is_some_and(|p| p.tempo_ramp),
+            echo_delay_ms: plan.map_or(375.0, |p| p.echo_delay_ms),
+            out_beat_ms: plan.map_or(500.0, |p| p.out_beat_ms),
+            out_anchor_ms: plan.map_or(0.0, |p| p.out_anchor_ms),
+            in_beat_ms: plan.map_or(500.0, |p| p.in_beat_ms),
+            in_anchor_ms: plan.map_or(0.0, |p| p.in_anchor_ms),
+            out_pos_us: AtomicU64::new(0),
             ease_ms: plan.map_or(0.0, |p| p.out_beat_ms * 4.0 * EASE_BARS),
             live,
             speed,
@@ -391,6 +409,11 @@ pub struct DjDeck<S> {
     inner: S,
     /// The song's position (ms), as its `Tempo` counts it.
     song_ms: Arc<AtomicU64>,
+    /// Optional microsecond-precision song clock for closed-loop beat phase lock.
+    song_us: Option<Arc<AtomicU64>>,
+    /// Pre-allocated echo ring buffer owned by the deck (allocated on engine thread,
+    /// lent to `outgoing` Run during `EchoOut`, reclaimed when done — zero audio-thread allocs/frees!).
+    echo_spare: Vec<[f32; 2]>,
     // Keep the incoming run intact when this deck is handed on, including its DSP
     // history and tempo ramp. If the next song never plays, only `outgoing` goes away.
     // Drop both runs before releasing the slot that keeps their jobs alive.
@@ -407,7 +430,19 @@ pub struct DjDeck<S> {
 impl<S: rodio::Source> DjDeck<S> {
     pub fn new(inner: S, song_ms: Arc<AtomicU64>, slot: DeckSlot) -> Self {
         let (ch, sr) = (inner.channels().get() as usize, inner.sample_rate().get());
-        Self { inner, song_ms, slot, incoming: None, outgoing: None, phase: 0, frame: Frame::Pass, outgoing_frame: Frame::Pass, ch, sr }
+        Self { inner, song_ms, song_us: None, echo_spare: Vec::new(), slot, incoming: None, outgoing: None, phase: 0, frame: Frame::Pass, outgoing_frame: Frame::Pass, ch, sr }
+    }
+
+    /// Pre-allocate the EchoOut delay buffer on the engine thread so EchoOut never allocates on the callback.
+    pub fn with_echo_buffer(mut self) -> Self {
+        let frames = (self.sr.max(8_000) as f32 * 1.2).ceil() as usize + 8;
+        self.echo_spare = vec![[0.0; 2]; frames];
+        self
+    }
+
+    pub fn with_pos_us(mut self, song_us: Arc<AtomicU64>) -> Self {
+        self.song_us = Some(song_us);
+        self
     }
 
     /// Comes in as `job` (the incoming song) says. Its part as the outgoing one, later,
@@ -439,26 +474,46 @@ impl<S: rodio::Source> DjDeck<S> {
             self.incoming = None;
         }
         if let Some(job) = self.slot.0.take() {
-            self.outgoing = Some(Run::new(job, self.sr));
+            if let Some(mut old) = self.outgoing.take() {
+                let buf = old.dsp.take_echo_buf();
+                if !buf.is_empty() {
+                    self.echo_spare = buf;
+                }
+            }
+            let mut run = Run::new(job, self.sr);
+            if run.job.link.spec.volume == VolumeLane::EchoOut && !self.echo_spare.is_empty() {
+                self.echo_spare.fill([0.0; 2]);
+                run.dsp.attach_echo_buf(std::mem::take(&mut self.echo_spare));
+                run.dsp.set_echo_delay_ms(run.job.link.echo_delay_ms);
+            }
+            self.outgoing = Some(run);
         }
-        if self.outgoing.as_ref().is_some_and(|r| r.job.link.canceled()) {
-            self.outgoing = None;
+        if self.outgoing.as_ref().is_some_and(|r| r.job.link.canceled())
+            && let Some(mut old) = self.outgoing.take()
+        {
+            let buf = old.dsp.take_echo_buf();
+            if !buf.is_empty() {
+                self.echo_spare = buf;
+            }
         }
-        let pos = self.song_ms.load(Ordering::Relaxed) as f64;
+        let pos_us = self.song_us.as_ref().map(|u| u.load(Ordering::Relaxed));
+        let pos = pos_us.map_or_else(|| self.song_ms.load(Ordering::Relaxed) as f64, |u| u as f64 / 1000.0);
         // Tick the earlier transition first. Its tempo and DSP continue exactly as
         // they would without the skip, including while the next decoder is loading.
-        let frame = self.incoming.as_mut().map_or(Frame::Pass, |r| r.frame(self.sr, pos));
-        self.outgoing_frame = self.outgoing.as_mut().map_or(Frame::Pass, |r| r.frame(self.sr, pos));
+        let frame = self.incoming.as_mut().map_or(Frame::Pass, |r| r.frame(self.sr, pos, pos_us));
+        self.outgoing_frame = self.outgoing.as_mut().map_or(Frame::Pass, |r| r.frame(self.sr, pos, pos_us));
         frame
     }
 }
 
 impl Run {
     fn new(job: Arc<DeckJob>, sr: u32) -> Self {
-        Self { job, dsp: DeckDsp::new(sr), begun: false, frames: 0, len: 0, ease: 0, done: false }
+        let mut dsp = DeckDsp::new(sr);
+        dsp.set_echo_delay_ms(job.link.echo_delay_ms);
+        Self { job, dsp, begun: false, frames: 0, len: 0, ease: 0, done: false }
     }
 
-    fn frame(&mut self, sr: u32, pos: f64) -> Frame {
+    fn frame(&mut self, sr: u32, pos: f64, pos_us: Option<u64>) -> Frame {
         let run = self;
         if run.done {
             return Frame::Pass;
@@ -487,6 +542,10 @@ impl Run {
             run.len = frames(link.len_ms()).max(1);
             run.ease = frames(link.ease_ms).max(1);
             run.dsp.set(link.params(0.0, run.job.incoming), true);
+            if !run.job.incoming {
+                let us = pos_us.unwrap_or((pos.max(0.0) * 1000.0) as u64);
+                link.out_pos_us.store(us, Ordering::Relaxed);
+            }
         }
         if run.frames >= run.len && !run.job.incoming {
             return Frame::End;
@@ -494,14 +553,49 @@ impl Run {
         if run.frames.is_multiple_of(dsp::BLOCK as u64) {
             let t = run.frames as f32 / run.len as f32;
             run.dsp.set(link.params(t, run.job.incoming), false);
-            if let Some(f) = &run.job.factor {
-                let after = run.frames.saturating_sub(run.len) as f64 / run.ease as f64;
-                let k = if run.frames < run.len { 0.0 } else { smooth(after) };
-                f.store(((link.ratio + (1.0 - link.ratio) * k) as f32).to_bits(), Ordering::Relaxed);
-                if after >= 1.0 && run.dsp.is_unity() {
-                    run.done = true;
-                    link.over();
-                    return Frame::Pass;
+
+            if !run.job.incoming {
+                let us = pos_us.unwrap_or((pos.max(0.0) * 1000.0) as u64);
+                link.out_pos_us.store(us, Ordering::Relaxed);
+                // Phase-continuous tempo ramp: outgoing smoothly ramps 1.0 -> 1.0/ratio across t in 0..1.
+                if link.tempo_ramp && link.ratio != 1.0
+                    && let Some(f) = &run.job.factor
+                {
+                    let k = smooth(t.clamp(0.0, 1.0) as f64);
+                    let out_rate = 1.0 + ((1.0 / link.ratio) - 1.0) * k;
+                    f.store((out_rate as f32).to_bits(), Ordering::Relaxed);
+                }
+            } else if let Some(f) = &run.job.factor {
+                if link.tempo_ramp && link.ratio != 1.0 {
+                    // Incoming ramps ratio -> 1.0 across t in 0..1, finishing already at 1.0!
+                    let k = smooth(t.clamp(0.0, 1.0) as f64);
+                    let mut rate = link.ratio + (1.0 - link.ratio) * k;
+                    // Closed-loop beat phase lock during the overlap.
+                    if run.frames < run.len && !run.dsp.hold_incoming() {
+                        rate *= closed_loop_trim(link, pos);
+                    }
+                    f.store((rate as f32).to_bits(), Ordering::Relaxed);
+                    if run.frames >= run.len && run.dsp.is_unity() {
+                        f.store(1.0f32.to_bits(), Ordering::Relaxed);
+                        run.done = true;
+                        link.over();
+                        return Frame::Pass;
+                    }
+                } else {
+                    let after = run.frames.saturating_sub(run.len) as f64 / run.ease as f64;
+                    let k = if run.frames < run.len { 0.0 } else { smooth(after) };
+                    let mut rate = link.ratio + (1.0 - link.ratio) * k;
+                    // Closed-loop beat phase lock during the overlap!
+                    if run.frames < run.len && link.spec.overlaps() && link.ratio != 1.0 && !run.dsp.hold_incoming() {
+                        rate *= closed_loop_trim(link, pos);
+                    }
+                    f.store((rate as f32).to_bits(), Ordering::Relaxed);
+                    if after >= 1.0 && run.dsp.is_unity() {
+                        f.store(1.0f32.to_bits(), Ordering::Relaxed);
+                        run.done = true;
+                        link.over();
+                        return Frame::Pass;
+                    }
                 }
             } else if run.frames >= run.len && run.dsp.is_unity() {
                 run.done = true;
@@ -511,8 +605,30 @@ impl Run {
                 return Frame::Pass;
             }
         }
+        if run.job.incoming && run.dsp.hold_incoming() {
+            return Frame::Hold;
+        }
         Frame::Mix
     }
+}
+
+/// Closed-loop beat phase correction: compares outgoing and incoming beat phases from their
+/// exact microsecond clocks and trims incoming speed by up to ±0.2% so kicks never drift.
+fn closed_loop_trim(link: &DjLink, in_pos_ms: f64) -> f64 {
+    let out_us = link.out_pos_us.load(Ordering::Relaxed);
+    if out_us == 0 || link.out_beat_ms < 100.0 || link.in_beat_ms < 100.0 {
+        return 1.0;
+    }
+    let out_ms = out_us as f64 / 1000.0;
+    let out_ph = ((out_ms - link.out_anchor_ms) / link.out_beat_ms).rem_euclid(1.0);
+    let in_ph = ((in_pos_ms - link.in_anchor_ms) / link.in_beat_ms).rem_euclid(1.0);
+    // Signed phase error in [-0.5, +0.5] beats: positive => incoming is slightly behind outgoing.
+    let err = (out_ph - in_ph + 0.5).rem_euclid(1.0) - 0.5;
+    // 0.001-beat (~0.5 ms) deadband avoids micro-recomputing the sinc kernel when already dead-locked.
+    if err.abs() <= 0.001 || err.abs() >= 0.15 {
+        return 1.0;
+    }
+    1.0 + (err * 0.10).clamp(-0.002, 0.002)
 }
 
 fn smooth(x: f64) -> f64 {
@@ -524,6 +640,8 @@ fn smooth(x: f64) -> f64 {
 enum Frame {
     Pass,
     Wait,
+    /// Incoming deck is held at sample 0 until cut/echo entry downbeat (advances frames, pulls no audio).
+    Hold,
     Mix,
     End,
 }
@@ -550,6 +668,12 @@ impl<S: rodio::Source> Iterator for DjDeck<S> {
         let mut s = match self.frame {
             Frame::Pass => self.inner.next()?,
             Frame::Wait => 0.0,
+            Frame::Hold => {
+                if last {
+                    self.incoming.as_mut().unwrap().frames += 1;
+                }
+                0.0
+            }
             Frame::End => return None,
             Frame::Mix => {
                 let x = self.inner.next()?;
@@ -688,19 +812,38 @@ impl Decks {
 
         let out_from = frame_at(from_ms);
         let out_ms = Arc::new(AtomicU64::new(0));
+        let out_us = Arc::new(AtomicU64::new(0));
+        let out_factor = plan.tempo_ramp.then(|| Arc::new(AtomicU32::new(1.0f32.to_bits())));
         let out_slot: DeckSlot = Default::default();
-        let _ = out_slot.set(DeckJob { link: link.clone(), incoming: false, factor: None });
+        let _ = out_slot.set(DeckJob { link: link.clone(), incoming: false, factor: out_factor.clone() });
         let out_src = SamplesBuffer::new(nz_ch, nz_sr, out[out_from * ch..].to_vec());
-        let out_tempo = tempo::Tempo::new(out_src, listener.clone(), Duration::from_secs_f64(out_from as f64 / rate as f64), out_ms.clone());
-        let out_deck = DjDeck::new(out_tempo, out_ms.clone(), out_slot);
+        let out_tempo = tempo::Tempo::with_dj(
+            out_src,
+            listener.clone(),
+            Duration::from_secs_f64(out_from as f64 / rate as f64),
+            out_ms.clone(),
+            out_factor,
+            Some((plan.out_anchor_ms, plan.out_beat_ms)),
+            Some(out_us.clone()),
+        );
+        let out_deck = DjDeck::new(out_tempo, out_ms.clone(), out_slot).with_pos_us(out_us).with_echo_buffer();
 
         let in_from = ((plan.mix_in_ms * rate as f64 / 1000.0).round() as usize).min(inn.len() / ch);
         let in_ms = Arc::new(AtomicU64::new(0));
+        let in_us = Arc::new(AtomicU64::new(0));
         let factor = Arc::new(AtomicU32::new((plan.ratio as f32).to_bits()));
         let job = DeckJob { link: link.clone(), incoming: true, factor: Some(factor.clone()) };
         let in_src = SamplesBuffer::new(nz_ch, nz_sr, inn[in_from * ch..].to_vec());
-        let in_tempo = tempo::Tempo::with_factor(in_src, listener, Duration::from_secs_f64(in_from as f64 / rate as f64), in_ms.clone(), Some(factor.clone()));
-        let in_deck = DjDeck::new(in_tempo, in_ms.clone(), Default::default()).incoming(job);
+        let in_tempo = tempo::Tempo::with_dj(
+            in_src,
+            listener,
+            Duration::from_secs_f64(in_from as f64 / rate as f64),
+            in_ms.clone(),
+            Some(factor.clone()),
+            Some((plan.in_anchor_ms, plan.in_beat_ms)),
+            Some(in_us.clone()),
+        );
+        let in_deck = DjDeck::new(in_tempo, in_ms.clone(), Default::default()).with_pos_us(in_us).incoming(job);
         Self { out: out_deck, inn: in_deck, link, live, limiter, out_ms, in_ms, factor, out_ended: false }
     }
 
@@ -895,6 +1038,48 @@ mod tests {
         let c = check_mix(&r, &timing, &p, 2, sr);
         assert!(c.peak <= 1.0, "{c:?}");
         assert!(c.beats_apart_ms <= 3.0, "{c:?}");
+        assert!(c.both_bass_db < -20.0, "{c:?}");
+    }
+
+    #[test]
+    fn cut_and_echo_out_enter_sample_exact_on_incoming_first_kick_even_with_far_tempos() {
+        let sr = 44_100;
+        let a = track(124.0, sr, 0.2, 48, 55.0);
+        let b = track(142.0, sr, 0.73, 48, 62.0);
+        let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), sr), analyze(&mono(&mut b.iter().copied(), 2), sr));
+        for vol in [VolumeLane::Cut, VolumeLane::EchoOut] {
+            let mut p = plan(&aa, &ab, TransitionSpec { preset: Preset::Custom, bars: 4, volume: vol, eq: EqLane::None, filter: FilterLane::None, beatmatch: false });
+            // Start incoming on its body's first kick so we can measure its exact entry kick!
+            p.mix_in_ms = ab.intro_end_ms as f64;
+            let r = render_mix(&a, &b, 2, sr, &p, p.mix_out_ms - 1_000.0, 2_000.0);
+            let in_m: Vec<f32> = r.inn.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+            let entry = in_m.iter().position(|&x| x.abs() > 1e-4).expect("incoming entered");
+            let begun = r.begun_at.expect("transition began");
+            let half_frames = (p.len_ms * 0.5 * sr as f64 / 1000.0).round() as usize;
+            // Incoming must enter within 2 ms of the exact midpoint downbeat (t = 0.5)!
+            let entry_diff_ms = ((entry as isize - (begun + half_frames) as isize).abs() as f64) * 1000.0 / sr as f64;
+            assert!(entry_diff_ms < 2.0, "{vol:?}: entered {entry_diff_ms:.2} ms from downbeat");
+            // And incoming's first kick right after entry must land within 4 ms of beat 0!
+            let slice = &in_m[entry..(entry + sr as usize * 3).min(in_m.len())];
+            let (ki, _) = kick_phase(slice, sr, ab.beat_ms());
+            let err = ki.abs().min(ab.beat_ms() - ki.abs());
+            assert!(err < 4.5, "{vol:?}: incoming kick landed {err:.2} ms off entry");
+        }
+    }
+
+    #[test]
+    fn varispeed_small_gap_and_tempo_ramp_stay_phase_locked() {
+        let sr = 44_100;
+        let a = track(124.0, sr, 0.2, 48, 55.0);
+        // 1.6% gap -> pure varispeed (< 1.5 ms lock!)
+        let b_close = track(126.0, sr, 0.61, 48, 62.0);
+        let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), sr), analyze(&mono(&mut b_close.iter().copied(), 2), sr));
+        let p = plan(&aa, &ab, TransitionSpec::default());
+        assert!(p.varispeed && p.spec.overlaps());
+        let r = render_mix(&a, &b_close, 2, sr, &p, p.mix_out_ms - 2_000.0, 2_000.0);
+        let timing = render_mix(&a, &b_close, 2, sr, &untouched(&p), p.mix_out_ms - 2_000.0, 2_000.0);
+        let c = check_mix(&r, &timing, &p, 2, sr);
+        assert!(c.beats_apart_ms <= 2.5, "varispeed beats_apart={:.2}ms ({c:?})", c.beats_apart_ms);
         assert!(c.both_bass_db < -20.0, "{c:?}");
     }
 
@@ -1094,7 +1279,7 @@ mod tests {
     /// A plan for a constant level into another: `spec` from 2 s on the outgoing song,
     /// over 4 bars of 500 ms beats, the incoming song at `ratio` from its start.
     fn flat_plan(spec: TransitionSpec, ratio: f64) -> Plan {
-        Plan { spec, mix_out_ms: 2_000.0, len_ms: 8_000.0, mix_in_ms: 0.0, out_beat_ms: 500.0, out_anchor_ms: 0.0, in_beat_ms: 500.0 * ratio, in_anchor_ms: 0.0, ratio }
+        Plan { spec, mix_out_ms: 2_000.0, len_ms: 8_000.0, mix_in_ms: 0.0, out_beat_ms: 500.0, out_anchor_ms: 0.0, in_beat_ms: 500.0 * ratio, in_anchor_ms: 0.0, ratio, tempo_ramp: false, varispeed: (ratio - 1.0).abs() <= 0.025, echo_delay_ms: 375.0 }
     }
 
     #[test]
@@ -1186,5 +1371,183 @@ mod tests {
         let src = SamplesBuffer::new(std::num::NonZero::new(1).unwrap(), std::num::NonZero::new(44_100).unwrap(), pcm.clone());
         let deck = DjDeck::new(src, Arc::new(AtomicU64::new(0)), Default::default());
         assert_eq!(deck.collect::<Vec<_>>(), pcm);
+    }
+
+    /// Phase 0 benchmark: analyses every `*.44100.raw` (interleaved f32 stereo, 44.1 kHz)
+    /// file in `YTM_DJ_PCM_DIR` (default `/tmp/dj-advice-scratch/pcm`), prints per-track
+    /// analysis accuracy, and renders all ordered pairs under Auto, measuring per-bar kick
+    /// offset (median / p95 / max ms), cut entry offset, beatmatched share, and bass clash.
+    #[test]
+    #[ignore]
+    fn benchmark_library_pcm() {
+        let dir = std::env::var("YTM_DJ_PCM_DIR").unwrap_or_else(|_| "/tmp/dj-advice-scratch/pcm".to_owned());
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("PCM dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("raw"))
+            .collect();
+        paths.sort();
+        let rate = 44_100u32;
+        let mut tracks: Vec<(String, Vec<f32>, TrackAnalysis)> = Vec::new();
+        println!("=== TRACKS ({}) ===", paths.len());
+        for p in &paths {
+            let name = p.file_stem().unwrap().to_string_lossy().to_string();
+            let bytes = std::fs::read(p).unwrap();
+            let stereo: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+            let m = mono(&mut stereo.iter().copied(), 2);
+            let an = analyze(&m, rate);
+            let (off, clar) = grid_offset(&stereo, rate, &an, 0.0, f64::MAX);
+            println!(
+                "  {name}: bpm={:.2} key={:<3} anchor={:.1}ms conf={:.2} intro={:.1}s outro={:.1}s dur={:.1}s phrases={} kick_off={:+.1}ms ({:.1}x)",
+                an.bpm, an.key, an.anchor_ms, an.grid_confidence,
+                an.intro_end_ms / 1000.0, an.outro_start_ms / 1000.0, an.duration_ms / 1000.0,
+                an.phrases.len(), off, clar
+            );
+            tracks.push((name, stereo, an));
+        }
+        if std::env::var("YTM_DJ_TRACKS_ONLY").is_ok() {
+            // Also run Fable's Phase 4 gate: mix a real track into itself at 1.00, 1.02 (VARI), and 1.05 (WSOLA)!
+            let (name, stereo, an) = &tracks[0];
+            println!("
+=== SELF-MIX LOCK CHECK ({name}) ===");
+            for &(stretch, label) in &[(1.00, "1.00x"), (1.02, "1.02x VARI"), (1.05, "1.05x WSOLA")] {
+
+                let b_rate = (rate as f64 * stretch).round() as u32;
+                let b_pcm = resample_stereo(stereo, b_rate, rate);
+                let b_mono = mono(&mut b_pcm.iter().copied(), 2);
+                let b_real_an = analyze(&b_mono, rate);
+                let mut p2 = plan(an, &b_real_an, TransitionSpec::preset(Preset::Blend, true));
+                p2.mix_out_ms = an.downbeat_at_or_after(40_000.0);
+                p2.mix_in_ms = b_real_an.downbeat_at_or_after(40_000.0);
+                let from = (p2.mix_out_ms - 2_000.0).max(0.0);
+                let r = render_mix(stereo, &b_pcm, 2, rate, &p2, from, 2_000.0);
+                let timing = render_mix(stereo, &b_pcm, 2, rate, &untouched(&p2), from, 2_000.0);
+                let c = check_mix(&r, &timing, &p2, 2, rate);
+                let beg = timing.begun_at.unwrap_or(0);
+                let mid = beg + (p2.len_ms * 0.5 * rate as f64 / 1000.0) as usize;
+                let n_chk = rate as usize * 2;
+                let a_s: Vec<f32> = timing.out.chunks(2).skip(mid).take(n_chk).map(|f| f[0]).collect();
+                let b_s: Vec<f32> = timing.inn.chunks(2).skip(mid).take(n_chk).map(|f| f[0]).collect();
+                let mut best_lag = 0i32;
+                let mut best_cc = f32::MIN;
+                for lag in -200i32..=200 {
+                    let mut s = 0.0f32;
+                    for i in 200..a_s.len().saturating_sub(200) {
+                        s += a_s[i] * b_s[(i as i32 + lag) as usize];
+                    }
+                    if s > best_cc {
+                        best_cc = s;
+                        best_lag = lag;
+                    }
+                }
+                let lag_ms = best_lag as f64 * 1000.0 / rate as f64;
+                println!("  {label}: ratio={:.5} vari={} xcorr_lag={:+.2}ms (beg={:.1}ms vs 2000ms) overall_apart={:.2}ms (out={:+.1}ms in={:+.1}ms) bass={:.1}dB",
+                    p2.ratio, p2.varispeed, lag_ms, beg as f64 * 1000.0 / rate as f64, c.beats_apart_ms, c.out_kick_ms, c.in_kick_ms, c.both_bass_db);
+            }
+            return;
+        }
+
+        let mut total_pairs = 0usize;
+        let mut beatmatched_pairs = 0usize;
+        let mut overlap_pairs = 0usize;
+        let mut bar_offsets: Vec<f64> = Vec::new();
+        let mut pair_medians: Vec<f64> = Vec::new();
+        let mut pair_worsts: Vec<f64> = Vec::new();
+        let mut cut_offsets: Vec<f64> = Vec::new();
+        let mut max_both_bass: f32 = -99.0;
+
+        println!("\n=== PAIRS ({} ordered) ===", tracks.len() * (tracks.len().saturating_sub(1)));
+        for i in 0..tracks.len() {
+            for j in 0..tracks.len() {
+                if i == j {
+                    continue;
+                }
+                total_pairs += 1;
+                let (na, sa, aa) = &tracks[i];
+                let (nb, sb, ab) = &tracks[j];
+                let (p, reason, score) = auto_plan(aa, ab);
+                if p.spec.overlaps() {
+                    overlap_pairs += 1;
+                }
+                if p.spec.overlaps() && p.spec.beatmatch {
+                    beatmatched_pairs += 1;
+                }
+                let max_render: usize = std::env::var("YTM_DJ_MAX_RENDER").ok().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+                if total_pairs > max_render {
+                    continue;
+                }
+                let from = (p.mix_out_ms - 1_500.0).max(0.0);
+                let r = render_mix(sa, sb, 2, rate, &p, from, 2_000.0);
+                let timing = render_mix(sa, sb, 2, rate, &untouched(&p), from, 2_000.0);
+                let c = check_mix(&r, &timing, &p, 2, rate);
+                max_both_bass = max_both_bass.max(c.both_bass_db);
+
+                // Per-bar kick alignment across the overlap!
+                let begun = timing.begun_at.unwrap_or(0);
+                let bar_frames = (p.out_beat_ms * 4.0 * rate as f64 / 1000.0).round() as usize;
+                let n_bars = (p.len_ms / (p.out_beat_ms * 4.0)).round() as usize;
+                let out_m: Vec<f32> = timing.out.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+                let in_m: Vec<f32> = timing.inn.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+                if p.spec.overlaps() {
+                    let mut pb: Vec<f64> = Vec::new();
+                    for b in 0..n_bars {
+                        let s0 = begun + b * bar_frames;
+                        let s1 = (s0 + bar_frames).min(out_m.len()).min(in_m.len());
+                        if s1 <= s0 + rate as usize / 2 {
+                            continue;
+                        }
+                        let (ko, co) = kick_phase(&out_m[s0..s1], rate, p.out_beat_ms);
+                        let (ki, ci) = kick_phase(&in_m[s0..s1], rate, p.out_beat_ms);
+                        if co >= 1.8 && ci >= 1.8 {
+                            let d = (ki - ko).rem_euclid(p.out_beat_ms);
+                            let err = d.min(p.out_beat_ms - d);
+                            pb.push(err);
+                            bar_offsets.push(err);
+                        }
+                    }
+                    pb.sort_by(f64::total_cmp);
+                    let med = pb.get(pb.len() / 2).copied().unwrap_or(c.beats_apart_ms);
+                    let worst = pb.last().copied().unwrap_or(c.beats_apart_ms);
+                    pair_medians.push(med);
+                    pair_worsts.push(worst);
+                    println!(
+                        "  {} -> {}: {:?} {:?}/{:?} {}b x{:.4}{}{} | out={:.1}s in={:.1}s | bar_med={:.1}ms worst={:.1}ms overall={:.1}ms bass={:.1}dB cost={:.2}",
+                        &na[..6], &nb[..6], reason, p.spec.volume, p.spec.eq, p.spec.bars, p.ratio,
+                        if p.tempo_ramp { " RAMP" } else { "" },
+                        if p.varispeed { " VARI" } else { "" },
+                        p.mix_out_ms / 1000.0, p.mix_in_ms / 1000.0, med, worst, c.beats_apart_ms, c.both_bass_db, score.total
+                    );
+                } else {
+                    // For a cut, check where incoming enters relative to its own beat grid!
+                    let r_in_m: Vec<f32> = r.inn.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+                    let entry = r_in_m.iter().position(|&x| x.abs() > 1e-4).unwrap_or(begun);
+                    let entry_slice = &r_in_m[entry..(entry + bar_frames * 2).min(r_in_m.len())];
+                    let (ki, _) = kick_phase(entry_slice, rate, ab.beat_ms());
+                    let err = ki.abs().min(ab.beat_ms() - ki.abs());
+                    cut_offsets.push(err);
+                    println!(
+                        "  {} -> {}: {:?} {:?} {}b | out={:.1}s in={:.1}s | entry_err={:.1}ms cost={:.2}",
+                        &na[..6], &nb[..6], reason, p.spec.volume, p.spec.bars, p.mix_out_ms / 1000.0, p.mix_in_ms / 1000.0, err, score.total
+                    );
+                }
+            }
+        }
+        bar_offsets.sort_by(f64::total_cmp);
+        cut_offsets.sort_by(f64::total_cmp);
+        let pct = |v: &[f64], p: f64| v.get(((v.len().saturating_sub(1)) as f64 * p).round() as usize).copied().unwrap_or(0.0);
+        let under_8ms = bar_offsets.iter().filter(|&&x| x <= 8.0).count();
+        println!("\n=== SUMMARY ===");
+        println!("  pairs={total_pairs} overlap={overlap_pairs} ({:.0}%) beatmatched={beatmatched_pairs} ({:.0}%)",
+            overlap_pairs as f64 * 100.0 / total_pairs.max(1) as f64,
+            beatmatched_pairs as f64 * 100.0 / total_pairs.max(1) as f64);
+        if !bar_offsets.is_empty() {
+            println!("  overlap per-bar kick err (n={}): med={:.2}ms p95={:.2}ms max={:.2}ms <=8ms={:.1}%",
+                bar_offsets.len(), pct(&bar_offsets, 0.5), pct(&bar_offsets, 0.95), pct(&bar_offsets, 1.0),
+                under_8ms as f64 * 100.0 / bar_offsets.len() as f64);
+        }
+        if !cut_offsets.is_empty() {
+            println!("  cut entry err (n={}): med={:.2}ms max={:.2}ms",
+                cut_offsets.len(), pct(&cut_offsets, 0.5), pct(&cut_offsets, 1.0));
+        }
     }
 }

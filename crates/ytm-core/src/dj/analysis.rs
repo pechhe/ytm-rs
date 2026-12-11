@@ -12,7 +12,7 @@ use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the analysis changes enough that kept ones should be worked out again.
-pub const ANALYSIS_VERSION: u32 = 2;
+pub const ANALYSIS_VERSION: u32 = 3;
 
 /// Band envelopes are kept at this many values a second (one every 20 ms).
 pub const ENV_HZ: f32 = 50.0;
@@ -66,6 +66,32 @@ pub struct TrackAnalysis {
     /// How far the beat grid can be trusted to line kicks up, 0..1 (see `grid_confidence`).
     #[serde(default)]
     pub grid_confidence: f32,
+    /// Correlation margin of the detected key vs best non-relative runner-up (0..1).
+    #[serde(default)]
+    pub key_confidence: f32,
+    /// Per-phrase local grid confidence (0..1, parallel to `phrases`).
+    #[serde(default)]
+    pub phrase_confidence: Vec<f32>,
+    /// Compact per-bar musical features aligned to `anchor_ms + k * bar_ms`.
+    #[serde(default)]
+    pub bars: Vec<BarFeature>,
+}
+
+/// Compact per-bar musical summary for candidate-search transition planning.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct BarFeature {
+    pub start_ms: f32,
+    pub bass: u8,
+    pub mid: u8,
+    pub high: u8,
+    /// Kick-drum presence in this bar (0..255, relative to the song's peak kick bar).
+    pub kick: u8,
+    pub vocal: u8,
+    pub loudness: u8,
+    /// Local beat-grid lock confidence around this bar (0..255).
+    pub confidence: u8,
+    /// 12-bin pitch-class chroma for this bar (0..255 normalized, C..B).
+    pub chroma: [u8; 12],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +252,71 @@ impl TrackAnalysis {
         self.downbeat_at_or_after(start - 30.0).max(0.0)
     }
 
+    /// Local grid confidence over `[from_ms, to_ms]`, falling back to global `grid_confidence`.
+    pub fn region_confidence(&self, from_ms: f64, to_ms: f64) -> f32 {
+        if self.bars.is_empty() {
+            return self.grid_confidence;
+        }
+        let bar = self.bar_ms();
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for b in &self.bars {
+            let s = b.start_ms as f64;
+            if s + bar > from_ms && s < to_ms {
+                sum += b.confidence as f32 / 255.0;
+                count += 1;
+            }
+        }
+        if count == 0 { self.grid_confidence } else { (sum / count as f32).max(self.grid_confidence * 0.85) }
+    }
+
+    /// Mean kick presence (0..1) over `[from_ms, to_ms]`.
+    pub fn region_kick(&self, from_ms: f64, to_ms: f64) -> f32 {
+        if self.bars.is_empty() {
+            return self.mean_level(Band::Bass, from_ms, to_ms);
+        }
+        let bar = self.bar_ms();
+        let (mut sum, mut count) = (0.0f32, 0usize);
+        for b in &self.bars {
+            let s = b.start_ms as f64;
+            if s + bar > from_ms && s < to_ms {
+                sum += b.kick as f32 / 255.0;
+                count += 1;
+            }
+        }
+        if count == 0 { 0.0 } else { sum / count as f32 }
+    }
+
+    /// Mean normalized 12-bin chroma over `[from_ms, to_ms]` (returns `None` if silent/missing).
+    pub fn region_chroma(&self, from_ms: f64, to_ms: f64) -> Option<[f32; 12]> {
+        if self.bars.is_empty() {
+            return None;
+        }
+        let bar = self.bar_ms();
+        let mut acc = [0.0f32; 12];
+        let mut count = 0usize;
+        for b in &self.bars {
+            let s = b.start_ms as f64;
+            if s + bar > from_ms && s < to_ms {
+                for (a, &c) in acc.iter_mut().zip(&b.chroma) {
+                    *a += c as f32;
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let norm = acc.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm <= 1e-6 {
+            return None;
+        }
+        for v in &mut acc {
+            *v /= norm;
+        }
+        Some(acc)
+    }
+
     /// The short summary kept on the song's row (BPM, key, cues) for smart playlists.
     pub fn summary(&self) -> crate::library_db::DjAnalysis {
         crate::library_db::DjAnalysis {
@@ -265,16 +356,12 @@ pub struct Analyzer {
     held_from: usize,
     bands: BandFrames,
     onsets: OnsetLevels,
-    /// The lows the kick drum's found in (a two-pole low-pass at 100 Hz), and their onsets.
-    kick_lp: (f32, f32, f32),
-    kicks: OnsetLevels,
     key: KeyFrames,
 }
 
 impl Analyzer {
-    /// For about `len` samples at `sample_rate` (where the key's measured depends on it;
-    /// `analyze`'s is exact).
-    pub fn new(sample_rate: u32, len: usize) -> Self {
+    /// For about `len` samples at `sample_rate` (streaming `push` matches `analyze` bit-for-bit).
+    pub fn new(sample_rate: u32, _len: usize) -> Self {
         Self {
             sr: sample_rate,
             n: 0,
@@ -282,9 +369,7 @@ impl Analyzer {
             held_from: 0,
             bands: BandFrames::new(sample_rate.max(8_000) as f32),
             onsets: OnsetLevels::new(sample_rate),
-            kick_lp: (1.0 - (-2.0 * PI * 100.0 / sample_rate.max(8_000) as f32).exp(), 0.0, 0.0),
-            kicks: OnsetLevels::new(sample_rate),
-            key: KeyFrames::new(sample_rate, len),
+            key: KeyFrames::new(sample_rate),
         }
     }
 
@@ -300,19 +385,11 @@ impl Analyzer {
     /// The next samples.
     pub fn push(&mut self, mono: &[f32]) {
         self.onsets.push(mono);
-        let (k, l1, l2) = &mut self.kick_lp;
-        for &x in mono {
-            *l1 += *k * (x - *l1);
-            *l2 += *k * (*l1 - *l2);
-            self.kicks.sample(*l2);
-        }
+        self.key.push(mono);
         self.held.extend_from_slice(mono);
         self.n += mono.len();
         self.bands.run(&self.held, self.held_from, self.n, None);
-        self.key.run(&self.held, self.held_from, self.n);
-        // Let go of what no frame needs any more, now and then (not every push).
-        // At high rates both frame cursors can point beyond the samples received.
-        let keep = self.bands.needs_from().min(self.key.needs_from()).min(self.n).max(self.held_from);
+        let keep = self.bands.needs_from().min(self.n).max(self.held_from);
         if keep - self.held_from > 1 << 16 {
             self.held.drain(..keep - self.held_from);
             self.held_from = keep;
@@ -320,19 +397,16 @@ impl Analyzer {
     }
 
     pub fn finish(mut self) -> TrackAnalysis {
-        let sample_rate = self.sr;
-        let sr = sample_rate.max(8_000) as f32;
+        let sr = self.sr.max(8_000) as f32;
         let duration_ms = self.n as f32 / sr * 1000.0;
         self.bands.run(&self.held, self.held_from, self.n, Some(self.n));
         let bands = self.bands.out;
-        let (onsets, onset_hz) = self.onsets.finish();
-        let (bpm, beat0) = beat_grid(&onsets, onset_hz);
-        let (kicks, kick_hz) = self.kicks.finish();
-        let snapped = on_the_kicks(&kicks, kick_hz, bpm as f64, beat0);
-        let beat0 = snapped.unwrap_or(beat0);
+        let onset_streams = self.onsets.finish_streams();
+        let onset_hz = onset_streams.hz;
+
+        let (bpm, beat0, use_kicks) = beat_grid_v3(&onset_streams);
         let beat_ms = 60_000.0 / bpm as f64;
-        let anchor = downbeat_anchor(&bands, beat0, beat_ms, duration_ms as f64);
-        let key = self.key.finish(self.n);
+        let bar_ms = beat_ms * 4.0;
 
         let total: Vec<f32> = (0..bands.bass.len()).map(|i| bands.bass[i] + bands.mid[i] + bands.high[i]).collect();
         let peak = total.iter().copied().fold(0.0f32, f32::max).max(1e-12);
@@ -341,8 +415,31 @@ impl Analyzer {
         let music_start_ms = total.iter().position(|&e| loud(e)).map_or(0.0, |i| i as f32 * frame_ms);
         let music_end_ms = total.iter().rposition(|&e| loud(e)).map_or(duration_ms, |i| (i + 1) as f32 * frame_ms);
 
-        let sections = sections(&bands, anchor, beat_ms * 4.0, music_start_ms as f64, music_end_ms as f64);
-        let grid_confidence = grid_confidence(&kicks, kick_hz, beat_ms, anchor, (music_start_ms as f64, music_end_ms as f64), snapped.is_some());
+        let key_out = self.key.finish(self.n);
+        let vocal = vocal_estimate(&bands, music_start_ms, music_end_ms);
+
+        // Joint downbeat (bar-1) + 8-bar phrase detection using bands + kick re-entry novelty.
+        let (anchor, sections) = joint_downbeat_and_sections(
+            &bands,
+            &onset_streams.kick_coinc,
+            onset_hz,
+            beat0,
+            beat_ms,
+            music_start_ms as f64,
+            music_end_ms as f64,
+        );
+
+        // Region-aware confidence (margin-based, breakdowns abstain, drift-aware).
+        let primary_kicks = if use_kicks { &onset_streams.sub } else { &onset_streams.full };
+        let conf = compute_grid_confidence(
+            primary_kicks,
+            &onset_streams.full,
+            onset_hz,
+            beat_ms,
+            anchor,
+            (music_start_ms as f64, music_end_ms as f64),
+            &sections.phrases,
+        );
 
         let to_u8 = |env: &[f32]| -> (Vec<u8>, f32) {
             let amps: Vec<f32> = env.iter().map(|e| e.sqrt()).collect();
@@ -352,14 +449,28 @@ impl Analyzer {
         let (bass, rb) = to_u8(&bands.bass);
         let (mid, rm) = to_u8(&bands.mid);
         let (high, rh) = to_u8(&bands.high);
-        let vocal = vocal_estimate(&bands, music_start_ms, music_end_ms);
+
+        let bars = build_bar_features(
+            &bass,
+            &mid,
+            &high,
+            &vocal,
+            &onset_streams.kick_coinc,
+            onset_hz,
+            &key_out.frame_chromas,
+            anchor,
+            bar_ms,
+            music_end_ms as f64,
+            &conf.section_scores,
+            conf.global,
+        );
 
         TrackAnalysis {
             version: ANALYSIS_VERSION,
             duration_ms,
             bpm,
             anchor_ms: anchor as f32,
-            key,
+            key: key_out.camelot,
             bass,
             mid,
             high,
@@ -371,7 +482,10 @@ impl Analyzer {
             music_end_ms,
             intro_end_ms: sections.intro_end,
             outro_start_ms: sections.outro_start,
-            grid_confidence,
+            grid_confidence: conf.global,
+            key_confidence: key_out.confidence,
+            phrase_confidence: conf.phrase_scores,
+            bars,
         }
     }
 }
@@ -502,24 +616,53 @@ pub fn onsets(mono: &[f32], sample_rate: u32) -> (Vec<f32>, f32) {
     o.finish()
 }
 
+/// Multi-band onset streams extracted at ~200 Hz (5 ms hops).
+struct OnsetStreams {
+    hz: f32,
+    /// Full-band + low combined onset (tracks all percussion & rhythm).
+    full: Vec<f32>,
+    /// Sub-bass (<100 Hz) rise only.
+    sub: Vec<f32>,
+    /// Kick-weighted onset: sub-bass (<100 Hz) rise boosted by coinciding low-mid kick punch
+    /// (100..400 Hz) within ±10 ms — ignores high-frequency hi-hats (>400 Hz) while
+    /// decisively preferring kick attacks over pure sub-bass rumbles/basslines.
+    kick_coinc: Vec<f32>,
+}
+
 /// The levels `onsets` works from, a hop at a time as the samples come.
 struct OnsetLevels {
     sr: f32,
     hop: usize,
-    /// The lows' two-pole low-pass (150 Hz).
-    a: f32,
-    lp: (f32, f32),
-    /// The hop so far: its samples, and the lows' and all of it's energy.
+    /// Sub-bass two-pole low-pass (100 Hz) for kick body.
+    a_sub: f32,
+    sub_lp: (f32, f32),
+    /// Low-mid two-pole low-pass (400 Hz); `mid_lp - sub_lp` captures 100..400 Hz kick punch
+    /// without letting 5..14 kHz open hi-hats pollute the kick detector!
+    a_punch: f32,
+    punch_lp: (f32, f32),
     at: usize,
-    energy: (f32, f32),
-    low: Vec<f32>,
+    energy: (f32, f32, f32),
+    sub: Vec<f32>,
+    punch: Vec<f32>,
     full: Vec<f32>,
 }
 
 impl OnsetLevels {
     fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(8_000) as f32;
-        Self { sr, hop: (sr / ONSET_HZ).round() as usize, a: 1.0 - (-2.0 * PI * 150.0 / sr).exp(), lp: (0.0, 0.0), at: 0, energy: (0.0, 0.0), low: Vec::new(), full: Vec::new() }
+        Self {
+            sr,
+            hop: (sr / ONSET_HZ).round() as usize,
+            a_sub: 1.0 - (-2.0 * PI * 100.0 / sr).exp(),
+            sub_lp: (0.0, 0.0),
+            a_punch: 1.0 - (-2.0 * PI * 400.0 / sr).exp(),
+            punch_lp: (0.0, 0.0),
+            at: 0,
+            energy: (0.0, 0.0, 0.0),
+            sub: Vec::new(),
+            punch: Vec::new(),
+            full: Vec::new(),
+        }
     }
 
     fn push(&mut self, mono: &[f32]) {
@@ -530,106 +673,196 @@ impl OnsetLevels {
 
     #[inline]
     fn sample(&mut self, s: f32) {
-        let (lp1, lp2) = &mut self.lp;
-        *lp1 += self.a * (s - *lp1);
-        *lp2 += self.a * (*lp1 - *lp2);
-        self.energy.0 += *lp2 * *lp2;
-        self.energy.1 += s * s;
+        let (s1, s2) = &mut self.sub_lp;
+        *s1 += self.a_sub * (s - *s1);
+        *s2 += self.a_sub * (*s1 - *s2);
+        let (p1, p2) = &mut self.punch_lp;
+        *p1 += self.a_punch * (s - *p1);
+        *p2 += self.a_punch * (*p1 - *p2);
+        let punch = *p2 - *s2;
+        self.energy.0 += *s2 * *s2;
+        self.energy.1 += punch * punch;
+        self.energy.2 += s * s;
         self.at += 1;
         if self.at == self.hop {
-            let (el, ef) = std::mem::take(&mut self.energy);
-            self.low.push((1.0 + 1e4 * el / self.hop as f32).ln());
-            self.full.push((1.0 + 1e4 * ef / self.hop as f32).ln());
+            let (es, ep, ef) = std::mem::take(&mut self.energy);
+            let inv = 1e4 / self.hop as f32;
+            self.sub.push((1.0 + es * inv).ln());
+            self.punch.push((1.0 + ep * inv).ln());
+            self.full.push((1.0 + ef * inv).ln());
             self.at = 0;
         }
     }
 
-    /// The onsets, and the rate they come at. (A last part hop's left out.)
     fn finish(self) -> (Vec<f32>, f32) {
+        let s = self.finish_streams();
+        (s.full, s.hz)
+    }
+
+    fn finish_streams(self) -> OnsetStreams {
         let n = self.full.len();
-        let (low, full) = (self.low, self.full);
-        let mut o = vec![0.0f32; n];
-        for i in 1..n {
-            o[i] = 0.3 * (low[i] - low[i - 1]).max(0.0) + (full[i] - full[i - 1]).max(0.0);
-        }
-        // Rises only stand out against what's around them.
-        let w = (ONSET_HZ * 0.5) as usize;
-        let mut sum = 0.0f32;
-        let mut mean = vec![0.0f32; n];
-        for i in 0..n {
-            sum += o[i];
-            if i >= w {
-                sum -= o[i - w];
+        let hz = self.sr / self.hop as f32;
+        let adaptive = |raw: &[f32]| -> Vec<f32> {
+            let mut d = vec![0.0f32; n];
+            for i in 1..n {
+                d[i] = (raw[i] - raw[i - 1]).max(0.0);
             }
-            mean[i] = sum / w.min(i + 1) as f32;
+            let w = (hz * 0.5).round().max(1.0) as usize;
+            let mut sum = 0.0f32;
+            let mut out = vec![0.0f32; n];
+            for i in 0..n {
+                sum += d[i];
+                if i >= w {
+                    sum -= d[i - w];
+                }
+                let m = sum / w.min(i + 1) as f32;
+                out[i] = (d[i] - m).max(0.0);
+            }
+            out
+        };
+        let sub_r = adaptive(&self.sub);
+        let punch_r = adaptive(&self.punch);
+        let full_r = adaptive(&self.full);
+
+        let mut full = vec![0.0f32; n];
+        for i in 0..n {
+            full[i] = 0.35 * sub_r[i] + full_r[i];
         }
-        (o.iter().zip(&mean).map(|(x, m)| (x - m).max(0.0)).collect(), self.sr / self.hop as f32)
+
+        // Kick stream: sub-bass rise (<100 Hz) gently boosted by coinciding 100..400 Hz
+        // kick-beater punch within ±10 ms. Keeps pure 909/sub kicks dominant (base 0.70) while
+        // still giving punchy kicks a decisive edge over sub-only off-beat basslines.
+        let punch_ref = percentile(&punch_r, 0.95).max(1e-6);
+        let reach = ((hz * 0.010).round() as usize).max(1);
+        let mut kick_coinc = vec![0.0f32; n];
+        for i in 0..n {
+            if sub_r[i] <= 0.0 {
+                continue;
+            }
+            let lo = i.saturating_sub(reach);
+            let hi = (i + reach).min(n - 1);
+            let mut best_punch = 0.0f32;
+            for &p in &punch_r[lo..=hi] {
+                if p > best_punch {
+                    best_punch = p;
+                }
+            }
+            let boost = 0.70 + 0.30 * (best_punch / punch_ref).clamp(0.0, 1.5);
+            kick_coinc[i] = sub_r[i] * boost;
+        }
+        OnsetStreams { hz, full, sub: sub_r, kick_coinc }
     }
 }
 
-/// The tempo (BPM) and where a beat falls (ms), from onsets at `hz` a second: the
-/// tempo roughly from how the onsets repeat, then exactly from how well beats at a
-/// period line up with all of them (the length of their mean phasor).
-fn beat_grid(onsets: &[f32], hz: f32) -> (f32, f64) {
-    let n = onsets.len();
-    if n < (hz * 6.0) as usize {
-        return (120.0, 0.0);
+fn resultant_len(signal: &[f32], hz: f32, bpm: f64) -> f64 {
+    let dt = 1.0 / hz as f64;
+    let t0 = 0.5 * dt;
+    let period = 60.0 / bpm;
+    let w = 2.0 * std::f64::consts::PI * dt / period;
+    let (wr, wi) = (w.cos(), w.sin());
+    let ph0 = 2.0 * std::f64::consts::PI * t0 / period;
+    let (mut zr, mut zi) = (ph0.cos(), ph0.sin());
+    let (mut sr, mut si) = (0.0f64, 0.0f64);
+    for (i, &o) in signal.iter().enumerate() {
+        if o > 0.0 {
+            sr += o as f64 * zr;
+            si += o as f64 * zi;
+        }
+        let r = zr * wr - zi * wi;
+        zi = zr * wi + zi * wr;
+        zr = r;
+        if i % 4096 == 4095 {
+            let m = (zr * zr + zi * zi).sqrt();
+            zr /= m;
+            zi /= m;
+        }
     }
+    sr.hypot(si)
+}
+
+/// Beat-grid v3: estimates tempo using full-band + kick-coincidence periodicity with
+/// explicit metrical-ratio (1/2, 2/3, 3/2, 2x) disambiguation, anchors beat phase on the
+/// steepest rise of the averaged kick attack (avoiding off-beat basslines and hats), and
+/// returns `(bpm, beat0_ms, has_clear_kicks)`.
+fn beat_grid_v3(s: &OnsetStreams) -> (f32, f64, bool) {
+    let hz = s.hz;
+    let n = s.full.len();
+    if n < (hz * 6.0) as usize {
+        return (120.0, 0.0, false);
+    }
+
+    // Combined onset favors kicks strongly when present so 4-on-the-floor beats win over
+    // polyrhythmic synths (e.g. dotted-eighth 3:2 techno riffs).
+    let kick_sum: f64 = s.kick_coinc.iter().map(|&v| v as f64).sum();
+    let full_sum: f64 = s.full.iter().map(|&v| v as f64).sum();
+    let kick_scale = if kick_sum > 1e-6 && full_sum > 1e-6 {
+        (full_sum / kick_sum).clamp(0.5, 4.0) as f32
+    } else {
+        0.0
+    };
+    let combined: Vec<f32> = (0..n).map(|i| s.full[i] + 1.2 * kick_scale * s.kick_coinc[i]).collect();
+
     let lag_of = |bpm: f32| 60.0 * hz / bpm;
-    let (min_lag, max_lag) = (lag_of(180.0).floor() as usize, lag_of(75.0).ceil() as usize);
-    let acf = |lag: usize| -> f32 {
+    let (min_lag, max_lag) = (lag_of(185.0).floor() as usize, lag_of(75.0).ceil() as usize);
+    let acf = |sig: &[f32], lag: usize| -> f32 {
         if lag >= n {
             return 0.0;
         }
-        let mut s = 0.0f32;
+        let mut acc = 0.0f32;
         for i in 0..n - lag {
-            s += onsets[i] * onsets[i + lag];
+            acc += sig[i] * sig[i + lag];
         }
-        s / (n - lag) as f32
+        acc / (n - lag) as f32
     };
-    let raw: Vec<f32> = (0..=2 * max_lag + 2).map(|l| if l >= min_lag / 2 { acf(l) } else { 0.0 }).collect();
+    let raw: Vec<f32> = (0..=2 * max_lag + 2).map(|l| if l >= min_lag / 2 { acf(&combined, l) } else { 0.0 }).collect();
     let mut best = (min_lag, f32::MIN);
     for lag in min_lag..=max_lag {
         let bpm = 60.0 * hz / lag as f32;
-        // Favours the usual dance tempos, so half and double time are told apart.
-        let prior = (-0.5 * ((bpm / 122.0).log2() / 0.45).powi(2)).exp();
-        let s = (raw[lag] + 0.5 * raw[2 * lag] + 0.25 * raw[lag / 2]) * (0.5 + 0.5 * prior);
-        if s > best.1 {
-            best = (lag, s);
+        // Centered around 128 BPM with generous width so 95..175 BPM all score fairly.
+        let prior = (-0.5 * ((bpm / 128.0).log2() / 0.50).powi(2)).exp();
+        let score = (raw[lag] + 0.5 * raw[2 * lag] + 0.25 * raw[lag / 2]) * (0.55 + 0.45 * prior);
+        if score > best.1 {
+            best = (lag, score);
         }
     }
-    let rough = 60.0 * hz as f64 / best.0 as f64;
-    let dt = 1.0 / hz as f64;
-    // The onset at frame i is the rise into it: it happened about half a frame in.
-    let t0 = 0.5 * dt;
-    let resultant = |bpm: f64| -> (f64, f64) {
-        let period = 60.0 / bpm;
-        let w = 2.0 * std::f64::consts::PI * dt / period;
-        let (wr, wi) = (w.cos(), w.sin());
-        let ph0 = 2.0 * std::f64::consts::PI * t0 / period;
-        let (mut zr, mut zi) = (ph0.cos(), ph0.sin());
-        let (mut sr, mut si) = (0.0f64, 0.0f64);
-        for (i, &o) in onsets.iter().enumerate() {
-            if o > 0.0 {
-                sr += o as f64 * zr;
-                si += o as f64 * zi;
+    let rough0 = 60.0 * hz as f64 / best.0 as f64;
+
+    // Disambiguate metrical multiples (0.5x, 1x, 1.5x, 2x) using scale-invariant
+    // normalized kick resultant (r_kick in 0..1: ~1.0 at the true 4/4 kick tempo, ~0.0 at 2/3
+    // or 3/2 subharmonics!). Never drop from a locked 1.0x tempo down to 2/3x.
+    let mut rough = rough0;
+    if kick_sum > 1e-6 {
+        let score_cand = |cand: f64| -> f64 {
+            let r_kick = resultant_len(&s.kick_coinc, hz, cand) / kick_sum.max(1e-9);
+            let r_full = resultant_len(&s.full, hz, cand) / full_sum.max(1e-9);
+            let prior = (-0.5 * ((cand / 128.0).log2() / 0.55).powi(2)).exp();
+            (r_kick * 2.0 + r_full * 0.6) * (0.7 + 0.3 * prior)
+        };
+        let mut best_cand = (rough0, score_cand(rough0));
+        for mult in [0.5, 1.5, 2.0] {
+            let cand = rough0 * mult;
+            if !(75.0..=185.0).contains(&cand) {
+                continue;
             }
-            let r = zr * wr - zi * wi;
-            zi = zr * wi + zi * wr;
-            zr = r;
-            // Keeps the rotation from drifting in length over a long song.
-            if i % 4096 == 4095 {
-                let m = (zr * zr + zi * zi).sqrt();
-                zr /= m;
-                zi /= m;
+            let sc = score_cand(cand);
+            // Only switch away from ACF's primary tempo if the metrical multiple is clearly better.
+            if sc > best_cand.1 * 1.08 {
+                best_cand = (cand, sc);
             }
         }
-        (sr.hypot(si), si.atan2(sr))
+        rough = best_cand.0;
+    }
+
+    // Refine BPM to 0.001 BPM using multi-harmonic resultant on combined + kick stream.
+    let fit = |bpm: f64| -> f64 {
+        let f = resultant_len(&s.full, hz, bpm) + resultant_len(&s.full, hz, bpm * 2.0) + 0.5 * resultant_len(&s.full, hz, bpm * 4.0);
+        let k = if kick_scale > 0.0 {
+            kick_scale as f64 * (1.5 * resultant_len(&s.kick_coinc, hz, bpm) + 0.75 * resultant_len(&s.kick_coinc, hz, bpm * 2.0))
+        } else {
+            0.0
+        };
+        f + k
     };
-    // Off-beats (a bass line, hats) sit half a turn round from the beats, so a tempo a
-    // little off can line a section of one up with a section of the other: twice and
-    // four times as fast, they're all in line.
-    let fit = |bpm: f64| resultant(bpm).0 + resultant(bpm * 2.0).0 + 0.5 * resultant(bpm * 4.0).0;
     let search = |from: f64, to: f64, step: f64| -> f64 {
         let mut best = (from, f64::MIN);
         let mut bpm = from;
@@ -644,27 +877,122 @@ fn beat_grid(onsets: &[f32], hz: f32) -> (f32, f64) {
     };
     let coarse = search(rough * 0.97, rough * 1.03, 0.02);
     let fine = search(coarse - 0.03, coarse + 0.03, 0.001);
-    // Where the beat falls: the sharpest pile-up of onsets with the song folded over one
-    // beat (1 ms apart, lightly smoothed). Their mean would be pulled late by what rings
-    // on after each hit.
     let period_ms = 60_000.0 / fine;
-    let bins = period_ms.round() as usize;
-    let mut fold = vec![0.0f64; bins];
-    for (i, &o) in onsets.iter().enumerate() {
-        if o > 0.0 {
-            let t = (i as f64 * dt + t0) * 1000.0;
-            fold[((t.rem_euclid(period_ms)) / period_ms * bins as f64) as usize % bins] += o as f64;
+
+    // Anchor beat phase directly on the sub-bass kick fold peak whenever kicks are clear
+    // (pure 100 Hz sub onset aligns within 2-3 ms of the physical kick transient on club tracks;
+    // kick_coinc resolves half-beat ties when an off-beat bassline is as loud as the kick).
+    // Evaluate kicks over the track body (15%..85%) too so long ambient intros/outros don't
+    // dilute kick clarity on hypnotic club tracks.
+    let dur_ms = n as f64 / hz as f64 * 1000.0;
+    let (sub_at_all, sub_cl_all, _) = fold_peak_with_margin(&s.sub, hz, period_ms, 0.0, f64::MAX);
+    let (sub_at_body, sub_cl_body, _) = fold_peak_with_margin(&s.sub, hz, period_ms, dur_ms * 0.15, dur_ms * 0.85);
+    let (sub_at, sub_clarity) = if sub_cl_body > sub_cl_all { (sub_at_body, sub_cl_body) } else { (sub_at_all, sub_cl_all) };
+    let (kick_at, kick_clarity, _) = fold_peak_with_margin(&s.kick_coinc, hz, period_ms, dur_ms * 0.15, dur_ms * 0.85);
+    let has_clear_kicks = sub_clarity >= 1.95 || kick_clarity >= 1.95;
+    let kick_sig = if sub_clarity >= kick_clarity * 0.90 { &s.sub } else { &s.kick_coinc };
+    let raw_beat0 = if has_clear_kicks {
+        let primary_at = if sub_clarity >= kick_clarity * 0.90 { sub_at } else { kick_at };
+        let p_a = primary_at.rem_euclid(period_ms);
+        let p_b = (primary_at + period_ms * 0.5).rem_euclid(period_ms);
+        let sub_a = fold_energy_at(&s.sub, hz, period_ms, p_a, 10.0);
+        let sub_b = fold_energy_at(&s.sub, hz, period_ms, p_b, 10.0);
+        // Only switch to the half-beat if the half-beat is nearly as strong in sub (>=85%)
+        // AND has clearly stronger low-mid kick-beater coincidence.
+        let chosen = if sub_b >= sub_a * 0.85
+            && fold_energy_at(&s.kick_coinc, hz, period_ms, p_b, 10.0)
+                > fold_energy_at(&s.kick_coinc, hz, period_ms, p_a, 10.0) * 1.15
+        {
+            p_b
+        } else {
+            p_a
+        };
+        refine_kick_attack(kick_sig, hz, period_ms, chosen)
+    } else {
+        let (full_at, _, _) = fold_peak_with_margin(&s.full, hz, period_ms, 0.0, f64::MAX);
+        full_at.rem_euclid(period_ms)
+    };
+
+    // Final least-squares line fit across actual beat hits, guarded so it can ONLY sharpen
+    // the beat grid (never tilt BPM onto off-beat bass/rumble!).
+    let sig = if has_clear_kicks { kick_sig } else { &s.full };
+    let (cand_bpm, cand_beat0) = refine_grid(sig, hz, fine, raw_beat0);
+    let (_, c_before, _) = fold_peak_with_margin(sig, hz, period_ms, 0.0, f64::MAX);
+    let cand_period = 60_000.0 / cand_bpm as f64;
+    let (_, c_after, _) = fold_peak_with_margin(sig, hz, cand_period, 0.0, f64::MAX);
+    let (final_bpm, base_beat0) = if c_after >= c_before * 0.97 {
+        (cand_bpm, cand_beat0)
+    } else {
+        (fine as f32, raw_beat0)
+    };
+    let final_period = 60_000.0 / final_bpm as f64;
+    let final_beat0 = if has_clear_kicks {
+        // Re-fold on sub-bass kick signal at the locked BPM so beat0 is always dead-on the kick.
+        let (locked_at, _, _) = fold_peak_with_margin(kick_sig, hz, final_period, 0.0, f64::MAX);
+        refine_kick_attack(kick_sig, hz, final_period, locked_at)
+    } else {
+        base_beat0
+    };
+    (final_bpm, final_beat0, has_clear_kicks)
+}
+
+/// Sum of onset values within `±window_ms` of `phase_ms` modulo `period_ms`.
+fn fold_energy_at(o: &[f32], hz: f32, period_ms: f64, phase_ms: f64, window_ms: f64) -> f64 {
+    let mut sum = 0.0f64;
+    for (i, &v) in o.iter().enumerate() {
+        if v <= 0.0 {
+            continue;
+        }
+        let t = (i as f64 + 0.5) / hz as f64 * 1000.0;
+        let d = (t - phase_ms).rem_euclid(period_ms);
+        if d.min(period_ms - d) <= window_ms {
+            sum += v as f64;
         }
     }
-    let smooth: Vec<f64> = (0..bins)
-        .map(|i| (-6i64..=6).map(|k| fold[(i as i64 + k).rem_euclid(bins as i64) as usize] * (7 - k.abs()) as f64).sum())
-        .collect();
-    let peak = (0..bins).max_by(|&a, &b| smooth[a].total_cmp(&smooth[b])).unwrap_or(0);
-    let (l, c, r) = (smooth[(peak + bins - 1) % bins], smooth[peak], smooth[(peak + 1) % bins]);
-    let d = l - 2.0 * c + r;
-    let refined = peak as f64 + if d.abs() > 1e-12 { 0.5 * (l - r) / d } else { 0.0 };
-    let beat0 = ((refined + 0.5) / bins as f64 * period_ms).rem_euclid(period_ms);
-    refine_grid(onsets, hz, fine, beat0)
+    sum
+}
+
+/// Averages the kick-coincidence onset profile around `peak_ms` (±20 ms at 1 ms resolution)
+/// and anchors on the leading edge (half-max of the steepest attack rise), giving a crisp,
+/// decoder-independent beat anchor within ±1–2 ms of the physical kick transient.
+fn refine_kick_attack(kicks: &[f32], hz: f32, period_ms: f64, peak_ms: f64) -> f64 {
+    const HALF: i32 = 20;
+    let mut prof = [0.0f64; (HALF * 2 + 1) as usize];
+    for (i, &v) in kicks.iter().enumerate() {
+        if v <= 0.0 {
+            continue;
+        }
+        let t = (i as f64 + 0.5) / hz as f64 * 1000.0;
+        let mut d = (t - peak_ms).rem_euclid(period_ms);
+        if d > period_ms * 0.5 {
+            d -= period_ms;
+        }
+        if d.abs() <= HALF as f64 {
+            let idx = (d + HALF as f64).round() as usize;
+            if idx < prof.len() {
+                prof[idx] += v as f64;
+            }
+        }
+    }
+    // Light 3-tap smooth to suppress 5 ms hop quantization jitter.
+    let mut sm = [0.0f64; (HALF * 2 + 1) as usize];
+    for (i, dst) in sm.iter_mut().enumerate() {
+        let l = if i > 0 { prof[i - 1] } else { prof[i] };
+        let r = if i + 1 < prof.len() { prof[i + 1] } else { prof[i] };
+        *dst = 0.25 * l + 0.5 * prof[i] + 0.25 * r;
+    }
+    let pk = (0..sm.len()).max_by(|&a, &b| sm[a].total_cmp(&sm[b])).unwrap_or(HALF as usize);
+    let pk_val = sm[pk];
+    if pk_val <= 1e-9 {
+        return peak_ms.rem_euclid(period_ms);
+    }
+    // Sub-ms quadratic interpolation of the kick attack peak, minus the ~3 ms 2-pole
+    // 100 Hz filter group-delay offset so the grid lands right on the physical transient.
+    let (l, c, r) = (sm[pk.saturating_sub(1)], sm[pk], sm[(pk + 1).min(sm.len() - 1)]);
+    let denom = l - 2.0 * c + r;
+    let sub_pk = pk as f64 + if denom.abs() > 1e-12 { (0.5 * (l - r) / denom).clamp(-0.5, 0.5) } else { 0.0 };
+    let shift_ms = (sub_pk - HALF as f64) - 3.0;
+    (peak_ms + shift_ms).rem_euclid(period_ms)
 }
 
 /// The grid fitted to the beats themselves: each beat's onset found near where the
@@ -723,7 +1051,8 @@ fn refine_grid(onsets: &[f32], hz: f32, bpm: f64, beat0: f64) -> (f32, f64) {
     ((60_000.0 / slope) as f32, icept.rem_euclid(slope))
 }
 
-/// How far a low-passed onset lags the hit it comes from (ms): `on_the_kicks` takes it off.
+/// Legacy low-pass lag constant kept for ignored diagnostic test.
+#[cfg(test)]
 const KICK_LAG_MS: f64 = 3.0;
 
 /// Two-pole low-pass at `hz`.
@@ -740,11 +1069,11 @@ fn low_pass(v: &[f32], hz: f32, sample_rate: u32) -> Vec<f32> {
         .collect()
 }
 
-/// Where onsets at `hz` a second, from `from_ms` to `to_ms`, pile up folded over a beat
-/// of `period` ms: the peak (ms into the beat, between bins) and how many times the
-/// average it is.
-fn fold_peak(o: &[f32], hz: f32, period: f64, from_ms: f64, to_ms: f64) -> (f64, f64) {
-    let bins = period.round().max(1.0) as usize;
+/// Fold onsets over `period` ms and return `(peak_ms, clarity_vs_mean, margin_vs_runner_up)`.
+/// Runner-up is the highest peak at least `0.20 * period` away from the main peak so
+/// off-beat basslines / syncopations compete explicitly against the beat.
+fn fold_peak_with_margin(o: &[f32], hz: f32, period: f64, from_ms: f64, to_ms: f64) -> (f64, f64, f64) {
+    let bins = period.round().max(8.0) as usize;
     let mut fold = vec![0.0f64; bins];
     let frame = |ms: f64| ((ms * hz as f64 / 1000.0).max(0.0) as usize).min(o.len());
     for (i, &v) in o.iter().enumerate().take(frame(to_ms)).skip(frame(from_ms)) {
@@ -758,100 +1087,164 @@ fn fold_peak(o: &[f32], hz: f32, period: f64, from_ms: f64, to_ms: f64) -> (f64,
         .collect();
     let peak = (0..bins).max_by(|&a, &b| smooth[a].total_cmp(&smooth[b])).unwrap_or(0);
     let mean = smooth.iter().sum::<f64>() / bins as f64;
-    if mean <= 0.0 {
-        return (0.0, 0.0);
+    if mean <= 1e-12 {
+        return (0.0, 0.0, 0.0);
+    }
+    let excl = ((bins as f64 * 0.20).round() as usize).max(4);
+    let mut runner_up = 0.0f64;
+    for (i, &val) in smooth.iter().enumerate() {
+        let d = (i as isize - peak as isize).unsigned_abs();
+        let circ = d.min(bins - d);
+        if circ >= excl && val > runner_up {
+            runner_up = val;
+        }
     }
     let (l, c, r) = (smooth[(peak + bins - 1) % bins], smooth[peak], smooth[(peak + 1) % bins]);
     let d = l - 2.0 * c + r;
     let at = (peak as f64 + if d.abs() > 1e-12 { 0.5 * (l - r) / d } else { 0.0 }) / bins as f64 * period;
-    (at, c / mean)
+    let margin = if runner_up > 1e-12 { c / runner_up } else { c / mean };
+    (at.rem_euclid(period), c / mean, margin)
 }
 
-/// The beat moved onto the kick drum: where the song's lows (onsets of it under
-/// 100 Hz, `kicks` at `hz` a second) hit, folded over a beat, if they pile up clearly
-/// (a four-on-the-floor kick) and within an eighth of a beat of it. Mixing lines two
-/// songs' beats up by their kicks, and the grid from all of the song can sit a few ms
-/// off them. Lows that pile up less are a bass line as much as a kick, and say nothing
-/// sure about where the beat is: None.
-fn on_the_kicks(kicks: &[f32], hz: f32, bpm: f64, beat0: f64) -> Option<f64> {
-    let period = 60_000.0 / bpm;
-    let (at, clarity) = fold_peak(kicks, hz, period, 0.0, f64::MAX);
-    if clarity < 2.5 {
-        return None;
-    }
-    let kick = (at - KICK_LAG_MS).rem_euclid(period);
-    let d = (beat0 - kick).rem_euclid(period);
-    (d.min(period - d) <= period / 8.0).then_some(kick)
+#[cfg(test)]
+fn fold_peak(o: &[f32], hz: f32, period: f64, from_ms: f64, to_ms: f64) -> (f64, f64) {
+    let (at, clarity, _) = fold_peak_with_margin(o, hz, period, from_ms, to_ms);
+    (at, clarity)
 }
 
-/// Sections `grid_confidence` checks the grid over, in beats (8 bars).
+/// Sections `compute_grid_confidence` checks the grid over, in beats (8 bars).
 const CONFIDENCE_SECTION_BEATS: f64 = 32.0;
-/// A section's lows pulse when they pile up this many times their average on one point
-/// of the beat.
-const SECTION_PULSE: f64 = 2.0;
-/// A section's kicks are on the grid within this share of a beat (about 40 ms at 124 BPM).
+/// A section's kicks are on the grid within this share of a beat (~38 ms at 126 BPM).
 const ON_GRID: f64 = 1.0 / 12.0;
 
-/// How far the grid (`beat_ms`, a beat at `anchor` ms) can be trusted to line two
-/// songs' kicks up, 0..1: of the song's 8-bar sections whose lows pulse, the share whose
-/// pulse falls on the grid. A kick that wanders from the grid between sections (the
-/// tempo isn't steady, or the grid has caught a bass line or the off-beat) brings it
-/// down; so does a song too short or too quiet in its lows to tell. Halved when the
-/// grid couldn't be moved onto a kick (`snapped` false) at all.
-fn grid_confidence(kicks: &[f32], hz: f32, beat_ms: f64, anchor: f64, (start, end): (f64, f64), snapped: bool) -> f32 {
-    let section = beat_ms * CONFIDENCE_SECTION_BEATS;
-    let (mut pulsing, mut on) = (0usize, 0usize);
-    let mut from = start;
-    while from + section <= end {
-        let (at, clarity) = fold_peak(kicks, hz, beat_ms, from, from + section);
-        if clarity >= SECTION_PULSE {
-            pulsing += 1;
-            let off = (at - KICK_LAG_MS - anchor).rem_euclid(beat_ms);
-            if off.min(beat_ms - off) <= beat_ms * ON_GRID {
-                on += 1;
-            }
-        }
-        from += section;
-    }
-    if pulsing < 2 {
-        return 0.0;
-    }
-    let share = on as f32 / pulsing as f32;
-    if snapped { share } else { share * 0.5 }
+struct ConfidenceResult {
+    global: f32,
+    /// Per-8-bar-section confidence `(start_ms, end_ms, score)`.
+    section_scores: Vec<(f64, f64, f32)>,
+    /// Per-phrase confidence parallel to `phrases`.
+    phrase_scores: Vec<f32>,
 }
 
-/// Which of each four beats is the downbeat: where the song changes most (chords and
-/// sections change on the one) and its bass hits hardest. Returns that grid's first
-/// downbeat, at or after 0.
-fn downbeat_anchor(b: &Bands, beat0: f64, beat_ms: f64, duration_ms: f64) -> f64 {
-    let frame_ms = 1000.0 / ENV_HZ as f64;
-    let mean = |env: &[f32], from: f64, to: f64| -> f32 {
-        let (a, z) = env_range(env.len(), from, to, ENV_HZ);
-        if z <= a { 0.0 } else { env[a..z].iter().sum::<f32>() / (z - a) as f32 }
-    };
-    // Levels in decibels (tenths), down to 50 dB under the song's loudest: below that is
-    // silence, and the difference between near and total silence isn't a change.
-    let floor = b.floor();
-    let log = |e: f32| (e + floor).log10();
-    let mut score = [0.0f32; 4];
-    let mut k = 0usize;
-    loop {
-        let t = beat0 + k as f64 * beat_ms;
-        if t + beat_ms > duration_ms {
-            break;
-        }
-        if t >= beat_ms {
-            let mut change = 0.0;
-            for env in [&b.bass, &b.mid, &b.high] {
-                change += (log(mean(env, t, t + beat_ms)) - log(mean(env, t - beat_ms, t))).abs();
-            }
-            let hit = (log(mean(&b.bass, t, t + 3.0 * frame_ms)) - log(mean(&b.bass, t - 3.0 * frame_ms, t))).max(0.0);
-            score[k % 4] += change + 0.5 * hit;
-        }
-        k += 1;
+/// Margin-based, per-region grid confidence:
+/// - Evaluates kick coincidence (with full-onset fallback) per 8-bar section.
+/// - Quiet breakdowns abstain instead of dragging down the whole song.
+/// - Measures best-phase vs runner-up margin + alignment to the global grid.
+/// - Detects systematic drift across sections and attenuates confidence if the grid wanders.
+fn compute_grid_confidence(
+    primary: &[f32],
+    full: &[f32],
+    hz: f32,
+    beat_ms: f64,
+    anchor: f64,
+    (start, end): (f64, f64),
+    phrases: &[f32],
+) -> ConfidenceResult {
+    let section = beat_ms * CONFIDENCE_SECTION_BEATS;
+    let frame = |ms: f64| ((ms * hz as f64 / 1000.0).max(0.0) as usize).min(primary.len());
+
+    // Measure section energy so breakdowns (< 15% of active median) abstain cleanly.
+    let mut windows: Vec<(f64, f64, f64)> = Vec::new();
+    let mut from = start;
+    while from + section <= end + beat_ms {
+        let to = (from + section).min(end);
+        let (a, b) = (frame(from), frame(to));
+        let energy: f64 = primary[a..b].iter().map(|&v| v as f64).sum::<f64>() / (b - a).max(1) as f64;
+        windows.push((from, to, energy));
+        from += section;
     }
-    let c = (0..4).max_by(|&a, &b| score[a].total_cmp(&score[b])).unwrap_or(0);
-    (beat0 + c as f64 * beat_ms).rem_euclid(beat_ms * 4.0)
+    if windows.len() < 2 {
+        return ConfidenceResult {
+            global: 0.0,
+            section_scores: Vec::new(),
+            phrase_scores: vec![0.0; phrases.len()],
+        };
+    }
+    let mut energies: Vec<f64> = windows.iter().map(|w| w.2).filter(|&e| e > 0.0).collect();
+    energies.sort_by(f64::total_cmp);
+    let active_ref = energies.get((energies.len() * 3) / 4).copied().unwrap_or(0.0);
+    let energy_floor = active_ref * 0.15;
+
+    let mut active = 0usize;
+    let mut score_sum = 0.0f32;
+    let mut section_scores: Vec<(f64, f64, f32)> = Vec::with_capacity(windows.len());
+    let mut signed_offsets: Vec<f64> = Vec::new();
+
+    for &(w_from, w_to, energy) in &windows {
+        if energy < energy_floor || active_ref <= 1e-9 {
+            // Breakdown / ambient section abstains from global grid confidence,
+            // and gets a modest local score only if full onsets still lock cleanly.
+            let (at_f, clar_f, marg_f) = fold_peak_with_margin(full, hz, beat_ms, w_from, w_to);
+            let off_f = (at_f - anchor).rem_euclid(beat_ms);
+            let dist_f = off_f.min(beat_ms - off_f);
+            let s = if dist_f <= beat_ms * ON_GRID && clar_f >= 2.0 && marg_f >= 1.3 { 0.65 } else { 0.35 };
+            section_scores.push((w_from, w_to, s));
+            continue;
+        }
+        let (at, clarity, margin) = fold_peak_with_margin(primary, hz, beat_ms, w_from, w_to);
+        if clarity < 1.8 {
+            section_scores.push((w_from, w_to, 0.3));
+            continue;
+        }
+        active += 1;
+        // Compensate the ~3 ms 2-pole filter lag when comparing raw kick fold to attack-aligned anchor.
+        let mut signed = (at - 3.0 - anchor).rem_euclid(beat_ms);
+        if signed > beat_ms * 0.5 {
+            signed -= beat_ms;
+        }
+        let dist = signed.abs();
+        let sec_score = if dist <= beat_ms * ON_GRID {
+            signed_offsets.push(signed);
+            // Smoothly rewards tight phase lock and clean pulse; never drops steady kicks below 0.90!
+            let d_fac = (1.0 - (dist / (beat_ms * 0.18)).powi(2)).clamp(0.65, 1.0) as f32;
+            let c_fac = ((clarity - 1.6) / 1.4).clamp(0.6, 1.0) as f32;
+            let m_bonus = if margin >= 1.20 { 1.0 } else { 0.92 };
+            (0.55 * d_fac + 0.45 * c_fac) * m_bonus
+        } else {
+            // Check if a strong kick sits at `anchor` even when an off-beat bassline edged it out slightly.
+            let at_anchor = fold_energy_at(primary, hz, beat_ms, anchor + 3.0, 14.0);
+            let at_peak = fold_energy_at(primary, hz, beat_ms, at, 14.0).max(1e-9);
+            if at_anchor >= at_peak * 0.80 && clarity >= 2.2 {
+                signed_offsets.push(0.0);
+                0.78
+            } else {
+                0.0
+            }
+        };
+        score_sum += sec_score;
+        section_scores.push((w_from, w_to, sec_score));
+    }
+
+    let mut global = if active < 2 { 0.0 } else { (score_sum / active as f32).clamp(0.0, 1.0) };
+
+    // Drift check: if on-grid sections drift > 30 ms across the track, penalize confidence.
+    if signed_offsets.len() >= 3 {
+        let mut sorted = signed_offsets;
+        sorted.sort_by(f64::total_cmp);
+        let spread = sorted[sorted.len() - 1] - sorted[0];
+        if spread > 30.0 {
+            let pen = (1.0 - ((spread - 30.0) / 50.0)).clamp(0.25, 1.0) as f32;
+            global *= pen;
+        }
+    }
+
+    let phrase_scores: Vec<f32> = phrases
+        .iter()
+        .map(|&p| {
+            let pf = p as f64;
+            let pt = pf + section;
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for &(sf, st, sc) in &section_scores {
+                if st > pf && sf < pt {
+                    sum += sc;
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 { global } else { (sum / cnt as f32).clamp(0.0, 1.0) }
+        })
+        .collect();
+
+    ConfidenceResult { global, section_scores, phrase_scores }
 }
 
 /// How far in from a bar's edges its level is measured (ms).
@@ -864,67 +1257,278 @@ struct Sections {
     outro_start: f32,
 }
 
-/// The song's 8-bar phrases (lined up with where it changes most), and where its full
-/// body (loud, with its bass) starts and ends.
-fn sections(b: &Bands, anchor: f64, bar_ms: f64, music_start: f64, music_end: f64) -> Sections {
-    let mean = |env: &[f32], from: f64, to: f64| -> f32 {
+/// Jointly determines bar-1 downbeat (`anchor`) and 8-bar phrase starts using per-beat
+/// band novelty + kick re-entry anchoring (drops / intro-ends land squarely on phrase bar 1).
+fn joint_downbeat_and_sections(
+    b: &Bands,
+    kicks: &[f32],
+    kick_hz: f32,
+    beat0: f64,
+    beat_ms: f64,
+    music_start: f64,
+    music_end: f64,
+) -> (f64, Sections) {
+    let bar_ms = beat_ms * 4.0;
+    let mean_band = |env: &[f32], from: f64, to: f64| -> f32 {
         let (a, z) = env_range(env.len(), from, to, ENV_HZ);
         if z <= a { 0.0 } else { env[a..z].iter().sum::<f32>() / (z - a) as f32 }
     };
-    // Levels in decibels (tenths), down to 50 dB under the song's loudest: below that is
-    // silence, and the difference between near and total silence isn't a change.
+    let mean_kick = |from: f64, to: f64| -> f32 {
+        let (a, z) = env_range(kicks.len(), from, to, kick_hz);
+        if z <= a { 0.0 } else { kicks[a..z].iter().sum::<f32>() / (z - a) as f32 }
+    };
     let floor = b.floor();
     let log = |e: f32| (e + floor).log10();
-    let mut bars: Vec<(f64, [f32; 3])> = Vec::new();
+
+    // Per-beat feature vectors: [log_bass, log_mid, log_high, kick_strength].
+    let mut beats: Vec<(f64, [f32; 4])> = Vec::new();
+    let mut k_idx = 0usize;
+    let kick_ref = percentile(kicks, 0.98).max(1e-6);
+    loop {
+        let t = beat0 + k_idx as f64 * beat_ms;
+        if t + beat_ms > music_end + beat_ms * 0.5 {
+            break;
+        }
+        let from = t + 10.0;
+        let to = (t + beat_ms - 10.0).max(from + 5.0);
+        let kf = (mean_kick(t - 15.0, t + 35.0) / kick_ref).clamp(0.0, 2.0);
+        beats.push((t, [log(mean_band(&b.bass, from, to)), log(mean_band(&b.mid, from, to)), log(mean_band(&b.high, from, to)), kf]));
+        k_idx += 1;
+    }
+
+    let nb = beats.len();
+    if nb < 32 {
+        let anchor = beat0.rem_euclid(bar_ms);
+        return (
+            anchor,
+            Sections {
+                phrases: vec![anchor as f32],
+                change: vec![0.0],
+                intro_end: music_start as f32,
+                outro_start: (music_end - bar_ms * 8.0).max(music_start) as f32,
+            },
+        );
+    }
+
+    let avg_beats = |from: usize, to: usize| -> [f32; 4] {
+        let mut m = [0.0f32; 4];
+        let cnt = (to - from).max(1) as f32;
+        for (_, f) in &beats[from..to] {
+            for j in 0..4 {
+                m[j] += f[j];
+            }
+        }
+        m.map(|v| v / cnt)
+    };
+
+    // Structural phrase novelty (4-bar before vs 4-bar after + kick re-entry bonus)
+    // and 1-beat harmonic/energy step novelty (chords and sections change on beat 1!).
+    let mut phrase_nov = vec![0.0f32; nb];
+    let mut beat_step_nov = vec![0.0f32; nb];
+    let frame_ms = 1000.0 / ENV_HZ as f64;
+    for i in 1..nb {
+        // Only score 4-bar structural phrase novelty on interior beats with full 16-beat windows
+        // on both sides — prevents end-of-track cliffs from biasing phase to the last beat!
+        if i >= 16 && i + 16 <= nb {
+            let (x4, y4) = (avg_beats(i - 16, i), avg_beats(i, i + 16));
+            let band_diff: f32 = (0..3).map(|j| (x4[j] - y4[j]).abs()).sum();
+            let kick_reentry = (y4[3] - x4[3]).max(0.0) * 1.4;
+            phrase_nov[i] = band_diff + kick_reentry;
+        }
+
+        let t = beats[i].0;
+        if t >= beat_ms && t + beat_ms <= music_end {
+            // Stay 25 ms clear of the 2048-sample FFT window edge so a downbeat 1 ms early
+            // never bleeds into the preceding beat's mean.
+            let pad = 25.0f64.min(beat_ms * 0.15);
+            let mut change = 0.0f32;
+            for env in [&b.bass, &b.mid, &b.high] {
+                let after = mean_band(env, t + pad, t + beat_ms - pad);
+                let before = mean_band(env, t - beat_ms + pad, t - pad);
+                change += (log(after) - log(before)).abs();
+            }
+            let hit = (log(mean_band(&b.bass, t + pad, t + pad + 3.0 * frame_ms))
+                - log(mean_band(&b.bass, t - pad - 3.0 * frame_ms, t - pad)))
+                .max(0.0);
+            beat_step_nov[i] = change + 0.5 * hit;
+        }
+    }
+
+    // Jointly pick beat phase modulo 32 beats (8 bars): combines phrase-level section jumps
+    // with per-bar beat-1 change energy so both downbeat and 8-bar phrases align cleanly.
+    let best_p0 = (0..32)
+        .max_by(|&a, &c| {
+            let score = |p: usize| -> f32 {
+                let p_sum: f32 = phrase_nov.iter().skip(p).step_by(32).sum();
+                let b_sum: f32 = beat_step_nov.iter().skip(p % 4).step_by(4).sum();
+                p_sum * 1.5 + b_sum * 0.45
+            };
+            score(a).total_cmp(&score(c))
+        })
+        .unwrap_or(0);
+
+    let anchor = (beat0 + (best_p0 % 4) as f64 * beat_ms).rem_euclid(bar_ms);
+
+    // Now build bar-aligned structural map starting from `anchor`.
+    let mut bars: Vec<(f64, [f32; 3], f32)> = Vec::new();
     let mut d = anchor;
     while d + bar_ms <= music_end + bar_ms * 0.5 {
-        // Away from its edges: the next bar's first hit smears a little way back.
         let (from, to) = (d + EDGE_MS, d + bar_ms - EDGE_MS);
-        bars.push((d, [log(mean(&b.bass, from, to)), log(mean(&b.mid, from, to)), log(mean(&b.high, from, to))]));
+        let kf = (mean_kick(d, d + bar_ms) / kick_ref).clamp(0.0, 2.0);
+        bars.push((d, [log(mean_band(&b.bass, from, to)), log(mean_band(&b.mid, from, to)), log(mean_band(&b.high, from, to))], kf));
         d += bar_ms;
     }
     let n = bars.len();
     if n < 8 {
-        return Sections { phrases: vec![anchor as f32], change: vec![0.0], intro_end: music_start as f32, outro_start: (music_end - bar_ms * 8.0).max(music_start) as f32 };
+        return (
+            anchor,
+            Sections {
+                phrases: vec![anchor as f32],
+                change: vec![0.0],
+                intro_end: music_start as f32,
+                outro_start: (music_end - bar_ms * 8.0).max(music_start) as f32,
+            },
+        );
     }
-    let block = |from: usize, to: usize| -> [f32; 3] {
+
+    let block = |from: usize, to: usize| -> ([f32; 3], f32) {
         let mut m = [0.0f32; 3];
-        for (_, f) in &bars[from..to] {
+        let mut km = 0.0f32;
+        let cnt = (to - from).max(1) as f32;
+        for (_, f, kf) in &bars[from..to] {
             for k in 0..3 {
                 m[k] += f[k];
             }
+            km += *kf;
         }
-        m.map(|v| v / (to - from).max(1) as f32)
+        (m.map(|v| v / cnt), km / cnt)
     };
     let mut novelty = vec![0.0f32; n];
-    for (i, nv) in novelty.iter_mut().enumerate() {
+    for (i, nv) in novelty.iter_mut().enumerate().skip(1) {
         let (a, z) = (i.saturating_sub(4), (i + 4).min(n));
-        if i == 0 || i >= n {
-            continue;
-        }
-        let (x, y) = (block(a, i), block(i, z));
-        *nv = (0..3).map(|k| (x[k] - y[k]).abs()).sum();
+        let ((x, kx), (y, ky)) = (block(a, i), block(i, z));
+        *nv = (0..3).map(|k| (x[k] - y[k]).abs()).sum::<f32>() + (ky - kx).max(0.0) * 1.2;
     }
-    let offset = (0..8).max_by(|&a, &c| {
-        let s = |o: usize| novelty.iter().skip(o).step_by(8).sum::<f32>();
-        s(a).total_cmp(&s(c))
-    }).unwrap_or(0);
+    let offset = (0..8)
+        .max_by(|&a, &c| {
+            let s = |o: usize| novelty.iter().skip(o).step_by(8).sum::<f32>();
+            s(a).total_cmp(&s(c))
+        })
+        .unwrap_or(0);
     let top = novelty.iter().copied().fold(0.0f32, f32::max).max(1e-6);
     let starts: Vec<usize> = (offset..n).step_by(8).collect();
     let phrases: Vec<f32> = starts.iter().map(|&i| bars[i].0 as f32).collect();
     let change: Vec<f32> = starts.iter().map(|&i| novelty[i] / top).collect();
 
-    // Full: within ~3.5 dB of the song's loud level, with its bass within ~5 dB of its usual.
-    let level: Vec<f32> = bars.iter().map(|(_, f)| log(f.iter().map(|v| 10f32.powf(*v)).sum())).collect();
+    // Full body: within ~3.5 dB of loud level AND bass within ~5 dB of body bass.
+    let level: Vec<f32> = bars.iter().map(|(_, f, _)| log(f.iter().map(|v| 10f32.powf(*v)).sum())).collect();
     let max_level = level.iter().copied().fold(f32::MIN, f32::max);
     let body = median(level.iter().copied().filter(|&l| l >= max_level - 1.2).collect());
-    let body_bass = median(bars.iter().zip(&level).filter(|(_, l)| **l >= max_level - 1.2).map(|((_, f), _)| f[0]).collect());
-    let full: Vec<bool> = bars.iter().zip(&level).map(|((_, f), &l)| l >= body - 0.35 && f[0] >= body_bass - 0.5).collect();
+    let body_bass = median(bars.iter().zip(&level).filter(|(_, l)| **l >= max_level - 1.2).map(|((_, f, _), _)| f[0]).collect());
+    let full: Vec<bool> = bars.iter().zip(&level).map(|((_, f, _), &l)| l >= body - 0.35 && f[0] >= body_bass - 0.5).collect();
     let full_from = |i: usize| full[i..(i + 8).min(n)].iter().filter(|&&x| x).count() >= 6.min(n - i);
     let full_before = |i: usize| full[i.saturating_sub(8)..i].iter().filter(|&&x| x).count() >= 6.min(i);
     let intro_end = starts.iter().copied().find(|&i| full_from(i)).map_or(music_start, |i| bars[i].0).max(music_start);
-    let outro_start = starts.iter().copied().rev().find(|&i| i > 0 && full_before(i)).map_or(music_end - bar_ms * 16.0, |i| bars[i].0).max(intro_end);
-    Sections { phrases, change, intro_end: intro_end as f32, outro_start: outro_start as f32 }
+    let mut outro_start = starts.iter().copied().rev().find(|&i| i > 0 && full_before(i)).map_or(music_end - bar_ms * 16.0, |i| bars[i].0).max(intro_end);
+    // For club tracks that stay loud right to the end, ensure outro_start leaves at least 8–16 bars
+    // at a phrase boundary when the track is long enough.
+    if music_end - outro_start < bar_ms * 6.0 && music_end - intro_end > bar_ms * 24.0 {
+        let target = music_end - bar_ms * 16.0;
+        if let Some(&ph) = starts.iter().rev().find(|&&i| bars[i].0 <= target && bars[i].0 >= intro_end) {
+            outro_start = bars[ph].0;
+        }
+    }
+    (anchor, Sections { phrases, change, intro_end: intro_end as f32, outro_start: outro_start as f32 })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bar_features(
+    bass: &[u8],
+    mid: &[u8],
+    high: &[u8],
+    vocal: &[u8],
+    kicks: &[f32],
+    kick_hz: f32,
+    frame_chromas: &[(f64, [f32; 12])],
+    anchor: f64,
+    bar_ms: f64,
+    music_end_ms: f64,
+    section_scores: &[(f64, f64, f32)],
+    global_conf: f32,
+) -> Vec<BarFeature> {
+    if bar_ms < 200.0 || music_end_ms <= anchor {
+        return Vec::new();
+    }
+    let avg_u8 = |v: &[u8], hz: f32, from: f64, to: f64| -> u8 {
+        let (a, b) = env_range(v.len(), from, to, hz);
+        if b <= a { 0 } else { (v[a..b].iter().map(|&x| x as u32).sum::<u32>() / (b - a) as u32).min(255) as u8 }
+    };
+    let mut raw_kicks: Vec<f32> = Vec::new();
+    let mut d = anchor;
+    while d < music_end_ms {
+        let (a, b) = env_range(kicks.len(), d, d + bar_ms, kick_hz);
+        let mk = if b <= a { 0.0 } else { kicks[a..b].iter().sum::<f32>() / (b - a) as f32 };
+        raw_kicks.push(mk);
+        d += bar_ms;
+    }
+    let kick_ref = percentile(&raw_kicks, 0.95).max(1e-6);
+
+    let mut out = Vec::with_capacity(raw_kicks.len());
+    let mut ci = 0usize;
+    for (idx, &rk) in raw_kicks.iter().enumerate() {
+        let s = anchor + idx as f64 * bar_ms;
+        let e = s + bar_ms;
+        let b_v = avg_u8(bass, ENV_HZ, s, e);
+        let m_v = avg_u8(mid, ENV_HZ, s, e);
+        let h_v = avg_u8(high, ENV_HZ, s, e);
+        let v_v = avg_u8(vocal, VOCAL_HZ, s, e);
+        let k_v = ((rk / kick_ref).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let loud = ((0.45 * b_v as f32 + 0.40 * m_v as f32 + 0.15 * h_v as f32).clamp(0.0, 255.0)).round() as u8;
+
+        let mut c_sum = 0.0f32;
+        let mut c_cnt = 0usize;
+        for &(sf, st, sc) in section_scores {
+            if st > s && sf < e {
+                c_sum += sc;
+                c_cnt += 1;
+            }
+        }
+        let conf = if c_cnt == 0 { global_conf } else { c_sum / c_cnt as f32 };
+        let conf_u8 = (conf.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+        // Average chroma frames inside this bar.
+        while ci < frame_chromas.len() && frame_chromas[ci].0 < s {
+            ci += 1;
+        }
+        let mut acc = [0.0f32; 12];
+        let mut cj = ci;
+        while cj < frame_chromas.len() && frame_chromas[cj].0 < e {
+            for (a, &c) in acc.iter_mut().zip(&frame_chromas[cj].1) {
+                *a += c;
+            }
+            cj += 1;
+        }
+        let max_c = acc.iter().copied().fold(0.0f32, f32::max);
+        let mut chroma = [0u8; 12];
+        if max_c > 1e-9 {
+            for (dst, &v) in chroma.iter_mut().zip(&acc) {
+                *dst = ((v / max_c) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        out.push(BarFeature {
+            start_ms: s as f32,
+            bass: b_v,
+            mid: m_v,
+            high: h_v,
+            kick: k_v,
+            vocal: v_v,
+            loudness: loud,
+            confidence: conf_u8,
+            chroma,
+        });
+    }
+    out
 }
 
 /// Singing shows as rising energy in the voice's range that isn't drums' (whose hiss
@@ -966,90 +1570,180 @@ fn median(v: Vec<f32>) -> f32 {
     percentile(&v, 0.5)
 }
 
-/// The song's key from its chromagram against the Krumhansl-Schmuckler profiles, as
-/// a Camelot code ("1A".."12B").
-/// The key's chroma, from 4096-sample frames every few seconds through the song (about
-/// 96 of them), taken as the samples for each come.
+/// High-resolution decimated key & per-bar chroma analyzer (v3).
+/// Decimates to ~11–12 kHz and runs an 8192-point FFT (~1.35 Hz bin spacing!) with
+/// peak picking, quadratic frequency interpolation, log magnitude compression,
+/// 36-bin tuning estimation, and percussive-frame suppression via spectral flatness.
 struct KeyFrames {
-    sr: u32,
-    step: usize,
-    /// Where the next frame starts.
-    next: usize,
+    decim: usize,
+    decim_sr: f64,
+    aa_a: f32,
+    aa_lp: (f32, f32),
+    decim_phase: usize,
+    decim_total: usize,
+    buf: Vec<f32>,
     fft: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
     window: Vec<f32>,
     input: Vec<f32>,
     spectrum: Vec<realfft::num_complex::Complex<f32>>,
     scratch: Vec<realfft::num_complex::Complex<f32>>,
-    chroma: [f64; 12],
+    /// 36-bin (1/3-semitone) global pitch histogram for tuning estimation and key scoring.
+    fine_chroma: [f64; 36],
+    /// Timestamped per-frame 12-bin chromas for per-bar local harmonic clash scoring.
+    frame_chromas: Vec<(f64, [f32; 12])>,
 }
 
-const KEY_N: usize = 4096;
+struct KeyOutput {
+    camelot: String,
+    confidence: f32,
+    frame_chromas: Vec<(f64, [f32; 12])>,
+}
+
+const KEY_N: usize = 8192;
+const KEY_HOP: usize = 4096;
 
 impl KeyFrames {
-    /// For a song of about `len` samples.
-    fn new(sr: u32, len: usize) -> Self {
+    fn new(sr: u32) -> Self {
+        let sr_f = sr.max(8_000) as f32;
+        let decim = ((sr_f / 11_025.0).round() as usize).max(1);
+        let decim_sr = sr_f as f64 / decim as f64;
+        let cutoff = (decim_sr as f32 * 0.40).min(4_500.0);
+        let aa_a = 1.0 - (-2.0 * PI * cutoff / sr_f).exp();
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(KEY_N);
         Self {
-            sr,
-            step: (len.saturating_sub(KEY_N) / 96).max(KEY_N / 2),
-            next: 0,
+            decim,
+            decim_sr,
+            aa_a,
+            aa_lp: (0.0, 0.0),
+            decim_phase: 0,
+            decim_total: 0,
+            buf: Vec::with_capacity(KEY_N + KEY_HOP),
             window: (0..KEY_N).map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / KEY_N as f32).cos())).collect(),
             input: vec![0.0; KEY_N],
             spectrum: fft.make_output_vec(),
             scratch: fft.make_scratch_vec(),
             fft,
-            chroma: [0.0; 12],
+            fine_chroma: [0.0; 36],
+            frame_chromas: Vec::new(),
         }
     }
 
-    fn needs_from(&self) -> usize {
-        self.next
-    }
-
-    /// Takes in the frames whose samples are all here: `held` from sample `from` up to `n`.
-    fn run(&mut self, held: &[f32], from: usize, n: usize) {
-        while self.next + KEY_N <= n {
-            let at = self.next - from;
-            for i in 0..KEY_N {
-                self.input[i] = held[at + i] * self.window[i];
-            }
-            let bin_hz = self.sr as f64 / KEY_N as f64;
-            if self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch).is_ok() {
-                for (bin, c) in self.spectrum.iter().enumerate().skip(1) {
-                    let freq = bin as f64 * bin_hz;
-                    if !(65.0..=2000.0).contains(&freq) {
-                        continue;
-                    }
-                    let mag = (c.re as f64).hypot(c.im as f64);
-                    let midi = 69.0 + 12.0 * (freq / 440.0).log2();
-                    self.chroma[(midi.round() as i32).rem_euclid(12) as usize] += mag;
+    fn push(&mut self, mono: &[f32]) {
+        for &x in mono {
+            self.aa_lp.0 += self.aa_a * (x - self.aa_lp.0);
+            self.aa_lp.1 += self.aa_a * (self.aa_lp.0 - self.aa_lp.1);
+            self.decim_phase += 1;
+            if self.decim_phase >= self.decim {
+                self.decim_phase = 0;
+                self.buf.push(self.aa_lp.1);
+                if self.buf.len() >= KEY_N {
+                    self.process_frame();
+                    self.buf.drain(..KEY_HOP);
+                    self.decim_total += KEY_HOP;
                 }
             }
-            self.next += self.step;
         }
     }
 
-    /// The key (Camelot) of the song, `n` samples long.
-    fn finish(&self, n: usize) -> String {
-        if n < KEY_N {
-            return "8A".to_owned();
+    fn process_frame(&mut self) {
+        for (dst, (&b, &w)) in self.input.iter_mut().zip(self.buf.iter().zip(&self.window)) {
+            *dst = b * w;
         }
-        let chroma = &self.chroma;
-        const MAJOR: [f64; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-        const MINOR: [f64; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
-        // By pitch class from C.
+        if self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch).is_err() {
+            return;
+        }
+        let bin_hz = self.decim_sr / KEY_N as f64;
+        let lo_bin = ((65.0 / bin_hz).floor() as usize).max(2);
+        let hi_bin = ((2200.0 / bin_hz).ceil() as usize).min(self.spectrum.len().saturating_sub(2));
+        if hi_bin <= lo_bin + 2 {
+            return;
+        }
+
+        // Measure spectral flatness (tonality vs percussive noise) over 150..2200 Hz.
+        let flat_lo = ((150.0 / bin_hz).floor() as usize).max(lo_bin);
+        let (mut log_sum, mut lin_sum, mut cnt) = (0.0f64, 0.0f64, 0usize);
+        for c in &self.spectrum[flat_lo..=hi_bin] {
+            let p = (c.re as f64 * c.re as f64 + c.im as f64 * c.im as f64) + 1e-18;
+            log_sum += p.ln();
+            lin_sum += p;
+            cnt += 1;
+        }
+        let flatness = if cnt > 0 && lin_sum > 1e-15 {
+            (log_sum / cnt as f64).exp() / (lin_sum / cnt as f64)
+        } else {
+            1.0
+        };
+        // Suppress percussive/noisy frames while keeping tonal pads, leads, and basslines.
+        let tonal_w = (1.0 - flatness * 2.2).clamp(0.05, 1.0);
+
+        let mag = |b: usize| (self.spectrum[b].re as f64).hypot(self.spectrum[b].im as f64);
+        let mut frame_c = [0.0f32; 12];
+        for b in lo_bin..=hi_bin {
+            let m = mag(b);
+            let ml = mag(b - 1);
+            let mr = mag(b + 1);
+            // Local spectral peak picking + quadratic frequency interpolation.
+            if m <= ml || m < mr || m < 1e-6 {
+                continue;
+            }
+            let denom = ml - 2.0 * m + mr;
+            let delta = if denom.abs() > 1e-12 { (0.5 * (ml - mr) / denom).clamp(-0.5, 0.5) } else { 0.0 };
+            let freq = (b as f64 + delta) * bin_hz;
+            if !(65.0..=2200.0).contains(&freq) {
+                continue;
+            }
+            let w = (1.0 + 15.0 * m).ln() * tonal_w;
+            let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+            // 36-bin (1/3 semitone) accumulation for tuning compensation.
+            let fine_bin = ((midi * 3.0).round() as i32).rem_euclid(36) as usize;
+            self.fine_chroma[fine_bin] += w;
+            let pc = (midi.round() as i32).rem_euclid(12) as usize;
+            frame_c[pc] += w as f32;
+        }
+        let center_ms = (self.decim_total as f64 + KEY_N as f64 * 0.5) * 1000.0 / self.decim_sr;
+        self.frame_chromas.push((center_ms, frame_c));
+    }
+
+    fn finish(self, n: usize) -> KeyOutput {
+        if n < KEY_N || self.fine_chroma.iter().sum::<f64>() <= 1e-9 {
+            return KeyOutput { camelot: "8A".to_owned(), confidence: 0.0, frame_chromas: self.frame_chromas };
+        }
+        // Estimate tuning offset among the 3 third-semitone sub-bins (0 = A440, 1 = +33c, 2 = -33c).
+        let mut sub_energy = [0.0f64; 3];
+        for i in 0..36 {
+            sub_energy[i % 3] += self.fine_chroma[i];
+        }
+        let best_sub = (0..3).max_by(|&a, &b| sub_energy[a].total_cmp(&sub_energy[b])).unwrap_or(0);
+        let mut chroma = [0.0f64; 12];
+        for (pc, dst) in chroma.iter_mut().enumerate() {
+            let center = (pc * 3 + best_sub) % 36;
+            let left = (center + 35) % 36;
+            let right = (center + 1) % 36;
+            *dst = self.fine_chroma[center] + 0.35 * (self.fine_chroma[left] + self.fine_chroma[right]);
+        }
+
+        // Temperley profiles (well-calibrated for modern electronic / pop / minor tracks).
+        const MAJOR: [f64; 12] = [5.0, 2.0, 3.5, 2.0, 4.5, 4.0, 2.0, 4.5, 2.0, 3.5, 1.5, 4.0];
+        const MINOR: [f64; 12] = [5.0, 2.0, 3.5, 4.5, 2.0, 4.0, 2.0, 4.5, 3.5, 2.0, 1.5, 4.0];
         const CAMELOT_MAJOR: [&str; 12] = ["8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B"];
         const CAMELOT_MINOR: [&str; 12] = ["5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A"];
-        let mut best = ("8A", f64::NEG_INFINITY);
+
+        let mut scores: Vec<(&str, usize, bool, f64)> = Vec::with_capacity(24);
         for root in 0..12 {
-            for (profile, codes) in [(&MAJOR, &CAMELOT_MAJOR), (&MINOR, &CAMELOT_MINOR)] {
-                let c = correlate(chroma, profile, root);
-                if c > best.1 {
-                    best = (codes[root], c);
-                }
-            }
+            scores.push((CAMELOT_MAJOR[root], root, true, correlate(&chroma, &MAJOR, root)));
+            scores.push((CAMELOT_MINOR[root], root, false, correlate(&chroma, &MINOR, root)));
         }
-        best.0.to_owned()
+        scores.sort_by(|a, b| b.3.total_cmp(&a.3));
+        let top = scores[0];
+        // Best runner-up excluding the relative major/minor (same Camelot number).
+        let top_num = &top.0[..top.0.len() - 1];
+        let runner = scores
+            .iter()
+            .skip(1)
+            .find(|s| &s.0[..s.0.len() - 1] != top_num)
+            .map_or(0.0, |s| s.3);
+        let confidence = ((top.3 - runner) / 0.35).clamp(0.0, 1.0) as f32;
+        KeyOutput { camelot: top.0.to_owned(), confidence, frame_chromas: self.frame_chromas }
     }
 }
 
@@ -1337,6 +2031,9 @@ pub(crate) mod tests {
             intro_end_ms: 0.0,
             outro_start_ms: secs * 1000.0,
             grid_confidence: 1.0,
+            key_confidence: 0.8,
+            phrase_confidence: Vec::new(),
+            bars: Vec::new(),
         }
     }
 

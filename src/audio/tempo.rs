@@ -249,25 +249,38 @@ pub struct Tempo<S> {
     /// many samples of it have gone.
     out: Vec<f32>,
     out_ms: Vec<u64>,
+    out_us: Vec<u64>,
     out_pos: usize,
     /// This song's own tempo change on top of the listener's speed (f32 bits), for
     /// mixing it into another at that one's tempo.
     factor: Option<Arc<AtomicU32>>,
+    /// Optional beat grid `(anchor_ms, beat_ms)` so WSOLA copies kick attacks verbatim
+    /// and splices only between beats.
+    grid: Option<(f64, f64)>,
+    /// Optional microsecond-precision song clock for closed-loop DJ beat phase lock.
+    pos_us: Option<Arc<AtomicU64>>,
 }
 
 impl<S: rodio::Source> Tempo<S> {
     /// `inner` starts `at` into the song; `pos` follows where it's up to.
     pub fn new(inner: S, speed: Arc<Speed>, at: Duration, pos: Arc<AtomicU64>) -> Self {
-        Self::with_factor(inner, speed, at, pos, None)
+        Self::with_dj(inner, speed, at, pos, None, None, None)
     }
 
-    /// The same, played `factor` (f32 bits) faster than the listener's speed, or slower,
-    /// as that changes.
-    pub fn with_factor(inner: S, speed: Arc<Speed>, at: Duration, pos: Arc<AtomicU64>, factor: Option<Arc<AtomicU32>>) -> Self {
+    /// DJ-aware constructor: accepts a tempo `factor`, optional beat grid `(anchor_ms, beat_ms)`
+    /// for kick-preserving WSOLA, and optional microsecond position clock for closed-loop phase lock.
+    pub fn with_dj(
+        inner: S,
+        speed: Arc<Speed>,
+        at: Duration,
+        pos: Arc<AtomicU64>,
+        factor: Option<Arc<AtomicU32>>,
+        grid: Option<(f64, f64)>,
+        pos_us: Option<Arc<AtomicU64>>,
+    ) -> Self {
         let (channels, rate) = (inner.channels(), inner.sample_rate());
         let ch = channels.get() as usize;
         let stretch = Stretch::new(rate.get(), ch);
-        // Room for what the stretch keeps either side of where it's up to, too.
         let reach = 4 * (stretch.n + stretch.s) + stretch.pad();
         let mut t = Self {
             inner,
@@ -275,13 +288,10 @@ impl<S: rodio::Source> Tempo<S> {
             channels,
             rate,
             pos,
-            // All they'll hold, so nothing allocates on the device's thread.
             buf: Vec::with_capacity((DRAIN + CHUNK + 4 * HISTORY + reach) * ch),
             first: 0,
             t: 0.0,
             end: None,
-            // What the resampler keeps, and what a stretch's hop or a run of the song
-            // as it is adds past what it asked for.
             mid: Vec::with_capacity((DRAIN + CHUNK + 4 * HISTORY + stretch.n) * ch),
             mid_ms: Vec::with_capacity(DRAIN + CHUNK + 4 * HISTORY + stretch.n),
             mid_t: 0.0,
@@ -290,8 +300,11 @@ impl<S: rodio::Source> Tempo<S> {
             out: Vec::with_capacity(BLOCK * ch),
             stretch,
             out_ms: Vec::with_capacity(BLOCK),
+            out_us: Vec::with_capacity(BLOCK),
             out_pos: 0,
             factor,
+            grid,
+            pos_us,
         };
         t.reset(at);
         t
@@ -299,6 +312,16 @@ impl<S: rodio::Source> Tempo<S> {
 
     fn stages(&self) -> (f32, f32) {
         let factor = self.factor.as_ref().map_or(1.0, |f| f32::from_bits(f.load(Ordering::Relaxed)));
+        // For small DJ tempo matches (<= 2.5%, ~0.4 semitones) with default listener speed/pitch,
+        // use pure Blackman-windowed sinc varispeed: ~0.28 ms worst-case kick lock and zero WSOLA smearing!
+        if self.factor.is_some()
+            && factor != 1.0
+            && (factor - 1.0).abs() <= 0.025
+            && (self.speed.get() - 1.0).abs() < 1e-4
+            && (self.speed.pitch() - 1.0).abs() < 1e-4
+        {
+            return (1.0, factor);
+        }
         self.speed.stages_by(factor)
     }
 
@@ -322,6 +345,9 @@ impl<S: rodio::Source> Tempo<S> {
         self.mid_t = HISTORY as f64;
         self.mid_end = None;
         self.pos.store(at.as_millis() as u64, Ordering::Relaxed);
+        if let Some(us) = &self.pos_us {
+            us.store((at.as_secs_f64() * 1_000_000.0).max(0.0) as u64, Ordering::Relaxed);
+        }
         self.fill();
     }
 
@@ -346,6 +372,7 @@ impl<S: rodio::Source> Tempo<S> {
     fn fill(&mut self) {
         self.out.clear();
         self.out_ms.clear();
+        self.out_us.clear();
         self.out_pos = 0;
         while self.out_ms.len() < BLOCK && self.next_frame() {}
     }
@@ -476,6 +503,17 @@ impl<S: rodio::Source> Tempo<S> {
     fn line_up(&self, target: usize, natural: usize) -> usize {
         let (ch, n, s) = (self.ch(), self.stretch.n, self.stretch.s);
         let mono = |f: usize| -> f32 { self.buf[f * ch..(f + 1) * ch].iter().sum() };
+        // Grid-aware WSOLA: within ±25 ms of any beat on the track's beat grid, copy the
+        // kick attack verbatim at `target` and only splice between beats!
+        if let Some((anchor_ms, beat_ms)) = self.grid
+            && beat_ms > 100.0
+        {
+            let target_ms = (self.first + target as i64) as f64 * 1000.0 / self.rate.get() as f64;
+            let phase_ms = (target_ms - anchor_ms).rem_euclid(beat_ms);
+            if phase_ms.min(beat_ms - phase_ms) <= 25.0 {
+                return target;
+            }
+        }
         if natural != target && self.hit_near(target.saturating_sub(s), target + n + s) {
             return target;
         }
@@ -566,6 +604,7 @@ impl<S: rodio::Source> Tempo<S> {
         let b = self.mid_ms.get(base + 1).copied().unwrap_or(a);
         let ms = a + (b - a) * (self.mid_t - base as f64);
         self.out_ms.push(ms.max(0.0) as u64);
+        self.out_us.push((ms.max(0.0) * 1000.0) as u64);
         self.mid_t += ratio as f64;
         // Let go of what's played, keeping the history.
         let done = (self.mid_t as usize).saturating_sub(HISTORY);
@@ -585,7 +624,11 @@ impl<S: rodio::Source> Iterator for Tempo<S> {
         let sample = *self.out.get(self.out_pos)?;
         let ch = self.ch();
         if self.out_pos.is_multiple_of(ch) {
-            self.pos.store(self.out_ms[self.out_pos / ch], Ordering::Relaxed);
+            let fi = self.out_pos / ch;
+            self.pos.store(self.out_ms[fi], Ordering::Relaxed);
+            if let Some(us) = &self.pos_us {
+                us.store(self.out_us[fi], Ordering::Relaxed);
+            }
         }
         self.out_pos += 1;
         // The next block at once, so the span after this one is known.

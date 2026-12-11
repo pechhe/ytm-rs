@@ -224,6 +224,7 @@ public struct DjAnalysisDTO: Codable, Hashable {
 }
 
 public enum DjPreset: UInt8, CaseIterable, Identifiable, Codable {
+    case auto = 4
     case blend = 0
     case rise = 1
     case fade = 2
@@ -233,6 +234,7 @@ public enum DjPreset: UInt8, CaseIterable, Identifiable, Codable {
 
     public var label: String {
         switch self {
+        case .auto: return "Auto (Smart Mix)"
         case .blend: return "Blend (Bass Swap)"
         case .rise: return "Rise (Filter Sweep)"
         case .fade: return "Club Fade"
@@ -242,6 +244,7 @@ public enum DjPreset: UInt8, CaseIterable, Identifiable, Codable {
 
     public var shortLabel: String {
         switch self {
+        case .auto: return "Auto"
         case .blend: return "Blend"
         case .rise: return "Rise"
         case .fade: return "Fade"
@@ -274,11 +277,16 @@ public struct DjTransitionPlanDTO: Codable, Hashable {
     public let in_anchor_ms: Double
     /// How fast the incoming song plays while they're mixed (1 without beatmatching).
     public let ratio: Double
+    public let tempo_ramp: Bool?
+    public let varispeed: Bool?
+    public let echo_delay_ms: Float?
 
     /// How long it lasts.
     public var transition_ms: UInt32 { UInt32(max(0, len_ms.rounded())) }
     /// The incoming song's tempo is matched to the outgoing one's.
     public var beat_matched: Bool { ratio != 1 }
+    /// Whether both decks overlap beats (false for Cut / EchoOut).
+    public var overlaps: Bool { spec.volume != "Cut" && spec.volume != "EchoOut" }
 }
 
 public struct TakeoutImportStatsDTO: Codable {
@@ -1260,6 +1268,34 @@ public final class YtmCoreStore: ObservableObject {
             monoSamples.withUnsafeBufferPointer { buf in
                 takeString(ytm_core_dj_analyze_pcm_json(handle, vidPtr, buf.baseAddress, buf.count, sampleRate, durationMs))
             }
+        }
+        guard let out, let data = out.data(using: .utf8),
+              let decoded = try? decoder.decode(DjAnalysisDTO.self, from: data)
+        else { return nil }
+        refresh()
+        return decoded
+    }
+
+    /// Create a streaming full-file DJ analyzer handle (opaque wrapper around ytm-core's Analyzer).
+    public nonisolated func beginStreamingAnalysis(sampleRate: UInt32, expectedSamples: Int) -> OpaquePointer? {
+        ytm_core_dj_analyzer_new(sampleRate, expectedSamples)
+    }
+
+    /// Push a chunk of mono f32 samples into a streaming DJ analyzer.
+    public nonisolated func pushStreamingAnalysis(_ analyzer: OpaquePointer, monoSamples: [Float], count: Int) {
+        monoSamples.withUnsafeBufferPointer { ptr in
+            ytm_core_dj_analyzer_push(analyzer, ptr.baseAddress, count)
+        }
+    }
+
+    /// Finish streaming DJ analysis, save full v3 TrackAnalysis into SQLite, and refresh store state.
+    public func finalizeStreamingAnalysis(analyzer: OpaquePointer, videoId: String) -> DjAnalysisDTO? {
+        guard let handle else {
+            _ = takeString(ytm_core_dj_analyzer_finish_json(analyzer, nil, nil))
+            return nil
+        }
+        let out: String? = videoId.withCString { vidPtr in
+            takeString(ytm_core_dj_analyzer_finish_json(analyzer, handle, vidPtr))
         }
         guard let out, let data = out.data(using: .utf8),
               let decoded = try? decoder.decode(DjAnalysisDTO.self, from: data)

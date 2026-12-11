@@ -2316,10 +2316,20 @@ fn run(
     let mut shared: Option<Arc<Shared>> = None;
     // Where the playing song is up to, on its own clock (see `Tempo`).
     let mut song_ms = Arc::new(AtomicU64::new(0));
+    let mut song_us;
+    let mut deck_factor = Arc::new(AtomicU32::new(1.0f32.to_bits()));
     // Earliest position in this track or after its latest seek.
     let mut position_start = Duration::ZERO;
     let song_pos = |ms: &AtomicU64| Duration::from_millis(ms.load(Ordering::Relaxed));
-    let tempo = |decoder, from, ms: &Arc<AtomicU64>, slot: &dj::DeckSlot| dj::DjDeck::new(tempo::Tempo::new(decoder, status.speed.clone(), from, ms.clone()), ms.clone(), slot.clone());
+    let tempo = |decoder, from, ms: &Arc<AtomicU64>, us: &Arc<AtomicU64>, fac: &Arc<AtomicU32>, slot: &dj::DeckSlot| {
+        dj::DjDeck::new(
+            tempo::Tempo::with_dj(decoder, status.speed.clone(), from, ms.clone(), Some(fac.clone()), None, Some(us.clone())),
+            ms.clone(),
+            slot.clone(),
+        )
+        .with_pos_us(us.clone())
+        .with_echo_buffer()
+    };
     // Drops any staged or queued gapless track and resets staging state. With `discard`
     // true (the player itself is being cleared, replaced, or ran out), drops a queued entry
     // even if it just started; with `discard` false (ClearNext, Pause, Seek, DeviceLost),
@@ -2573,6 +2583,8 @@ fn run(
                 fade_out = Arc::new(AtomicU32::new(0));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 song_ms = Arc::new(AtomicU64::new(0));
+                song_us = Arc::new(AtomicU64::new(0));
+                deck_factor = Arc::new(AtomicU32::new(1.0f32.to_bits()));
                 deck_slot = deck_slots.new_slot();
                 dj_waiting = None;
                 let mixing = mix.is_some();
@@ -2583,13 +2595,17 @@ fn run(
                     Some((from, job)) => {
                         position_start = from;
                         dj_waiting = Some(job.link.clone());
-                        let song = tempo::Tempo::with_factor(decoder, status.speed.clone(), from, song_ms.clone(), job.factor.clone());
-                        let deck = dj::DjDeck::new(song, song_ms.clone(), deck_slot.clone()).incoming(job);
+                        if let Some(f) = &job.factor {
+                            deck_factor = f.clone();
+                        }
+                        let in_grid = Some((job.link.in_anchor_ms, job.link.in_beat_ms));
+                        let song = tempo::Tempo::with_dj(decoder, status.speed.clone(), from, song_ms.clone(), Some(deck_factor.clone()), in_grid, Some(song_us.clone()));
+                        let deck = dj::DjDeck::new(song, song_ms.clone(), deck_slot.clone()).with_pos_us(song_us.clone()).with_echo_buffer().incoming(job);
                         player.append(retired.wrap(Meter::new(deck, status.clone(), 0, fade_out.clone()).with_norm(norm.clone())));
                     }
                     None => {
                         position_start = at + lead;
-                        player.append(retired.wrap(Meter::new(tempo(decoder, position_start, &song_ms, &deck_slot), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone())));
+                        player.append(retired.wrap(Meter::new(tempo(decoder, position_start, &song_ms, &song_us, &deck_factor, &deck_slot), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone())));
                     }
                 }
                 if !status.hushed.load(Ordering::Relaxed) {
@@ -2654,7 +2670,7 @@ fn run(
                 let (cancelled, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
                 let gate = GaplessGate { generation, cancelled: cancelled.clone(), prev_failed, started: started.clone(), tx: tx.clone() };
                 let next_slot = deck_slots.new_slot();
-                let next_deck = dj::DjDeck::new(*next_tempo, next_song_ms.clone(), next_slot.clone());
+                let next_deck = dj::DjDeck::new(*next_tempo, next_song_ms.clone(), next_slot.clone()).with_echo_buffer();
                 player.append(retired.wrap(Meter::new(next_deck, status.clone(), 0, next_fade_out.clone()).with_norm(next_norm.clone()).with_gate(gate)));
                 log::debug!("audio: queued gapless generation {generation} behind {after} (norm {gain:.3})");
                 queued = Some(Queued { generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, cancelled, started, slot: next_slot });
@@ -2732,7 +2748,9 @@ fn run(
                 song_ms = Arc::new(AtomicU64::new(0));
                 deck_slot = deck_slots.new_slot();
                 position_start = at;
-                let song = tempo(decoder, at, &song_ms, &deck_slot);
+                deck_factor = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+                song_us = Arc::new(AtomicU64::new(0));
+                let song = tempo(decoder, at, &song_ms, &song_us, &deck_factor, &deck_slot);
                 if casting {
                     output.flush();
                 }
@@ -2879,7 +2897,8 @@ fn run(
                         .map(|a| dj::DjLink::new(&a.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone()))
                 };
                 if let Some(link) = &link {
-                    let _ = deck_slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: None });
+                    let out_fac = link.tempo_ramp.then(|| deck_factor.clone());
+                    let _ = deck_slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: out_fac });
                 }
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                 // Mixing, it's what's heard (and shown) until the transition begins.
@@ -4141,7 +4160,7 @@ mod tests {
     /// A Cut for `out` into the next song, from 60 s over 8 bars of 500 ms beats.
     fn dj_armed(in_gen: u64, out_end_ms: f64) -> dj::Armed {
         use crate::audio::dj::{Plan, Preset, TransitionSpec};
-        let plan = Plan { spec: TransitionSpec::preset(Preset::Cut, true), mix_out_ms: 60_000.0, len_ms: 16_000.0, mix_in_ms: 1_000.0, out_beat_ms: 500.0, out_anchor_ms: 0.0, in_beat_ms: 500.0, in_anchor_ms: 0.0, ratio: 1.0 };
+        let plan = Plan { spec: TransitionSpec::preset(Preset::Cut, true), mix_out_ms: 60_000.0, len_ms: 16_000.0, mix_in_ms: 1_000.0, out_beat_ms: 500.0, out_anchor_ms: 0.0, in_beat_ms: 500.0, in_anchor_ms: 0.0, ratio: 1.0, tempo_ramp: false, varispeed: false, echo_delay_ms: 375.0 };
         dj::Armed { out_gen: 1, in_id: "b".into(), in_gen, plan, out_end_ms }
     }
 

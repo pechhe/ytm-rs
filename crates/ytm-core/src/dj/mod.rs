@@ -7,9 +7,9 @@ pub mod analysis;
 pub mod dsp;
 pub mod transition;
 
-pub use analysis::{ANALYSIS_VERSION, Analyzer, Band, ENV_HZ, TrackAnalysis, VOCAL_HZ, analyze};
+pub use analysis::{ANALYSIS_VERSION, Analyzer, Band, BarFeature, ENV_HZ, TrackAnalysis, VOCAL_HZ, analyze};
 pub use dsp::DeckDsp;
-pub use transition::{plan_from, AutoReason, BAR_CHOICES, DeckParams, EqLane, FilterLane, MAX_STRETCH, MIN_GRID_CONFIDENCE, Plan, Preset, TransitionSpec, VolumeLane, auto_spec, best_bpm_ratio, deck_params, grids_trusted, kicks_may_drift, plan};
+pub use transition::{plan_from, AutoReason, BAR_CHOICES, DeckParams, EqLane, FilterLane, MAX_RAMP_STRETCH, MAX_STRETCH, MIN_GRID_CONFIDENCE, Plan, PlanScore, Preset, TransitionSpec, VARISPEED_MAX_GAP, VolumeLane, auto_plan, auto_spec, best_bpm_ratio, deck_params, grids_trusted, kicks_may_drift, plan};
 
 use crate::library_db::TrackRecord;
 use crate::smart_playlist::{camelot_compatible, parse_camelot};

@@ -249,6 +249,7 @@ dj-volume = Volume
 dj-volume-overlap = Overlap
 dj-volume-fade = Fade out, fade in
 dj-volume-cut = Cut
+dj-volume-echo = Echo out
 dj-eq = EQ
 dj-eq-bass-swap = Bass swap
 dj-eq-center-bass-swap = Center bass swap

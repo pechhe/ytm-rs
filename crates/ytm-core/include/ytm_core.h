@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct YtmCoreHandle YtmCoreHandle;
 typedef struct YtmDjFilterHandle YtmDjFilterHandle;
+typedef struct YtmDjAnalyzerHandle YtmDjAnalyzerHandle;
 typedef struct YtmQueueHandle YtmQueueHandle;
 
 void ytm_core_free_string(char *ptr);
@@ -68,6 +69,12 @@ char *ytm_core_dj_analyze_pcm_json(
     float duration_ms
 );
 
+YtmDjAnalyzerHandle *ytm_core_dj_analyzer_new(uint32_t sample_rate, size_t expected_samples);
+void ytm_core_dj_analyzer_push(YtmDjAnalyzerHandle *analyzer, const float *samples, size_t sample_count);
+char *ytm_core_dj_analyzer_finish_json(
+    YtmDjAnalyzerHandle *analyzer,
+    const YtmCoreHandle *handle,
+    const char *video_id);
 YtmDjFilterHandle *ytm_core_dj_filter_new(uint32_t sample_rate);
 void ytm_core_dj_filter_process(
     YtmDjFilterHandle *filter,

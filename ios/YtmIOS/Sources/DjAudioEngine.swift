@@ -756,37 +756,58 @@ public final class DjAudioEngine: ObservableObject {
             activeTransitionPlan = nil
             return
         }
+        // Always use Rust ytm-core's v3 candidate-search Auto optimizer when DJ mix is enabled.
         activeTransitionPlan = store.planDjTransition(
             outgoingId: current.video_id,
             incomingId: upcoming.video_id,
-            preset: djPreset,
-            baseCrossfadeMs: djPreset == .quickCut ? 4_000 : 8_000
+            preset: .auto,
+            baseCrossfadeMs: 8_000
         )
     }
 
-    /// Analyze a local audio file via AVAudioFile -> mono f32 PCM -> Rust ytm-core BPM & Camelot key analyzer.
+    /// Stream an ENTIRE local audio file in 65,536-frame chunks (~2 MB peak RAM) into Rust ytm-core's
+    /// v3 DJ analyzer so iPhone gets complete phrase boundaries, outro/intro cues, per-bar chroma, and kick grids.
     public func analyzeLocalFile(url: URL, videoId: String) {
         guard let store else { return }
         Task.detached(priority: .utility) {
             guard let file = try? AVAudioFile(forReading: url) else { return }
             let format = file.processingFormat
             let rate = UInt32(format.sampleRate)
-            let maxFrames = AVAudioFrameCount(min(Int64(rate * 40), file.length))
-            guard maxFrames > rate * 4,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: maxFrames)
+            guard rate >= 8_000, file.length > Int64(rate * 8) else { return }
+            let chunkFrames: AVAudioFrameCount = 65_536
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames),
+                  let analyzer = store.beginStreamingAnalysis(sampleRate: rate, expectedSamples: Int(file.length))
             else { return }
-            try? file.read(into: buffer, frameCount: maxFrames)
-            guard let chData = buffer.floatChannelData else { return }
-            let chCount = Int(format.channelCount)
-            let frames = Int(buffer.frameLength)
-            var mono = [Float](repeating: 0, count: frames)
-            for i in 0..<frames {
-                var sum: Float = 0
-                for c in 0..<chCount { sum += chData[c][i] }
-                mono[i] = sum / Float(max(1, chCount))
+
+            let chCount = max(1, Int(format.channelCount))
+            var mono = [Float](repeating: 0, count: Int(chunkFrames))
+            while file.framePosition < file.length {
+                buffer.frameLength = 0
+                do {
+                    try file.read(into: buffer, frameCount: chunkFrames)
+                } catch {
+                    break
+                }
+                let frames = Int(buffer.frameLength)
+                if frames == 0 { break }
+                guard let chData = buffer.floatChannelData else { break }
+                if chCount == 1 {
+                    let src = chData[0]
+                    for i in 0..<frames { mono[i] = src[i] }
+                } else {
+                    let inv = 1.0 / Float(chCount)
+                    for i in 0..<frames {
+                        var sum: Float = 0
+                        for c in 0..<chCount { sum += chData[c][i] }
+                        mono[i] = sum * inv
+                    }
+                }
+                store.pushStreamingAnalysis(analyzer, monoSamples: mono, count: frames)
             }
-            let durationMs = Float(Double(file.length) / format.sampleRate * 1000.0)
-            _ = await store.analyzePcm(videoId: videoId, monoSamples: mono, sampleRate: rate, durationMs: durationMs)
+            _ = await store.finalizeStreamingAnalysis(analyzer: analyzer, videoId: videoId)
+            await MainActor.run { [weak self] in
+                self?.recomputeTransitionPlan()
+            }
         }
     }
 
@@ -1126,29 +1147,53 @@ public final class DjAudioEngine: ObservableObject {
             return
         }
 
+        // When ytm-core's v3 Auto planner produced a phrase-aligned plan, pre-arm 1.6s ahead of
+        // mix_out_ms so zero-tolerance seek + preroll finish BEFORE the target downbeat!
+        if let plan = activeTransitionPlan, plan.mix_out_ms > 5_000, plan.len_ms >= 2_000 {
+            let leadSecs = 1.6
+            let targetOutSecs = plan.overlaps ? (plan.mix_out_ms / 1000.0) : ((plan.mix_out_ms + plan.len_ms * 0.5) / 1000.0)
+            if positionSecs >= targetOutSecs - leadSecs && remaining > 1.2 {
+                let dur = plan.overlaps ? min(plan.len_ms / 1000.0, max(3.0, remaining - 0.3)) : 0.4
+                beginDualDeckMix(token: token, nextTrack: next, durationSecs: dur)
+                return
+            }
+        }
+
         let windowSecs = autoMixDurationSecs(out: currentTrack, inn: next)
         if remaining > 0.4, remaining <= windowSecs {
             beginDualDeckMix(token: token, nextTrack: next, durationSecs: min(windowSecs, max(3.0, remaining - 0.3)))
         }
     }
 
-    /// Real dual-deck overlapping DJ transition: loads `incomingPlayer`, matches tempo smoothly when BPMs are close,
-    /// runs a silky 30 Hz overlap curve across both decks, and seamlessly promotes `incomingPlayer` into `activePlayer`
-    /// with zero gap or restart.
-    private func beginDualDeckMix(token: Int, nextTrack: TrackRecordDTO, durationSecs blendDuration: Double) {
+    /// Real dual-deck DJ transition driven by ytm-core's v3 Auto plan:
+    /// - Zero-tolerance seek to `plan.mix_in_ms` (exact downbeat/phrase start)
+    /// - Preroll + hardware-clock `setRate(_:time:atHostTime:)` launch aligned to outgoing's next downbeat
+    /// - Pure `.varispeed` for small <=2.5% gaps, `.spectral` for wider tempo matches
+    /// - Audio-clock-driven gain/tempo automation (no open-loop `Task.sleep` drift!)
+    /// - Crisp downbeat cut for non-overlapping Cut/EchoOut plans (never mid-beat!)
+    private func beginDualDeckMix(token: Int, nextTrack: TrackRecordDTO, durationSecs fallbackDuration: Double) {
         guard fadingToken != token, !isMixing else { return }
         fadingToken = token
         isMixing = true
         mixProgress = 0
         let outgoing = activePlayer
         let outTrack = currentTrack
+        let plan = activeTransitionPlan
+        let overlaps = plan?.overlaps ?? true
+        let blendDuration = overlaps ? (plan.map { max(3.0, $0.len_ms / 1000.0) } ?? fallbackDuration) : 0.25
         let startRatio: Float = {
+            if let p = plan {
+                if !p.overlaps { return 1.0 }
+                return Float(p.ratio)
+            }
             if let a = outTrack?.bpm, let b = nextTrack.bpm, a > 40, b > 40 {
                 let r = bestBpmRatio(outBpm: Double(a), inBpm: Double(b))
                 if abs(r - 1.0) <= 0.08 { return Float(r) }
             }
             return 1.0
         }()
+        let useVarispeed = (plan?.varispeed == true) || abs(startRatio - 1.0) <= 0.025
+        let useTempoRamp = (plan?.tempo_ramp == true) && overlaps && abs(startRatio - 1.0) > 0.005
 
         mixTask?.cancel()
         mixTask = Task { [weak self] in
@@ -1158,52 +1203,41 @@ public final class DjAudioEngine: ObservableObject {
                 guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else { return }
 
                 let item = self.makePlayerItem(url: url)
+                item.audioTimePitchAlgorithm = useVarispeed ? .varispeed : .spectral
                 let incoming = AVPlayer(playerItem: item)
+                incoming.automaticallyWaitsToMinimizeStalling = false
                 incoming.volume = 0.0
                 self.incomingPlayer = incoming
 
-                // Optional intro cue alignment (if analyzed)
-                if let introMs = nextTrack.intro_cue_ms, introMs > 1000, introMs < 30_000 {
-                    let cue = CMTime(seconds: Double(introMs) / 1000.0, preferredTimescale: 600)
-                    await incoming.seek(to: cue, toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
-                }
-
-                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
-                    incoming.pause()
-                    return
-                }
-
-                // Start the incoming deck smoothly alongside the outgoing track!
-                incoming.playImmediately(atRate: startRatio)
-
-                let steps = max(24, Int((blendDuration * 30.0).rounded()))
-                let stepNs = UInt64((blendDuration / Double(steps)) * 1_000_000_000)
-
-                for s in 1...steps {
+                // Wait until item reaches .readyToPlay (bounded 3s) so zero-tolerance seek + preroll succeed.
+                let readyDeadline = Date().addingTimeInterval(3.0)
+                while item.status == .unknown && Date() < readyDeadline {
                     guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
                         incoming.pause()
                         return
                     }
-                    let p = Double(s) / Double(steps)
-                    self.mixProgress = p
+                    try? await Task.sleep(nanoseconds: 25_000_000)
+                }
 
-                    // Musical overlap curve: incoming rises smoothly over first 45%, both groove together in the middle,
-                    // outgoing glides smoothly out over the final 65%.
-                    let inPhase = min(1.0, p / 0.45)
-                    let outPhase = max(0.0, (p - 0.35) / 0.65)
-                    let inGain = Float(sin(inPhase * .pi / 2.0))
-                    let outGain = Float(cos(outPhase * .pi / 2.0))
+                // Zero-tolerance seek to exact planned downbeat (`mix_in_ms`).
+                let cueSec: Double = {
+                    if let p = plan { return max(0, p.mix_in_ms / 1000.0) }
+                    if let introMs = nextTrack.intro_cue_ms, introMs > 500, introMs < 30_000 { return Double(introMs) / 1000.0 }
+                    return 0.0
+                }()
+                let cueTime = CMTime(seconds: cueSec, preferredTimescale: 44_100)
+                await incoming.seek(to: cueTime, toleranceBefore: .zero, toleranceAfter: .zero)
 
-                    incoming.volume = max(0, min(1, inGain))
-                    outgoing?.volume = max(0, min(1, outGain))
+                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
+                    incoming.pause()
+                    return
+                }
 
-                    // Ease incoming playback tempo gently back toward 1.0x over the second half of the blend
-                    if abs(startRatio - 1.0) > 0.002 && incoming.rate > 0 {
-                        let tempoT = Float(max(0.0, min(1.0, (p - 0.35) / 0.65)))
-                        incoming.rate = startRatio + (1.0 - startRatio) * tempoT
+                // Preroll incoming decoder buffers so launch happens with minimal audio-pipeline jitter.
+                _ = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    incoming.preroll(atRate: startRatio) { ok in
+                        cont.resume(returning: ok)
                     }
-
-                    try? await Task.sleep(nanoseconds: stepNs)
                 }
 
                 guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
@@ -1211,12 +1245,85 @@ public final class DjAudioEngine: ObservableObject {
                     return
                 }
 
-                // Seamless deck handoff: promote the already-playing incoming player to activePlayer without restarting!
+                // Compute exact hardware-clock launch time aligned to outgoing's next downbeat!
+                let outNow = outgoing?.currentTime().seconds ?? self.positionSecs
+                let targetOutSec: Double = {
+                    guard let p = plan, p.out_beat_ms > 150 else { return outNow + 0.12 }
+                    let barSec = (p.out_beat_ms * 4.0) / 1000.0
+                    let anchorSec = p.out_anchor_ms / 1000.0
+                    let minLaunch = outNow + 0.12
+                    let k = ceil((minLaunch - anchorSec) / barSec - 1e-6)
+                    let nextBar = anchorSec + max(0, k) * barSec
+                    // Never wait more than 2 bars if track is near its end
+                    let maxWait = max(0.12, min(barSec * 1.5, (self.durationSecs - outNow) * 0.4))
+                    return min(nextBar, outNow + maxWait)
+                }()
+                let delaySec = max(0.06, targetOutSec - outNow)
+                let hostClock = CMClockGetHostTimeClock()
+                let nowHost = CMClockGetTime(hostClock)
+                let launchHost = CMTimeAdd(nowHost, CMTime(seconds: delaySec, preferredTimescale: 1_000_000))
+                incoming.setRate(startRatio, time: cueTime, atHostTime: launchHost)
+
+                // Wait cleanly until the hardware-scheduled launch instant arrives.
+                if delaySec > 0.02 {
+                    try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+                }
+                let mixStartOutSec = outgoing?.currentTime().seconds ?? targetOutSec
+                let effectiveDuration = max(0.20, min(blendDuration, max(0.25, (self.durationSecs - mixStartOutSec) - 0.15)))
+
+                // Drive automation curves from the REAL outgoing audio clock (30 Hz poll, zero cumulative drift!).
+                while true {
+                    guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
+                        incoming.pause()
+                        return
+                    }
+                    let curOut = outgoing?.currentTime().seconds ?? (mixStartOutSec + effectiveDuration)
+                    let elapsed = max(0.0, curOut - mixStartOutSec)
+                    let p = min(1.0, elapsed / effectiveDuration)
+                    self.mixProgress = p
+
+                    if !overlaps {
+                        // Crisp downbeat cut: 150-250 ms click-free crossfade right at beat 1.
+                        let inGain = Float(sin(p * .pi / 2.0))
+                        let outGain = Float(cos(p * .pi / 2.0))
+                        incoming.volume = max(0, min(1, inGain))
+                        outgoing?.volume = max(0, min(1, outGain))
+                    } else {
+                        // Club overlap curve: incoming rises smoothly over first 25%, both groove, outgoing leaves over last 25%.
+                        let inPhase = min(1.0, p / 0.25)
+                        let outPhase = max(0.0, (p - 0.75) / 0.25)
+                        let go = Float(cos(outPhase * .pi / 2.0))
+                        let gi = Float(sin(inPhase * .pi / 2.0))
+                        let norm = max(1.0, sqrt(go * go + gi * gi))
+                        incoming.volume = max(0, min(1, gi / norm))
+                        outgoing?.volume = max(0, min(1, go / norm))
+
+                        if useTempoRamp {
+                            let k = Float(p * p * (3.0 - 2.0 * p))
+                            let outRate = 1.0 + ((1.0 / startRatio) - 1.0) * k
+                            let inRate = startRatio + (1.0 - startRatio) * k
+                            if outgoing?.rate ?? 0 > 0 { outgoing?.rate = outRate }
+                            if incoming.rate > 0 { incoming.rate = inRate }
+                        } else if abs(startRatio - 1.0) > 0.002 && incoming.rate > 0 {
+                            // Hold beat-locked tempo throughout overlap, ease back only in final 20%
+                            let tempoT = Float(max(0.0, min(1.0, (p - 0.80) / 0.20)))
+                            incoming.rate = startRatio + (1.0 - startRatio) * tempoT
+                        }
+                    }
+
+                    if p >= 1.0 { break }
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                }
+
+                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
+                    incoming.pause()
+                    return
+                }
+
                 incoming.volume = 1.0
                 if incoming.rate != 1.0 && incoming.rate > 0 { incoming.rate = 1.0 }
                 self.promoteIncomingDeck(incoming: incoming, outgoing: outgoing, oldToken: token)
             } catch {
-                // If resolving the incoming stream failed, fall back cleanly to normal end-of-track advance
                 guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else { return }
                 self.cancelActiveMix()
             }

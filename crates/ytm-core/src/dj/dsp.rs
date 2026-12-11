@@ -15,6 +15,10 @@ const SHELF_HZ: f32 = 160.0;
 const KILL_DB: f32 = -48.0;
 /// A little resonance on the sweeping filters, as on a DJ mixer.
 const FILTER_Q: f32 = 0.9;
+/// Maximum tempo-synced echo delay length (1.2 s covers dotted-8th down to ~40 BPM).
+const MAX_ECHO_SECS: f32 = 1.2;
+/// Feedback level for the EchoOut tail (warm club wash without runaway buildup).
+const ECHO_FEEDBACK: f32 = 0.56;
 
 /// A biquad (RBJ's cookbook), transposed direct form II.
 #[derive(Clone, Copy, Default)]
@@ -114,11 +118,29 @@ pub struct DeckDsp {
     /// How far a filter mixes in each frame (over 10 ms).
     wet_step: f32,
     bass: f32,
+    /// Pre-allocated stereo ring buffer for tempo-synced EchoOut (zero audio-thread allocs).
+    echo_buf: Vec<[f32; 2]>,
+    echo_pos: usize,
+    echo_delay_frames: usize,
+    echo_send: f32,
+    echo_active: bool,
+    echo_tail_env: f32,
+    /// 1-pole 260 Hz high-pass state inside the echo feedback loop so repeats stay airy.
+    echo_hp_a: f32,
+    echo_hp_lp: [f32; 2],
+    hold_incoming: bool,
 }
 
 impl DeckDsp {
     pub fn new(sample_rate: u32) -> Self {
+        Self::with_echo(sample_rate, false)
+    }
+
+    /// Create a `DeckDsp`, optionally pre-allocating the stereo echo ring buffer
+    /// (called on the engine thread, never on the audio callback thread).
+    pub fn with_echo(sample_rate: u32, with_echo: bool) -> Self {
         let sr = sample_rate.max(8_000) as f32;
+        let max_frames = if with_echo { (sr * MAX_ECHO_SECS).ceil() as usize + 8 } else { 0 };
         Self {
             sr,
             shelf: [Coeffs::IDENTITY; 2],
@@ -129,7 +151,39 @@ impl DeckDsp {
             gain_step: 0.0,
             wet_step: 1.0 / (sr * 0.01),
             bass: 1.0,
+            echo_buf: if with_echo { vec![[0.0; 2]; max_frames] } else { Vec::new() },
+            echo_pos: 0,
+            echo_delay_frames: (sr * 0.375).round() as usize,
+            echo_send: 0.0,
+            echo_active: false,
+            echo_tail_env: 0.0,
+            echo_hp_a: 1.0 - (-2.0 * PI * 260.0 / sr).exp(),
+            echo_hp_lp: [0.0; 2],
+            hold_incoming: false,
         }
+    }
+
+    /// Set tempo-synced echo delay time in milliseconds (e.g. 3/4 beat dotted eighth).
+    pub fn set_echo_delay_ms(&mut self, ms: f32) {
+        if ms > 20.0 && self.echo_buf.len() > 66 {
+            let frames = (ms * self.sr / 1000.0).round() as usize;
+            self.echo_delay_frames = frames.clamp(64, self.echo_buf.len().saturating_sub(2));
+        }
+    }
+
+    /// Attach a pre-allocated echo buffer (e.g. transferred from `DjDeck` without allocating).
+    pub fn attach_echo_buf(&mut self, buf: Vec<[f32; 2]>) {
+        self.echo_buf = buf;
+        self.echo_pos = 0;
+        self.echo_tail_env = 0.0;
+        self.echo_active = false;
+        self.echo_hp_lp = [0.0; 2];
+    }
+
+    /// Take the echo buffer back so `DeckDsp` drops with zero deallocations on the audio thread.
+    pub fn take_echo_buf(&mut self) -> Vec<[f32; 2]> {
+        self.echo_active = false;
+        std::mem::take(&mut self.echo_buf)
     }
 
     /// Where the deck goes over the next `BLOCK` frames; `first` jumps straight there.
@@ -152,6 +206,11 @@ impl DeckDsp {
         if self.hp.on {
             self.hp.c = Coeffs::high_pass(self.sr, p.hp_hz);
         }
+        self.echo_send = p.echo_send.clamp(0.0, 1.0);
+        if self.echo_send > 0.0 && self.echo_buf.len() > 66 {
+            self.echo_active = true;
+        }
+        self.hold_incoming = p.hold_incoming;
     }
 
     /// One sample of channel `ch`; `last` is the frame's last channel (the gain moves on).
@@ -169,11 +228,33 @@ impl DeckDsp {
         }
         y = self.lp.run(y, ch, self.wet_step);
         y = self.hp.run(y, ch, self.wet_step);
-        y *= self.gain;
+
+        let dry = y * self.gain;
+        let out = if self.echo_active && ch < 2 {
+            let len = self.echo_buf.len();
+            let read_idx = (self.echo_pos + len - self.echo_delay_frames) % len;
+            let delayed = self.echo_buf[read_idx][ch];
+            // High-pass the feedback path at 260 Hz so sub-bass kicks don't muddy the tail.
+            self.echo_hp_lp[ch] += self.echo_hp_a * (delayed - self.echo_hp_lp[ch]);
+            let hp_del = delayed - self.echo_hp_lp[ch];
+            let write_val = (y * self.echo_send + hp_del * ECHO_FEEDBACK).clamp(-2.0, 2.0);
+            self.echo_buf[self.echo_pos][ch] = write_val;
+            self.echo_tail_env = self.echo_tail_env * 0.9995 + hp_del.abs() * 0.0005;
+            if self.echo_send <= 0.0 && self.echo_tail_env < 1e-4 {
+                self.echo_active = false;
+            }
+            dry + hp_del * 0.65
+        } else {
+            dry
+        };
+
         if last {
             self.gain = (self.gain + self.gain_step).clamp(0.0, 4.0);
+            if self.echo_active {
+                self.echo_pos = (self.echo_pos + 1) % self.echo_buf.len();
+            }
         }
-        y
+        out
     }
 
     /// The gain applied to the current frame, before advancing to the next one.
@@ -181,11 +262,16 @@ impl DeckDsp {
         self.gain
     }
 
+    /// Whether the incoming deck should hold at sample 0 until the cut/echo entry downbeat.
+    pub fn hold_incoming(&self) -> bool {
+        self.hold_incoming
+    }
+
     /// Whether the deck can switch to passing samples through untouched.
     pub fn is_unity(&self) -> bool {
-        // An interpolated step can round to zero before the gain reaches 1.0.
         (self.gain - 1.0).abs() <= f32::EPSILON * BLOCK as f32 && self.gain_step.abs() <= f32::EPSILON
             && self.bass >= 0.9999 && !self.lp.on && self.lp.wet == 0.0 && !self.hp.on && self.hp.wet == 0.0
+            && !self.echo_active && !self.hold_incoming
     }
 }
 

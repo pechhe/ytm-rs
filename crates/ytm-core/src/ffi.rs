@@ -27,6 +27,11 @@ pub struct YtmDjFilterHandle {
     filter: DeckDsp,
 }
 
+/// Opaque handle for streaming full-file DJ analysis (constant ~2 MB RAM on iOS).
+pub struct YtmDjAnalyzerHandle {
+    analyzer: dj::Analyzer,
+}
+
 pub struct YtmQueueHandle {
     queue: Queue,
 }
@@ -306,12 +311,13 @@ pub unsafe extern "C" fn ytm_core_assign_playlist_folder(
     }
 }
 
-/// The old transition styles' numbers (0 Blend, 1 Rise, 2 Fade, 3 Cut), as presets.
+/// Transition preset codes: 0 Blend, 1 Rise, 2 Fade, 3 Cut, 4 Auto (candidate-search optimizer).
 fn preset_of(v: u8) -> TransitionSpec {
     let preset = match v {
         1 => Preset::Rise,
         2 => Preset::Fade,
         3 => Preset::Cut,
+        4 => Preset::Auto,
         _ => Preset::Blend,
     };
     TransitionSpec::preset(preset, true)
@@ -376,6 +382,57 @@ pub unsafe extern "C" fn ytm_core_dj_analyze_pcm_json(
         let analysis: DjAnalysis = full.summary();
         json_c_string(&analysis)
     })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Start a streaming full-track DJ analyzer (feed PCM chunks via `ytm_core_dj_analyzer_push`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_core_dj_analyzer_new(sample_rate: u32, expected_samples: usize) -> *mut YtmDjAnalyzerHandle {
+    Box::into_raw(Box::new(YtmDjAnalyzerHandle {
+        analyzer: dj::Analyzer::new(sample_rate, expected_samples),
+    }))
+}
+
+/// Push a chunk of mono f32 PCM samples into a streaming DJ analyzer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_dj_analyzer_push(
+    analyzer: *mut YtmDjAnalyzerHandle,
+    samples: *const f32,
+    sample_count: usize,
+) {
+    let Some(a) = (unsafe { analyzer.as_mut() }) else {
+        return;
+    };
+    if samples.is_null() || sample_count == 0 {
+        return;
+    }
+    let chunk = unsafe { std::slice::from_raw_parts(samples, sample_count) };
+    a.analyzer.push(chunk);
+}
+
+/// Finish a streaming DJ analyzer, save the full v3 TrackAnalysis into SQLite, free the
+/// analyzer handle, and return the summary `DjAnalysis` JSON (caller frees with `ytm_core_free_string`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_dj_analyzer_finish_json(
+    analyzer: *mut YtmDjAnalyzerHandle,
+    handle: *const YtmCoreHandle,
+    video_id: *const c_char,
+) -> *mut c_char {
+    if analyzer.is_null() {
+        return std::ptr::null_mut();
+    }
+    let boxed = unsafe { Box::from_raw(analyzer) };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if boxed.analyzer.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let full = boxed.analyzer.finish();
+        if let (Some(h), Some(vid)) = (unsafe { handle.as_ref() }, cstr_to_str(video_id)) {
+            let _ = h.db.save_track_analysis(vid, &full);
+        }
+        let summary: DjAnalysis = full.summary();
+        json_c_string(&summary)
+    }))
     .unwrap_or(std::ptr::null_mut())
 }
 

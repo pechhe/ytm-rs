@@ -11,7 +11,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2
 use super::widgets::{self, icon_at, icon_button, named, text_at_elided};
 use super::{Action, App, Repeat};
 use crate::audio::{AudioCmd, DjMode};
-use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, deck_params, kicks_may_drift, plan, plan_from};
+use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, auto_plan, deck_params, kicks_may_drift, plan, plan_from};
 use crate::backend::Req;
 use crate::model::{Target, Track};
 use crate::theme::{self, icon};
@@ -450,7 +450,12 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
     let planned = match (out, inn) {
         (Some(a), Some(b)) => {
             let spec = app.dj_spec(&cur.id, &next.id);
-            let natural = plan(&a, &b, spec);
+            let (natural, auto_diag) = if spec.preset == Preset::Auto {
+                let (p, why, sc) = auto_plan(&a, &b);
+                (p, Some((why, sc)))
+            } else {
+                (plan(&a, &b, spec), None)
+            };
             let end_ms = a.music_end_ms as f64;
             let chosen = match app.dj.scrub_rearm {
                 Some((g, from_ms)) if g == app.generation && from_ms > natural.mix_out_ms && from_ms + 3_500.0 < end_ms => {
@@ -463,15 +468,27 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
                     natural
                 }
             };
-            Some((chosen, end_ms))
+            Some((chosen, end_ms, auto_diag))
         }
         _ => None,
     };
-    let key = planned.map(|(p, _)| (app.generation, next.id.clone(), p));
+    let key = planned.map(|(p, _, _)| (app.generation, next.id.clone(), p));
     if key != app.dj.armed {
-        let armed = planned.map(|(plan, out_end_ms)| crate::audio::dj::Armed { out_gen: app.generation, in_id: next.id.clone(), in_gen: 0, plan, out_end_ms });
+        let auto_diag = planned.and_then(|(_, _, d)| d);
+        let armed = planned.map(|(plan, out_end_ms, _)| crate::audio::dj::Armed { out_gen: app.generation, in_id: next.id.clone(), in_gen: 0, plan, out_end_ms });
         if let Some(a) = &armed {
-            log::info!("dj: armed {} into {}: {:?} from {:.0} ms over {:.0} ms, ×{:.3}", cur.id, next.id, a.plan.spec, a.plan.mix_out_ms, a.plan.len_ms, a.plan.ratio);
+            if let Some((why, sc)) = auto_diag {
+                log::info!(
+                    "dj: armed {} -> {}: {:?} {:?}/{:?}/{:?} {}b out={:.0}ms in={:.0}ms len={:.0}ms x{:.4}{}{} (cost={:.2}: bass={:.2} voc={:.2} harm={:.2} energy={:.2} stretch={:.2} pos={:.2} phrase={:.2})",
+                    cur.id, next.id, why, a.plan.spec.volume, a.plan.spec.eq, a.plan.spec.filter,
+                    a.plan.spec.bars, a.plan.mix_out_ms, a.plan.mix_in_ms, a.plan.len_ms, a.plan.ratio,
+                    if a.plan.tempo_ramp { " RAMP" } else { "" },
+                    if a.plan.varispeed { " VARI" } else { "" },
+                    sc.total, sc.bass_clash, sc.vocal_clash, sc.harmonic_clash, sc.energy_dip, sc.stretch_cost, sc.position_cost, sc.phrase_bonus
+                );
+            } else {
+                log::info!("dj: armed {} into {}: {:?} from {:.0} ms over {:.0} ms, ×{:.3}", cur.id, next.id, a.plan.spec, a.plan.mix_out_ms, a.plan.len_ms, a.plan.ratio);
+            }
         }
         app.audio.set_dj_armed(armed);
         app.dj.armed = key;
@@ -941,6 +958,7 @@ fn volume_name(v: VolumeLane) -> &'static str {
         VolumeLane::Overlap => crate::tr!("dj-volume-overlap"),
         VolumeLane::FadeOutIn => crate::tr!("dj-volume-fade"),
         VolumeLane::Cut => crate::tr!("dj-volume-cut"),
+        VolumeLane::EchoOut => crate::tr!("dj-volume-echo"),
     }
 }
 
