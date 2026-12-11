@@ -25,6 +25,11 @@ const ROLL_FADE_IN_MS: f32 = 1.0;
 const ROLL_FADE_OUT_MS: f32 = 3.0;
 /// Maximum tempo-synced echo delay length (1.2 s covers dotted-8th down to ~40 BPM).
 const MAX_ECHO_SECS: f32 = 1.2;
+/// Smooth slewing of EQ and filter parameters per `BLOCK` (~0.67 ms at 48 kHz)
+/// eliminates biquad zipper/click transients while keeping bass swaps crisp.
+const EQ_SLEW: f32 = 0.45;
+const FILTER_SLEW: f32 = 0.28;
+
 /// Feedback level for the EchoOut tail (warm club wash without runaway buildup).
 const ECHO_FEEDBACK: f32 = 0.56;
 
@@ -195,6 +200,8 @@ pub struct DeckDsp {
     high: EqBand,
     lp: Sweep,
     hp: Sweep,
+    lp_hz: f32,
+    hp_hz: f32,
     gain: f32,
     gain_step: f32,
     /// How far a filter mixes in each frame (over 10 ms).
@@ -232,6 +239,8 @@ impl DeckDsp {
             high: EqBand::FLAT,
             lp: Sweep { c: Coeffs::IDENTITY, ..Default::default() },
             hp: Sweep { c: Coeffs::IDENTITY, ..Default::default() },
+            lp_hz: OPEN_LP,
+            hp_hz: OPEN_HP,
             gain: 1.0,
             gain_step: 0.0,
             wet_step: 1.0 / (sr * 0.01),
@@ -290,28 +299,48 @@ impl DeckDsp {
             self.gain = p.gain;
         }
         self.gain_step = (p.gain - self.gain) / BLOCK as f32;
-        if (p.bass - self.bass).abs() > 1e-4 || first {
-            self.bass = p.bass;
-            let db = (20.0 * p.bass.max(1e-4).log10()).max(KILL_DB) / 2.0;
+        let slew = |cur: f32, target: f32, alpha: f32| -> f32 {
+            if first || (target - cur).abs() < 1e-4 {
+                target
+            } else {
+                cur + (target - cur) * alpha
+            }
+        };
+        let next_bass = slew(self.bass, p.bass, EQ_SLEW);
+        if next_bass != self.bass || first {
+            self.bass = next_bass;
+            let db = (20.0 * self.bass.max(1e-4).log10()).max(KILL_DB) / 2.0;
             let c = Coeffs::low_shelf(self.sr, SHELF_HZ, db);
             self.shelf = [c, c];
         }
-        if (p.mid - self.mid.level).abs() > 1e-4 || first {
-            self.mid.level = p.mid;
-            self.mid.c = Coeffs::peak(self.sr, MID_HZ, MID_Q, (20.0 * p.mid.max(1e-4).log10()).max(MID_KILL_DB));
+        let next_mid = slew(self.mid.level, p.mid, EQ_SLEW);
+        if next_mid != self.mid.level || first {
+            self.mid.level = next_mid;
+            self.mid.c = Coeffs::peak(self.sr, MID_HZ, MID_Q, (20.0 * self.mid.level.max(1e-4).log10()).max(MID_KILL_DB));
         }
-        if (p.high - self.high.level).abs() > 1e-4 || first {
-            self.high.level = p.high;
-            self.high.c = Coeffs::high_shelf(self.sr, HIGH_HZ, (20.0 * p.high.max(1e-4).log10()).max(HIGH_KILL_DB));
+        let next_high = slew(self.high.level, p.high, EQ_SLEW);
+        if next_high != self.high.level || first {
+            self.high.level = next_high;
+            self.high.c = Coeffs::high_shelf(self.sr, HIGH_HZ, (20.0 * self.high.level.max(1e-4).log10()).max(HIGH_KILL_DB));
         }
         let q = if p.q > 0.0 { p.q } else { FILTER_Q };
+        // Slew cutoffs in log-frequency space so filter sweeps glide smoothly.
+        let slew_hz = |cur: f32, target: f32| -> f32 {
+            if first || (target - cur).abs() / cur.max(1.0) < 1e-3 {
+                target
+            } else {
+                (cur.max(10.0).ln() + (target.max(10.0).ln() - cur.max(10.0).ln()) * FILTER_SLEW).exp()
+            }
+        };
         self.lp.on = p.lp_hz < OPEN_LP * 0.99;
+        self.lp_hz = if self.lp.on { slew_hz(self.lp_hz, p.lp_hz) } else { OPEN_LP };
         if self.lp.on {
-            self.lp.c = Coeffs::low_pass(self.sr, p.lp_hz, q);
+            self.lp.c = Coeffs::low_pass(self.sr, self.lp_hz, q);
         }
         self.hp.on = p.hp_hz > OPEN_HP * 1.01;
+        self.hp_hz = if self.hp.on { slew_hz(self.hp_hz, p.hp_hz) } else { OPEN_HP };
         if self.hp.on {
-            self.hp.c = Coeffs::high_pass(self.sr, p.hp_hz, q);
+            self.hp.c = Coeffs::high_pass(self.sr, self.hp_hz, q);
         }
         self.echo_send = p.echo_send.clamp(0.0, 1.0);
         if self.echo_send > 0.0 && self.fx.echo.len() > 66 {

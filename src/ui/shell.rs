@@ -2414,6 +2414,15 @@ fn tempo_button(app: &mut App, ui: &mut Ui, r: Rect, size: f32, rest: f32, accen
         }
         ui.add_enabled_ui(!jam, |ui| {
             tempo_slider(ui, crate::tr!("settings-speed"), &p::times(if jam { 1.0 } else { app.speed }), &mut app.speed, (MIN_SPEED, MAX_SPEED, 0.05), 1.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.label(egui::RichText::new(crate::tr!("settings-keep-pitch")).font(theme::semibold(13.5)).color(theme::text()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(pad);
+                    p::toggle(ui, &mut app.keep_pitch, crate::tr!("settings-keep-pitch"));
+                });
+            });
+            ui.add_space(4.0);
             let mut transpose = app.transpose as f32;
             let max = MAX_SEMITONES as f32;
             tempo_slider(ui, crate::tr!("settings-transpose"), &p::semitones(app.transpose), &mut transpose, (-max, max, 1.0), 0.0);

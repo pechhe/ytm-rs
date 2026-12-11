@@ -109,12 +109,39 @@ impl Speed {
     }
 }
 
-/// Each window the stretch lays down, in seconds; they overlap by half. Long enough to
-/// hold a low note's cycle, short enough not to smear a beat.
-const STRETCH_WINDOW: f64 = 0.02;
+/// Lock-free beat grid `(anchor_ms, beat_ms)` shared with `Tempo` so an outgoing deck
+/// can learn its beat grid once a DJ transition is armed (zero audio-thread locks).
+#[derive(Default)]
+pub struct TempoGrid {
+    anchor_bits: AtomicU64,
+    beat_bits: AtomicU64,
+}
+
+impl TempoGrid {
+    pub fn from_pair(anchor_ms: f64, beat_ms: f64) -> Arc<Self> {
+        let g = Arc::new(Self::default());
+        g.set(anchor_ms, beat_ms);
+        g
+    }
+
+    pub fn set(&self, anchor_ms: f64, beat_ms: f64) {
+        self.anchor_bits.store(anchor_ms.to_bits(), Ordering::Relaxed);
+        self.beat_bits.store(beat_ms.to_bits(), Ordering::Release);
+    }
+
+    pub fn get(&self) -> Option<(f64, f64)> {
+        let beat = f64::from_bits(self.beat_bits.load(Ordering::Acquire));
+        (beat > 100.0).then(|| (f64::from_bits(self.anchor_bits.load(Ordering::Relaxed)), beat))
+    }
+}
+
+/// Each window the stretch lays down, in seconds; they overlap by half. 28 ms holds a
+/// full cycle of 36–50 Hz sub-bass cleanly while keeping kick transients crisp.
+const STRETCH_WINDOW: f64 = 0.028;
 /// How far either side of where a window should come from it may be taken from, to
-/// line up with the one before.
-const STRETCH_SEARCH: f64 = 0.015;
+/// line up with the one before. 22 ms spans a full cycle down to ~45 Hz so sub-bass
+/// always finds a phase-coherent splice point between kicks.
+const STRETCH_SEARCH: f64 = 0.022;
 /// How much louder (energy) 5 ms of a song is than the 5 ms before for a hit there.
 const HIT_RISE: f32 = 4.0;
 /// Every this many frames and offsets in the rough first search for the best line-up.
@@ -215,8 +242,9 @@ const CHUNK: usize = 256;
 const DRAIN: usize = 8192;
 /// Frames worked out at a time. Each is a span to rodio, which checks the format
 /// between them as it did between a decoder's packets: so at a song's end too, for
-/// the next one's.
-const BLOCK: usize = 1024;
+/// the next one's. Short (256 frames, ~5.3 ms) so DJ tempo ramps and closed-loop phase
+/// trim respond tightly across both decks.
+const BLOCK: usize = 256;
 
 /// A song at the listener's speed and pitch.
 pub struct Tempo<S> {
@@ -254,9 +282,9 @@ pub struct Tempo<S> {
     /// This song's own tempo change on top of the listener's speed (f32 bits), for
     /// mixing it into another at that one's tempo.
     factor: Option<Arc<AtomicU32>>,
-    /// Optional beat grid `(anchor_ms, beat_ms)` so WSOLA copies kick attacks verbatim
-    /// and splices only between beats.
-    grid: Option<(f64, f64)>,
+    /// Optional lock-free beat grid `(anchor_ms, beat_ms)` so WSOLA copies kick attacks
+    /// verbatim and splices only between beats.
+    grid: Option<Arc<TempoGrid>>,
     /// Optional microsecond-precision song clock for closed-loop DJ beat phase lock.
     pos_us: Option<Arc<AtomicU64>>,
 }
@@ -267,7 +295,7 @@ impl<S: rodio::Source> Tempo<S> {
         Self::with_dj(inner, speed, at, pos, None, None, None)
     }
 
-    /// DJ-aware constructor: accepts a tempo `factor`, optional beat grid `(anchor_ms, beat_ms)`
+    /// DJ-aware constructor: accepts a tempo `factor`, optional lock-free beat grid
     /// for kick-preserving WSOLA, and optional microsecond position clock for closed-loop phase lock.
     pub fn with_dj(
         inner: S,
@@ -275,7 +303,7 @@ impl<S: rodio::Source> Tempo<S> {
         at: Duration,
         pos: Arc<AtomicU64>,
         factor: Option<Arc<AtomicU32>>,
-        grid: Option<(f64, f64)>,
+        grid: Option<Arc<TempoGrid>>,
         pos_us: Option<Arc<AtomicU64>>,
     ) -> Self {
         let (channels, rate) = (inner.channels(), inner.sample_rate());
@@ -312,16 +340,8 @@ impl<S: rodio::Source> Tempo<S> {
 
     fn stages(&self) -> (f32, f32) {
         let factor = self.factor.as_ref().map_or(1.0, |f| f32::from_bits(f.load(Ordering::Relaxed)));
-        // For small DJ tempo matches (<= 2.5%, ~0.4 semitones) with default listener speed/pitch,
-        // use pure Blackman-windowed sinc varispeed: ~0.28 ms worst-case kick lock and zero WSOLA smearing!
-        if self.factor.is_some()
-            && factor != 1.0
-            && (factor - 1.0).abs() <= 0.025
-            && (self.speed.get() - 1.0).abs() < 1e-4
-            && (self.speed.pitch() - 1.0).abs() < 1e-4
-        {
-            return (1.0, factor);
-        }
+        // Always honor the listener's Keep Pitch / Master Tempo setting consistently
+        // across every tempo ratio (no sudden varispeed flip or pitch jump at ±2.5%).
         self.speed.stages_by(factor)
     }
 
@@ -476,10 +496,12 @@ impl<S: rodio::Source> Tempo<S> {
                 st.tail[k] = self.buf[(best + h + j) * ch + c] * st.hann[h + j];
             }
         }
-        // On the song's clock: the hop covers `h × speed` of it.
+        // On the song's clock: the hop covers `h × speed` of it, offset by any local
+        // WSOLA displacement (`best - target`) so DJ beat phase lock sees the real kick.
         let rate = self.rate.get() as f64;
         let (first, t) = (self.first as f64, self.t);
-        self.mid_ms.extend((0..h).map(|j| (first + t + j as f64 * speed as f64) * 1000.0 / rate));
+        let disp = best as f64 - target as f64;
+        self.mid_ms.extend((0..h).map(|j| (first + t + disp + j as f64 * speed as f64) * 1000.0 / rate));
         self.t += h as f64 * speed as f64;
         self.stretch.natural = best + h;
         // Let go of what's played, keeping what the search and the next window reach back to.
@@ -496,27 +518,29 @@ impl<S: rodio::Source> Tempo<S> {
 
     /// Where near `target` a window sounds most like the song carrying on from
     /// `natural`: normalised cross-correlation, roughly over every few frames first, then
-    /// exactly around the best of those. Exactly `target` near a hit (a drum): between
-    /// hits the windows wander up to the search's width from the song's clock, which
-    /// would put the beat that far out (against another song's, mixing); the hit covers
-    /// the jump back.
+    /// exactly around the best of those. During a kick attack (on the beat grid or at a
+    /// sharp transient hit), plays contiguously from `natural` when already close to
+    /// `target` so the kick waveform is copied bit-for-bit without comb filtering, and
+    /// catches up smoothly between kicks.
     fn line_up(&self, target: usize, natural: usize) -> usize {
         let (ch, n, s) = (self.ch(), self.stretch.n, self.stretch.s);
         let mono = |f: usize| -> f32 { self.buf[f * ch..(f + 1) * ch].iter().sum() };
-        // Grid-aware WSOLA: within ±25 ms of any beat on the track's beat grid, copy the
-        // kick attack verbatim at `target` and only splice between beats!
-        if let Some((anchor_ms, beat_ms)) = self.grid
-            && beat_ms > 100.0
-        {
-            let target_ms = (self.first + target as i64) as f64 * 1000.0 / self.rate.get() as f64;
-            let phase_ms = (target_ms - anchor_ms).rem_euclid(beat_ms);
-            if phase_ms.min(beat_ms - phase_ms) <= 25.0 {
-                return target;
+        let drift = (natural as isize - target as isize).unsigned_abs();
+        // Grid-aware kick preservation: across a beat's attack (-6 ms .. +24 ms),
+        // play contiguously at `natural` whenever we're already within ~6 ms of `target`,
+        // so the kick is never spliced mid-transient, and catch up cleanly between beats.
+        let max_hold = (self.rate.get() as usize * 6 / 1000).min(s);
+        if let Some((anchor_ms, beat_ms)) = self.grid.as_ref().and_then(|g| g.get()) {
+            let nat_ms = (self.first + natural as i64) as f64 * 1000.0 / self.rate.get() as f64;
+            let since = (nat_ms - anchor_ms).rem_euclid(beat_ms);
+            let until = beat_ms - since;
+            if (since <= 24.0 || until <= 6.0) && drift <= max_hold {
+                return natural;
             }
+        } else if natural != target && drift <= max_hold && self.hit_near(natural.saturating_sub(s / 2), natural + n + s / 2) {
+            return natural;
         }
-        if natural != target && self.hit_near(target.saturating_sub(s), target + n + s) {
-            return target;
-        }
+        let s_f = s.max(1) as f32;
         let score = |c: usize, step: usize| -> f32 {
             let (mut xc, mut e) = (0.0f32, 0.0f32);
             for i in (0..n).step_by(step) {
@@ -524,7 +548,14 @@ impl<S: rodio::Source> Tempo<S> {
                 xc += a * mono(natural + i);
                 e += a * a;
             }
-            if e > 1e-9 { xc / e.sqrt() } else { f32::MIN }
+            if e > 1e-9 {
+                // Gentle pull toward `target` between beats so `natural` stays tightly
+                // centered on the beat grid without ever sacrificing waveform phase.
+                let dist = (c as isize - target as isize).unsigned_abs() as f32 / s_f;
+                (xc / e.sqrt()) * (1.0 - 0.15 * dist)
+            } else {
+                f32::MIN
+            }
         };
         let (lo, hi) = (target.saturating_sub(s), target + s);
         let best_of = |from: usize, to: usize, by: usize, step: usize| {
@@ -1014,5 +1045,29 @@ mod tests {
         assert_eq!(pos.load(Ordering::Relaxed), 2000);
         let rest = t.count() as f32 / 2.0 / RATE as f32;
         assert!((rest - 0.8).abs() < 0.03, "{rest}");
+    }
+
+    #[test]
+    fn dj_tempo_changes_honor_keep_pitch_consistently_across_small_and_large_ratios() {
+        // Small gap (2%), larger gap (6%), and ramping across the old 2.5% boundary:
+        // with keep_pitch on, pitch stays at 440 Hz throughout; with keep_pitch off,
+        // pitch shifts smoothly by the exact tempo factor.
+        for (keep_pitch, factor, want_hz) in [
+            (true, 1.02f32, 440.0f32),
+            (true, 1.06, 440.0),
+            (true, 0.98, 440.0),
+            (false, 1.02, 440.0 * 1.02),
+            (false, 1.06, 440.0 * 1.06),
+        ] {
+            let speed = Arc::new(Speed::default());
+            speed.set_keep_pitch(keep_pitch);
+            let fac = Arc::new(AtomicU32::new(factor.to_bits()));
+            let pos = Arc::new(AtomicU64::new(0));
+            let t = Tempo::with_dj(sine(440.0, 2.0), speed, Duration::ZERO, pos, Some(fac), None, None);
+            let out = left(&t.collect::<Vec<_>>());
+            let mid = &out[out.len() / 4..out.len() * 3 / 4];
+            let got = hz(mid);
+            assert!((got - want_hz).abs() < 3.0, "keep={keep_pitch} factor={factor}: got {got:.1} Hz, want {want_hz:.1} Hz");
+        }
     }
 }

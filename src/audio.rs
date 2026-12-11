@@ -2318,12 +2318,13 @@ fn run(
     let mut song_ms = Arc::new(AtomicU64::new(0));
     let mut song_us;
     let mut deck_factor = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+    let mut deck_grid = Arc::new(tempo::TempoGrid::default());
     // Earliest position in this track or after its latest seek.
     let mut position_start = Duration::ZERO;
     let song_pos = |ms: &AtomicU64| Duration::from_millis(ms.load(Ordering::Relaxed));
-    let tempo = |decoder, from, ms: &Arc<AtomicU64>, us: &Arc<AtomicU64>, fac: &Arc<AtomicU32>, slot: &dj::DeckSlot| {
+    let tempo = |decoder, from, ms: &Arc<AtomicU64>, us: &Arc<AtomicU64>, fac: &Arc<AtomicU32>, grid: &Arc<tempo::TempoGrid>, slot: &dj::DeckSlot| {
         dj::DjDeck::new(
-            tempo::Tempo::with_dj(decoder, status.speed.clone(), from, ms.clone(), Some(fac.clone()), None, Some(us.clone())),
+            tempo::Tempo::with_dj(decoder, status.speed.clone(), from, ms.clone(), Some(fac.clone()), Some(grid.clone()), Some(us.clone())),
             ms.clone(),
             slot.clone(),
         )
@@ -2585,6 +2586,7 @@ fn run(
                 song_ms = Arc::new(AtomicU64::new(0));
                 song_us = Arc::new(AtomicU64::new(0));
                 deck_factor = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+                deck_grid = Arc::new(tempo::TempoGrid::default());
                 deck_slot = deck_slots.new_slot();
                 dj_waiting = None;
                 let mixing = mix.is_some();
@@ -2598,14 +2600,14 @@ fn run(
                         if let Some(f) = &job.factor {
                             deck_factor = f.clone();
                         }
-                        let in_grid = Some((job.link.in_anchor_ms, job.link.in_beat_ms));
-                        let song = tempo::Tempo::with_dj(decoder, status.speed.clone(), from, song_ms.clone(), Some(deck_factor.clone()), in_grid, Some(song_us.clone()));
+                        deck_grid.set(job.link.in_anchor_ms, job.link.in_beat_ms);
+                        let song = tempo::Tempo::with_dj(decoder, status.speed.clone(), from, song_ms.clone(), Some(deck_factor.clone()), Some(deck_grid.clone()), Some(song_us.clone()));
                         let deck = dj::DjDeck::new(song, song_ms.clone(), deck_slot.clone()).with_pos_us(song_us.clone()).with_echo_buffer().incoming(job);
                         player.append(retired.wrap(Meter::new(deck, status.clone(), 0, fade_out.clone()).with_norm(norm.clone())));
                     }
                     None => {
                         position_start = at + lead;
-                        player.append(retired.wrap(Meter::new(tempo(decoder, position_start, &song_ms, &song_us, &deck_factor, &deck_slot), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone())));
+                        player.append(retired.wrap(Meter::new(tempo(decoder, position_start, &song_ms, &song_us, &deck_factor, &deck_grid, &deck_slot), status.clone(), fade_in, fade_out.clone()).with_norm(norm.clone())));
                     }
                 }
                 if !status.hushed.load(Ordering::Relaxed) {
@@ -2749,8 +2751,9 @@ fn run(
                 deck_slot = deck_slots.new_slot();
                 position_start = at;
                 deck_factor = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+                deck_grid = Arc::new(tempo::TempoGrid::default());
                 song_us = Arc::new(AtomicU64::new(0));
-                let song = tempo(decoder, at, &song_ms, &song_us, &deck_factor, &deck_slot);
+                let song = tempo(decoder, at, &song_ms, &song_us, &deck_factor, &deck_grid, &deck_slot);
                 if casting {
                     output.flush();
                 }
@@ -2897,6 +2900,7 @@ fn run(
                         .map(|a| dj::DjLink::new(&a.plan, status.dj_live.clone(), status.speed.clone(), status.hushed.clone()))
                 };
                 if let Some(link) = &link {
+                    deck_grid.set(link.out_anchor_ms, link.out_beat_ms);
                     let out_fac = link.tempo_ramp.then(|| deck_factor.clone());
                     let _ = deck_slot.set(dj::DeckJob { link: link.clone(), incoming: false, factor: out_fac });
                 }

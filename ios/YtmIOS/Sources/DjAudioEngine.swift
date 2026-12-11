@@ -1122,7 +1122,7 @@ public final class DjAudioEngine: ObservableObject {
             ])
             item = AVPlayerItem(asset: asset)
         }
-        item.audioTimePitchAlgorithm = .timeDomain
+        item.audioTimePitchAlgorithm = .spectral
         return item
     }
 
@@ -1198,10 +1198,10 @@ public final class DjAudioEngine: ObservableObject {
         }
     }
 
-    /// Real dual-deck DJ transition driven by ytm-core's v3 Auto plan:
+    /// Real dual-deck DJ transition driven by ytm-core's Auto plan:
     /// - Zero-tolerance seek to `plan.mix_in_ms` (exact downbeat/phrase start)
     /// - Preroll + hardware-clock `setRate(_:time:atHostTime:)` launch aligned to outgoing's next downbeat
-    /// - Pure `.varispeed` for small <=2.5% gaps, `.spectral` for wider tempo matches
+    /// - Consistent `.spectral` pitch-preserving time-stretch across all tempo ratios
     /// - Audio-clock-driven gain/tempo automation (no open-loop `Task.sleep` drift!)
     /// - Crisp downbeat cut for non-overlapping Cut/EchoOut plans (never mid-beat!)
     private func beginDualDeckMix(token: Int, nextTrack: TrackRecordDTO, durationSecs fallbackDuration: Double) {
@@ -1231,7 +1231,6 @@ public final class DjAudioEngine: ObservableObject {
             }
             return 1.0
         }()
-        let useVarispeed = (plan?.varispeed == true) || abs(startRatio - 1.0) <= 0.025
         let useTempoRamp = (plan?.tempo_ramp == true) && overlaps && abs(startRatio - 1.0) > 0.005
 
         mixTask?.cancel()
@@ -1242,7 +1241,7 @@ public final class DjAudioEngine: ObservableObject {
                 guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else { return }
 
                 let item = self.makePlayerItem(url: url)
-                item.audioTimePitchAlgorithm = useVarispeed ? .varispeed : .spectral
+                item.audioTimePitchAlgorithm = .spectral
                 let incoming = AVPlayer(playerItem: item)
                 incoming.automaticallyWaitsToMinimizeStalling = false
                 incoming.volume = 0.0

@@ -12,7 +12,7 @@ use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the analysis changes enough that kept ones should be worked out again.
-pub const ANALYSIS_VERSION: u32 = 4;
+pub const ANALYSIS_VERSION: u32 = 5;
 
 /// Band envelopes are kept at this many values a second (one every 20 ms).
 pub const ENV_HZ: f32 = 50.0;
@@ -495,14 +495,25 @@ impl Analyzer {
         );
         let grid_sections = grid_sections(&onset_streams.kick_coinc, onset_hz, beat_ms, anchor, music);
 
-        // Region-aware confidence (margin-based, breakdowns abstain, drift-aware).
-        let primary_kicks = if use_kicks { &onset_streams.sub } else { &onset_streams.full };
+        // Region-aware confidence (margin-based, breakdowns abstain, drift-aware):
+        // when the track has real sub-bass power, measure section-to-section grid steadiness
+        // against `sub_pow`'s own global peak (so rolling basslines in log space don't
+        // falsely fail a rock-steady 4-on-the-floor track, while wandering kicks still fail).
+        let pow_sum: f64 = onset_streams.sub_pow.iter().map(|&v| v as f64).sum();
+        let (conf_sig, conf_anchor) = if pow_sum > 1e-6 && (use_kicks || grid_sections.iter().filter(|g| g.clarity >= 2.0).count() >= 2) {
+            let (pow_at, _, _) = fold_peak_with_margin(&onset_streams.sub_pow, onset_hz, beat_ms, music.0, music.1);
+            (&onset_streams.sub_pow, (pow_at - 3.0).rem_euclid(beat_ms))
+        } else if use_kicks {
+            (&onset_streams.sub, anchor)
+        } else {
+            (&onset_streams.full, anchor)
+        };
         let conf = compute_grid_confidence(
-            primary_kicks,
+            conf_sig,
             &onset_streams.full,
             onset_hz,
             beat_ms,
-            anchor,
+            conf_anchor,
             music,
             &sections.phrases,
         );
@@ -689,11 +700,13 @@ struct OnsetStreams {
     hz: f32,
     /// Full-band + low combined onset (tracks all percussion & rhythm).
     full: Vec<f32>,
-    /// Sub-bass (<100 Hz) rise only.
+    /// Log-compressed sub-bass (<100 Hz) rise: fires at the exact physical kick attack.
     sub: Vec<f32>,
-    /// Kick-weighted onset: sub-bass (<100 Hz) rise boosted by coinciding low-mid kick punch
-    /// (100..400 Hz) within ±10 ms — ignores high-frequency hi-hats (>400 Hz) while
-    /// decisively preferring kick attacks over pure sub-bass rumbles/basslines.
+    /// Linear sub-bass (<100 Hz) power rise (smoothed over 20 ms): kicks tower over
+    /// rolling techno rumbles for rock-solid BPM detection.
+    sub_pow: Vec<f32>,
+    /// Kick-weighted onset: log sub-bass (<100 Hz) rise boosted by coinciding low-mid
+    /// kick-beater punch (100..400 Hz) within ±10 ms.
     kick_coinc: Vec<f32>,
 }
 
@@ -711,6 +724,7 @@ struct OnsetLevels {
     at: usize,
     energy: (f32, f32, f32),
     sub: Vec<f32>,
+    sub_pow: Vec<f32>,
     punch: Vec<f32>,
     full: Vec<f32>,
 }
@@ -728,6 +742,7 @@ impl OnsetLevels {
             at: 0,
             energy: (0.0, 0.0, 0.0),
             sub: Vec::new(),
+            sub_pow: Vec::new(),
             punch: Vec::new(),
             full: Vec::new(),
         }
@@ -754,8 +769,10 @@ impl OnsetLevels {
         self.at += 1;
         if self.at == self.hop {
             let (es, ep, ef) = std::mem::take(&mut self.energy);
-            let inv = 1e4 / self.hop as f32;
+            let hop = self.hop as f32;
+            let inv = 1e4 / hop;
             self.sub.push((1.0 + es * inv).ln());
+            self.sub_pow.push(es / hop);
             self.punch.push((1.0 + ep * inv).ln());
             self.full.push((1.0 + ef * inv).ln());
             self.at = 0;
@@ -792,14 +809,34 @@ impl OnsetLevels {
         let punch_r = adaptive(&self.punch);
         let full_r = adaptive(&self.full);
 
+        // 4-hop (20 ms) moving average removes the 100 Hz double-frequency ripple of a
+        // squared 50 Hz sub-bass sine, then scales linear sub power to match `full_r`.
+        let smooth_pow: Vec<f32> = (0..n)
+            .map(|i| {
+                let lo = i.saturating_sub(3);
+                self.sub_pow[lo..=i].iter().sum::<f32>() / (i - lo + 1) as f32
+            })
+            .collect();
+        let mut sub_pow = adaptive(&smooth_pow);
+        let pow_sum: f32 = sub_pow.iter().sum();
+        let full_sum: f32 = full_r.iter().sum();
+        let mean_pow = self.sub_pow.iter().sum::<f32>() / self.sub_pow.len().max(1) as f32;
+        if pow_sum > 1e-7 && full_sum > 1e-6 && mean_pow > 1e-6 {
+            let scale = full_sum / pow_sum;
+            for v in &mut sub_pow {
+                *v *= scale;
+            }
+        } else {
+            sub_pow.fill(0.0);
+        }
+
         let mut full = vec![0.0f32; n];
         for i in 0..n {
             full[i] = 0.35 * sub_r[i] + full_r[i];
         }
 
-        // Kick stream: sub-bass rise (<100 Hz) gently boosted by coinciding 100..400 Hz
-        // kick-beater punch within ±10 ms. Keeps pure 909/sub kicks dominant (base 0.70) while
-        // still giving punchy kicks a decisive edge over sub-only off-beat basslines.
+        // Kick stream: log sub-bass rise (<100 Hz) boosted by coinciding 100..400 Hz
+        // kick-beater punch within ±10 ms. Fires right at the physical kick attack.
         let punch_ref = percentile(&punch_r, 0.95).max(1e-6);
         let reach = ((hz * 0.010).round() as usize).max(1);
         let mut kick_coinc = vec![0.0f32; n];
@@ -815,10 +852,10 @@ impl OnsetLevels {
                     best_punch = p;
                 }
             }
-            let boost = 0.70 + 0.30 * (best_punch / punch_ref).clamp(0.0, 1.5);
+            let boost = 0.60 + 0.40 * (best_punch / punch_ref).clamp(0.0, 1.5);
             kick_coinc[i] = sub_r[i] * boost;
         }
-        OnsetStreams { hz, full, sub: sub_r, kick_coinc }
+        OnsetStreams { hz, full, sub: sub_r, sub_pow, kick_coinc }
     }
 }
 
@@ -889,16 +926,19 @@ fn beat_grid_v3(s: &OnsetStreams) -> (f32, f64, bool) {
         return (120.0, 0.0, false);
     }
 
-    // Combined onset favors kicks strongly when present so 4-on-the-floor beats win over
-    // polyrhythmic synths (e.g. dotted-eighth 3:2 techno riffs).
+    // Combined onset favors linear sub-bass power kicks strongly when present so
+    // 4-on-the-floor beats win decisively over rolling sub rumbles and 3:2 synth riffs.
+    let pow_sum: f64 = s.sub_pow.iter().map(|&v| v as f64).sum();
     let kick_sum: f64 = s.kick_coinc.iter().map(|&v| v as f64).sum();
     let full_sum: f64 = s.full.iter().map(|&v| v as f64).sum();
-    let kick_scale = if kick_sum > 1e-6 && full_sum > 1e-6 {
-        (full_sum / kick_sum).clamp(0.5, 4.0) as f32
+    let tempo_kick: &[f32] = if pow_sum > 1e-6 { &s.sub_pow } else { &s.kick_coinc };
+    let tempo_kick_sum = if pow_sum > 1e-6 { pow_sum } else { kick_sum };
+    let kick_scale = if tempo_kick_sum > 1e-6 && full_sum > 1e-6 {
+        (full_sum / tempo_kick_sum).clamp(0.5, 4.0) as f32
     } else {
         0.0
     };
-    let combined: Vec<f32> = (0..n).map(|i| s.full[i] + 1.2 * kick_scale * s.kick_coinc[i]).collect();
+    let combined: Vec<f32> = (0..n).map(|i| s.full[i] + 1.2 * kick_scale * tempo_kick[i]).collect();
 
     let lag_of = |bpm: f32| 60.0 * hz / bpm;
     let (min_lag, max_lag) = (lag_of(185.0).floor() as usize, lag_of(75.0).ceil() as usize);
@@ -930,7 +970,7 @@ fn beat_grid_v3(s: &OnsetStreams) -> (f32, f64, bool) {
     // tempo the kicks themselves pulse at most strongly (a scan of every tempo), each
     // scored the same way, over windows so a rough candidate still scores as itself.
     let strength = |bpm: f64| -> f64 {
-        let k = if kick_sum > 1e-6 { tempo_strength(&s.kick_coinc, hz, bpm) } else { 0.0 };
+        let k = if tempo_kick_sum > 1e-6 { tempo_strength(tempo_kick, hz, bpm) } else { 0.0 };
         let f = tempo_strength(&s.full, hz, bpm);
         let prior = (-0.5 * ((bpm / 128.0).log2() / 0.55).powi(2)).exp();
         (2.0 * k + 0.6 * f) * (0.7 + 0.3 * prior)
@@ -965,7 +1005,7 @@ fn beat_grid_v3(s: &OnsetStreams) -> (f32, f64, bool) {
     let fit = |bpm: f64| -> f64 {
         let f = resultant_len(&s.full, hz, bpm) + resultant_len(&s.full, hz, bpm * 2.0) + 0.5 * resultant_len(&s.full, hz, bpm * 4.0);
         let k = if kick_scale > 0.0 {
-            kick_scale as f64 * (1.5 * resultant_len(&s.kick_coinc, hz, bpm) + 0.75 * resultant_len(&s.kick_coinc, hz, bpm * 2.0))
+            kick_scale as f64 * (1.5 * resultant_len(tempo_kick, hz, bpm) + 0.75 * resultant_len(tempo_kick, hz, bpm * 2.0))
         } else {
             0.0
         };
@@ -1046,8 +1086,14 @@ fn beat_grid_v3(s: &OnsetStreams) -> (f32, f64, bool) {
 
 /// Sum of onset values within `±window_ms` of `phase_ms` modulo `period_ms`.
 fn fold_energy_at(o: &[f32], hz: f32, period_ms: f64, phase_ms: f64, window_ms: f64) -> f64 {
+    fold_energy_in(o, hz, period_ms, phase_ms, window_ms, 0.0, f64::MAX)
+}
+
+/// Sum of onset values over `[from_ms, to_ms]` within `±window_ms` of `phase_ms` modulo `period_ms`.
+fn fold_energy_in(o: &[f32], hz: f32, period_ms: f64, phase_ms: f64, window_ms: f64, from_ms: f64, to_ms: f64) -> f64 {
+    let frame = |ms: f64| ((ms * hz as f64 / 1000.0).max(0.0) as usize).min(o.len());
     let mut sum = 0.0f64;
-    for (i, &v) in o.iter().enumerate() {
+    for (i, &v) in o.iter().enumerate().take(frame(to_ms)).skip(frame(from_ms)) {
         if v <= 0.0 {
             continue;
         }
@@ -1345,11 +1391,12 @@ fn compute_grid_confidence(
             continue;
         }
         let (at, clarity, margin) = fold_peak_with_margin(primary, hz, beat_ms, w_from, w_to);
+        active += 1;
         if clarity < 1.8 {
-            section_scores.push((w_from, w_to, 0.3));
+            score_sum += 0.20;
+            section_scores.push((w_from, w_to, 0.20));
             continue;
         }
-        active += 1;
         // Compensate the ~3 ms 2-pole filter lag when comparing raw kick fold to attack-aligned anchor.
         let mut signed = (at - 3.0 - anchor).rem_euclid(beat_ms);
         if signed > beat_ms * 0.5 {
@@ -1364,9 +1411,9 @@ fn compute_grid_confidence(
             let m_bonus = if margin >= 1.20 { 1.0 } else { 0.92 };
             (0.55 * d_fac + 0.45 * c_fac) * m_bonus
         } else {
-            // Check if a strong kick sits at `anchor` even when an off-beat bassline edged it out slightly.
-            let at_anchor = fold_energy_at(primary, hz, beat_ms, anchor + 3.0, 14.0);
-            let at_peak = fold_energy_at(primary, hz, beat_ms, at, 14.0).max(1e-9);
+            // Check if a strong kick sits at `anchor` in THIS section even when an off-beat bassline edged it out slightly.
+            let at_anchor = fold_energy_in(primary, hz, beat_ms, anchor + 3.0, 14.0, w_from, w_to);
+            let at_peak = fold_energy_in(primary, hz, beat_ms, at, 14.0, w_from, w_to).max(1e-9);
             if at_anchor >= at_peak * 0.80 && clarity >= 2.2 {
                 // (Not a section whose kicks were found: it says nothing of drift.)
                 0.78

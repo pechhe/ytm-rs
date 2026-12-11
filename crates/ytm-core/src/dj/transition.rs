@@ -482,28 +482,23 @@ fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>, pin
                         templates.push((with(FxLane::Roll, mk(bars, VolumeLane::Overlap, EqLane::CenterBassSwap, FilterLane::None, true)), ramp));
                     }
                 }
-                // Breakdown / atmospheric filter blend
+                // Breakdown / atmospheric filter blend (swapping bass at midpoint keeps
+                // the outgoing low-pass tail from muddying the incoming drop).
                 if bars <= 16 {
-                    templates.push((mk(bars, VolumeLane::FadeOutIn, EqLane::None, FilterLane::Both, true), ramp));
+                    templates.push((mk(bars, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, true), ramp));
                     templates.push((mk(bars, VolumeLane::FadeOutIn, eq_main, FilterLane::None, true), ramp));
                     templates.push((mk(bars, VolumeLane::FadeOutIn, EqLane::None, FilterLane::None, true), ramp));
                 }
             }
         }
     }
-    // Where beats can't be lined up, the songs still blend into each other: a filtered
-    // crossfade with only one song's low end heard at a time, so two kicks never thump
-    // against each other.
+    // Where beats can't be lined up, the songs still blend into each other: a smooth
+    // filtered crossfade with only one song's low end heard at a time, so two kicks
+    // never thump against each other and there is no abrupt mid-mix drop.
     templates.push((mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, false), false));
     templates.push((mk(4, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, false), false));
-    // The same with the outgoing song thrown into an echo half way, so the two songs'
-    // beats are only heard together while it's closing down.
-    templates.push((with(FxLane::EchoThrow, mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, false)), false));
-    // Or only the outgoing song closing: washed out from under (its kick first, so the
-    // two aren't heard against each other for long), or sunk beneath the next one.
     for filter in [FilterLane::HighPassOut, FilterLane::LowPassOut] {
         templates.push((mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, filter, false), false));
-        templates.push((with(FxLane::EchoThrow, mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, filter, false)), false));
     }
     // The last resorts, with no overlap at all (sample-exact entry on beat 1).
     templates.push((mk(4, VolumeLane::EchoOut, EqLane::None, FilterLane::None, false), false));
@@ -542,8 +537,9 @@ fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>, pin
                 }
 
                 let ratio = if spec.beatmatch && gap <= MAX_RAMP_STRETCH { ratio_raw } else { 1.0 };
-                let varispeed = spec.beatmatch && !tempo_ramp && gap <= VARISPEED_MAX_GAP;
-                let pitch_shift_st = if varispeed { (12.0 * ratio.log2()) as f32 } else { 0.0 };
+                // Pitch stays consistent across all tempo ratios (honoring Keep Pitch / Master Tempo).
+                let varispeed = false;
+                let pitch_shift_st = 0.0;
 
                 // Simulate bar-by-bar through the actual automation curves!
                 let mut bass_clash_sum = 0.0f32;
@@ -608,7 +604,7 @@ fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>, pin
                 }
 
                 let nb = overlap_bars.max(1) as f32;
-                let bass_clash = (bass_clash_sum / nb) * 4.5;
+                let bass_clash = (bass_clash_sum / nb) * 8.0;
                 let vocal_clash = (vocal_clash_sum / nb) * 6.0;
                 // (Unmatched, any closing filter is as much of a way out as another.)
                 let closing = spec.filter == FilterLane::Both || (!spec.beatmatch && spec.filter != FilterLane::None);
@@ -618,12 +614,10 @@ fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>, pin
                 let harmonic_clash = if spec.overlaps() {
                     let h = harmonic_clash_score(out, inn, mix_out_ms, mix_out_ms + len_ms, in_start, in_start + in_len_ms, pitch_shift_st);
                     // Longer overlaps expose harmonic clashes more strongly than short ones,
-                    // and both filters closing leave less of either song to clash; so do
-                    // mids that trade places, and an outgoing song gone at the drop.
+                    // and both filters closing or layered mids leave less of either song to clash.
                     h * (1.8 + (bars as f32 / 16.0) * 0.9)
                         * if closing { 0.7 } else { 1.0 }
                         * if spec.eq == EqLane::Layered { 0.7 } else { 1.0 }
-                        * spec.drop_point().map_or(1.0, |at| 0.5 + 0.5 * at)
                 } else {
                     0.0
                 };
@@ -634,13 +628,11 @@ fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>, pin
                     UNMATCHED_COST
                 } else if spec.overlaps() {
                     let g = gap as f32;
-                    if varispeed {
-                        g * 2.0
-                    } else if tempo_ramp {
-                        // Tempo ramp handles 4..9% gaps cleanly; >9% with clashing keys favors EchoOut.
-                        0.15 + (g * 14.0).powi(2) * 0.45
+                    if tempo_ramp {
+                        // Tempo ramp shares the stretch across both decks cleanly for 4..12% gaps.
+                        0.12 + (g * 14.0).powi(2) * 0.40
                     } else {
-                        (g * 16.0).powi(2) * 0.60
+                        (g * 15.0).powi(2) * 0.55
                     }
                 } else {
                     // No overlap (EchoOut / Cut): the song stops and the next starts, which is
@@ -790,12 +782,18 @@ fn move_fit(out: &TrackAnalysis, inn: &TrackAnalysis, spec: &TransitionSpec, (mi
             fit += 1.5 * out.vocal_mean(out_turn - 2.0 * out_bar, out_turn);
         }
         FxLane::EchoThrow => {
-            // Thrown from a busy bar there's something to ring out; a tail over an
-            // empty intro is the nicest of all.
+            // Thrown from a busy bar into a sparser drop/intro: nice as an accent,
+            // without crowding out smooth club blends on every pair.
             let out_mid = out.mean_level(Band::Mid, out_turn - out_bar, out_turn);
-            fit += -0.15 - 0.35 * out_mid.min(1.0) - 0.25 * (1.0 - in_kick_after).clamp(0.0, 1.0);
+            fit += 0.10 - 0.25 * out_mid.min(1.0) - 0.30 * (1.0 - in_kick_after).clamp(0.0, 1.0);
         }
-        FxLane::None => {}
+        FxLane::None => {
+            // Avoid bare volume crossfades (no EQ, no filter) when both songs have kicks,
+            // so two sub-bass kicks never muddy each other.
+            if spec.eq == EqLane::None && spec.filter == FilterLane::None && spec.overlaps() && out_kick >= 0.2 && in_kick_after >= 0.2 {
+                fit += 0.65;
+            }
+        }
     }
     match spec.eq {
         EqLane::Layered => {
@@ -960,7 +958,7 @@ pub fn plan(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec) -> P
     let raw_ratio = best_bpm_ratio(out.bpm, inn.bpm) as f64;
     let gap = (raw_ratio - 1.0).abs();
     let ratio = if spec.beatmatch && spec.overlaps() && gap <= MAX_STRETCH { raw_ratio } else { 1.0 };
-    let varispeed = spec.beatmatch && spec.overlaps() && gap <= VARISPEED_MAX_GAP;
+    let varispeed = false;
     let echo_delay_ms = (out.beat_ms() * 0.75).clamp(180.0, 900.0) as f32;
     Plan {
         spec: TransitionSpec { bars, ..spec },
@@ -1117,9 +1115,11 @@ fn volume(spec: &TransitionSpec, t: f32) -> (f32, f32) {
         }
     };
     match spec.drop_point() {
-        // The drop: the outgoing song is gone by it, and the next one all there.
+        // The drop: Roll cuts tight on the beat; EchoThrow glides out over a full beat
+        // into its ringing echo tail so the exit feels smooth instead of chopped off.
         Some(at) if spec.overlaps() => {
-            let s = by(t, at, if spec.fx == FxLane::Roll { beat * ROLL_LEAD } else { beat / 8.0 });
+            let over = if spec.fx == FxLane::Roll { beat * ROLL_LEAD } else { beat };
+            let s = smoothstep(by(t, at, over));
             (out * (1.0 - s), inn + (1.0 - inn) * s)
         }
         _ => (out, inn),
@@ -1140,15 +1140,17 @@ fn bands(spec: &TransitionSpec, t: f32, incoming: bool) -> (f32, f32, f32) {
     let beat = 1.0 / (spec.bars.max(1) as f32 * 4.0);
     let Some(at) = swap_point(spec.eq) else { return (1.0, 1.0, 1.0) };
     // Over the beat after the swap; into a drop, all at once on the one.
+    // Slightly concave dip through the crossover keeps both lows out of each other's way.
     let slam = by(t, at, beat / 8.0);
     let swap = if spec.drop_point().is_some() { slam } else { smoothstep((t - at) / beat) };
+    let (bass_in, bass_out) = (swap.powf(1.4), (1.0 - swap).powf(1.4));
     match spec.eq {
         EqLane::Layered => {
             let mids = smoothstep((t - 0.375) / 0.25);
             if incoming {
-                (swap, mids, 1.0)
+                (bass_in, mids, 1.0)
             } else {
-                (1.0 - swap, 1.0 - (1.0 - LAYERED_MID_LEFT) * mids, 1.0 - smoothstep((t - at) / (1.0 - at)))
+                (bass_out, 1.0 - (1.0 - LAYERED_MID_LEFT) * mids, 1.0 - smoothstep((t - at) / (1.0 - at)))
             }
         }
         EqLane::BassDrop => {
@@ -1156,7 +1158,7 @@ fn bands(spec: &TransitionSpec, t: f32, incoming: bool) -> (f32, f32, f32) {
             let gap = if spec.bars >= 16 { 4.0 } else { 2.0 } * beat;
             if incoming { (slam, 1.0, 1.0) } else { (1.0 - smoothstep((t - (at - gap)) / (beat * 0.5)), 1.0, 1.0) }
         }
-        _ => (if incoming { swap } else { 1.0 - swap }, 1.0, 1.0),
+        _ => (if incoming { bass_in } else { bass_out }, 1.0, 1.0),
     }
 }
 
@@ -1354,7 +1356,7 @@ mod tests {
         assert!(spec.bars >= 16);
         assert!(spec.beatmatch);
         let p = plan(&a, &b, TransitionSpec::default());
-        assert!(p.varispeed, "1.6% gap should pick pure varispeed");
+        assert!(!p.varispeed, "small tempo gap should keep pitch consistent instead of forcing varispeed");
         assert!((p.ratio - 124.0 / 126.0).abs() < 1e-4);
     }
 

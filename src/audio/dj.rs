@@ -395,8 +395,12 @@ struct Run {
     job: Arc<DeckJob>,
     dsp: DeckDsp,
     begun: bool,
-    /// Frames since it began, and how many the transition and the tempo's ease take.
+    /// Frames since it began, musical frames integrated at `out_rate` (equal to `frames`
+    /// unless a two-deck tempo ramp is active, so every beat/bar cue lands on the exact
+    /// musical downbeat even while both decks ramp BPM), and transition / ease lengths.
     frames: u64,
+    musical_frames: f64,
+    out_rate: f64,
     len: u64,
     ease: u64,
     /// All done: plays on as it is.
@@ -509,7 +513,7 @@ impl Run {
     fn new(job: Arc<DeckJob>, sr: u32) -> Self {
         let mut dsp = DeckDsp::new(sr);
         dsp.set_echo_delay_ms(job.link.echo_delay_ms);
-        Self { job, dsp, begun: false, frames: 0, len: 0, ease: 0, done: false }
+        Self { job, dsp, begun: false, frames: 0, musical_frames: 0.0, out_rate: 1.0, len: 0, ease: 0, done: false }
     }
 
     fn frame(&mut self, sr: u32, pos: f64, pos_us: Option<u64>) -> Frame {
@@ -552,12 +556,30 @@ impl Run {
                 link.out_pos_us.store(us, Ordering::Relaxed);
             }
         }
-        if run.frames >= run.len && !run.job.incoming {
+        let done_mix = if link.tempo_ramp && link.ratio != 1.0 {
+            run.musical_frames >= run.len as f64
+        } else {
+            run.frames >= run.len
+        };
+        if done_mix && !run.job.incoming {
             return Frame::End;
         }
         if run.frames.is_multiple_of(dsp::BLOCK as u64) {
-            let t = run.frames as f32 / run.len as f32;
+            let t = if link.tempo_ramp && link.ratio != 1.0 {
+                (run.musical_frames / run.len as f64).clamp(0.0, 1.0) as f32
+            } else {
+                run.frames as f32 / run.len as f32
+            };
             run.dsp.set(link.params(t, run.job.incoming), false);
+
+            // Both decks share the same musical-bar clock during a tempo ramp so every
+            // bass swap, drop, echo throw and exit lands squarely on the downbeat.
+            let k = smooth(t.clamp(0.0, 1.0) as f64);
+            run.out_rate = if link.tempo_ramp && link.ratio != 1.0 {
+                1.0 + ((1.0 / link.ratio) - 1.0) * k
+            } else {
+                1.0
+            };
 
             if !run.job.incoming {
                 let us = pos_us.unwrap_or((pos.max(0.0) * 1000.0) as u64);
@@ -566,21 +588,18 @@ impl Run {
                 if link.tempo_ramp && link.ratio != 1.0
                     && let Some(f) = &run.job.factor
                 {
-                    let k = smooth(t.clamp(0.0, 1.0) as f64);
-                    let out_rate = 1.0 + ((1.0 / link.ratio) - 1.0) * k;
-                    f.store((out_rate as f32).to_bits(), Ordering::Relaxed);
+                    f.store((run.out_rate as f32).to_bits(), Ordering::Relaxed);
                 }
             } else if let Some(f) = &run.job.factor {
                 if link.tempo_ramp && link.ratio != 1.0 {
                     // Incoming ramps ratio -> 1.0 across t in 0..1, finishing already at 1.0!
-                    let k = smooth(t.clamp(0.0, 1.0) as f64);
                     let mut rate = link.ratio + (1.0 - link.ratio) * k;
                     // Closed-loop beat phase lock during the overlap.
-                    if run.frames < run.len && !run.dsp.hold_incoming() {
+                    if !done_mix && !run.dsp.hold_incoming() {
                         rate *= closed_loop_trim(link, pos);
                     }
                     f.store((rate as f32).to_bits(), Ordering::Relaxed);
-                    if run.frames >= run.len && run.dsp.is_unity() {
+                    if done_mix && run.dsp.is_unity() {
                         f.store(1.0f32.to_bits(), Ordering::Relaxed);
                         run.done = true;
                         link.over();
@@ -588,8 +607,8 @@ impl Run {
                     }
                 } else {
                     let after = run.frames.saturating_sub(run.len) as f64 / run.ease as f64;
-                    let k = if run.frames < run.len { 0.0 } else { smooth(after) };
-                    let mut rate = link.ratio + (1.0 - link.ratio) * k;
+                    let ke = if run.frames < run.len { 0.0 } else { smooth(after) };
+                    let mut rate = link.ratio + (1.0 - link.ratio) * ke;
                     // Closed-loop beat phase lock during the overlap!
                     if run.frames < run.len && link.spec.overlaps() && link.ratio != 1.0 && !run.dsp.hold_incoming() {
                         rate *= closed_loop_trim(link, pos);
@@ -602,7 +621,7 @@ impl Run {
                         return Frame::Pass;
                     }
                 }
-            } else if run.frames >= run.len && run.dsp.is_unity() {
+            } else if done_mix && run.dsp.is_unity() {
                 run.done = true;
                 if run.job.incoming {
                     link.over();
@@ -618,7 +637,7 @@ impl Run {
 }
 
 /// Closed-loop beat phase correction: compares outgoing and incoming beat phases from their
-/// exact microsecond clocks and trims incoming speed by up to ±0.2% so kicks never drift.
+/// exact microsecond clocks and trims incoming speed by up to ±0.5% so kicks stay locked.
 fn closed_loop_trim(link: &DjLink, in_pos_ms: f64) -> f64 {
     let out_us = link.out_pos_us.load(Ordering::Relaxed);
     if out_us == 0 || link.out_beat_ms < 100.0 || link.in_beat_ms < 100.0 {
@@ -629,11 +648,11 @@ fn closed_loop_trim(link: &DjLink, in_pos_ms: f64) -> f64 {
     let in_ph = ((in_pos_ms - link.in_anchor_ms) / link.in_beat_ms).rem_euclid(1.0);
     // Signed phase error in [-0.5, +0.5] beats: positive => incoming is slightly behind outgoing.
     let err = (out_ph - in_ph + 0.5).rem_euclid(1.0) - 0.5;
-    // 0.001-beat (~0.5 ms) deadband avoids micro-recomputing the sinc kernel when already dead-locked.
-    if err.abs() <= 0.001 || err.abs() >= 0.15 {
+    // 0.001-beat (~0.5 ms) deadband avoids chatter when already dead-locked.
+    if err.abs() <= 0.001 || err.abs() >= 0.25 {
         return 1.0;
     }
-    1.0 + (err * 0.10).clamp(-0.002, 0.002)
+    1.0 + (err * 0.25).clamp(-0.005, 0.005)
 }
 
 fn smooth(x: f64) -> f64 {
@@ -703,6 +722,7 @@ impl Run {
     fn process(&mut self, x: f32, phase: usize, last: bool) -> f32 {
         if last {
             self.frames += 1;
+            self.musical_frames += self.out_rate;
         }
         self.dsp.process(x, phase, last)
     }
@@ -828,7 +848,7 @@ impl Decks {
             Duration::from_secs_f64(out_from as f64 / rate as f64),
             out_ms.clone(),
             out_factor,
-            Some((plan.out_anchor_ms, plan.out_beat_ms)),
+            Some(tempo::TempoGrid::from_pair(plan.out_anchor_ms, plan.out_beat_ms)),
             Some(out_us.clone()),
         );
         let out_deck = DjDeck::new(out_tempo, out_ms.clone(), out_slot).with_pos_us(out_us).with_echo_buffer();
@@ -845,7 +865,7 @@ impl Decks {
             Duration::from_secs_f64(in_from as f64 / rate as f64),
             in_ms.clone(),
             Some(factor.clone()),
-            Some((plan.in_anchor_ms, plan.in_beat_ms)),
+            Some(tempo::TempoGrid::from_pair(plan.in_anchor_ms, plan.in_beat_ms)),
             Some(in_us.clone()),
         );
         let in_deck = DjDeck::new(in_tempo, in_ms.clone(), Default::default()).with_pos_us(in_us).incoming(job);
@@ -1073,18 +1093,18 @@ mod tests {
     }
 
     #[test]
-    fn varispeed_small_gap_and_tempo_ramp_stay_phase_locked() {
+    fn small_gap_and_tempo_ramp_stay_phase_locked_with_consistent_pitch() {
         let sr = 44_100;
         let a = track(124.0, sr, 0.2, 48, 55.0);
-        // 1.6% gap -> pure varispeed (< 1.5 ms lock!)
+        // 1.6% gap -> stays pitch-locked (Keep Pitch ON) and phase-locked!
         let b_close = track(126.0, sr, 0.61, 48, 62.0);
         let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), sr), analyze(&mono(&mut b_close.iter().copied(), 2), sr));
         let p = plan(&aa, &ab, TransitionSpec::default());
-        assert!(p.varispeed && p.spec.overlaps());
+        assert!(!p.varispeed && p.spec.overlaps());
         let r = render_mix(&a, &b_close, 2, sr, &p, p.mix_out_ms - 2_000.0, 2_000.0);
         let timing = render_mix(&a, &b_close, 2, sr, &untouched(&p), p.mix_out_ms - 2_000.0, 2_000.0);
         let c = check_mix(&r, &timing, &p, 2, sr);
-        assert!(c.beats_apart_ms <= 2.5, "varispeed beats_apart={:.2}ms ({c:?})", c.beats_apart_ms);
+        assert!(c.beats_apart_ms <= 3.5, "small gap beats_apart={:.2}ms ({c:?})", c.beats_apart_ms);
         assert!(c.both_bass_db < -20.0, "{c:?}");
     }
 
@@ -1405,7 +1425,7 @@ mod tests {
             d.next(i % 2);
         }
         assert!(d.link.begun() && d.live.load(Ordering::Relaxed) == 1);
-        assert_eq!(f32::from_bits(d.factor.load(Ordering::Relaxed)), 1.05);
+        assert!((f32::from_bits(d.factor.load(Ordering::Relaxed)) - 1.05).abs() < 0.01);
         rodio::Source::try_seek(&mut d.inn, Duration::from_secs(5)).unwrap();
         // At its own tempo, untouched, from there; no longer mixing.
         assert_eq!(f32::from_bits(d.factor.load(Ordering::Relaxed)), 1.0);
