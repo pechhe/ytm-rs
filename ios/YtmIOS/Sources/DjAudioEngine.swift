@@ -1354,6 +1354,17 @@ public final class DjAudioEngine: ObservableObject {
                         }
                     }
 
+                    // A drop: the outgoing song is out over the beat before it, and the
+                    // next one all there, rather than the two fading past each other.
+                    if overlaps, let drop = plan?.dropPoint, let bars = plan?.spec.bars, bars > 0 {
+                        let beat = 1.0 / (Double(bars) * 4.0)
+                        let s = Float(max(0.0, min(1.0, (p - (drop - beat)) / beat)))
+                        if s > 0 {
+                            outgoing?.volume = (outgoing?.volume ?? 0) * (1 - s)
+                            incoming.volume += (1 - incoming.volume) * s
+                        }
+                    }
+
                     if p >= 1.0 { break }
                     try? await Task.sleep(nanoseconds: 30_000_000)
                 }

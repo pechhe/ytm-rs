@@ -411,9 +411,10 @@ pub struct DjDeck<S> {
     song_ms: Arc<AtomicU64>,
     /// Optional microsecond-precision song clock for closed-loop beat phase lock.
     song_us: Option<Arc<AtomicU64>>,
-    /// Pre-allocated echo ring buffer owned by the deck (allocated on engine thread,
-    /// lent to `outgoing` Run during `EchoOut`, reclaimed when done — zero audio-thread allocs/frees!).
-    echo_spare: Vec<[f32; 2]>,
+    /// Pre-allocated echo and loop buffers owned by the deck (allocated on engine thread,
+    /// lent to the `outgoing` Run whose transition has an effect, reclaimed when done —
+    /// zero audio-thread allocs/frees!).
+    fx_spare: FxBuffers,
     // Keep the incoming run intact when this deck is handed on, including its DSP
     // history and tempo ramp. If the next song never plays, only `outgoing` goes away.
     // Drop both runs before releasing the slot that keeps their jobs alive.
@@ -430,13 +431,12 @@ pub struct DjDeck<S> {
 impl<S: rodio::Source> DjDeck<S> {
     pub fn new(inner: S, song_ms: Arc<AtomicU64>, slot: DeckSlot) -> Self {
         let (ch, sr) = (inner.channels().get() as usize, inner.sample_rate().get());
-        Self { inner, song_ms, song_us: None, echo_spare: Vec::new(), slot, incoming: None, outgoing: None, phase: 0, frame: Frame::Pass, outgoing_frame: Frame::Pass, ch, sr }
+        Self { inner, song_ms, song_us: None, fx_spare: FxBuffers::default(), slot, incoming: None, outgoing: None, phase: 0, frame: Frame::Pass, outgoing_frame: Frame::Pass, ch, sr }
     }
 
-    /// Pre-allocate the EchoOut delay buffer on the engine thread so EchoOut never allocates on the callback.
+    /// Pre-allocate the echo and loop buffers on the engine thread so an effect never allocates on the callback.
     pub fn with_echo_buffer(mut self) -> Self {
-        let frames = (self.sr.max(8_000) as f32 * 1.2).ceil() as usize + 8;
-        self.echo_spare = vec![[0.0; 2]; frames];
+        self.fx_spare = FxBuffers::new(self.sr);
         self
     }
 
@@ -475,15 +475,14 @@ impl<S: rodio::Source> DjDeck<S> {
         }
         if let Some(job) = self.slot.0.take() {
             if let Some(mut old) = self.outgoing.take() {
-                let buf = old.dsp.take_echo_buf();
+                let buf = old.dsp.take_fx();
                 if !buf.is_empty() {
-                    self.echo_spare = buf;
+                    self.fx_spare = buf;
                 }
             }
             let mut run = Run::new(job, self.sr);
-            if run.job.link.spec.volume == VolumeLane::EchoOut && !self.echo_spare.is_empty() {
-                self.echo_spare.fill([0.0; 2]);
-                run.dsp.attach_echo_buf(std::mem::take(&mut self.echo_spare));
+            if run.job.link.spec.uses_fx_buffers() && !self.fx_spare.is_empty() {
+                run.dsp.attach_fx(std::mem::take(&mut self.fx_spare));
                 run.dsp.set_echo_delay_ms(run.job.link.echo_delay_ms);
             }
             self.outgoing = Some(run);
@@ -491,9 +490,9 @@ impl<S: rodio::Source> DjDeck<S> {
         if self.outgoing.as_ref().is_some_and(|r| r.job.link.canceled())
             && let Some(mut old) = self.outgoing.take()
         {
-            let buf = old.dsp.take_echo_buf();
+            let buf = old.dsp.take_fx();
             if !buf.is_empty() {
-                self.echo_spare = buf;
+                self.fx_spare = buf;
             }
         }
         let pos_us = self.song_us.as_ref().map(|u| u.load(Ordering::Relaxed));
@@ -541,6 +540,12 @@ impl Run {
             let frames = |ms: f64| (ms.max(0.0) / speed.max(0.01) as f64 * sr as f64 / 1000.0).round() as u64;
             run.len = frames(link.len_ms()).max(1);
             run.ease = frames(link.ease_ms).max(1);
+            // A roll loops beats of the outgoing song: only where the transition is as
+            // long as planned and that song keeps its tempo, so its bars are bars.
+            let beat = (link.out_beat_ms / speed.max(0.01) as f64 * sr as f64 / 1000.0) as f32;
+            let lane_beat = run.len as f32 / (link.spec.bars.max(1) as f32 * 4.0);
+            let steady = !link.tempo_ramp && !link.cut.load(Ordering::Relaxed) && (lane_beat / beat.max(1.0) - 1.0).abs() < 0.01;
+            run.dsp.set_beat_frames(if steady && !run.job.incoming { lane_beat } else { 0.0 });
             run.dsp.set(link.params(0.0, run.job.incoming), true);
             if !run.job.incoming {
                 let us = pos_us.unwrap_or((pos.max(0.0) * 1000.0) as u64);
@@ -1048,7 +1053,7 @@ mod tests {
         let b = track(142.0, sr, 0.73, 48, 62.0);
         let (aa, ab) = (analyze(&mono(&mut a.iter().copied(), 2), sr), analyze(&mono(&mut b.iter().copied(), 2), sr));
         for vol in [VolumeLane::Cut, VolumeLane::EchoOut] {
-            let mut p = plan(&aa, &ab, TransitionSpec { preset: Preset::Custom, bars: 4, volume: vol, eq: EqLane::None, filter: FilterLane::None, beatmatch: false });
+            let mut p = plan(&aa, &ab, TransitionSpec { preset: Preset::Custom, bars: 4, volume: vol, eq: EqLane::None, filter: FilterLane::None, beatmatch: false, fx: FxLane::None });
             // Start incoming on its body's first kick so we can measure its exact entry kick!
             p.mix_in_ms = ab.intro_end_ms as f64;
             let r = render_mix(&a, &b, 2, sr, &p, p.mix_out_ms - 1_000.0, 2_000.0);
@@ -1163,6 +1168,69 @@ mod tests {
                 write_wav(&dir.join("auto-decks.wav"), &decks, 2, rate).unwrap();
                 println!("decks.wav: begun at frame {:?}, mix_out {:.1} mix_in {:.1} ratio {:.5} out beat {:.3} in beat {:.3} from {from:.1}", timing.begun_at, p.mix_out_ms, p.mix_in_ms, p.ratio, p.out_beat_ms, ab.beat_ms());
             }
+        }
+    }
+
+    /// Renders each way Auto could mix real songs into each other and prints what it
+    /// measures, with the songs in `YTM_DJ_FILES` (a directory) taken in order:
+    /// `YTM_DJ_FILES=/dir YTM_DJ_OUT=/tmp/dir cargo test --release --bin ytm-rs -- --ignored auto_moves_of_files --nocapture`
+    /// (each as `<dir>/<n>-<move>.wav`; analyses are kept in `<dir>/an` for `moves_of_analyses`).
+    #[test]
+    #[ignore]
+    fn auto_moves_of_files() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let dir = std::path::PathBuf::from(var("YTM_DJ_OUT"));
+        std::fs::create_dir_all(dir.join("an")).unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(var("YTM_DJ_FILES")).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some()).collect();
+        files.sort();
+        let rate = 44_100;
+        let song = |p: &std::path::Path| {
+            let (v, r) = load(p.to_str().unwrap());
+            resample_stereo(&v, r, rate)
+        };
+        let name = |p: &std::path::Path| p.file_stem().unwrap().to_string_lossy().chars().take(24).collect::<String>();
+        let analysis = |p: &std::path::Path, pcm: &[f32]| -> TrackAnalysis {
+            let kept = dir.join("an").join(format!("{}.json", name(p)));
+            if let Some(a) = std::fs::read_to_string(&kept).ok().and_then(|j| serde_json::from_str::<TrackAnalysis>(&j).ok()).filter(|a| a.version == ANALYSIS_VERSION) {
+                return a;
+            }
+            let a = analyze(&mono(&mut pcm.iter().copied(), 2), rate);
+            std::fs::write(kept, serde_json::to_string(&a).unwrap()).unwrap();
+            a
+        };
+        let rms_db = |v: &[f32]| 10.0 * (v.iter().map(|x| (x * x) as f64).sum::<f64>() / v.len().max(1) as f64).max(1e-12).log10();
+        // The biggest step between samples, against what the song itself does: a click.
+        let step = |v: &[f32]| v.chunks(2).zip(v.chunks(2).skip(1)).map(|(a, b)| (b[0] - a[0]).abs()).fold(0.0f32, f32::max);
+        let render = std::env::var("YTM_DJ_RENDER").is_ok();
+        let mut prev: Option<(String, Vec<f32>, TrackAnalysis)> = None;
+        for (n, f) in files.iter().enumerate() {
+            let pcm = song(f);
+            let an = analysis(f, &pcm);
+            println!("{n}: {} {:.2} BPM {} grid {:.2}, intro to {:.0}, outro from {:.0} of {:.0}", name(f), an.bpm, an.key, an.grid_confidence, an.intro_end_ms, an.outro_start_ms, an.duration_ms);
+            if let Some((pn, a, aa)) = prev.as_ref().filter(|_| render) {
+                let picked = auto_plan(aa, &an).0;
+                let mut moves = auto_moves(aa, &an);
+                moves.sort_by(|x, y| x.2.total.total_cmp(&y.2.total));
+                let best = moves[0].2.total;
+                for (p, _, sc) in moves.iter().filter(|m| m.2.total <= best + 0.45) {
+                    let from = (p.mix_out_ms - 8_000.0).max(0.0);
+                    let r = render_mix(a, &pcm, 2, rate, p, from, 8_000.0);
+                    let begun = r.begun_at.unwrap_or(0) * 2;
+                    let bar = (p.out_beat_ms * 4.0 * rate as f64 / 1000.0) as usize * 2;
+                    let bars: Vec<String> = r.mix[begun.min(r.mix.len())..].chunks(bar.max(2)).take(p.spec.bars as usize).map(|c| format!("{:.0}", rms_db(c))).collect();
+                    let before = rms_db(&r.mix[begun.saturating_sub(bar * 4)..begun.max(2)]);
+                    let after = rms_db(&r.mix[(begun + bar * p.spec.bars as usize).min(r.mix.len() - 2)..]);
+                    let src = &a[(p.mix_out_ms * rate as f64 / 1000.0) as usize * 2..];
+                    let mv = format!("{:?}-{:?}-{:?}-{:?}", p.spec.volume, p.spec.eq, p.spec.filter, p.spec.fx).to_lowercase();
+                    println!(
+                        "   {pn} -> {}{} {mv} {}b x{:.3} cost {:.2}: peak {:.2}, step {:.2} (song {:.2}), dB {before:.0} | {} | {after:.0}",
+                        name(f), if p.spec == picked.spec { " [PLAYED]" } else { "" }, p.spec.bars, p.ratio, sc.total,
+                        r.mix.iter().fold(0.0f32, |m, s| m.max(s.abs())), step(&r.out[begun.min(r.out.len())..]), step(&src[..(r.out.len() - begun.min(r.out.len())).min(src.len())]), bars.join(" ")
+                    );
+                    write_wav(&dir.join(format!("{:02}-{mv}.wav", n)), &r.mix, 2, rate).unwrap();
+                }
+            }
+            prev = Some((name(f), pcm, an));
         }
     }
 

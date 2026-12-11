@@ -22,11 +22,17 @@ pub enum Preset {
     Cut,
     /// A lane changed by hand.
     Custom,
+    /// The next song comes in a band at a time: hats, then mids, then the bass.
+    Layer,
+    /// This song's last beat thrown into an echo that rings out over the next.
+    Echo,
+    /// This song loops ever shorter into the next one's first beat.
+    Roll,
 }
 
 impl Preset {
     /// The ones offered, in order.
-    pub const SHOWN: [Self; 6] = [Self::Auto, Self::Fade, Self::Rise, Self::Blend, Self::Wave, Self::Cut];
+    pub const SHOWN: [Self; 9] = [Self::Auto, Self::Blend, Self::Layer, Self::Wave, Self::Rise, Self::Echo, Self::Roll, Self::Fade, Self::Cut];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,6 +59,12 @@ pub enum EqLane {
     BassSwap,
     /// The same, half way through.
     CenterBassSwap,
+    /// The next song comes in a band at a time, as on a mixer's three EQ knobs: its
+    /// highs ride over this song, the mids trade places half way, then the bass swaps.
+    Layered,
+    /// This song's bass is pulled a bar before the swap, and the next song's lands
+    /// all at once on the one.
+    BassDrop,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,16 +76,33 @@ pub enum FilterLane {
     /// The next song opens up from thin.
     HighPassIn,
     Both,
+    /// This song thins away upward through a resonant high-pass once the bass has swapped.
+    HighPassOut,
+}
+
+/// What's done to the outgoing song at the drop: where the bass swaps (half way with no
+/// swap). From there on only the next song plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FxLane {
+    #[default]
+    None,
+    /// Its last beat is thrown into a tempo-synced echo, which rings out over the next song.
+    EchoThrow,
+    /// It loops its last beat, then half of it, a quarter, an eighth, into the drop.
+    Roll,
 }
 
 impl VolumeLane {
     pub const ALL: [Self; 4] = [Self::Overlap, Self::FadeOutIn, Self::Cut, Self::EchoOut];
 }
 impl EqLane {
-    pub const ALL: [Self; 3] = [Self::None, Self::BassSwap, Self::CenterBassSwap];
+    pub const ALL: [Self; 5] = [Self::None, Self::BassSwap, Self::CenterBassSwap, Self::Layered, Self::BassDrop];
 }
 impl FilterLane {
-    pub const ALL: [Self; 4] = [Self::None, Self::LowPassOut, Self::HighPassIn, Self::Both];
+    pub const ALL: [Self; 5] = [Self::None, Self::LowPassOut, Self::HighPassIn, Self::Both, Self::HighPassOut];
+}
+impl FxLane {
+    pub const ALL: [Self; 3] = [Self::None, Self::EchoThrow, Self::Roll];
 }
 
 /// Transition lengths offered, in bars.
@@ -96,31 +125,58 @@ pub struct TransitionSpec {
     pub eq: EqLane,
     pub filter: FilterLane,
     pub beatmatch: bool,
+    #[serde(default)]
+    pub fx: FxLane,
 }
 
 impl Default for TransitionSpec {
     fn default() -> Self {
-        Self { preset: Preset::Auto, bars: 16, volume: VolumeLane::Overlap, eq: EqLane::BassSwap, filter: FilterLane::None, beatmatch: true }
+        Self { preset: Preset::Auto, bars: 16, volume: VolumeLane::Overlap, eq: EqLane::BassSwap, filter: FilterLane::None, beatmatch: true, fx: FxLane::None }
     }
 }
 
 impl TransitionSpec {
     /// A preset's lanes and length; Auto's come from the songs (`auto_plan`).
     pub fn preset(preset: Preset, beatmatch: bool) -> Self {
-        let (bars, volume, eq, filter) = match preset {
-            Preset::Fade => (8, VolumeLane::FadeOutIn, EqLane::None, FilterLane::None),
-            Preset::Rise => (16, VolumeLane::FadeOutIn, EqLane::None, FilterLane::Both),
-            Preset::Blend => (16, VolumeLane::Overlap, EqLane::BassSwap, FilterLane::None),
-            Preset::Wave => (8, VolumeLane::Overlap, EqLane::CenterBassSwap, FilterLane::LowPassOut),
-            Preset::Cut => (4, VolumeLane::Cut, EqLane::None, FilterLane::None),
+        let (bars, volume, eq, filter, fx) = match preset {
+            Preset::Fade => (8, VolumeLane::FadeOutIn, EqLane::None, FilterLane::None, FxLane::None),
+            Preset::Rise => (16, VolumeLane::FadeOutIn, EqLane::None, FilterLane::Both, FxLane::None),
+            Preset::Blend => (16, VolumeLane::Overlap, EqLane::BassSwap, FilterLane::None, FxLane::None),
+            Preset::Wave => (8, VolumeLane::Overlap, EqLane::CenterBassSwap, FilterLane::LowPassOut, FxLane::None),
+            Preset::Cut => (4, VolumeLane::Cut, EqLane::None, FilterLane::None, FxLane::None),
+            Preset::Layer => (32, VolumeLane::Overlap, EqLane::Layered, FilterLane::HighPassOut, FxLane::None),
+            Preset::Echo => (16, VolumeLane::Overlap, EqLane::BassSwap, FilterLane::None, FxLane::EchoThrow),
+            Preset::Roll => (16, VolumeLane::Overlap, EqLane::CenterBassSwap, FilterLane::None, FxLane::Roll),
             Preset::Auto | Preset::Custom => return Self { preset, beatmatch, ..Self::default() },
         };
-        Self { preset, bars, volume, eq, filter, beatmatch }
+        Self { preset, bars, volume, eq, filter, beatmatch, fx }
     }
 
     /// Both songs' beats play on top of each other somewhere in it (all but Cut and EchoOut).
     pub fn overlaps(&self) -> bool {
         !matches!(self.volume, VolumeLane::Cut | VolumeLane::EchoOut)
+    }
+
+    /// Where the outgoing song drops out for good (0..1), if an effect takes it out:
+    /// where the bass swaps, half way with no swap or no overlap.
+    pub fn drop_point(&self) -> Option<f32> {
+        match self.fx {
+            FxLane::None => None,
+            // With no overlap the echo is the volume lane's own (`EchoOut`).
+            FxLane::EchoThrow if !self.overlaps() => None,
+            _ if !self.overlaps() => Some(0.5),
+            _ => Some(swap_point(self.eq).unwrap_or(0.5)),
+        }
+    }
+
+    /// The outgoing deck needs its echo and loop buffers.
+    pub fn uses_fx_buffers(&self) -> bool {
+        self.volume == VolumeLane::EchoOut || self.fx != FxLane::None
+    }
+
+    /// What Auto tells apart as one way of mixing: the lanes, whatever the length.
+    fn mov(&self) -> (VolumeLane, EqLane, FilterLane, FxLane) {
+        (self.volume, self.eq, self.filter, self.fx)
     }
 }
 
@@ -281,6 +337,37 @@ pub fn auto_plan_now(out: &TrackAnalysis, inn: &TrackAnalysis, from_ms: f64) -> 
 }
 
 fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (Plan, AutoReason, PlanScore) {
+    pick_move(auto_moves_in(out, inn, now), pair_seed(out, inn)).unwrap_or_else(|| {
+        let out_bar = out.bar_ms().max(500.0);
+        let out_end = out.music_end_ms as f64;
+        let spec = TransitionSpec { preset: Preset::Auto, bars: 4, volume: VolumeLane::EchoOut, eq: EqLane::None, filter: FilterLane::None, beatmatch: false, fx: FxLane::None };
+        let len_ms = (4.0 * out_bar).min((out_end - out.music_start_ms as f64).max(out_bar));
+        let mix_out_ms = out.downbeat_at_or_before((out_end - len_ms).max(0.0)).max(0.0);
+        let plan = Plan {
+            spec,
+            mix_out_ms,
+            len_ms,
+            mix_in_ms: inn.first_downbeat(),
+            out_beat_ms: out.beat_ms(),
+            out_anchor_ms: out.anchor_ms as f64,
+            in_beat_ms: inn.beat_ms(),
+            in_anchor_ms: inn.anchor_ms as f64,
+            ratio: 1.0,
+            tempo_ramp: false,
+            varispeed: false,
+            echo_delay_ms: (out.beat_ms() * 0.75).clamp(180.0, 900.0) as f32,
+        };
+        (plan, AutoReason::UncertainGrid, PlanScore::default())
+    })
+}
+
+/// Every way Auto could mix `out` into `inn` (see `TransitionSpec::mov`), each at its
+/// best: where, how long and at what cost. Auto plays one of the best of them.
+pub fn auto_moves(out: &TrackAnalysis, inn: &TrackAnalysis) -> Vec<(Plan, AutoReason, PlanScore)> {
+    auto_moves_in(out, inn, None)
+}
+
+fn auto_moves_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> Vec<(Plan, AutoReason, PlanScore)> {
     let ratio_raw = best_bpm_ratio(out.bpm, inn.bpm) as f64;
     let gap = (ratio_raw - 1.0).abs();
     let out_bar = out.bar_ms().max(500.0);
@@ -355,7 +442,8 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
     // 3. Build transition technique templates.
     //    (spec, tempo_ramp)
     let mut templates: Vec<(TransitionSpec, bool)> = Vec::new();
-    let mk = |bars, volume, eq, filter, beatmatch| TransitionSpec { preset: Preset::Auto, bars, volume, eq, filter, beatmatch };
+    let mk = |bars, volume, eq, filter, beatmatch| TransitionSpec { preset: Preset::Auto, bars, volume, eq, filter, beatmatch, fx: FxLane::None };
+    let with = |fx, spec: TransitionSpec| TransitionSpec { fx, ..spec };
 
     // Beatmatched blends, wherever both songs' beats can be lined up (checked for each
     // pair of windows below) and their tempos are near enough to bring together.
@@ -373,6 +461,24 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
                 templates.push((mk(bars, VolumeLane::Overlap, eq_main, FilterLane::None, true), ramp));
                 // Bass-swap + gentle low-pass out (great for dense techno)
                 templates.push((mk(bars, VolumeLane::Overlap, eq_main, FilterLane::LowPassOut, true), ramp));
+                // The same, the outgoing song thinning away upward once the bass has swapped.
+                templates.push((mk(bars, VolumeLane::Overlap, eq_main, FilterLane::HighPassOut, true), ramp));
+                if bars >= 16 {
+                    // On the EQ, a band at a time: hats over the top, mids, then the bass.
+                    templates.push((mk(bars, VolumeLane::Overlap, EqLane::Layered, FilterLane::None, true), ramp));
+                    templates.push((mk(bars, VolumeLane::Overlap, EqLane::Layered, FilterLane::HighPassOut, true), ramp));
+                    // A bar with no bass at all, then the new one on the one.
+                    templates.push((mk(bars, VolumeLane::Overlap, EqLane::BassDrop, FilterLane::None, true), ramp));
+                }
+                if bars <= 16 {
+                    // Layered up to the drop, where the outgoing song goes out in an echo...
+                    templates.push((with(FxLane::EchoThrow, mk(bars, VolumeLane::Overlap, eq_main, FilterLane::None, true)), ramp));
+                    // ...or rolls into it (its loops are a beat of its own tempo, so not
+                    // while that's changing).
+                    if !ramp {
+                        templates.push((with(FxLane::Roll, mk(bars, VolumeLane::Overlap, EqLane::CenterBassSwap, FilterLane::None, true)), ramp));
+                    }
+                }
                 // Breakdown / atmospheric filter blend
                 if bars <= 16 {
                     templates.push((mk(bars, VolumeLane::FadeOutIn, EqLane::None, FilterLane::Both, true), ramp));
@@ -387,6 +493,15 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
     // against each other.
     templates.push((mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, false), false));
     templates.push((mk(4, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, false), false));
+    // The same with the outgoing song thrown into an echo half way, so the two songs'
+    // beats are only heard together while it's closing down.
+    templates.push((with(FxLane::EchoThrow, mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, FilterLane::Both, false)), false));
+    // Or only the outgoing song closing: washed out from under (its kick first, so the
+    // two aren't heard against each other for long), or sunk beneath the next one.
+    for filter in [FilterLane::HighPassOut, FilterLane::LowPassOut] {
+        templates.push((mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, filter, false), false));
+        templates.push((with(FxLane::EchoThrow, mk(8, VolumeLane::FadeOutIn, EqLane::CenterBassSwap, filter, false)), false));
+    }
     // The last resorts, with no overlap at all (sample-exact entry on beat 1).
     templates.push((mk(4, VolumeLane::EchoOut, EqLane::None, FilterLane::None, false), false));
     templates.push((mk(4, VolumeLane::Cut, EqLane::None, FilterLane::LowPassOut, false), false));
@@ -394,7 +509,8 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
     let out_body_bass = out.body_bass();
     let in_body_bass = inn.body_bass();
 
-    let mut best: Option<(Plan, AutoReason, PlanScore)> = None;
+    // The best of each way of mixing (see `TransitionSpec::mov`).
+    let mut moves: Vec<(Plan, AutoReason, PlanScore)> = Vec::new();
 
     for &(out_start, out_nov) in &out_cands {
         for &(in_start, in_nov) in &in_cands {
@@ -457,11 +573,14 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
 
                     let obass_raw = (out.mean_level(Band::Bass, oa, ob) / out_body_bass).min(1.3);
                     let ibass_raw = if pi.hold_incoming { 0.0 } else { (inn.mean_level(Band::Bass, ia, ib) / in_body_bass).min(1.3) };
-                    let hp_in_bass_att = if pi.hp_hz > 140.0 { (140.0 / pi.hp_hz).clamp(0.05, 1.0) } else { 1.0 };
-                    let lp_out_mid_att = if po.lp_hz < 2_500.0 { (po.lp_hz / 2_500.0).clamp(0.15, 1.0) } else { 1.0 };
+                    // What the filters leave of a deck's bass and of its mids.
+                    let hp_bass = |p: &DeckParams| if p.hp_hz > 140.0 { (140.0 / p.hp_hz).clamp(0.05, 1.0) } else { 1.0 };
+                    let hp_mid = |p: &DeckParams| if p.hp_hz > 1_500.0 { (1_500.0 / p.hp_hz).clamp(0.15, 1.0) } else { 1.0 };
+                    let lp_out_mid_att = (if po.lp_hz < 2_500.0 { (po.lp_hz / 2_500.0).clamp(0.15, 1.0) } else { 1.0 }) * po.mid * hp_mid(&po);
+                    let out_bass_att = po.bass * hp_bass(&po);
 
-                    let eff_obass = obass_raw * po.gain * po.bass;
-                    let eff_ibass = ibass_raw * pi.gain * pi.bass * hp_in_bass_att;
+                    let eff_obass = obass_raw * po.gain * out_bass_att;
+                    let eff_ibass = ibass_raw * pi.gain * pi.bass * hp_bass(&pi);
 
                     if spec.overlaps() {
                         overlap_bars += 1;
@@ -469,15 +588,15 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
                         bass_clash_sum += both_b * both_b;
 
                         let ovoc = out.vocal_mean(oa, ob) * po.gain * lp_out_mid_att;
-                        let ivoc = inn.vocal_mean(ia, ib) * pi.gain;
+                        let ivoc = inn.vocal_mean(ia, ib) * pi.gain * pi.mid;
                         vocal_clash_sum += ovoc * ivoc;
                     }
 
-                    let oe = (out.mean_level(Band::Bass, oa, ob) * 0.5 * po.bass + out.mean_level(Band::Mid, oa, ob) * 0.5 * lp_out_mid_att) * po.gain;
+                    let oe = (out.mean_level(Band::Bass, oa, ob) * 0.5 * out_bass_att + out.mean_level(Band::Mid, oa, ob) * 0.5 * lp_out_mid_att) * po.gain;
                     let ie = if pi.hold_incoming {
                         0.0
                     } else {
-                        (inn.mean_level(Band::Bass, ia, ib) * 0.5 * pi.bass + inn.mean_level(Band::Mid, ia, ib) * 0.5) * pi.gain
+                        (inn.mean_level(Band::Bass, ia, ib) * 0.5 * pi.bass + inn.mean_level(Band::Mid, ia, ib) * 0.5 * pi.mid) * pi.gain
                     };
                     let comb = (oe * oe + ie * ie).sqrt();
                     let diff = (comb - target_energy) / target_energy.max(0.15);
@@ -488,14 +607,20 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
                 let nb = overlap_bars.max(1) as f32;
                 let bass_clash = (bass_clash_sum / nb) * 4.5;
                 let vocal_clash = (vocal_clash_sum / nb) * 6.0;
-                let filter_relax = if spec.filter == FilterLane::Both { 0.45 } else if spec.filter != FilterLane::None { 0.70 } else { 1.0 };
+                // (Unmatched, any closing filter is as much of a way out as another.)
+                let closing = spec.filter == FilterLane::Both || (!spec.beatmatch && spec.filter != FilterLane::None);
+                let filter_relax = if closing { 0.45 } else if spec.filter != FilterLane::None { 0.70 } else { 1.0 };
                 let energy_dip = (energy_err_sum / bars.max(1) as f32) * 1.6 * filter_relax;
 
                 let harmonic_clash = if spec.overlaps() {
                     let h = harmonic_clash_score(out, inn, mix_out_ms, mix_out_ms + len_ms, in_start, in_start + in_len_ms, pitch_shift_st);
                     // Longer overlaps expose harmonic clashes more strongly than short ones,
-                    // and both filters closing leave less of either song to clash.
-                    h * (1.8 + (bars as f32 / 16.0) * 0.9) * if spec.filter == FilterLane::Both { 0.7 } else { 1.0 }
+                    // and both filters closing leave less of either song to clash; so do
+                    // mids that trade places, and an outgoing song gone at the drop.
+                    h * (1.8 + (bars as f32 / 16.0) * 0.9)
+                        * if closing { 0.7 } else { 1.0 }
+                        * if spec.eq == EqLane::Layered { 0.7 } else { 1.0 }
+                        * spec.drop_point().map_or(1.0, |at| 0.5 + 0.5 * at)
                 } else {
                     0.0
                 };
@@ -579,13 +704,17 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
                     }
                     // Filter blend bonus when incoming starts in a bassless breakdown.
                     let in_bass_rel = inn.mean_level(Band::Bass, in_start, in_start + in_len_ms) / in_body_bass;
-                    if in_bass_rel < BREAKDOWN_BASS && inn.intro_end_ms as f64 > in_start + in_bar * 4.0 && spec.filter == FilterLane::Both {
+                    if in_bass_rel < BREAKDOWN_BASS && inn.intro_end_ms as f64 > in_start + in_bar * 4.0 && closing {
                         phrase_bonus -= 1.65;
                     }
                 }
 
+                // Each move where it suits the music (see `move_fit`).
+                phrase_bonus += move_fit(out, inn, &spec, (mix_out_ms, len_ms), (in_start, in_len_ms));
+
                 let total = bass_clash + vocal_clash + harmonic_clash + energy_dip + stretch_cost + position_cost + phrase_bonus;
-                if best.as_ref().is_none_or(|(_, _, s)| total < s.total) {
+                let slot = moves.iter().position(|(p, _, _)| p.spec.mov() == spec.mov());
+                if slot.is_none_or(|i| total < moves[i].2.total) {
                     let reason = if !spec.beatmatch && gap <= MAX_RAMP_STRETCH {
                         AutoReason::UncertainGrid
                     } else if gap > FAR_TEMPO && !keys_ok {
@@ -625,32 +754,98 @@ fn auto_plan_in(out: &TrackAnalysis, inn: &TrackAnalysis, now: Option<f64>) -> (
                         position_cost,
                         phrase_bonus,
                     };
-                    best = Some((plan, reason, score));
+                    match slot {
+                        Some(i) => moves[i] = (plan, reason, score),
+                        None => moves.push((plan, reason, score)),
+                    }
                 }
             }
         }
     }
 
-    best.unwrap_or_else(|| {
-        let spec = TransitionSpec { preset: Preset::Auto, bars: 4, volume: VolumeLane::EchoOut, eq: EqLane::None, filter: FilterLane::None, beatmatch: false };
-        let len_ms = (4.0 * out_bar).min((out_end - out.music_start_ms as f64).max(out_bar));
-        let mix_out_ms = out.downbeat_at_or_before((out_end - len_ms).max(0.0)).max(0.0);
-        let plan = Plan {
-            spec,
-            mix_out_ms,
-            len_ms,
-            mix_in_ms: first_in,
-            out_beat_ms: out.beat_ms(),
-            out_anchor_ms: out.anchor_ms as f64,
-            in_beat_ms: inn.beat_ms(),
-            in_anchor_ms: inn.anchor_ms as f64,
-            ratio: 1.0,
-            tempo_ramp: false,
-            varispeed: false,
-            echo_delay_ms,
-        };
-        (plan, AutoReason::UncertainGrid, PlanScore::default())
-    })
+    moves
+}
+
+/// How well a move suits these two songs where it would be played, as a cost (negative
+/// where it's at home): a set that's all one move has no character, and one that rolls
+/// into a quiet intro has the wrong one.
+fn move_fit(out: &TrackAnalysis, inn: &TrackAnalysis, spec: &TransitionSpec, (mix_out_ms, len_ms): (f64, f64), (in_start, in_len_ms): (f64, f64)) -> f32 {
+    let (out_bar, in_bar) = (out.bar_ms().max(500.0), inn.bar_ms().max(500.0));
+    let mut fit = 0.0f32;
+    // Where the outgoing song goes and the next one takes over.
+    let turn = spec.drop_point().or(swap_point(spec.eq)).unwrap_or(0.5) as f64;
+    let out_turn = mix_out_ms + turn * len_ms;
+    let in_turn = if spec.overlaps() { in_start + turn * in_len_ms } else { in_start };
+    let out_kick = out.region_kick((out_turn - 4.0 * out_bar).max(0.0), out_turn);
+    let in_kick_after = inn.region_kick(in_turn, (in_turn + 4.0 * in_bar).min(inn.music_end_ms as f64));
+    let in_kick_before = inn.region_kick(in_start, in_turn.max(in_start + in_bar));
+    match spec.fx {
+        FxLane::Roll => {
+            // A build wants a drop to land on: kicks to loop, and a next song that's
+            // going by then. Into a quiet intro it's a build to nothing.
+            fit += if out_kick >= 0.45 && in_kick_after >= 0.45 { -0.25 - 0.45 * out_kick.min(in_kick_after) } else { 1.2 };
+            fit += 1.5 * out.vocal_mean(out_turn - 2.0 * out_bar, out_turn);
+        }
+        FxLane::EchoThrow => {
+            // Thrown from a busy bar there's something to ring out; a tail over an
+            // empty intro is the nicest of all.
+            let out_mid = out.mean_level(Band::Mid, out_turn - out_bar, out_turn);
+            fit += -0.15 - 0.35 * out_mid.min(1.0) - 0.25 * (1.0 - in_kick_after).clamp(0.0, 1.0);
+        }
+        FxLane::None => {}
+    }
+    match spec.eq {
+        EqLane::Layered => {
+            // Hats to ride over the top, on two songs that both keep going.
+            let hats = inn.mean_level(Band::High, in_start, in_start + in_len_ms * 0.375);
+            fit += if hats >= 0.12 && out_kick >= 0.35 { -0.30 - 0.5 * hats.min(0.6) } else { 0.6 };
+        }
+        EqLane::BassDrop => {
+            // The bar of no bass is tension only if bass comes back, and harder.
+            fit += if in_kick_after >= 0.5 && out_kick >= 0.4 { -0.20 - 0.5 * (in_kick_after - in_kick_before).max(0.0) - 0.25 * in_kick_after } else { 0.8 };
+        }
+        _ => {}
+    }
+    if spec.filter == FilterLane::HighPassOut {
+        // Thinning out leaves the highs for last: not over the next song's singing.
+        fit += -0.20 + 1.2 * inn.vocal_mean(in_turn, in_start + in_len_ms);
+    }
+    fit
+}
+
+/// The same for the same two songs, whenever they're planned; different for others.
+fn pair_seed(out: &TrackAnalysis, inn: &TrackAnalysis) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for a in [out, inn] {
+        (a.duration_ms.to_bits(), a.bpm.to_bits(), a.anchor_ms.to_bits(), a.music_end_ms.to_bits(), a.key.as_str()).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Moves this close to the best one are as good as it: which of them is played is the
+/// pair's own (`seed`), so a set isn't the one best-scoring move over and over.
+const MOVE_SLACK: f32 = 0.45;
+
+fn pick_move(mut moves: Vec<(Plan, AutoReason, PlanScore)>, seed: u64) -> Option<(Plan, AutoReason, PlanScore)> {
+    let best = moves.iter().map(|m| m.2.total).fold(f32::INFINITY, f32::min);
+    moves.retain(|m| m.2.total <= best + MOVE_SLACK);
+    // Likelier the nearer the best, and a plain fade only half as likely as its score says.
+    let weight = |m: &(Plan, AutoReason, PlanScore)| {
+        let plain = m.0.spec.eq == EqLane::None && m.0.spec.fx == FxLane::None && m.0.spec.overlaps();
+        (-(m.2.total - best) / 0.3).exp() * if plain { 0.5 } else { 1.0 }
+    };
+    let sum: f32 = moves.iter().map(weight).sum();
+    let mut at = (seed % 10_000) as f32 / 10_000.0 * sum;
+    let mut picked = moves.len().checked_sub(1)?;
+    for (i, m) in moves.iter().enumerate() {
+        at -= weight(m);
+        if at < 0.0 {
+            picked = i;
+            break;
+        }
+    }
+    Some(moves.swap_remove(picked))
 }
 
 /// What Auto picks for `out` into `inn`, and why (delegates to the candidate-search optimizer).
@@ -818,13 +1013,19 @@ pub fn plan_now(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec, 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeckParams {
     pub gain: f32,
-    /// The bass's gain, 0 (gone) to 1.
+    /// The bass's gain, 0 (gone) to 1; the mids' and the highs' likewise.
     pub bass: f32,
+    pub mid: f32,
+    pub high: f32,
     /// Low-pass and high-pass cutoffs (Hz); `OPEN_LP` and `OPEN_HP` leave it all.
     pub lp_hz: f32,
     pub hp_hz: f32,
-    /// Tempo-synced feedback echo send (0..1) for `VolumeLane::EchoOut`.
+    /// The sweeping filters' resonance.
+    pub q: f32,
+    /// Tempo-synced feedback echo send (0..1).
     pub echo_send: f32,
+    /// The length (beats) of the loop the outgoing deck repeats; 0 plays on.
+    pub roll: f32,
     /// While true on the incoming deck, hold at sample 0 without advancing the decoder so
     /// the incoming track enters sample-exact on the outgoing downbeat at `t = 0.5`.
     pub hold_incoming: bool,
@@ -835,9 +1036,21 @@ pub const OPEN_HP: f32 = 20.0;
 /// How far the filters close: the outgoing song down to its lows, the incoming from thin.
 const LP_CLOSED: f32 = 250.0;
 const HP_CLOSED: f32 = 1_200.0;
+/// How far up the outgoing song's high-pass goes as it thins away, and under a roll.
+const HP_OUT_TOP: f32 = 6_000.0;
+const HP_ROLL_TOP: f32 = 900.0;
+/// A little resonance on the sweeping filters, as on a DJ mixer; more where the sweep
+/// is the point.
+pub const FILTER_Q: f32 = 0.9;
+const SWEEP_Q: f32 = 1.5;
+const ROLL_Q: f32 = 1.9;
+/// How little of the mids the outgoing song keeps once they've traded places.
+const LAYERED_MID_LEFT: f32 = 0.3;
+/// A roll starts this much of a beat early, so each loop holds its kick's whole attack.
+const ROLL_LEAD: f32 = 0.02;
 
 impl DeckParams {
-    pub const UNITY: Self = Self { gain: 1.0, bass: 1.0, lp_hz: OPEN_LP, hp_hz: OPEN_HP, echo_send: 0.0, hold_incoming: false };
+    pub const UNITY: Self = Self { gain: 1.0, bass: 1.0, mid: 1.0, high: 1.0, lp_hz: OPEN_LP, hp_hz: OPEN_HP, q: FILTER_Q, echo_send: 0.0, roll: 0.0, hold_incoming: false };
 }
 
 fn smoothstep(x: f32) -> f32 {
@@ -845,11 +1058,16 @@ fn smoothstep(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// 0 to 1 over the `over` before `at`: there by `at`.
+fn by(t: f32, at: f32, over: f32) -> f32 {
+    ((t - at) / over.max(1e-6) + 1.0).clamp(0.0, 1.0)
+}
+
 /// The volume lane's two gains at `t` (0..1 through the transition), before loudness
 /// is evened out.
 fn volume(spec: &TransitionSpec, t: f32) -> (f32, f32) {
     let beat = 1.0 / (spec.bars.max(1) as f32 * 4.0);
-    match spec.volume {
+    let (out, inn) = match spec.volume {
         VolumeLane::Overlap => {
             let inn = if t < 0.25 { (t / 0.25 * FRAC_PI_2).sin() } else { 1.0 };
             let out = if t < 0.75 { 1.0 } else { ((t - 0.75) / 0.25 * FRAC_PI_2).cos() };
@@ -861,6 +1079,14 @@ fn volume(spec: &TransitionSpec, t: f32) -> (f32, f32) {
             let s = ((t - 0.5) / (beat / 16.0)).clamp(0.0, 1.0);
             (1.0 - s, s)
         }
+    };
+    match spec.drop_point() {
+        // The drop: the outgoing song is gone by it, and the next one all there.
+        Some(at) if spec.overlaps() => {
+            let s = by(t, at, if spec.fx == FxLane::Roll { beat * ROLL_LEAD } else { beat / 8.0 });
+            (out * (1.0 - s), inn + (1.0 - inn) * s)
+        }
+        _ => (out, inn),
     }
 }
 
@@ -868,9 +1094,52 @@ fn volume(spec: &TransitionSpec, t: f32) -> (f32, f32) {
 pub fn swap_point(eq: EqLane) -> Option<f32> {
     match eq {
         EqLane::None => None,
-        EqLane::BassSwap => Some(0.75),
+        EqLane::BassSwap | EqLane::Layered | EqLane::BassDrop => Some(0.75),
         EqLane::CenterBassSwap => Some(0.5),
     }
+}
+
+/// A deck's three bands (bass, mids, highs) at `t`, 0 (gone) to 1.
+fn bands(spec: &TransitionSpec, t: f32, incoming: bool) -> (f32, f32, f32) {
+    let beat = 1.0 / (spec.bars.max(1) as f32 * 4.0);
+    let Some(at) = swap_point(spec.eq) else { return (1.0, 1.0, 1.0) };
+    // Over the beat after the swap; into a drop, all at once on the one.
+    let slam = by(t, at, beat / 8.0);
+    let swap = if spec.drop_point().is_some() { slam } else { smoothstep((t - at) / beat) };
+    match spec.eq {
+        EqLane::Layered => {
+            let mids = smoothstep((t - 0.375) / 0.25);
+            if incoming {
+                (swap, mids, 1.0)
+            } else {
+                (1.0 - swap, 1.0 - (1.0 - LAYERED_MID_LEFT) * mids, 1.0 - smoothstep((t - at) / (1.0 - at)))
+            }
+        }
+        EqLane::BassDrop => {
+            // A bar without either bass (half a bar in a short one), then the new one.
+            let gap = if spec.bars >= 16 { 4.0 } else { 2.0 } * beat;
+            if incoming { (slam, 1.0, 1.0) } else { (1.0 - smoothstep((t - (at - gap)) / (beat * 0.5)), 1.0, 1.0) }
+        }
+        _ => (if incoming { swap } else { 1.0 - swap }, 1.0, 1.0),
+    }
+}
+
+/// Where the outgoing deck is in its roll (0..1 over the bars before the drop), if it's
+/// rolling: two bars in a transition of eight or more, else one.
+fn roll_at(spec: &TransitionSpec, t: f32) -> Option<(f32, bool)> {
+    if spec.fx != FxLane::Roll {
+        return None;
+    }
+    let beat = 1.0 / (spec.bars.max(1) as f32 * 4.0);
+    let long = spec.bars >= 8;
+    let len = if long { 8.0 } else { 4.0 } * beat;
+    let x = (t + beat * ROLL_LEAD - (spec.drop_point()? - len)) / len;
+    (0.0..1.0).contains(&x).then_some((x, long))
+}
+
+/// How much a deck's bands weigh in how loud it is: most of a dance track is its bass.
+fn weight((bass, mid, high): (f32, f32, f32)) -> f32 {
+    0.5 * bass + 0.3 * mid + 0.2 * high
 }
 
 /// What a deck does at `t` (0..1 through the transition; outside it, it's as it is
@@ -879,33 +1148,53 @@ pub fn deck_params(spec: &TransitionSpec, t: f32, incoming: bool) -> DeckParams 
     let t = t.clamp(0.0, 1.0);
     let hold_incoming = incoming && !spec.overlaps() && t < 0.5;
     let (go, gi) = volume(spec, t);
-    let power = (go * go + gi * gi).sqrt();
+    let (bo, bi) = (bands(spec, t, false), bands(spec, t, true));
+    // Evened out by what's left of each: a song without its bass adds little.
+    let power = ((go * weight(bo)).powi(2) + (gi * weight(bi)).powi(2)).sqrt();
     let even = if power > 1.0 { 1.0 / power } else { 1.0 };
     let gain = if hold_incoming { 0.0 } else if incoming { gi * even } else { go * even };
+    let (bass, mid, high) = if incoming { bi } else { bo };
     let beat = 1.0 / (spec.bars.max(1) as f32 * 4.0);
-    let bass = match swap_point(spec.eq) {
-        Some(at) => {
-            let s = smoothstep((t - at) / beat);
-            if incoming { s } else { 1.0 - s }
-        }
-        None => 1.0,
-    };
+
     let lp = matches!(spec.filter, FilterLane::LowPassOut | FilterLane::Both) && !incoming;
     let hp = matches!(spec.filter, FilterLane::HighPassIn | FilterLane::Both) && incoming;
     let lp_hz = if lp { OPEN_LP * (LP_CLOSED / OPEN_LP).powf(smoothstep(t)) } else { OPEN_LP };
-    let hp_hz = if hp { HP_CLOSED * (OPEN_HP / HP_CLOSED).powf(smoothstep(t)) } else { OPEN_HP };
-    let echo_send = if spec.volume == VolumeLane::EchoOut && !incoming {
-        // Build echo send over the last beat before the cut (t in 0.25..0.50), then drop
-        // send to 0 at t >= 0.50 so the dotted-eighth tail washes cleanly over the incoming intro.
-        if (0.20..0.50).contains(&t) {
-            smoothstep((t - 0.20) / 0.22) * 0.85
-        } else {
-            0.0
+    let (mut hp_hz, mut q) = (if hp { HP_CLOSED * (OPEN_HP / HP_CLOSED).powf(smoothstep(t)) } else { OPEN_HP }, FILTER_Q);
+    if spec.filter == FilterLane::HighPassOut && !incoming {
+        let from = swap_point(spec.eq).unwrap_or(0.5);
+        hp_hz = OPEN_HP * (HP_OUT_TOP / OPEN_HP).powf(smoothstep((t - from) / (1.0 - from)));
+        q = SWEEP_Q;
+    }
+    let (mut roll, mut echo_send) = (0.0, 0.0);
+    if !incoming {
+        if let Some((x, long)) = roll_at(spec, t) {
+            // One beat four times over, then halves: an eighth of a beat by the end.
+            roll = match (long, x) {
+                (true, x) if x < 0.5 => 1.0,
+                (true, x) if x < 0.75 => 0.5,
+                (false, x) if x < 0.5 => 0.5,
+                (_, x) if x < 0.875 => 0.25,
+                _ => 0.125,
+            };
+            hp_hz = hp_hz.max(OPEN_HP * (HP_ROLL_TOP / OPEN_HP).powf(x * x));
+            q = ROLL_Q;
+            // The last of it leaves a little echo behind.
+            echo_send = smoothstep((x - 0.875) / 0.1) * 0.5;
         }
-    } else {
-        0.0
-    };
-    DeckParams { gain, bass, lp_hz, hp_hz, echo_send, hold_incoming }
+        match (spec.volume, spec.fx) {
+            // Build echo send over the last beat before the cut (t in 0.25..0.50), then drop
+            // send to 0 at t >= 0.50 so the dotted-eighth tail washes cleanly over the incoming intro.
+            (VolumeLane::EchoOut, _) if (0.20..0.50).contains(&t) => echo_send = smoothstep((t - 0.20) / 0.22) * 0.85,
+            // The last beat before the drop, thrown.
+            (_, FxLane::EchoThrow) => {
+                if let Some(at) = spec.drop_point().filter(|&at| t < at) {
+                    echo_send = smoothstep((t - (at - beat)) / (beat * 0.5));
+                }
+            }
+            _ => {}
+        }
+    }
+    DeckParams { gain, bass, mid, high, lp_hz, hp_hz, q, echo_send, roll, hold_incoming }
 }
 
 /// A filter's cutoff as how far it's closed, 0 (open) to 1, for drawing its curve.
@@ -1055,13 +1344,137 @@ mod tests {
     }
 
     #[test]
-    fn a_next_song_starting_in_a_breakdown_is_filtered_in() {
+    fn a_next_song_starting_in_a_breakdown_is_filtered_in_or_has_its_bass_land_on_its_drop() {
         let a = club(124.0, "8A");
         let bar = 240.0 / 124.0;
         let b = synthetic(124.0, "8A", bar * 128.0, bar * 32.0, bar * 96.0, 0.8, 0.05, (0.0, 0.0));
-        let (spec, why) = auto_spec(&a, &b);
-        assert_eq!(why, AutoReason::Breakdown);
-        assert_eq!(spec.filter, FilterLane::Both);
+        // Every move that's as good as the best: the breakdown filtered in over the
+        // outgoing song, or laid over it with the bass swapping as its own drop arrives.
+        let moves = auto_moves(&a, &b);
+        let best = moves.iter().map(|m| m.2.total).fold(f32::INFINITY, f32::min);
+        for (p, _, sc) in moves.iter().filter(|m| m.2.total <= best + MOVE_SLACK) {
+            let on_the_drop = swap_point(p.spec.eq).is_some_and(|at| {
+                let swap_ms = p.mix_in_ms + at as f64 * p.spec.bars as f64 * b.bar_ms();
+                (swap_ms - b.intro_end_ms as f64).abs() <= b.bar_ms() * 1.5
+            });
+            assert!(p.spec.filter == FilterLane::Both || on_the_drop, "{:?} at {:.2}", p.spec, sc.total);
+            assert!(p.spec.overlaps() && p.spec.beatmatch && p.spec.fx != FxLane::Roll, "{:?}", p.spec);
+        }
+    }
+
+    #[test]
+    fn a_set_is_not_one_move_over_and_over_and_a_pair_is_always_mixed_the_same_way() {
+        // Club tracks at nearby tempos, in keys that go together: any of them could be
+        // bass-swapped into any other, and was, every time.
+        let tracks: Vec<TrackAnalysis> = (0..10).map(|i| TrackAnalysis { anchor_ms: i as f32 * 7.0, ..club(122.0 + i as f32 * 0.5, "8A") }).collect();
+        let mut seen = std::collections::HashSet::new();
+        for a in &tracks {
+            for b in &tracks {
+                if a.bpm == b.bpm {
+                    continue;
+                }
+                let (p, _, sc) = auto_plan(a, b);
+                assert_eq!(auto_plan(a, b).0, p);
+                assert!(p.spec.overlaps() && p.spec.beatmatch, "{:?}", p.spec);
+                // Never much worse a mix than the best there was.
+                let best = auto_moves(a, b).iter().map(|m| m.2.total).fold(f32::INFINITY, f32::min);
+                assert!(sc.total <= best + MOVE_SLACK + 1e-4);
+                seen.insert(p.spec.mov());
+            }
+        }
+        assert!(seen.len() >= 4, "only {seen:?}");
+        assert!(seen.iter().any(|m| m.3 != FxLane::None) && seen.iter().any(|m| m.3 == FxLane::None), "{seen:?}");
+    }
+
+    #[test]
+    fn a_roll_halves_its_loop_into_the_drop_and_the_outgoing_song_is_gone_from_there() {
+        let spec = TransitionSpec::preset(Preset::Roll, true);
+        let (at, beat) = (spec.drop_point().unwrap(), 1.0 / (spec.bars as f32 * 4.0));
+        assert_eq!(at, 0.5);
+        let roll = |beats_before: f32| deck_params(&spec, at - beats_before * beat, false).roll;
+        assert_eq!([roll(9.0), roll(7.5), roll(4.5), roll(3.0), roll(1.5), roll(0.5)], [0.0, 1.0, 1.0, 0.5, 0.25, 0.125]);
+        assert_eq!(deck_params(&spec, at - 7.5 * beat, true).roll, 0.0, "only the outgoing deck rolls");
+        // Layered up to the drop, the next song without its bass; then only the next song, whole.
+        let (o, i) = (deck_params(&spec, at - 2.0 * beat, false), deck_params(&spec, at - 2.0 * beat, true));
+        assert!(o.gain > 0.6 && i.gain > 0.6 && i.bass < 0.01 && o.bass > 0.99, "{o:?} {i:?}");
+        let (o, i) = (deck_params(&spec, at, false), deck_params(&spec, at, true));
+        assert!(o.gain < 1e-3 && (i.gain - 1.0).abs() < 1e-3 && i.bass > 0.99, "{o:?} {i:?}");
+        // An echo throw sends the last beat and nothing after, and takes the song out too.
+        let echo = TransitionSpec::preset(Preset::Echo, true);
+        let at = echo.drop_point().unwrap();
+        assert!(deck_params(&echo, at - 0.25 * beat, false).echo_send > 0.9);
+        assert_eq!(deck_params(&echo, at - 2.0 * beat, false).echo_send, 0.0);
+        assert_eq!(deck_params(&echo, at + beat, false).echo_send, 0.0);
+        assert!(deck_params(&echo, at + beat, false).gain < 1e-3);
+    }
+
+    #[test]
+    fn layered_brings_the_next_song_in_a_band_at_a_time() {
+        let spec = TransitionSpec { preset: Preset::Custom, ..TransitionSpec::preset(Preset::Layer, true) };
+        let at = |t: f32, incoming: bool| deck_params(&spec, t, incoming);
+        // Its highs over the outgoing song, which is still all there and barely turned down.
+        let (o, i) = (at(0.3, false), at(0.3, true));
+        assert!(i.high == 1.0 && i.mid < 0.01 && i.bass < 0.01, "{i:?}");
+        assert!(o.bass == 1.0 && o.mid == 1.0 && o.high == 1.0 && o.gain > 0.95, "{o:?}");
+        // The mids trade places half way; the bass is still the outgoing song's.
+        let (o, i) = (at(0.7, false), at(0.7, true));
+        assert!(i.mid > 0.99 && o.mid < 0.35 && o.bass == 1.0 && i.bass < 0.01, "{o:?} {i:?}");
+        // After the swap the outgoing song has no bass, and thins away to nothing.
+        let (o, i) = (at(0.9, false), at(0.9, true));
+        assert!(i.bass > 0.99 && o.bass < 0.01 && o.hp_hz > 500.0 && o.high < 0.5, "{o:?} {i:?}");
+        assert!(at(1.0, false).gain < 1e-3 && (at(1.0, true).gain - 1.0).abs() < 1e-3);
+        // A bass drop leaves a bar with neither bass before the new one lands.
+        let drop = TransitionSpec { eq: EqLane::BassDrop, ..TransitionSpec::preset(Preset::Blend, true) };
+        let beat = 1.0 / 64.0;
+        let (o, i) = (deck_params(&drop, 0.75 - 2.0 * beat, false), deck_params(&drop, 0.75 - 2.0 * beat, true));
+        assert!(o.bass < 0.01 && i.bass < 0.01, "{o:?} {i:?}");
+        assert!(deck_params(&drop, 0.75 - 5.0 * beat, false).bass > 0.99);
+        assert!(deck_params(&drop, 0.75, true).bass > 0.99);
+    }
+
+    /// What Auto would play between real songs, from their kept analyses (one JSON file
+    /// each, as `dj_track_analysis.analysis_json` has them):
+    /// `YTM_DJ_ANALYSES=/dir cargo test -p ytm-core -- --ignored moves_of_analyses --nocapture`
+    #[test]
+    #[ignore]
+    fn moves_of_analyses() {
+        let dir = std::env::var("YTM_DJ_ANALYSES").expect("set YTM_DJ_ANALYSES");
+        let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+        paths.sort();
+        let tracks: Vec<(String, TrackAnalysis)> = paths
+            .iter()
+            .filter_map(|p| Some((p.file_stem()?.to_string_lossy().chars().take(22).collect(), serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?)))
+            .collect();
+        let verbose = std::env::var("YTM_DJ_VERBOSE").is_ok();
+        let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut bests: std::collections::BTreeMap<String, usize> = Default::default();
+        for (na, a) in &tracks {
+            for (nb, b) in &tracks {
+                if na == nb {
+                    continue;
+                }
+                let name = |s: &TransitionSpec| format!("{:?}/{:?}/{:?}/{:?}{}", s.volume, s.eq, s.filter, s.fx, if s.beatmatch { "" } else { " unmatched" });
+                let (p, why, sc) = auto_plan(a, b);
+                let mut moves = auto_moves(a, b);
+                moves.sort_by(|x, y| x.2.total.total_cmp(&y.2.total));
+                *tally.entry(name(&p.spec)).or_default() += 1;
+                *bests.entry(name(&moves[0].0.spec)).or_default() += 1;
+                println!("{na:>22} -> {nb:<22} {:<44} {:>2}b {why:?} cost {:.2} (best {:.2})", name(&p.spec), p.spec.bars, sc.total, moves[0].2.total);
+                if verbose {
+                    for (mp, _, ms) in moves.iter().take(8) {
+                        println!("{:>50} {:<44} {:>2}b {:.2}: bass {:.2} voc {:.2} harm {:.2} energy {:.2} stretch {:.2} pos {:.2} phrase {:.2}", "", name(&mp.spec), mp.spec.bars, ms.total, ms.bass_clash, ms.vocal_clash, ms.harmonic_clash, ms.energy_dip, ms.stretch_cost, ms.position_cost, ms.phrase_bonus);
+                    }
+                }
+            }
+        }
+        println!("=== played ===");
+        for (k, v) in &tally {
+            println!("{v:>4}  {k}");
+        }
+        println!("=== best-scoring (what it would be with no variety) ===");
+        for (k, v) in &bests {
+            println!("{v:>4}  {k}");
+        }
     }
 
     #[test]

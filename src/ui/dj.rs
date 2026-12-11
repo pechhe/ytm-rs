@@ -11,7 +11,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2
 use super::widgets::{self, icon_at, icon_button, named, text_at_elided};
 use super::{Action, App, Repeat};
 use crate::audio::{AudioCmd, DjMode};
-use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, auto_plan, deck_params, kicks_may_drift, plan, plan_now};
+use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, FxLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, auto_plan, deck_params, kicks_may_drift, plan, plan_now};
 use crate::backend::Req;
 use crate::model::{Target, Track};
 use crate::theme::{self, icon};
@@ -24,6 +24,7 @@ const HIGHS: Color32 = Color32::from_rgb(244, 240, 248);
 const VOLUME: Color32 = Color32::from_rgb(98, 178, 245);
 const EQ: Color32 = Color32::from_rgb(242, 201, 76);
 const FILTER: Color32 = Color32::from_rgb(226, 140, 240);
+const FX: Color32 = Color32::from_rgb(120, 220, 170);
 
 /// Bars heard either side of a transition in its preview.
 const PREVIEW_BARS: f64 = 2.0;
@@ -479,8 +480,8 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
         if let Some(a) = &armed {
             if let Some((why, sc)) = auto_diag {
                 log::info!(
-                    "dj: armed {} -> {}: {:?} {:?}/{:?}/{:?} {}b out={:.0}ms in={:.0}ms len={:.0}ms x{:.4}{}{} (cost={:.2}: bass={:.2} voc={:.2} harm={:.2} energy={:.2} stretch={:.2} pos={:.2} phrase={:.2})",
-                    cur.id, next.id, why, a.plan.spec.volume, a.plan.spec.eq, a.plan.spec.filter,
+                    "dj: armed {} -> {}: {:?} {:?}/{:?}/{:?}/{:?} {}b out={:.0}ms in={:.0}ms len={:.0}ms x{:.4}{}{} (cost={:.2}: bass={:.2} voc={:.2} harm={:.2} energy={:.2} stretch={:.2} pos={:.2} phrase={:.2})",
+                    cur.id, next.id, why, a.plan.spec.volume, a.plan.spec.eq, a.plan.spec.filter, a.plan.spec.fx,
                     a.plan.spec.bars, a.plan.mix_out_ms, a.plan.mix_in_ms, a.plan.len_ms, a.plan.ratio,
                     if a.plan.tempo_ramp { " RAMP" } else { "" },
                     if a.plan.varispeed { " VARI" } else { "" },
@@ -884,6 +885,9 @@ fn controls(ui: &mut Ui, w: f32, p: &Plan, spec: TransitionSpec) -> Option<Trans
     if let Some(v) = lane_row(ui, w, FILTER, crate::tr!("dj-filter"), p.spec.filter, &FilterLane::ALL, filter_name) {
         out = Some(custom(&|s| s.filter = v));
     }
+    if let Some(v) = lane_row(ui, w, FX, crate::tr!("dj-fx"), p.spec.fx, &FxLane::ALL, fx_name) {
+        out = Some(custom(&|s| s.fx = v));
+    }
     // Beatmatching: on unless it's switched off; the tempos may be too far apart for it.
     let (r, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
     ui.painter().rect_filled(r, 10.0, theme::glass(0.06));
@@ -950,6 +954,9 @@ fn preset_name(p: Preset) -> &'static str {
         Preset::Wave => crate::tr!("dj-preset-wave"),
         Preset::Cut => crate::tr!("dj-preset-cut"),
         Preset::Custom => crate::tr!("dj-preset-custom"),
+        Preset::Layer => crate::tr!("dj-preset-layer"),
+        Preset::Echo => crate::tr!("dj-preset-echo"),
+        Preset::Roll => crate::tr!("dj-preset-roll"),
     }
 }
 
@@ -967,6 +974,16 @@ fn eq_name(v: EqLane) -> &'static str {
         EqLane::None => crate::tr!("dj-none"),
         EqLane::BassSwap => crate::tr!("dj-eq-bass-swap"),
         EqLane::CenterBassSwap => crate::tr!("dj-eq-center-bass-swap"),
+        EqLane::Layered => crate::tr!("dj-eq-layered"),
+        EqLane::BassDrop => crate::tr!("dj-eq-bass-drop"),
+    }
+}
+
+fn fx_name(v: FxLane) -> &'static str {
+    match v {
+        FxLane::None => crate::tr!("dj-none"),
+        FxLane::EchoThrow => crate::tr!("dj-fx-echo-throw"),
+        FxLane::Roll => crate::tr!("dj-fx-roll"),
     }
 }
 
@@ -976,6 +993,7 @@ fn filter_name(v: FilterLane) -> &'static str {
         FilterLane::LowPassOut => crate::tr!("dj-filter-low-pass-out"),
         FilterLane::HighPassIn => crate::tr!("dj-filter-high-pass-in"),
         FilterLane::Both => crate::tr!("dj-filter-both"),
+        FilterLane::HighPassOut => crate::tr!("dj-filter-high-pass-out"),
     }
 }
 

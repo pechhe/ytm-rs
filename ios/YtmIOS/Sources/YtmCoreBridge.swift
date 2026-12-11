@@ -261,6 +261,8 @@ public struct DjTransitionSpecDTO: Codable, Hashable {
     public let eq: String
     public let filter: String
     public let beatmatch: Bool
+    /// What takes the outgoing song out at the drop ("EchoThrow", "Roll"), if anything.
+    public let fx: String?
 }
 
 /// Where and how a transition happens (ytm-core's `Plan`), times in ms.
@@ -287,6 +289,12 @@ public struct DjTransitionPlanDTO: Codable, Hashable {
     public var beat_matched: Bool { ratio != 1 }
     /// Whether both decks overlap beats (false for Cut / EchoOut).
     public var overlaps: Bool { spec.volume != "Cut" && spec.volume != "EchoOut" }
+    /// Where the outgoing song drops out for good (0...1 through it), if an effect takes
+    /// it out: where the bass swaps (ytm-core's `TransitionSpec::drop_point`).
+    public var dropPoint: Double? {
+        guard overlaps, let fx = spec.fx, fx != "None" else { return nil }
+        return spec.eq == "None" || spec.eq == "CenterBassSwap" ? 0.5 : 0.75
+    }
 }
 
 public struct TakeoutImportStatsDTO: Codable {
