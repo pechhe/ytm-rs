@@ -11,7 +11,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2
 use super::widgets::{self, icon_at, icon_button, named, text_at_elided};
 use super::{Action, App, Repeat};
 use crate::audio::{AudioCmd, DjMode};
-use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, deck_params, kicks_may_drift, plan};
+use crate::audio::dj::{BAR_CHOICES, DeckParams, ENV_HZ, EqLane, FilterLane, Plan, Preset, TrackAnalysis, TransitionSpec, VolumeLane, deck_params, kicks_may_drift, plan, plan_from};
 use crate::backend::Req;
 use crate::model::{Target, Track};
 use crate::theme::{self, icon};
@@ -47,6 +47,9 @@ pub(super) struct Dj {
     saved: HashMap<(String, String), Option<TransitionSpec>>,
     /// What the engine has armed: the playing generation, the next song and the plan.
     armed: Option<(u64, String, Plan)>,
+    /// When the user scrubs past the natural mix_out_ms, holds (out_gen, from_ms) so Auto DJ
+    /// re-arms a smooth transition cleanly without frame-by-frame jitter.
+    scrub_rearm: Option<(u64, f64)>,
     /// The Edit transition panel, while it's open.
     pub(super) panel: Option<Panel>,
     preview: Option<Preview>,
@@ -154,22 +157,74 @@ impl App {
         }
         let _ = self.library_db.save_library_layout(&mut self.library_layout);
         super::handoff::push_library_delta(self);
-        if on && self.dj_on() {
-            self.dj_open_panel(None);
+        if !on {
+            self.dj_close_panel();
         }
     }
 
-    /// The player bar's DJ button: toggles mixing AND opens/closes the DJ transition side panel
-    /// automatically so mix controls (presets, bar length, waveforms, EQ/Filter curves, preview)
-    /// are immediately right in front of you.
+    /// The player bar's DJ button: cleanly toggles Auto DJ mixing on/off without forcing open
+    /// the manual Edit transition editor (right-click or More -> Edit transition opens the editor).
     pub(super) fn dj_click(&mut self) {
         let next = !self.dj_on();
         self.dj.session = Some(next);
-        if next {
-            self.dj_open_panel(None);
-        } else {
+        if !next {
             self.dj_close_panel();
         }
+    }
+
+    /// Trigger an immediate beat-aligned Auto DJ mix from the current playback position
+    /// into the next queued track (when you're ready to move on without waiting for the outro).
+    pub(super) fn mix_now(&mut self) {
+        if self.mixing_in.is_some() || !self.dj_on() {
+            return;
+        }
+        let Some(cur) = self.current().cloned() else { return };
+        let Some(next_entry) = self.queue.upcoming_entry().cloned() else { return };
+        if next_entry.track.id == cur.id {
+            return;
+        }
+        let pos_ms = self.audio.status.position_smooth().as_secs_f64() * 1000.0;
+        let from_ms = pos_ms + 2_200.0;
+        let out = self.dj_analysis(&cur, false);
+        let inn = self.dj_analysis(&next_entry.track, true);
+        if let (Some(a), Some(b)) = (out, inn) {
+            let spec = self.dj_spec(&cur.id, &next_entry.track.id);
+            let immediate_plan = plan_from(&a, &b, spec, from_ms, 12);
+            log::info!(
+                "dj: mix_now {} into {}: {:?} from {:.0} ms over {:.0} ms, ×{:.3}",
+                cur.id,
+                next_entry.track.id,
+                immediate_plan.spec,
+                immediate_plan.mix_out_ms,
+                immediate_plan.len_ms,
+                immediate_plan.ratio
+            );
+            let armed = crate::audio::dj::Armed {
+                out_gen: self.generation,
+                in_id: next_entry.track.id.clone(),
+                in_gen: 0,
+                plan: immediate_plan,
+                out_end_ms: a.music_end_ms as f64,
+            };
+            self.audio.set_dj_armed(Some(armed));
+            self.dj.armed = Some((self.generation, next_entry.track.id.clone(), immediate_plan));
+        }
+        let prev_handoff = self.handoff;
+        self.handoff = true;
+        self.mix_into(next_entry);
+        self.handoff = prev_handoff;
+        self.recoveries = 0;
+    }
+
+    /// Called after a user scrub: if they scrubbed past the natural mix-out point with room left,
+    /// remember the new start position so Auto DJ re-arms a smooth mix instead of a hard cut.
+    pub(super) fn dj_note_scrub(&mut self, at: std::time::Duration) {
+        if !self.dj_on() {
+            self.dj.scrub_rearm = None;
+            return;
+        }
+        let at_ms = at.as_secs_f64() * 1000.0;
+        self.dj.scrub_rearm = Some((self.generation, at_ms + 1_800.0));
     }
 
     /// What a click on the player bar's DJ button does, and why mixing is as it is.
@@ -395,7 +450,20 @@ pub(super) fn tick(app: &mut App, ctx: &egui::Context) {
     let planned = match (out, inn) {
         (Some(a), Some(b)) => {
             let spec = app.dj_spec(&cur.id, &next.id);
-            Some((plan(&a, &b, spec), a.music_end_ms as f64))
+            let natural = plan(&a, &b, spec);
+            let end_ms = a.music_end_ms as f64;
+            let chosen = match app.dj.scrub_rearm {
+                Some((g, from_ms)) if g == app.generation && from_ms > natural.mix_out_ms && from_ms + 3_500.0 < end_ms => {
+                    plan_from(&a, &b, spec, from_ms, 12)
+                }
+                _ => {
+                    if app.dj.scrub_rearm.is_some_and(|(g, _)| g != app.generation) {
+                        app.dj.scrub_rearm = None;
+                    }
+                    natural
+                }
+            };
+            Some((chosen, end_ms))
         }
         _ => None,
     };

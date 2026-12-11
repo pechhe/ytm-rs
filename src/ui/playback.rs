@@ -634,7 +634,7 @@ impl App {
     /// Mixing into the next queue entry: it's asked for now, to start under the song
     /// playing, which hands off to it. Until it's heard (see `mixed_in`), the song playing
     /// is still the one shown, and the queue stays on it.
-    fn mix_into(&mut self, entry: super::queue::Entry) {
+    pub(super) fn mix_into(&mut self, entry: super::queue::Entry) {
         let track = &entry.track;
         let generation = self.alloc_generation();
         self.start_dj_handoff(track, generation);
@@ -1208,6 +1208,7 @@ impl App {
             m.mark_cancel_requested();
         }
         self.audio.send(AudioCmd::Seek(at));
+        self.dj_note_scrub(at);
     }
 
     pub(super) fn toggle(&mut self) {

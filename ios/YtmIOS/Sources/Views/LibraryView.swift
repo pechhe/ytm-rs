@@ -1365,10 +1365,15 @@ struct SpecialPlaylistDetailView: View {
                         .disabled(list.isEmpty)
 
                         Button {
+                            Haptics.medium()
                             store.toggleDjPlaylist(colId)
-                            if store.isDjPlaylist(colId) {
+                            let nowOn = store.isDjPlaylist(colId)
+                            if nowOn {
                                 player.djMixEnabled = true
-                                showMixControls = true
+                                player.djAutoMode = true
+                                client.notice = "Auto DJ on for this playlist"
+                            } else {
+                                client.notice = "Auto DJ off for this playlist"
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -1759,11 +1764,15 @@ struct PlaylistDetailView: View {
                         .disabled(items.isEmpty)
 
                         Button {
+                            Haptics.medium()
                             store.toggleDjPlaylist(playlistId)
                             let nowOn = store.isDjPlaylist(playlistId)
                             if nowOn {
                                 player.djMixEnabled = true
-                                showMixControls = true
+                                player.djAutoMode = true
+                                client.notice = "Auto DJ on for this playlist"
+                            } else {
+                                client.notice = "Auto DJ off for this playlist"
                             }
                         } label: {
                             HStack(spacing: 5) {

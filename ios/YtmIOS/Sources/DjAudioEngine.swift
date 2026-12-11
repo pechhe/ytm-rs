@@ -95,8 +95,14 @@ public final class DjAudioEngine: ObservableObject {
     /// Suppress stale AVPlayer periodic time ticks briefly while an async seek completes (prevents scrub bounce-back).
     private var seekSuppressUntil: Date = .distantPast
     @Published public var djMixEnabled: Bool = true
+    /// Auto Mode (default ON): automatically picks the best transition style & length for each track pair.
+    @Published public var djAutoMode: Bool = true
     @Published public var djPreset: DjPreset = .blend
     @Published public var activeTransitionPlan: DjTransitionPlanDTO?
+    /// True while a dual-deck DJ transition is actively blending two songs together.
+    @Published public private(set) var isMixing: Bool = false
+    /// 0...1 progress of the active dual-deck blend (for the live "Mixing…" pill).
+    @Published public private(set) var mixProgress: Double = 0
     @Published public private(set) var playbackError: String?
     /// The list playing (a playlist's name): Now Playing's top bar, and "Next from".
     @Published public private(set) var contextName: String?
@@ -120,6 +126,13 @@ public final class DjAudioEngine: ObservableObject {
     private var playToken = 0
     /// The play fading out into the next song.
     private var fadingToken: Int?
+    /// Active dual-deck transition task (cancelled cleanly on scrub, skip, pause, or track switch).
+    private var mixTask: Task<Void, Never>?
+    /// Pre-resolved stream/file URL for the upcoming song so mixes start with zero buffering gap.
+    private var prefetchedNext: (videoId: String, url: URL)?
+    private var prefetchingVideoId: String?
+    /// When the user scrubs late into a track (past the natural mix window), delay re-trigger slightly so the scrub settles.
+    private var scrubMixReadyAt: Date?
     private var attachedToken: Int?
     /// Where play `token` starts: a song moved here from another device.
     private var startOffset: (token: Int, seconds: Double)?
@@ -481,6 +494,7 @@ public final class DjAudioEngine: ObservableObject {
     /// Holds: a fade into the next song stops (so it can't move on by itself), and a song
     /// still loading arrives paused.
     public func pause() {
+        cancelActiveMix()
         fadingToken = nil
         // Capture rendering before AVPlayer switches to paused. If it hasn't rendered
         // yet but reached the carried position, preroll there instead.
@@ -526,6 +540,20 @@ public final class DjAudioEngine: ObservableObject {
             activePlayer?.cancelPendingPrerolls()
         }
         let clamped = max(0, seconds)
+        // Scrubbing cancels any in-progress dual-deck overlap cleanly and re-arms the upcoming mix.
+        if isMixing || fadingToken != nil {
+            cancelActiveMix()
+        }
+        if durationSecs > 0 {
+            let remaining = durationSecs - clamped
+            let naturalWindow = autoMixDurationSecs(out: currentTrack, inn: upcomingTrack)
+            if remaining < naturalWindow && remaining >= 3.5 {
+                // Scrubbed past the natural mix-out point: give 1s to settle, then run a shortened smooth mix!
+                scrubMixReadyAt = Date().addingTimeInterval(1.0)
+            } else {
+                scrubMixReadyAt = nil
+            }
+        }
         seekSuppressUntil = Date().addingTimeInterval(0.75)
         clock.positionSecs = clamped
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
@@ -541,6 +569,7 @@ public final class DjAudioEngine: ObservableObject {
 
     public func next(manual: Bool = true) {
         guard currentItem != nil else { return }
+        cancelActiveMix()
         if manual, let cur = currentTrack, positionSecs >= 2, durationSecs > 0, positionSecs < durationSecs * 0.5 {
             store?.recordSkip(cur.toInput())
         }
@@ -660,10 +689,12 @@ public final class DjAudioEngine: ObservableObject {
             durationSecs = Double(track.duration_secs ?? 0)
             return
         }
+        cancelActiveMix()
         playToken += 1
         playbackInstance += 1
         let token = playToken
         fadingToken = nil
+        scrubMixReadyAt = nil
         playbackError = nil
         heldToken = carriedStart?.paused == true ? token : nil
         seekingToken = nil
@@ -865,34 +896,289 @@ public final class DjAudioEngine: ObservableObject {
         }
     }
 
+    /// Stop any in-progress dual-deck overlap cleanly and restore full volume on the active deck.
+    public func cancelActiveMix() {
+        mixTask?.cancel()
+        mixTask = nil
+        incomingPlayer?.pause()
+        incomingPlayer = nil
+        activePlayer?.volume = 1.0
+        activePlayer?.rate = isPlaying ? 1.0 : 0.0
+        fadingToken = nil
+        isMixing = false
+        mixProgress = 0
+    }
+
+    /// Pick the cleanest mix duration (in seconds) automatically for a track pair.
+    private func autoMixDurationSecs(out: TrackRecordDTO?, inn: TrackRecordDTO?) -> Double {
+        if !djAutoMode {
+            return djPreset == .quickCut ? 3.5 : 8.5
+        }
+        if let a = out?.bpm, let b = inn?.bpm, a > 40, b > 40 {
+            let ratio = bestBpmRatio(outBpm: Double(a), inBpm: Double(b))
+            let gap = abs(ratio - 1.0)
+            if gap <= 0.08 { return 10.0 }   // Beatmatched electronic groove
+            if gap <= 0.16 { return 7.5 }    // Smooth phrase blend
+            return 5.5                        // Clean short crossfade
+        }
+        return 8.0
+    }
+
+    private func bestBpmRatio(outBpm: Double, inBpm: Double) -> Double {
+        guard outBpm > 40, inBpm > 40 else { return 1.0 }
+        let candidates = [outBpm / inBpm, outBpm / (inBpm * 2.0), outBpm / (inBpm * 0.5)]
+        return candidates.min(by: { abs($0 - 1.0) < abs($1 - 1.0) }) ?? 1.0
+    }
+
+    /// Resolve a playable URL (offline file first, then cached prefetch, else live YTM stream).
+    private func resolvePlayableURL(for track: TrackRecordDTO) async throws -> URL {
+        if track.video_id.hasPrefix("file://"), let fileURL = URL(string: track.video_id) {
+            return fileURL
+        }
+        if let offlineURL = OfflineDownloadManager.shared.localFileURL(for: track.video_id) {
+            let size = (try? FileManager.default.attributesOfItem(atPath: offlineURL.path)[.size] as? Int64) ?? 0
+            if size >= 16_384 { return offlineURL }
+        }
+        if let hit = prefetchedNext, hit.videoId == track.video_id {
+            return hit.url
+        }
+        guard let client else { throw YTMError.unplayable("Not signed in.") }
+        let url = try await client.streamURL(videoId: track.video_id)
+        prefetchedNext = (track.video_id, url)
+        return url
+    }
+
+    private func prefetchUpcomingIfNeeded(_ next: TrackRecordDTO) {
+        if prefetchedNext?.videoId == next.video_id || prefetchingVideoId == next.video_id { return }
+        if OfflineDownloadManager.shared.localFileURL(for: next.video_id) != nil { return }
+        prefetchingVideoId = next.video_id
+        let vid = next.video_id
+        Task { [weak self] in
+            guard let self, let client = self.client else { return }
+            if let url = try? await client.streamURL(videoId: vid) {
+                self.prefetchedNext = (vid, url)
+            }
+            if self.prefetchingVideoId == vid { self.prefetchingVideoId = nil }
+        }
+    }
+
+    private func makePlayerItem(url: URL) -> AVPlayerItem {
+        let item: AVPlayerItem
+        if url.isFileURL {
+            item = AVPlayerItem(url: url)
+        } else {
+            let asset = AVURLAsset(url: url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": [
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+                ]
+            ])
+            item = AVPlayerItem(asset: asset)
+        }
+        item.audioTimePitchAlgorithm = .timeDomain
+        return item
+    }
+
+    /// Trigger an immediate smooth Auto DJ mix right now from the current playback position
+    /// into the next queued track (when the user taps "Mix Next").
+    public func mixNow() {
+        guard djMixEnabled, !isMixing, mixesIntoNext,
+              let next = upcomingTrack
+        else { return }
+        if !isPlaying { resume() }
+        let remaining = durationSecs > 0 ? max(0, durationSecs - positionSecs) : 60.0
+        let blendSecs = max(3.5, min(8.0, remaining - 0.4))
+        beginDualDeckMix(token: playToken, nextTrack: next, durationSecs: blendSecs)
+    }
+
     private func checkDjTransition(remaining: Double, token: Int) {
         guard djMixEnabled, isPlaying, PlaybackSession.shared.owner == .music,
-              fadingToken != token,
-              mixesIntoNext
+              fadingToken != token, !isMixing,
+              mixesIntoNext, let next = upcomingTrack
         else { return }
-        let windowSecs = Double(activeTransitionPlan?.transition_ms ?? (djPreset == .quickCut ? 4000 : 8000)) / 1000.0
-        if remaining > 0.2, remaining <= windowSecs {
-            fadingToken = token
-            // Run equal-power DJ transition fade into next track using planned phrase duration
-            let steps = 20
-            let stepDur = windowSecs / Double(steps)
-            let outgoing = activePlayer
-            let preset = djPreset
-            let filter = deckAFilter
-            Task { [weak self] in
-                for s in 0..<steps {
-                    // Skipped, or another song chosen, mid-fade: that play has it now.
-                    guard let self, token == self.playToken, self.fadingToken == token else { return }
-                    let p = Float(s) / Float(steps)
-                    // Query Rust DjDeckFilter curve gain at progress p
-                    var unit: Float = 1.0
-                    filter.process(samples: &unit, count: 1, channels: 1, preset: preset, progressStart: p, progressEnd: p, incoming: false)
-                    outgoing?.volume = max(0, min(1, abs(unit)))
-                    try? await Task.sleep(nanoseconds: UInt64(stepDur * 1_000_000_000))
+
+        // Pre-resolve the upcoming song ~26s before the outro so the dual-deck blend starts with zero gap!
+        if remaining <= 26.0 {
+            prefetchUpcomingIfNeeded(next)
+        }
+
+        // If user just scrubbed late into the track, wait briefly (~1s) for the scrub to settle before launching the blend.
+        if let readyAt = scrubMixReadyAt {
+            guard Date() >= readyAt else { return }
+            scrubMixReadyAt = nil
+            let shortened = max(3.0, min(autoMixDurationSecs(out: currentTrack, inn: next), remaining - 0.6))
+            if remaining >= 2.2 {
+                beginDualDeckMix(token: token, nextTrack: next, durationSecs: shortened)
+            }
+            return
+        }
+
+        let windowSecs = autoMixDurationSecs(out: currentTrack, inn: next)
+        if remaining > 0.4, remaining <= windowSecs {
+            beginDualDeckMix(token: token, nextTrack: next, durationSecs: min(windowSecs, max(3.0, remaining - 0.3)))
+        }
+    }
+
+    /// Real dual-deck overlapping DJ transition: loads `incomingPlayer`, matches tempo smoothly when BPMs are close,
+    /// runs a silky 30 Hz overlap curve across both decks, and seamlessly promotes `incomingPlayer` into `activePlayer`
+    /// with zero gap or restart.
+    private func beginDualDeckMix(token: Int, nextTrack: TrackRecordDTO, durationSecs blendDuration: Double) {
+        guard fadingToken != token, !isMixing else { return }
+        fadingToken = token
+        isMixing = true
+        mixProgress = 0
+        let outgoing = activePlayer
+        let outTrack = currentTrack
+        let startRatio: Float = {
+            if let a = outTrack?.bpm, let b = nextTrack.bpm, a > 40, b > 40 {
+                let r = bestBpmRatio(outBpm: Double(a), inBpm: Double(b))
+                if abs(r - 1.0) <= 0.08 { return Float(r) }
+            }
+            return 1.0
+        }()
+
+        mixTask?.cancel()
+        mixTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let url = try await self.resolvePlayableURL(for: nextTrack)
+                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else { return }
+
+                let item = self.makePlayerItem(url: url)
+                let incoming = AVPlayer(playerItem: item)
+                incoming.volume = 0.0
+                self.incomingPlayer = incoming
+
+                // Optional intro cue alignment (if analyzed)
+                if let introMs = nextTrack.intro_cue_ms, introMs > 1000, introMs < 30_000 {
+                    let cue = CMTime(seconds: Double(introMs) / 1000.0, preferredTimescale: 600)
+                    await incoming.seek(to: cue, toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
                 }
-                // Repeat-one chosen during the fade replays the song.
-                guard let self, self.fadingToken == token else { return }
-                self.playEnded(token)
+
+                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
+                    incoming.pause()
+                    return
+                }
+
+                // Start the incoming deck smoothly alongside the outgoing track!
+                incoming.playImmediately(atRate: startRatio)
+
+                let steps = max(24, Int((blendDuration * 30.0).rounded()))
+                let stepNs = UInt64((blendDuration / Double(steps)) * 1_000_000_000)
+
+                for s in 1...steps {
+                    guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
+                        incoming.pause()
+                        return
+                    }
+                    let p = Double(s) / Double(steps)
+                    self.mixProgress = p
+
+                    // Musical overlap curve: incoming rises smoothly over first 45%, both groove together in the middle,
+                    // outgoing glides smoothly out over the final 65%.
+                    let inPhase = min(1.0, p / 0.45)
+                    let outPhase = max(0.0, (p - 0.35) / 0.65)
+                    let inGain = Float(sin(inPhase * .pi / 2.0))
+                    let outGain = Float(cos(outPhase * .pi / 2.0))
+
+                    incoming.volume = max(0, min(1, inGain))
+                    outgoing?.volume = max(0, min(1, outGain))
+
+                    // Ease incoming playback tempo gently back toward 1.0x over the second half of the blend
+                    if abs(startRatio - 1.0) > 0.002 && incoming.rate > 0 {
+                        let tempoT = Float(max(0.0, min(1.0, (p - 0.35) / 0.65)))
+                        incoming.rate = startRatio + (1.0 - startRatio) * tempoT
+                    }
+
+                    try? await Task.sleep(nanoseconds: stepNs)
+                }
+
+                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
+                    incoming.pause()
+                    return
+                }
+
+                // Seamless deck handoff: promote the already-playing incoming player to activePlayer without restarting!
+                incoming.volume = 1.0
+                if incoming.rate != 1.0 && incoming.rate > 0 { incoming.rate = 1.0 }
+                self.promoteIncomingDeck(incoming: incoming, outgoing: outgoing, oldToken: token)
+            } catch {
+                // If resolving the incoming stream failed, fall back cleanly to normal end-of-track advance
+                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else { return }
+                self.cancelActiveMix()
+            }
+        }
+    }
+
+    /// Seamlessly swaps the already-playing `incoming` deck into `activePlayer` and advances the queue.
+    private func promoteIncomingDeck(incoming: AVPlayer, outgoing: AVPlayer?, oldToken: Int) {
+        creditListenLaterIfNeeded(token: oldToken, finished: true)
+
+        if let obs = timeObserver {
+            outgoing?.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        outgoing?.pause()
+
+        incomingPlayer = nil
+        isMixing = false
+        mixProgress = 0
+        fadingToken = nil
+        mixTask = nil
+
+        guard core.next() else {
+            incoming.pause()
+            pause()
+            return
+        }
+        sync()
+        playToken += 1
+        playbackInstance += 1
+        let newToken = playToken
+        activePlayer = incoming
+        attachedToken = newToken
+        lookupToken = nil
+        playbackError = nil
+        scrubMixReadyAt = nil
+        isPlaying = true
+
+        if let track = currentTrack {
+            store?.recordPlay(track.toInput())
+            durationSecs = Double(track.duration_secs ?? 0)
+        }
+        recomputeTransitionPlan()
+        if let secs = incoming.currentTime().seconds.isFinite ? incoming.currentTime().seconds : nil {
+            positionSecs = max(0, secs)
+        }
+        updateNowPlayingInfo()
+
+        if let item = incoming.currentItem {
+            endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.fadingToken != newToken else { return }
+                    self.playEnded(newToken)
+                }
+            }
+        }
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = incoming.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor [weak self] in
+                guard let self, newToken == self.playToken, self.seekingToken != newToken, Date() >= self.seekSuppressUntil else { return }
+                self.positionSecs = time.seconds.isFinite ? time.seconds : 0
+                if let dur = incoming.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
+                    self.durationSecs = dur
+                    self.checkDjTransition(remaining: dur - self.positionSecs, token: newToken)
+                }
+                if self.isPlaying {
+                    self.creditListenLaterIfNeeded(token: newToken, finished: false)
+                }
+                let now = Date()
+                if now.timeIntervalSince(self.lastNowPlayingTick) >= 5.0 {
+                    self.updateNowPlayingInfo()
+                }
             }
         }
     }

@@ -3321,6 +3321,29 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if ctl(ui, outer, rep_icon, crate::tr!("ui-repeat"), rep_on, 18.0) {
         app.queue.repeat = app.queue.repeat.next();
     }
+    if app.dj_on() && app.queue.upcoming().is_some() && !tight {
+        let mixing = app.mixing_in.is_some();
+        let pill_w = if mixing { 72.0 } else { 54.0 };
+        let pill_x = center.x + (outer + 30.0) * chrome.transport_gap.clamp(0.7, 1.5) + pill_w * 0.5;
+        let pill = Rect::from_center_size(pos2(pill_x, center.y), vec2(pill_w, 24.0));
+        let resp = named(ui.interact(pill, ui.scope_id().with("dj-mix-now"), Sense::click()), "Mix into next song")
+            .on_hover_text(if mixing { "Mixing into next song…" } else { "Mix smoothly into next song now" })
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let pulse = if mixing { 0.55 + 0.35 * ((now * 4.0).sin() as f32 * 0.5 + 0.5) } else if resp.hovered() { 0.36 } else { 0.22 };
+        ui.painter().rect_filled(pill, 12.0, theme::with_alpha(accent, pulse));
+        ui.painter().rect_stroke(pill, 12.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.55)), egui::StrokeKind::Inside);
+        let label = if mixing { "Mixing…" } else { "Mix" };
+        ui.painter().text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::semibold(11.5),
+            if mixing { Color32::WHITE } else { theme::text() },
+        );
+        if resp.clicked() && !mixing {
+            app.mix_now();
+        }
+    }
     let presp = play_button(app, ui, center, playing, app.buffering, now, f32::INFINITY);
     let pr = presp.rect;
     if presp.clicked() {

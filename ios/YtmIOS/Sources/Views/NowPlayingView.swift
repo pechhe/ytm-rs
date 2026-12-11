@@ -182,7 +182,13 @@ struct NowPlayingView: View {
             titleRow(track)
             gap(min: 14, max: 36)
             Scrubber()
-            gap(min: 8, max: 32)
+            if player.djMixEnabled && player.upcomingTrack != nil && player.repeatMode != .one {
+                gap(min: 8, max: 14)
+                mixNowPill
+                gap(min: 8, max: 18)
+            } else {
+                gap(min: 8, max: 32)
+            }
             transport
             gap(min: 6, max: 28)
             bottomRow
@@ -372,6 +378,49 @@ struct NowPlayingView: View {
                 .accessibilityLabel(loved ? "Loved (tap to unlike)" : (liked ? "Liked (tap to love)" : "Like"))
             }
         }
+    }
+
+    private var mixNowPill: some View {
+        let nextTitle = player.upcomingTrack?.title ?? ""
+        return Button {
+            guard !player.isMixing else { return }
+            Haptics.medium()
+            player.mixNow()
+        } label: {
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(.white.opacity(player.isMixing ? 0.16 : 0.13))
+                if player.isMixing {
+                    GeometryReader { geo in
+                        Capsule()
+                            .fill(Color.pink.opacity(0.65))
+                            .frame(width: max(20, geo.size.width * player.mixProgress))
+                    }
+                }
+                HStack(spacing: 8) {
+                    Image(systemName: "opticaldisc.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(player.isMixing ? .white : Color.pink)
+                        .symbolEffect(.pulse, isActive: player.isMixing)
+                    Text(player.isMixing ? "Mixing into \(nextTitle)…" : "Mix into \(nextTitle)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if !player.isMixing {
+                        Image(systemName: "arrow.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .frame(height: 36)
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(.white.opacity(player.isMixing ? 0.32 : 0.16), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(player.isMixing)
     }
 
     private var transport: some View {
@@ -624,14 +673,28 @@ struct DjSheet: View {
             }
             .opacity(player.djMixEnabled ? 1 : 0.5)
 
-            Picker("Transition style", selection: $player.djPreset) {
-                ForEach(DjPreset.allCases) { preset in
-                    Text(preset.shortLabel).tag(preset)
+            Toggle(isOn: $player.djAutoMode) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto mode")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Automatically picks the best transition length and tempo match for each pair.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .pickerStyle(.segmented)
-            .onChange(of: player.djPreset) { _, _ in
-                player.recomputeTransitionPlan()
+            .tint(.pink)
+            .onChange(of: player.djAutoMode) { _, _ in Haptics.selection() }
+
+            if !player.djAutoMode {
+                Picker("Transition style", selection: $player.djPreset) {
+                    ForEach(DjPreset.allCases) { preset in
+                        Text(preset.shortLabel).tag(preset)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: player.djPreset) { _, _ in
+                    player.recomputeTransitionPlan()
+                }
             }
 
             Button {

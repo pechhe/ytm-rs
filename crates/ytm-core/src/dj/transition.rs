@@ -311,6 +311,53 @@ pub fn plan(out: &TrackAnalysis, inn: &TrackAnalysis, spec: TransitionSpec) -> P
     }
 }
 
+/// Plan an immediate or re-armed beat-aligned transition starting on the next downbeat
+/// at or after `from_ms`. Used both for the user's "Mix Next" trigger (mid-song) and
+/// when scrubbing past the natural `mix_out_ms` so a smooth mix still happens instead of a cut.
+pub fn plan_from(
+    out: &TrackAnalysis,
+    inn: &TrackAnalysis,
+    spec: TransitionSpec,
+    from_ms: f64,
+    max_bars: u8,
+) -> Plan {
+    let spec = if spec.preset == Preset::Auto { auto_spec(out, inn).0 } else { spec };
+    let bar_ms = out.bar_ms().max(500.0);
+    let anchor = out.anchor_ms as f64;
+    // Snap `from_ms` forward to the next bar boundary aligned with `out.anchor_ms`.
+    let n = ((from_ms - anchor) / bar_ms).ceil().max(0.0);
+    let mut mix_out_ms = (anchor + n * bar_ms).max(0.0);
+    let end_ms = out.music_end_ms as f64;
+    if mix_out_ms + bar_ms * 2.0 > end_ms {
+        mix_out_ms = (end_ms - bar_ms * 4.0).max(from_ms.min(end_ms - bar_ms).max(0.0));
+    }
+    let remaining_bars = ((end_ms - mix_out_ms).max(bar_ms) / bar_ms).floor() as u8;
+    let target = spec.bars.min(max_bars.max(4)).max(4);
+    let bars = if remaining_bars >= target {
+        target
+    } else if remaining_bars >= 16 {
+        16
+    } else if remaining_bars >= 8 {
+        8
+    } else {
+        remaining_bars.max(4)
+    };
+    let len_ms = (bars as f64 * bar_ms).min((end_ms - mix_out_ms).max(bar_ms));
+    let ratio = best_bpm_ratio(out.bpm, inn.bpm) as f64;
+    let ratio = if spec.beatmatch && (ratio - 1.0).abs() <= MAX_STRETCH { ratio } else { 1.0 };
+    Plan {
+        spec: TransitionSpec { bars, ..spec },
+        mix_out_ms,
+        len_ms,
+        mix_in_ms: inn.first_downbeat(),
+        out_beat_ms: out.beat_ms(),
+        out_anchor_ms: anchor,
+        in_beat_ms: inn.beat_ms(),
+        in_anchor_ms: inn.anchor_ms as f64,
+        ratio,
+    }
+}
+
 /// What one deck does at a point of the transition.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeckParams {
@@ -398,6 +445,21 @@ pub fn filter_closed(p: &DeckParams) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plan_from_snaps_to_next_bar_and_fits_remaining_room() {
+        let out = synthetic(120.0, "8A", 240.0, 16.0, 180.0, 0.85, 0.4, (30.0, 150.0));
+        let inn = synthetic(124.0, "8A", 240.0, 16.0, 180.0, 0.85, 0.4, (30.0, 150.0));
+        // Mid-song Mix Now at 45_100ms snaps forward to bar boundary 46_000ms and caps to <= 12 bars
+        let p = plan_from(&out, &inn, TransitionSpec::default(), 45_100.0, 12);
+        assert!((p.mix_out_ms - 46_000.0).abs() < 1.0, "mix_out_ms={}", p.mix_out_ms);
+        assert!(p.spec.bars <= 12 && p.spec.bars >= 4);
+        assert!(p.mix_out_ms + p.len_ms <= out.music_end_ms as f64 + 1.0);
+        // Late scrub at 230_000ms (only 10s = 5 bars left) fits cleanly inside remaining room
+        let late = plan_from(&out, &inn, TransitionSpec::default(), 230_000.0, 12);
+        assert!(late.mix_out_ms + late.len_ms <= out.music_end_ms as f64 + 1.0);
+        assert!(late.len_ms >= 2_000.0);
+    }
+
     use super::*;
     use crate::dj::analysis::{ANALYSIS_VERSION, ENV_HZ, VOCAL_HZ};
 
