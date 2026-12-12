@@ -12,7 +12,7 @@ use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the analysis changes enough that kept ones should be worked out again.
-pub const ANALYSIS_VERSION: u32 = 5;
+pub const ANALYSIS_VERSION: u32 = 6;
 
 /// Band envelopes are kept at this many values a second (one every 20 ms).
 pub const ENV_HZ: f32 = 50.0;
@@ -480,6 +480,13 @@ impl Analyzer {
         // stretches, when they agree.
         let beat0 = beat0 + clear_kick_offset(&grid_sections(&onset_streams.kick_coinc, onset_hz, beat_ms, beat0, music), beat_ms).unwrap_or(0.0);
 
+        // Keep the established phase if both detectors already agree.
+        let beat0 = self.onsets.intro_attack(beat_ms).filter(|attack| {
+            let distance = (attack - beat0).rem_euclid(beat_ms);
+            distance.min(beat_ms - distance) > CLEAR_NEAR_MS
+        }).unwrap_or(beat0);
+        drop(self.onsets);
+
         let key_out = self.key.finish(self.n);
         let vocal = vocal_estimate(&bands, music_start_ms, music_end_ms);
 
@@ -723,6 +730,10 @@ struct OnsetLevels {
     punch_lp: (f32, f32),
     at: usize,
     energy: (f32, f32, f32),
+    // First-difference power, only kept for the first minute.
+    previous: f32,
+    edge_power: f32,
+    edge: Vec<f32>,
     sub: Vec<f32>,
     sub_pow: Vec<f32>,
     punch: Vec<f32>,
@@ -741,6 +752,9 @@ impl OnsetLevels {
             punch_lp: (0.0, 0.0),
             at: 0,
             energy: (0.0, 0.0, 0.0),
+            previous: 0.0,
+            edge_power: 0.0,
+            edge: Vec::new(),
             sub: Vec::new(),
             sub_pow: Vec::new(),
             punch: Vec::new(),
@@ -765,6 +779,8 @@ impl OnsetLevels {
         let punch = *p2 - *s2;
         self.energy.0 += *s2 * *s2;
         self.energy.1 += punch * punch;
+        self.edge_power += (s - self.previous).powi(2);
+        self.previous = s;
         self.energy.2 += s * s;
         self.at += 1;
         if self.at == self.hop {
@@ -772,6 +788,10 @@ impl OnsetLevels {
             let hop = self.hop as f32;
             let inv = 1e4 / hop;
             self.sub.push((1.0 + es * inv).ln());
+            if self.edge.len() < (60.0 * ONSET_HZ) as usize {
+                self.edge.push(self.edge_power / hop);
+            }
+            self.edge_power = 0.0;
             self.sub_pow.push(es / hop);
             self.punch.push((1.0 + ep * inv).ln());
             self.full.push((1.0 + ef * inv).ln());
@@ -784,7 +804,51 @@ impl OnsetLevels {
         (s.full, s.hz)
     }
 
-    fn finish_streams(self) -> OnsetStreams {
+    /// A rolling bassline can repeat more clearly than the kick. In a clean drum
+    /// intro, check for a sharp edge followed by both punch and sub energy. A hat
+    /// alone or a slow bass swell alone shouldn't move the grid.
+    fn intro_attack(&self, beat_ms: f64) -> Option<f64> {
+        let hz = self.sr / self.hop as f32;
+        let frame_ms = 1000.0 / hz as f64;
+        let start = self.full.iter().position(|&level| level > 1.0)?;
+        let end = start + (64.0 * beat_ms / frame_ms).ceil() as usize;
+        if end + 9 > self.edge.len() {
+            return None;
+        }
+        let floor = self.edge[start..end].iter().sum::<f32>() * 0.1 / (end - start) as f32;
+        let mut attacks = vec![0.0; end];
+        let punch = |i: usize| self.punch[i].exp_m1().sqrt();
+        for (i, attack) in attacks.iter_mut().enumerate().skip(start.max(4)) {
+            // At 5 ms per frame compare against the preceding 20 ms. The click
+            // leads the drum body, so allow the lower bands time to develop.
+            let before = self.edge[i - 4..i].iter().sum::<f32>() * 0.25;
+            let edge = (self.edge[i].sqrt() - before.sqrt()).max(0.0);
+            let contrast = (self.edge[i] / (before + floor + 1e-12)).min(100.0);
+            let mid = (i..i + 5).map(punch).fold(0.0, f32::max) - (i - 4..i).map(punch).sum::<f32>() * 0.25;
+            let sub_before = (self.sub_pow[i - 4..i].iter().sum::<f32>() * 0.25).sqrt();
+            let sub = self.sub_pow[i..i + 9].iter().copied().fold(0.0, f32::max).sqrt() - sub_before;
+            *attack = edge * (contrast * mid.max(0.0) * sub.max(0.0)).sqrt();
+        }
+        // Demand a distinct peak in the opening eight bars, close to the first
+        // sound, and verify it keeps recurring for another eight bars.
+        let first = start as f64 * frame_ms;
+        let (phase, clarity, margin) = fold_peak_with_margin(&attacks, hz, beat_ms, first, first + 32.0 * beat_ms);
+        let offset = (phase - first + beat_ms * 0.5).rem_euclid(beat_ms) - beat_ms * 0.5;
+        if clarity < 20.0 || margin < 3.0 || offset.abs() > CLEAR_NEAR_MS {
+            return None;
+        }
+        let mut hits = [0.0f32; 64];
+        for (j, hit) in hits.iter_mut().enumerate() {
+            let i = ((first + offset + j as f64 * beat_ms) / frame_ms) as usize;
+            *hit = attacks[i.saturating_sub(1)..(i + 2).min(end)].iter().copied().fold(0.0, f32::max);
+        }
+        hits.sort_by(f32::total_cmp);
+        // At least three quarters of the beats must have a hit at least
+        // 5% as strong as a typical loud one (the 87.5th percentile).
+        (hits[16] > hits[56] * 0.05).then_some((phase - frame_ms * 0.5).rem_euclid(beat_ms))
+    }
+
+    fn finish_streams(&self) -> OnsetStreams {
         let n = self.full.len();
         let hz = self.sr / self.hop as f32;
         let adaptive = |raw: &[f32]| -> Vec<f32> {
@@ -2184,6 +2248,47 @@ pub(crate) mod tests {
             add(t + off, 0.25, &|x| 0.8 * (-x * 18.0).exp() * (2.0 * PI * (50.0 + 90.0 * (-x * 30.0).exp()) * x).sin());
         }
         pcm
+    }
+
+    // Every beat has a heavy low note 150 ms in and a loud offbeat hat.
+    // Change only how often the sharp opening drum comes back.
+    fn delayed_bass_phase(every: usize) -> f32 {
+        let sr = 44_100;
+        let beat = 60.0 / 138.0;
+        let lead = 0.13;
+        let pcm: Vec<_> = (0..sr * 35)
+            .map(|i| {
+                let t = i as f32 / sr as f32 - lead;
+                if t < 0.0 {
+                    return 0.0;
+                }
+                let x = t % beat;
+                let click = |t: f32| (-t * 300.0).exp() * (2.0 * PI * 3400.0 * t).sin();
+                let kick = if ((t / beat) as usize).is_multiple_of(every) {
+                    0.3 * click(x) + 0.5 * (-x * 28.0).exp() * (2.0 * PI * (180.0 - 900.0 * x) * x).sin()
+                } else {
+                    0.0
+                };
+                let bass = (x - 0.15).max(0.0);
+                let hat = (x - beat * 0.5).max(0.0);
+                kick + 0.8 * (-bass * 16.0).exp() * (2.0 * PI * 55.0 * bass).sin() + 0.55 * click(hat)
+            })
+            .collect();
+        let a = analyze(&pcm, sr);
+        assert!((a.bpm - 138.0).abs() < 0.01, "{}", a.bpm);
+        (a.anchor_ms - lead * 1000.0 + beat * 500.0).rem_euclid(beat * 1000.0) - beat * 500.0
+    }
+
+    #[test]
+    fn a_sparse_accent_does_not_pull_the_grid_off_the_steady_bass_drum() {
+        let phase = delayed_bass_phase(4);
+        assert!((phase - 150.0).abs() < 5.0, "grid moved to the accent: {phase} ms");
+    }
+
+    #[test]
+    fn kick_attack_sets_the_beat_even_when_the_bass_hits_later() {
+        let phase = delayed_bass_phase(1);
+        assert!(phase.abs() < 5.0, "kick displaced by {phase} ms");
     }
 
     #[test]
