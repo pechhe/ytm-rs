@@ -1638,6 +1638,35 @@ fn refresh_button(ui: &mut Ui) -> egui::Response {
     resp
 }
 
+/// Which section mark belongs in the Mac global top toolbar on `page`, if any.
+fn toolbar_section_mark(page: &Page) -> Option<(super::comet::Mark, &'static str)> {
+    match page {
+        Page::Home | Page::Explore => Some((super::comet::Mark::Home, crate::tr!("settings-home"))),
+        Page::Radio => Some((super::comet::Mark::Radio, crate::tr!("radio-title"))),
+        _ => None,
+    }
+}
+
+/// Room available for a toolbar section mark before the search box, leaving at least
+/// `narrowest_search` between the mark and the right-side controls (or capsule edge).
+fn toolbar_mark_budget(
+    row: egui::Rangef,
+    cursor_left: f32,
+    reserve: f32,
+    narrowest_search: f32,
+    capsule_px: Option<f32>,
+    pad: f32,
+) -> f32 {
+    let right_limit = capsule_px.map_or(row.max - reserve, |max| (row.max - reserve).min(row.min + max - 16.0));
+    right_limit - cursor_left - narrowest_search - pad
+}
+
+/// Fitted height for a Comet toolbar mark (30px ideal, down to 24px when tight, hidden when narrower).
+fn toolbar_mark_height(budget: f32, ratio: f32) -> Option<f32> {
+    let h = (budget / ratio).min(30.0);
+    (h >= 24.0).then_some(h)
+}
+
 /// Leading space before the search box and its width: `(lead, width)`.
 ///
 /// Off, the box sits beside the navigation controls. On, it centers in `row` (or within the
@@ -1747,13 +1776,38 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         if refresh_button(ui).clicked() {
             app.refresh();
         }
-        ui.add_space(12.0);
 
         // Room for the account button, and the window buttons when they're over this row;
         // in a narrow window the box gives way rather than run under them.
         let reserve = if in_notch { 0.0 } else { 50.0 } + super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 20.0);
         let narrowest = if super::titlebar::custom() { 120.0 } else { 240.0 };
         let sl = &app.look().app.search_look;
+        if cfg!(target_os = "macos")
+            && let Some((mark, label)) = toolbar_section_mark(&app.page)
+        {
+            let row = ui.max_rect().x_range();
+            let after_nav = ui.cursor().left();
+            let pad = 18.0 + ui.spacing().item_spacing.x * 2.0;
+            let budget = toolbar_mark_budget(row, after_nav, reserve, narrowest, tb.capsule_px, pad);
+            if super::comet::titles(app) {
+                if let Some(h) = toolbar_mark_height(budget, mark.ratio()) {
+                    super::comet::visit(ui.ctx(), &app.page);
+                    ui.add_space(6.0);
+                    super::comet::mark(ui, mark, label, h);
+                }
+            } else {
+                let font = theme::semibold(15.5);
+                let galley = ui.painter().layout_no_wrap(label.to_owned(), font, theme::text());
+                if budget >= galley.size().x {
+                    ui.add_space(6.0);
+                    let (r, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
+                    ui.painter().galley(r.min, galley, theme::text());
+                }
+            }
+        }
+        ui.add_space(12.0);
+
         let (lead, width) = search_box_layout(
             ui.max_rect().x_range(),
             ui.cursor().left(),
@@ -4091,7 +4145,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BG_BRIGHTNESS, BG_SPEED, QUEUE_W, autoplay_toggle, load_anim_speed, load_factor, fitted_sidebar_w, load_queue_w, logo_in_bar, parse_sidebar_w, save_anim_speed, search_box_layout, tempo_parts};
+    use super::{BG_BRIGHTNESS, BG_SPEED, QUEUE_W, autoplay_toggle, load_anim_speed, load_factor, fitted_sidebar_w, load_queue_w, logo_in_bar, parse_sidebar_w, save_anim_speed, search_box_layout, tempo_parts, toolbar_mark_budget, toolbar_mark_height, toolbar_section_mark};
 
     #[test]
     fn song_bar_controls_clear_each_other_in_every_theme() {
@@ -4352,5 +4406,40 @@ mod tests {
         // Capsule spans 28..=1428, midpoint 728.
         assert_eq!(box_left + w * 0.5, 728.0);
         assert!(box_left + w <= row.min + 1400.0 - 16.0);
+    }
+
+    #[test]
+    fn toolbar_section_mark_only_matches_home_and_radio() {
+        assert!(toolbar_section_mark(&super::Page::Home).is_some());
+        assert!(toolbar_section_mark(&super::Page::Explore).is_some());
+        assert!(toolbar_section_mark(&super::Page::Radio).is_some());
+        assert!(toolbar_section_mark(&super::Page::ListenLater).is_none());
+        assert!(toolbar_section_mark(&super::Page::Settings).is_none());
+    }
+
+    #[test]
+    fn toolbar_mark_scales_and_hides_before_crowding_search() {
+        let ratio = super::super::comet::Mark::Home.ratio();
+        let pad = 26.0;
+        // Wide row: full 30px height and centered search stays clear of both ends.
+        let wide = egui::Rangef::new(28.0, 1028.0);
+        let budget = toolbar_mark_budget(wide, 140.0, 70.0, 240.0, None, pad);
+        let h = toolbar_mark_height(budget, ratio).unwrap();
+        assert_eq!(h, 30.0);
+        let after_mark = 140.0 + pad + h * ratio;
+        let (lead, w) = search_box_layout(wide, after_mark, 70.0, (240.0, 460.0), None, true);
+        assert!(after_mark + lead >= after_mark);
+        assert!(after_mark + lead + w <= wide.max - 70.0);
+
+        // Tight row (e.g. expanded sidebar on a narrower window): scales down between 24..30px.
+        let tight = egui::Rangef::new(0.0, 575.0);
+        let h = toolbar_mark_height(toolbar_mark_budget(tight, 140.0, 70.0, 240.0, None, pad), ratio).unwrap();
+        assert!((24.0..30.0).contains(&h));
+
+        // Cramped row: Comet mark hides while a compact Plain title can still fit or hide cleanly.
+        let cramped = toolbar_mark_budget(egui::Rangef::new(0.0, 520.0), 140.0, 70.0, 240.0, None, pad);
+        assert!(toolbar_mark_height(cramped, ratio).is_none());
+        assert!(cramped >= 44.0);
+        assert!(toolbar_mark_budget(egui::Rangef::new(0.0, 480.0), 140.0, 70.0, 240.0, None, pad) < 44.0);
     }
 }

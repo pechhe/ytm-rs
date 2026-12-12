@@ -752,6 +752,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     if app.explore.is_none() && app.home.is_some() && !app.loading {
         app.backend.request(crate::backend::Req::Explore(app.preferred_artist_ids()));
     }
+    #[cfg(not(target_os = "macos"))]
     if super::comet::titles(app) {
         super::comet::mark(ui, super::comet::Mark::Home, tr!("settings-home"), 52.0);
         ui.add_space(10.0);
@@ -759,7 +760,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     let chip_selected = app.home.as_ref().is_some_and(|h| h.chips.iter().any(|c| c.selected));
     let rows = Rows::new(app, now);
 
-    // ---- Part 1: Your Music (local library.db signals — full local control)
+    // ---- Part 1: Local shelves (full local control, flat heading hierarchy)
     let mut showed_jump_back_in = false;
     if !chip_selected {
         let local_home = app.local_home.clone();
@@ -771,7 +772,6 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 || !lh.recent_uploads.is_empty()
         }) || has_new_albums;
         if has_local {
-            page_title(ui, crate::tr!("home-your-music"));
             if let Some(lh) = &local_home {
                 if !lh.jump_back_in.is_empty() {
                     let tracks: Vec<Track> = lh.jump_back_in.iter().map(crate::library_db::TrackRecordExt::to_track).collect();
@@ -779,7 +779,9 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                     song_grid(ui, &rows, &app.liked, &mut app.actions, "local-jump-back", crate::tr!("home-jump-back-in"), None, &tracks, row_count, false);
                     showed_jump_back_in = true;
                 }
-                if !lh.listen_later.is_empty() {
+                if lh.listen_later.len() == 1 {
+                    listen_later_single_row(ui, &app.liked, &mut app.actions, &lh.listen_later[0]);
+                } else if !lh.listen_later.is_empty() {
                     let cards: Vec<Card> = lh.listen_later.iter().map(listen_later_home_card).collect();
                     let refs: Vec<&Card> = cards.iter().collect();
                     let title = format!("{} ({})", crate::tr!("listen-later-title"), lh.listen_later_total);
@@ -812,12 +814,11 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
 
-    // ---- Part 2: Discover (YouTube Music's recommendation engine + Moods & Charts)
-    page_title(ui, crate::tr!("home-discover"));
+    // ---- Part 2: YouTube Music's recommendation engine + Moods & Charts
     if let Some(h) = &app.home
         && !h.chips.is_empty()
     {
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         let g = arrive::group(ui, "home-chips");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
@@ -893,6 +894,187 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
         }
         for g in &e.moods {
             mood_grid(ui, g, &mut app.actions);
+        }
+    }
+}
+
+fn listen_later_single_subtitle(item: &ytm_core::listen_later::ListenLaterItem) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !item.artist.is_empty() {
+        parts.push(item.artist.clone());
+    }
+    match item.kind {
+        ytm_core::listen_later::ListenLaterKind::Album => {
+            parts.push(crate::tr!("listen-later-album-badge").to_owned());
+            let total = item.total_track_count();
+            let heard = item.listened_track_count();
+            if total > 0 {
+                if heard > 0 && heard < total {
+                    parts.push(crate::tr!("listen-later-album-progress", heard = heard, total = total));
+                } else {
+                    parts.push(crate::tr!("listen-later-album-tracks", count = total));
+                }
+            }
+        }
+        ytm_core::listen_later::ListenLaterKind::Song => {
+            if let Some(alb) = item.album_name.as_deref().filter(|a| !a.is_empty()) {
+                parts.push(alb.to_owned());
+            }
+            if let Some(secs) = item.duration_secs {
+                parts.push(super::fmt_time(secs));
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Single-item Listen Later section on Home: clickable "Listen Later ›" heading plus one
+/// compact row with artwork, details, Play/Pause action, and the existing card menu.
+fn listen_later_single_row(
+    ui: &mut Ui,
+    liked: &HashSet<String>,
+    acts: &mut Vec<Action>,
+    item: &ytm_core::listen_later::ListenLaterItem,
+) {
+    let look = &crate::preset::active().app;
+    ui.add_space(26.0);
+    let title = crate::tr!("listen-later-title");
+    let mut head_job = egui::text::LayoutJob::default();
+    head_job.append(
+        title,
+        0.0,
+        egui::text::TextFormat {
+            font_id: theme::weighted(look.heading_weight, look.heading_px),
+            color: theme::text(),
+            extra_letter_spacing: look.heading_tracking_em * look.heading_px,
+            ..Default::default()
+        },
+    );
+    let head_galley = ui.painter().layout_job(head_job);
+    let head_w = (head_galley.size().x + 26.0).min(ui.available_width());
+    let head_h = head_galley.size().y.max(24.0);
+    let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(head_w, head_h), Sense::click());
+    let hdr_resp = named(hdr_resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hh = theme::anim_bool(ui.ctx(), hdr_resp.id.with("h"), hdr_resp.hovered(), 0.14);
+    let chev_col = theme::lerp_color(theme::text_dim(), theme::text(), hh);
+    ui.painter().galley(
+        pos2(hdr_rect.left(), hdr_rect.center().y - head_galley.size().y * 0.5),
+        head_galley,
+        theme::text(),
+    );
+    widgets::icon_at(
+        ui,
+        pos2((hdr_rect.right() - 10.0).max(hdr_rect.left() + 8.0), hdr_rect.center().y + 1.0),
+        icon::CHEVRON_RIGHT,
+        18.0,
+        chev_col,
+    );
+    if hdr_resp.clicked() {
+        acts.push(Action::Go(Page::ListenLater));
+    }
+    ui.add_space(12.0);
+
+    let card = listen_later_home_card(item);
+    let is_liked = matches!(&card.target, Target::Song(t) if liked.contains(&t.id));
+    let active = widgets::active_state(ui, &card.target);
+    let row_h = 64.0;
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let more_id = ui.scope_id().with(("home-ll-single-more", &item.id));
+    let play_id = ui.scope_id().with(("home-ll-single-play", &item.id));
+    let more_rect = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), Vec2::splat(30.0));
+    let (play_glyph, play_label) = if active == Some(true) {
+        (icon::PAUSE, crate::tr!("ui-pause"))
+    } else if item.kind == ytm_core::listen_later::ListenLaterKind::Album {
+        (icon::PLAY, crate::tr!("home-play-album"))
+    } else {
+        (icon::PLAY, crate::tr!("ui-play"))
+    };
+    let show_play_text = w >= 380.0;
+    let play_font = theme::semibold(13.0);
+    let play_w = if show_play_text {
+        ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), play_font.clone(), Color32::WHITE).size().x) + 34.0
+    } else {
+        32.0
+    };
+    let play_rect = Rect::from_min_size(
+        pos2(more_rect.left() - 8.0 - play_w, rect.center().y - 16.0),
+        vec2(play_w, 32.0),
+    );
+
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), more_id);
+    let pointer_in = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
+    let hovered = resp.hovered() || pointer_in || menu_open;
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), hovered, 0.14);
+    if h > 0.0 || active.is_some() {
+        let alpha = (0.06 * h + if active.is_some() { 0.05 } else { 0.0 }).min(0.12);
+        ui.painter().rect_filled(rect, 10.0, theme::glass(alpha));
+    }
+
+    let cover = Rect::from_center_size(pos2(rect.left() + 33.0, rect.center().y), Vec2::splat(50.0));
+    paint_cover(ui, cover, &card.thumbs, theme::thumb_radius(), 1.0);
+    if h > 0.05 {
+        ui.painter().rect_filled(cover, theme::thumb_radius(), theme::shade(0.40 * h));
+        widgets::play_triangle(ui, cover.center(), 7.5, Color32::WHITE.gamma_multiply(h));
+    }
+
+    let text_left = cover.right() + 12.0;
+    let text_right = (play_rect.left() - 12.0).max(text_left + 40.0);
+    let text_w = text_right - text_left;
+    let title_galley = widgets::galley_based(ui, &item.title, theme::semibold(14.5), theme::text(), text_w, widgets::ui_base());
+    let sub = listen_later_single_subtitle(item);
+    let sub_galley = widgets::galley_based(ui, &sub, theme::regular(12.5), theme::text_dim(), text_w, widgets::ui_base());
+    let stack_h = title_galley.size().y + 3.0 + sub_galley.size().y;
+    let top_y = rect.center().y - stack_h * 0.5;
+    ui.painter().galley(pos2(text_left, top_y), title_galley, theme::text());
+    ui.painter().galley(pos2(text_left, top_y + stack_h - sub_galley.size().y), sub_galley, theme::text_dim());
+
+    let play_resp = named(ui.interact(play_rect, play_id, Sense::click()), play_label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let ph = theme::anim_bool(ui.ctx(), play_resp.id.with("h"), play_resp.hovered(), 0.14);
+    if ph > 0.0 {
+        ui.painter().rect_filled(play_rect, 8.0, theme::glass(0.14 * ph));
+    }
+    let play_fg = theme::lerp_color(theme::text_dim(), theme::text(), ph);
+    if show_play_text {
+        widgets::icon_at(ui, pos2(play_rect.left() + 14.0, play_rect.center().y), play_glyph, 13.0, play_fg);
+        ui.painter().text(
+            pos2(play_rect.left() + 26.0, play_rect.center().y),
+            Align2::LEFT_CENTER,
+            play_label,
+            play_font,
+            play_fg,
+        );
+    } else {
+        widgets::icon_at(ui, play_rect.center(), play_glyph, 14.0, play_fg);
+    }
+
+    let more_resp = widgets::more_button(ui, more_rect, more_id, crate::tr!("ui-more-options"));
+    widgets::menu_popup(&more_resp).show(|ui| widgets::card_menu_contents(ui, &card, is_liked, None, acts));
+    widgets::context_popup(&resp).show(|ui| widgets::card_menu_contents(ui, &card, is_liked, None, acts));
+
+    let resp = named(resp, &item.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let click_pos = resp.interact_pointer_pos();
+    let on_buttons = click_pos.is_some_and(|p| play_rect.contains(p) || more_rect.contains(p));
+    let cover_clicked = resp.clicked() && click_pos.is_some_and(|p| cover.contains(p));
+    if play_resp.clicked() || cover_clicked {
+        if active.is_some() {
+            acts.push(Action::TogglePlay);
+        } else if !matches!(&card.target, Target::Song(_)) {
+            acts.push(Action::PlayCollection(card.target.clone(), false));
+        } else {
+            acts.push(Action::Open(card.target.clone()));
+        }
+    } else if resp.clicked() && !on_buttons {
+        match &card.target {
+            Target::Song(t) => {
+                acts.push(queue::row_click(ui.input(|i| i.modifiers.command), t, Action::Open(card.target.clone())));
+            }
+            _ => acts.push(Action::Open(card.target.clone())),
         }
     }
 }
@@ -6390,5 +6572,46 @@ mod featured_release_tests {
         assert_eq!(featured(&[shelf("Singles & EPs", &[("a", "Single • A • 2020"), ("b", "EP • A • 2024")])]), Some(("b", true)));
         assert_eq!(featured(&[shelf("Albums", &[("first", "Album • A"), ("second", "Album • A")])]), Some(("first", false)));
         assert_eq!(featured(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod listen_later_home_tests {
+    use super::listen_later_single_subtitle;
+    use ytm_core::listen_later::{ListenLaterItem, ListenLaterKind};
+
+    fn item(kind: ListenLaterKind) -> ListenLaterItem {
+        ListenLaterItem {
+            id: "id".to_owned(),
+            kind,
+            item_id: "item".to_owned(),
+            title: "Echo".to_owned(),
+            artist: "Ecco2k".to_owned(),
+            artist_id: None,
+            album_name: Some("E".to_owned()),
+            album_id: None,
+            duration_secs: Some(225),
+            art_url: None,
+            explicit: false,
+            is_upload: false,
+            added_at: 0,
+            listened_at: None,
+            track_count: 12,
+            tracks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn single_album_subtitle_includes_artist_kind_and_tracks() {
+        let sub = listen_later_single_subtitle(&item(ListenLaterKind::Album));
+        assert!(sub.contains("Ecco2k"), "{sub}");
+        assert!(sub.contains("Album"), "{sub}");
+        assert!(sub.contains("12"), "{sub}");
+    }
+
+    #[test]
+    fn single_song_subtitle_includes_artist_album_and_duration() {
+        let sub = listen_later_single_subtitle(&item(ListenLaterKind::Song));
+        assert_eq!(sub, "Ecco2k · E · 3:45");
     }
 }

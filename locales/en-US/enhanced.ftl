@@ -502,6 +502,7 @@ home-discover = Discover
 home-jump-back-in = Jump back in
 home-forgotten-favorites = Forgotten favorites
 home-recent-uploads = Recent uploads & grabs
+home-play-album = Play album
 
 # Record labels search & label pages
 labels-section-title = Record labels

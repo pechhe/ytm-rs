@@ -15,6 +15,7 @@ macro_rules! art {
     }};
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Mark {
     Home,
     Radio,
@@ -24,9 +25,22 @@ pub(super) enum Mark {
     Brand,
 }
 
+impl Mark {
+    pub(super) fn ratio(self) -> f32 {
+        match self {
+            Self::Home => 709. / 192.,
+            Self::Radio => 662. / 192.,
+            Self::Library => 765. / 192.,
+            Self::Search => 826. / 192.,
+            Self::Later => 1107. / 192.,
+            Self::Brand => 716. / 192.,
+        }
+    }
+}
+
 pub(super) fn mark(ui: &mut Ui, mark: Mark, label: &str, height: f32) -> Rect {
     macro_rules! section {
-        ($name:literal, $width:literal) => {
+        ($name:literal) => {
             (
                 art!($name),
                 Some(egui::include_image!(concat!(
@@ -34,18 +48,18 @@ pub(super) fn mark(ui: &mut Ui, mark: Mark, label: &str, height: f32) -> Rect {
                     $name,
                     "-entrance.webp"
                 ))),
-                $width / 192.,
             )
         };
     }
-    let (image, symbol, ratio) = match mark {
-        Mark::Home => section!("Home", 709.),
-        Mark::Radio => section!("Radio", 662.),
-        Mark::Library => section!("Library", 765.),
-        Mark::Search => section!("Search", 826.),
-        Mark::Later => section!("ListenLater", 1107.),
-        Mark::Brand => (art!("Peach-Music"), None, 716. / 192.),
+    let (image, symbol) = match mark {
+        Mark::Home => section!("Home"),
+        Mark::Radio => section!("Radio"),
+        Mark::Library => section!("Library"),
+        Mark::Search => section!("Search"),
+        Mark::Later => section!("ListenLater"),
+        Mark::Brand => (art!("Peach-Music"), None),
     };
+    let ratio = mark.ratio();
     let h = height.min(ui.available_width() / ratio);
     let (r, response) = ui.allocate_exact_size(vec2(h * ratio, h), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
