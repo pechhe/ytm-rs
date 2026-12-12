@@ -23,7 +23,7 @@ struct RadioTapeView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .padding(.top, 8)
-                    } else if radio.bufferRange != nil {
+                    } else if radio.hasBuffer {
                         TapeStrip().padding(.top, 18)
                     } else if let problem = radio.streamProblem {
                         ProblemText(text: problem).font(.subheadline).padding(.top, 8)
@@ -80,11 +80,8 @@ struct RadioTapeView: View {
                 }
             }
             Spacer()
-            if let range = radio.bufferRange {
-                VStack(alignment: .trailing, spacing: 2) {
-                    BehindLabel().font(.subheadline.weight(.semibold).monospacedDigit())
-                    Text("\(RadioFormat.length(range.upperBound - range.lowerBound)) held").font(.caption).foregroundStyle(.secondary)
-                }
+            if radio.hasBuffer {
+                TapeBufferSummary()
             }
         }
         .padding(.horizontal, 16)
@@ -98,7 +95,7 @@ struct RadioTapeView: View {
             HStack(spacing: 18) {
                 Button { radio.rewind() } label: { Image(systemName: "gobackward.30").font(.title3) }
                     .accessibilityLabel("Back 30 seconds")
-                    .disabled(radio.bufferRange == nil)
+                    .disabled(!radio.hasBuffer)
                 Button { radio.goLive() } label: { Image(systemName: "forward.end.fill").font(.title3) }
                     .accessibilityLabel("Go live")
                     .disabled(!radio.canGoLive)
@@ -116,9 +113,23 @@ struct RadioTapeView: View {
     }
 }
 
+private struct TapeBufferSummary: View {
+    @EnvironmentObject private var radioClock: RadioClock
+
+    var body: some View {
+        if let range = radioClock.bufferRange {
+            VStack(alignment: .trailing, spacing: 2) {
+                BehindLabel().font(.subheadline.weight(.semibold).monospacedDigit())
+                Text("\(RadioFormat.length(range.upperBound - range.lowerBound)) held").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 /// Live at the top; each minute down is a minute back.
 private struct TapeStrip: View {
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var radioClock: RadioClock
     private var songs = RadioSongs()
     @State private var scrub: Int64?
 
@@ -126,22 +137,22 @@ private struct TapeStrip: View {
     private let bandWidth: CGFloat = 28
     private let pinHeight: CGFloat = 60
     /// The station's shows get a lane of their own between the clock and the band.
-    private var showLane: Bool { !TapeShows.shown(radio.lineup, live: radio.bufferRange?.upperBound ?? 0).isEmpty }
+    private var showLane: Bool { !TapeShows.shown(radio.lineup, live: radioClock.bufferRange?.upperBound ?? 0).isEmpty }
     private var bandX: CGFloat { showLane ? TapeShows.x + TapeShows.width + 6 : 50 }
 
     var body: some View {
-        if let range = radio.bufferRange {
+        if let range = radioClock.bufferRange {
             // Drawn steadied, as the rewind bar.
-            let live = radio.shown?.live ?? range.upperBound
+            let live = radioClock.shown?.live ?? range.upperBound
             let oldest = range.lowerBound
             let height = hourHeight * 3
             let lineFrom = showLane ? TapeShows.x : bandX
             // `Shown.ago`: how far before the steadied live end, so the playhead only goes up
             // the tape as it plays.
-            let y = { (ms: Int64) in CGFloat(Double(radio.shown?.ago(ms) ?? live - ms) / 3_600_000) * hourHeight }
+            let y = { (ms: Int64) in CGFloat(Double(radioClock.shown?.ago(ms) ?? live - ms) / 3_600_000) * hourHeight }
             let at = { (py: CGFloat) in max(oldest, min(live, live - Int64(Double(max(0, py) / hourHeight) * 3_600_000))) }
-            let heldBottom = y(radio.shown?.from ?? oldest)
-            let position = scrub ?? radio.shown?.position ?? radio.position ?? live
+            let heldBottom = y(radioClock.shown?.from ?? oldest)
+            let position = scrub ?? radioClock.shown?.position ?? radioClock.position ?? live
             let py = y(position)
             ZStack(alignment: .topLeading) {
                 clock(live: live, y: y, playhead: py)

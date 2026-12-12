@@ -646,6 +646,7 @@ struct WhatsThisButton: View {
 /// Live, or how far behind it playback is.
 struct BehindLabel: View {
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var radioClock: RadioClock
 
     var body: some View {
         if radio.needsRetry {
@@ -653,7 +654,7 @@ struct BehindLabel: View {
         } else if radio.isLive {
             Text("Live").foregroundStyle(.pink)
         } else {
-            Text("\(RadioFormat.behind(radio.behindLive)) behind").foregroundStyle(.primary)
+            Text("\(RadioFormat.behind(radioClock.behindLive)) behind").foregroundStyle(.primary)
         }
     }
 }

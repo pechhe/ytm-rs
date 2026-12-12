@@ -7,6 +7,16 @@ import SwiftUI
 import UIKit
 import YtmCoreC
 
+/// High-frequency radio timeline clock isolated from `RadioModel` so 4x/sec ticks
+/// only redraw rewind bars and live-offset labels instead of the entire app shell.
+@MainActor
+final class RadioClock: ObservableObject {
+    @Published fileprivate(set) var behindLive: TimeInterval = 0
+    @Published fileprivate(set) var bufferRange: ClosedRange<Int64>?
+    @Published fileprivate(set) var position: Int64?
+    @Published fileprivate(set) var shown: RadioTimeline.Shown?
+}
+
 @MainActor
 public final class RadioModel: ObservableObject {
     public enum Health: Equatable {
@@ -40,16 +50,35 @@ public final class RadioModel: ObservableObject {
     @Published public private(set) var isPaused = false
     /// Live, and connected (see `RadioLive`).
     @Published public private(set) var isLive = false
+    let clock = RadioClock()
+    /// Whether any buffered audio is currently held (flips only when buffering starts/stops).
+    @Published public private(set) var hasBuffer = false
     /// Seconds between the audible playhead and live (`RadioRing.live`).
-    @Published public private(set) var behindLive: TimeInterval = 0
+    public private(set) var behindLive: TimeInterval {
+        get { clock.behindLive }
+        set { if clock.behindLive != newValue { clock.behindLive = newValue } }
+    }
     /// The oldest moment held to live (`RadioRing.live`). Times are milliseconds since the
     /// Unix epoch.
-    @Published public private(set) var bufferRange: ClosedRange<Int64>?
-    @Published public private(set) var position: Int64?
+    public private(set) var bufferRange: ClosedRange<Int64>? {
+        get { clock.bufferRange }
+        set {
+            if clock.bufferRange != newValue { clock.bufferRange = newValue }
+            let present = newValue != nil
+            if hasBuffer != present { hasBuffer = present }
+        }
+    }
+    public private(set) var position: Int64? {
+        get { clock.position }
+        set { if clock.position != newValue { clock.position = newValue } }
+    }
     /// What the rewind bars draw: `bufferRange` and `position` steadied, so they glide
     /// rather than hop as the readings step, with the playhead pinned to the live end while
     /// live. Words say what's read.
-    @Published private(set) var shown: RadioTimeline.Shown?
+    private(set) var shown: RadioTimeline.Shown? {
+        get { clock.shown }
+        set { if clock.shown != newValue { clock.shown = newValue } }
+    }
     @Published public private(set) var captures: [RadioCapture] = []
     @Published public private(set) var captureState: CaptureState = .idle
     /// "What's this song?" switched on: it names each song as it comes on, at the playhead,
@@ -79,7 +108,7 @@ public final class RadioModel: ObservableObject {
     /// NTS episodes' details as read, by alias: they don't change, so they're read once.
     private var episodes: [String: String] = [:]
     /// The song and show heard when the lock screen was last told.
-    private var shownHeard: HeardKey?
+    @Published private var shownHeard: HeardKey?
     /// Pictures for the lock screen being downloaded, or that couldn't be.
     private var lockScreenArtLoading: Set<URL> = []
     private var lockScreenArtFailed: Set<URL> = []
@@ -272,7 +301,7 @@ public final class RadioModel: ObservableObject {
     /// Go live does something: playback isn't live (see `RadioLive`), and the stream is still
     /// coming in. The Mac's rule.
     public var canGoLive: Bool {
-        bufferRange != nil && !streamGaveUp && !live.isLive
+        hasBuffer && !streamGaveUp && !live.isLive
     }
 
     /// Tunes the station in afresh: what was held ended with the stream.
@@ -613,7 +642,7 @@ public final class RadioModel: ObservableObject {
         if let station = currentStation { wantShows([station.url]) }
         let heard = HeardKey(song: heardSong?.id, show: heardShow?.start_ms)
         let changedHeard = heard != shownHeard
-        shownHeard = heard
+        if changedHeard { shownHeard = heard }
         if changedTitle || changedHeard || isLive != oldLive { updateNowPlaying() }
     }
 

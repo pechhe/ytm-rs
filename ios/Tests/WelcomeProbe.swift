@@ -78,6 +78,24 @@ struct WelcomeProbe {
         check(still.shortest + still.leaving <= 0.5, "Reduce Motion is short")
         check(abs(t.shortest + t.leaving - 2.6) < 0.0001, "holds through the last chord")
 
+        // Opening frame prefetch window: bounded lead, clamps at the last frame, never
+        // skips ahead of the playhead, and evicts everything behind the displayed frame.
+        let win = OpeningFrameWindow(frameCount: 156, lead: 3)
+        check(win.clamped(-2) == 0 && win.clamped(200) == 155, "clamps to valid frames")
+        check(win.prefetchRange(for: 0) == 0...3, "prefetches lead frames from start")
+        check(win.prefetchRange(for: 154) == 154...155, "prefetch stops at last frame")
+        check(win.displayIndex(for: 10, ready: [8, 9, 10, 11]) == 10, "picks exact frame when ready")
+        check(win.displayIndex(for: 10, ready: [8, 9, 11, 12]) == 9, "falls back to nearest earlier frame, never skips ahead")
+        check(win.displayIndex(for: 10, ready: [11, 12]) == nil, "no earlier frame returns nil")
+        check(win.evictable(displayed: 10, from: [8, 9, 10, 11, 12]) == [8, 9], "evicts frames behind displayed")
+        check(win.nextDecodeIndex(for: 0, ready: []) == 0, "starts decoding at requested frame")
+        check(win.nextDecodeIndex(for: 0, ready: [0, 1]) == 2, "advances to next missing lead frame")
+        check(win.nextDecodeIndex(for: 0, ready: [0, 1, 2, 3]) == nil, "stops once window is filled")
+        check(win.nextDecodeIndex(for: 25, ready: [0, 1]) == 25, "jumps straight to current frame when behind")
+        let stillWin = OpeningFrameWindow(frameCount: 1, lead: 3)
+        check(stillWin.prefetchRange(for: 5) == 0...0, "single-frame still stays at 0")
+        check(OpeningFrameWindow(frameCount: 0, lead: 3).prefetchRange(for: 0) == nil, "empty source has no prefetch")
+
         if failures.isEmpty {
             print("PASS: welcome steps, progress, picks, shows and splash timing")
         } else {

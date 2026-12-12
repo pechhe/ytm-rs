@@ -119,3 +119,49 @@ struct SplashTiming {
         return t >= from + leaving ? nil : max(0, (t - from) / leaving)
     }
 }
+
+/// Bounded prefetch window for animated opening frames: decodes a few frames ahead of the
+/// playhead and evicts frames behind it so peak memory stays small.
+struct OpeningFrameWindow: Equatable {
+    let frameCount: Int
+    let lead: Int
+
+    init(frameCount: Int, lead: Int = 1) {
+        self.frameCount = max(0, frameCount)
+        self.lead = max(0, lead)
+    }
+
+    /// Clamped frame index for `requested`, or nil when the source has no frames.
+    func clamped(_ requested: Int) -> Int? {
+        guard frameCount > 0 else { return nil }
+        return min(frameCount - 1, max(0, requested))
+    }
+
+    /// Frame indices to decode around `requested` (`target...min(last, target + lead)`).
+    func prefetchRange(for requested: Int) -> ClosedRange<Int>? {
+        guard let target = clamped(requested) else { return nil }
+        return target...min(frameCount - 1, target + lead)
+    }
+
+    /// Next single frame index to decode for `requested`: the earliest missing index in
+    /// `prefetchRange(for: requested)`. When decoding falls behind, this skips straight to
+    /// `clamped(requested)` instead of queuing stale frames.
+    func nextDecodeIndex(for requested: Int, ready: Set<Int>) -> Int? {
+        guard let range = prefetchRange(for: requested) else { return nil }
+        return range.first { !ready.contains($0) }
+    }
+
+    /// Best already-decoded frame index for `requested`: the exact frame if ready, else the
+    /// nearest earlier decoded frame (never skipping ahead).
+    func displayIndex(for requested: Int, ready: Set<Int>) -> Int? {
+        guard let target = clamped(requested) else { return nil }
+        if ready.contains(target) { return target }
+        return ready.filter { $0 <= target }.max()
+    }
+
+    /// Cached frame indices behind `displayed` that can be released immediately.
+    func evictable(displayed: Int?, from cached: Set<Int>) -> Set<Int> {
+        guard let displayed else { return [] }
+        return cached.filter { $0 < displayed }
+    }
+}

@@ -277,13 +277,14 @@ struct ProblemText: View {
 /// before the stream has any audio held, or once it has given up and played out.
 struct LiveMark: View {
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var radioClock: RadioClock
 
     var body: some View {
         if radio.needsRetry {
             EmptyView()
         } else if radio.isPaused {
             Text("Paused").foregroundStyle(.secondary)
-        } else if radio.bufferRange == nil {
+        } else if !radio.hasBuffer {
             EmptyView()
         } else if radio.isLive {
             HStack(spacing: 3) {
@@ -291,7 +292,7 @@ struct LiveMark: View {
                 Text("Live").fontWeight(.semibold).foregroundStyle(.red)
             }
         } else {
-            Text(verbatim: "−" + PlayerProgress.time(radio.behindLive))
+            Text(verbatim: "−" + PlayerProgress.time(radioClock.behindLive))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
         }
@@ -393,7 +394,7 @@ struct PlayerCard: View {
 /// it is there.
 struct PlayerProgress: View {
     @EnvironmentObject private var clock: PlaybackClock
-    @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var radioClock: RadioClock
     @EnvironmentObject private var handoff: HandoffModel
     let playing: Playing
 
@@ -402,10 +403,10 @@ struct PlayerProgress: View {
         case .song:
             Self.line(position: clock.positionSecs, duration: clock.durationSecs)
         case .radio:
-            let held = radio.bufferRange.map { Double($0.upperBound - $0.lowerBound) / 1000 } ?? 0
+            let held = radioClock.bufferRange.map { Double($0.upperBound - $0.lowerBound) / 1000 } ?? 0
             // Drawn steadied (full while live), gliding between readings; a seek, going live
             // or a new station goes there at once.
-            let drawn = radio.shown
+            let drawn = radioClock.shown
             HStack(spacing: 10) {
                 Text(verbatim: held > 0 ? "−" + Self.time(held) : "")
                 CometProgress(fraction: drawn.map { $0.ratio($0.position) } ?? 0)

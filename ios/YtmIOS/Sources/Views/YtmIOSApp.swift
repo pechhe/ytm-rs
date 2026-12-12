@@ -25,6 +25,7 @@ struct YtmIOSApp: App {
                 .environmentObject(OfflineDownloadManager.shared)
                 .environmentObject(OnDemandRadioPlayer.shared)
                 .environmentObject(radio)
+                .environmentObject(radio.clock)
                 .environmentObject(handoff)
                 .environmentObject(alerts)
                 .onChange(of: scenePhase, initial: true) { old, phase in

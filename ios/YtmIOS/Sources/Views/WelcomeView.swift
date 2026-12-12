@@ -37,11 +37,35 @@ private struct SectionSymbol: UIViewRepresentable {
             NSValue(cgRect: CGRect(x: CGFloat(frame % 8) / 8, y: CGFloat(frame / 8) / 6,
                                    width: 1.0 / 8, height: 1.0 / 6))
         }
+        private static let cache: NSCache<NSString, CGImage> = {
+            let c = NSCache<NSString, CGImage>()
+            c.countLimit = 8
+            c.totalCostLimit = 36 * 1024 * 1024
+            return c
+        }()
+
+        private var loadedAsset: String?
+        private var decodeTask: Task<Void, Never>?
+        private var animatedForWindow = false
+        var reduceMotion = false {
+            didSet {
+                if reduceMotion { layer.removeAnimation(forKey: "entrance") }
+            }
+        }
+
+        deinit { decodeTask?.cancel() }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             layer.removeAnimation(forKey: "entrance")
-            guard window != nil, !UIAccessibility.isReduceMotionEnabled else { return }
+            animatedForWindow = false
+            playEntranceIfReady()
+        }
+
+        private func playEntranceIfReady() {
+            guard window != nil, layer.contents != nil, !animatedForWindow,
+                  !reduceMotion, !UIAccessibility.isReduceMotionEnabled else { return }
+            animatedForWindow = true
             let entrance = CAKeyframeAnimation(keyPath: "contentsRect")
             entrance.values = Self.cells
             entrance.calculationMode = .discrete
@@ -50,23 +74,48 @@ private struct SectionSymbol: UIViewRepresentable {
         }
 
         func load(_ asset: String) {
-            guard let url = Comet.url(asset + "-entrance", "webp") else { return }
-            layer.contents = UIImage(contentsOfFile: url.path)?.cgImage
+            guard loadedAsset != asset else { return }
+            loadedAsset = asset
+            layer.removeAnimation(forKey: "entrance")
+            animatedForWindow = false
+            decodeTask?.cancel()
             layer.contentsRect = Self.cells[47].cgRectValue
             isOpaque = false
+            let key = asset as NSString
+            if let cached = Self.cache.object(forKey: key) {
+                layer.contents = cached
+                playEntranceIfReady()
+                return
+            }
+            layer.contents = nil
+            guard let url = Comet.url(asset + "-entrance", "webp") else { return }
+            decodeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+                let decodeOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, decodeOptions),
+                      !Task.isCancelled else { return }
+                let cost = cg.bytesPerRow * cg.height
+                await MainActor.run { [weak self] in
+                    Self.cache.setObject(cg, forKey: asset as NSString, cost: cost)
+                    guard let self, self.loadedAsset == asset else { return }
+                    self.layer.contents = cg
+                    self.playEntranceIfReady()
+                }
+            }
         }
     }
 
     func makeUIView(context: Context) -> SymbolView {
         let view = SymbolView()
+        view.reduceMotion = context.environment.accessibilityReduceMotion
         view.load(asset)
         return view
     }
 
     func updateUIView(_ view: SymbolView, context: Context) {
-        if context.environment.accessibilityReduceMotion {
-            view.layer.removeAnimation(forKey: "entrance")
-        }
+        view.reduceMotion = context.environment.accessibilityReduceMotion
+        view.load(asset)
     }
 }
 
@@ -236,7 +285,7 @@ private struct SplashView: View {
     let done: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(Comet.retro) private var retro = true
-    @State private var source: CGImageSource?
+    @State private var buffer = OpeningFrameBuffer()
     @State private var start = Date.now
     @State private var tappedAt: Double?
     @State private var audio: AVAudioPlayer?
@@ -258,10 +307,9 @@ private struct SplashView: View {
             ZStack {
                 if retro {
                     Color(red: 4 / 255, green: 3 / 255, blue: 9 / 255).ignoresSafeArea()
-                    if let source {
+                    if let frame = buffer.frame(at: Int(t * 60)) {
                         GeometryReader { geo in
-                            let last = CGImageSourceGetCount(source) - 1
-                            OpeningFrame(source: source, index: min(last, Int(t * 60)))
+                            OpeningFrame(image: frame)
                                 .equatable()
                                 .opacity(logo)
                                 .frame(width: min(geo.size.width * 1.22, geo.size.height * 1.6, 1080))
@@ -279,13 +327,18 @@ private struct SplashView: View {
         .onAppear {
             if retro {
                 let animation = reduceMotion ? nil : Comet.url(Comet.opening, "webp")
-                source = (animation ?? Comet.url("Still", "jpg")).flatMap { CGImageSourceCreateWithURL($0 as CFURL, nil) }
+                if let url = animation ?? Comet.url("Still", "jpg") {
+                    buffer.start(url: url)
+                }
             }
             start = .now
             if UserDefaults.standard.bool(forKey: Comet.sound) { audio = Comet.chime() }
             if !retro && audio == nil { done() }
         }
-        .onDisappear { audio?.stop() }
+        .onDisappear {
+            audio?.stop()
+            buffer.stop()
+        }
         .allowsHitTesting(retro)
         .accessibilityHidden(!retro)
         .contentShape(Rectangle())
@@ -300,18 +353,97 @@ private struct SplashView: View {
     }
 }
 
+/// Decodes opening animation frames off the main thread in a small sliding window,
+/// keeping `kCGImageSourceShouldCache` off on the source so CoreGraphics never retains all
+/// frames, and bounding work to at most one in-flight decode job at a time.
+@MainActor
+private final class OpeningFrameBuffer {
+    // Keep ImageIO's non-Sendable source on one executor, away from SwiftUI.
+    private actor Decoder {
+        private let source: CGImageSource
+        let count: Int
+
+        init?(url: URL) {
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, options) else { return nil }
+            count = CGImageSourceGetCount(src)
+            source = src
+        }
+
+        func decode(_ index: Int) -> CGImage? {
+            let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            return CGImageSourceCreateImageAtIndex(source, index, options)
+        }
+    }
+
+    private var source: Decoder?
+    private var window = OpeningFrameWindow(frameCount: 0)
+    private var decoded: [Int: CGImage] = [:]
+    private var inFlight = false
+    private var latestRequested = 0
+    private var lastDisplayed: (index: Int, image: CGImage)?
+
+    func start(url: URL) {
+        stop()
+        guard let decoder = Decoder(url: url) else { return }
+        source = decoder
+        window = OpeningFrameWindow(frameCount: decoder.count)
+        kickDecode()
+    }
+
+    func frame(at requested: Int) -> CGImage? {
+        guard source != nil, let clamped = window.clamped(requested) else { return nil }
+        latestRequested = clamped
+        let ready = Set(decoded.keys)
+        var shown = lastDisplayed?.image
+        if let idx = window.displayIndex(for: clamped, ready: ready), let img = decoded[idx] {
+            lastDisplayed = (idx, img)
+            shown = img
+            for old in window.evictable(displayed: idx, from: ready) {
+                decoded.removeValue(forKey: old)
+            }
+        }
+        kickDecode()
+        return shown
+    }
+
+    func stop() {
+        source = nil
+        window = OpeningFrameWindow(frameCount: 0)
+        decoded.removeAll()
+        inFlight = false
+        latestRequested = 0
+        lastDisplayed = nil
+    }
+
+    private func kickDecode() {
+        guard !inFlight, let src = source,
+              let idx = window.nextDecodeIndex(for: latestRequested, ready: Set(decoded.keys))
+        else { return }
+        inFlight = true
+        Task(priority: .userInitiated) { [weak self] in
+            let image = await src.decode(idx)
+            guard let self, self.source === src else { return }
+            self.inFlight = false
+            // Don't spin on a bad frame. The next display tick advances the playhead.
+            guard let image else { return }
+            if idx >= (self.lastDisplayed?.index ?? 0) {
+                self.decoded[idx] = image
+            }
+            self.kickDecode()
+        }
+    }
+}
+
 private struct OpeningFrame: View, Equatable {
-    let source: CGImageSource
-    let index: Int
+    let image: CGImage
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.index == rhs.index && lhs.source === rhs.source
+        lhs.image === rhs.image
     }
 
     var body: some View {
-        if let frame = CGImageSourceCreateImageAtIndex(source, index, nil) {
-            Image(decorative: frame, scale: 1).resizable().scaledToFit()
-        }
+        Image(decorative: image, scale: 1).resizable().scaledToFit()
     }
 }
 

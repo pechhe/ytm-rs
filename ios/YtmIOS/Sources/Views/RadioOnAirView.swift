@@ -15,7 +15,7 @@ struct RadioOnAirView: View {
             LazyVStack(alignment: .leading, spacing: 22) {
                 if let station = radio.currentStation {
                     hero(station)
-                    if radio.bufferRange != nil {
+                    if radio.hasBuffer {
                         RewindBar()
                     }
                     RadioTransport()
@@ -256,7 +256,7 @@ struct RadioTransport: View {
                 Image(systemName: "gobackward.30").font(.title2).frame(width: 44, height: 44)
             }
             .accessibilityLabel("Back 30 seconds")
-            .disabled(radio.bufferRange == nil)
+            .disabled(!radio.hasBuffer)
             Spacer()
             Button { radio.playPause() } label: {
                 Image(systemName: radio.needsRetry ? "arrow.clockwise.circle.fill" : radio.isPaused ? "play.circle.fill" : "pause.circle.fill")
@@ -339,24 +339,25 @@ struct ResultCard: View {
 /// a dot for each song heard; drag or tap to go back.
 struct RewindBar: View {
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var radioClock: RadioClock
     /// Where the bar is being dragged to, in ms since the epoch.
     @State private var scrub: Int64?
 
     var body: some View {
-        if let range = radio.bufferRange {
+        if let range = radioClock.bufferRange {
             // Drawn steadied; said as read.
-            let live = radio.shown?.live ?? range.upperBound
+            let live = radioClock.shown?.live ?? range.upperBound
             let oldest = range.lowerBound
             let start = live - RadioFormat.holdsMs
-            let position = scrub ?? radio.shown?.position ?? radio.position ?? live
+            let position = scrub ?? radioClock.shown?.position ?? radioClock.position ?? live
             VStack(spacing: 8) {
                 GeometryReader { geo in
                     let w = geo.size.width
                     // `Shown.ago`: three hours back from the steadied live end, so the playhead
                     // only goes forward as it plays.
-                    let x = { (ms: Int64) in w * CGFloat(1 - Double(min(RadioFormat.holdsMs, max(0, radio.shown?.ago(ms) ?? live - ms))) / Double(RadioFormat.holdsMs)) }
+                    let x = { (ms: Int64) in w * CGFloat(1 - Double(min(RadioFormat.holdsMs, max(0, radioClock.shown?.ago(ms) ?? live - ms))) / Double(RadioFormat.holdsMs)) }
                     let at = { (px: CGFloat) in max(oldest, min(live, start + Int64(Double(min(w, max(0, px)) / w) * Double(RadioFormat.holdsMs)))) }
-                    let heldX = x(radio.shown?.from ?? oldest)
+                    let heldX = x(radioClock.shown?.from ?? oldest)
                     let px = x(position)
                     ZStack(alignment: .leading) {
                         Path { p in

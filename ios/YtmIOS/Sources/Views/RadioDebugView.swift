@@ -6,6 +6,7 @@ import SwiftUI
 /// Debug builds only, via --radio-debug. This is a probe, not the Radio screen.
 struct RadioDebugView: View {
     @EnvironmentObject private var radio: RadioModel
+    @EnvironmentObject private var radioClock: RadioClock
     @State private var report: [String] = []
 
     var body: some View {
@@ -20,8 +21,8 @@ struct RadioDebugView: View {
                     Text(verbatim: radio.currentStation?.name ?? String(localized: "No station selected"))
                     Text(verbatim: radio.nowPlaying ?? String(localized: "No stream title"))
                     Text(verbatim: healthDescription)
-                    Text("\(playbackStatus) · \(seconds(radio.behindLive)) s behind")
-                    if let r = radio.bufferRange {
+                    Text("\(playbackStatus) · \(seconds(radioClock.behindLive)) s behind")
+                    if let r = radioClock.bufferRange {
                         Text("\(seconds(Double(r.upperBound - r.lowerBound) / 1_000)) s buffered")
                     }
                     Button("Back 30 seconds") { radio.rewind() }
