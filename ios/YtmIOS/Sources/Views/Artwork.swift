@@ -2,30 +2,6 @@ import ImageIO
 import SwiftUI
 import UIKit
 
-/// Song and playlist covers: where to fetch them at the size they're drawn.
-enum Artwork {
-    /// `url` asking Google's image CDN for a `px` square (`=w120-h120-l90-rj` and
-    /// `=s88-c-k…` suffixes), as the desktop app's `model::sized` does. Lists hand out
-    /// 60–120 px covers, which blur at Now Playing's size. Others stay as they are.
-    static func sized(_ url: String, px: Int) -> String {
-        guard url.contains("googleusercontent.com") || url.contains("ggpht.com"),
-              let eq = url.lastIndex(of: "=")
-        else { return url }
-        let opts = url[url.index(after: eq)...].split(separator: "-").map(String.init)
-        // A square that asked to be cropped to fill keeps that, or it comes back its own shape.
-        let crop = opts.contains("p") || opts.contains("c")
-        return "\(url[..<eq])=w\(px)-h\(px)\(crop ? "-p" : "")-l90-rj"
-    }
-
-    static func url(_ string: String?, px: Int) -> URL? {
-        guard let string, !string.isEmpty else { return nil }
-        return URL(string: sized(string, px: px))
-    }
-
-    /// Now Playing's cover, in pixels.
-    static let nowPlayingPx = 900
-}
-
 /// Downloaded covers, kept in memory and cropped square, each fetched once however many
 /// rows ask. Downloads outlive the view that asked, so a row scrolled away and back
 /// doesn't start again (AsyncImage cancels its load as a List recycles the row, and
@@ -72,10 +48,10 @@ final class ArtworkLoader {
     func image(_ url: URL) async -> UIImage? {
         if let hit = cached(url) { return hit }
         if let task = loading[url] { return await task.value }
+        let artwork = OfflineDownloadManager.shared.artwork
         let task = Task<UIImage?, Never>.detached(priority: .userInitiated) {
-            guard let (data, response) = try? await URLSession.shared.data(from: url),
-                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                  let image = Self.decodeDownsampled(data, maxPixelSize: 1024)
+            guard let data = await artwork.data(for: url),
+                  let image = Self.decodeDownsampled(data, maxPixelSize: Artwork.pixelLimit(url))
             else { return nil }
             let sq = Self.squared(image)
             return sq.preparingForDisplay() ?? sq

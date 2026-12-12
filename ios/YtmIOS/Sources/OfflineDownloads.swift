@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Network
 import SwiftUI
 
 /// One downloaded audio track stored locally on the iPhone for offline playback.
@@ -31,6 +32,38 @@ private struct DownloadsIndex: Codable {
     var collections: [String: DownloadedCollectionMeta] = [:]
 }
 
+/// A quality-selected rendition can be advertised but unavailable or undecodable.
+/// Only retry media failures; cancellation and local file errors must propagate.
+@MainActor
+func downloadPlayableAudio(
+    preferred: URL,
+    fallback: () async throws -> URL,
+    save: (URL) async throws -> Bool
+) async throws -> Bool {
+    try Task.checkCancellation()
+    do {
+        if try await save(preferred) { return true }
+    } catch let error as AVError {
+        switch error.code {
+        case .fileFormatNotRecognized, .fileFailedToParse, .decodeFailed, .decoderNotFound,
+             .failedToParse, .formatUnsupported, .noLongerPlayable: break
+        default: throw error
+        }
+    } catch let error as URLError {
+        switch error.code {
+        case .badServerResponse, .cannotDecodeContentData, .cannotDecodeRawData,
+             .cannotParseResponse, .resourceUnavailable, .timedOut, .networkConnectionLost: break
+        default: throw error
+        }
+    }
+    try Task.checkCancellation()
+    let alternate = try await fallback()
+    try Task.checkCancellation()
+    guard alternate != preferred else { return false }
+    return try await save(alternate)
+}
+
+#if os(iOS)
 /// Native iOS Offline Download Manager: downloads YouTube Music audio files to
 /// Application Support/ytm-rs/downloads so songs, playlists, and albums play cleanly offline.
 @MainActor
@@ -47,6 +80,9 @@ public final class OfflineDownloadManager: ObservableObject {
         didSet { UserDefaults.standard.set(autoDownloadListenLater, forKey: "autoDownloadListenLater") }
     }
 
+    let artwork: OfflineArtwork
+    private let pathMonitor = NWPathMonitor()
+    private var artworkRevision = 0
     private let dir: URL
     private let indexURL: URL
     private var activeTasks: [String: Task<Void, Never>] = [:]
@@ -59,7 +95,14 @@ public final class OfflineDownloadManager: ObservableObject {
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         self.dir = base
         self.indexURL = base.appendingPathComponent("downloads.json")
+        artwork = OfflineArtwork(directory: base.appendingPathComponent("artwork", isDirectory: true))
         loadIndex()
+        syncArtwork()
+        pathMonitor.pathUpdateHandler = { [artwork] path in
+            let online = path.status == .satisfied
+            Task { await artwork.setOnline(online) }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "ytm.downloads.artwork"))
     }
 
     public func isDownloaded(_ videoId: String) -> Bool {
@@ -233,64 +276,68 @@ public final class OfflineDownloadManager: ObservableObject {
 
     private func performSingleDownload(track: TrackInputDTO, client: YTMClient) async -> Bool {
         do {
-            let streamURL = try await client.streamURL(videoId: track.video_id)
-            let (data, response) = try await URLSession.shared.data(from: streamURL)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                return false
+            let preferred = try await client.downloadURL(videoId: track.video_id, quality: DownloadQuality.current)
+            return try await downloadPlayableAudio(preferred: preferred, fallback: {
+                try await client.streamURL(videoId: track.video_id)
+            }) { url in
+                try await self.saveDownload(track: track, streamURL: url)
             }
-            let mime = (response.mimeType ?? "").lowercased()
-            let isM3U8 = mime.contains("mpegurl")
-                || streamURL.absoluteString.lowercased().contains(".m3u8")
-                || data.starts(with: Data("#EXTM3U".utf8))
-
-            let safeId = track.video_id.replacingOccurrences(of: "/", with: "_")
-            let dest: URL
-            let filename: String
-
-            if isM3U8 {
-                guard let playlistText = String(data: data, encoding: .utf8) else { return false }
-                let (assembled, ext) = try await downloadHlsAudio(manifest: playlistText, baseURL: streamURL)
-                guard assembled.count >= 16_384 else { return false }
-                filename = "\(safeId).\(ext)"
-                dest = dir.appendingPathComponent(filename)
-                try? FileManager.default.removeItem(at: dest)
-                try assembled.write(to: dest, options: .atomic)
-            } else {
-                guard data.count >= 16_384, !mime.contains("webm") else { return false }
-                let ext: String = mime.contains("mpeg") ? "mp3" : "m4a"
-                filename = "\(safeId).\(ext)"
-                dest = dir.appendingPathComponent(filename)
-                try? FileManager.default.removeItem(at: dest)
-                try data.write(to: dest, options: .atomic)
-            }
-
-            let asset = AVURLAsset(url: dest)
-            let playable = (try? await asset.load(.isPlayable)) ?? false
-            guard playable else {
-                try? FileManager.default.removeItem(at: dest)
-                return false
-            }
-
-            let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
-            let meta = DownloadedTrackMeta(
-                videoId: track.video_id,
-                filename: filename,
-                title: track.title,
-                artist: track.artist,
-                album: track.album,
-                artURL: track.art_url,
-                durationSecs: track.duration_secs,
-                byteSize: size,
-                downloadedAt: Int64(Date().timeIntervalSince1970)
-            )
-            tracks[track.video_id] = meta
-            downloadedIds.insert(track.video_id)
-            recomputeTotalBytes()
-            saveIndex()
-            return true
         } catch {
             return false
         }
+    }
+
+    private func saveDownload(track: TrackInputDTO, streamURL: URL) async throws -> Bool {
+        let (data, response) = try await URLSession.shared.data(from: streamURL)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            return false
+        }
+        let mime = (response.mimeType ?? "").lowercased()
+        let isM3U8 = mime.contains("mpegurl")
+            || streamURL.absoluteString.lowercased().contains(".m3u8")
+            || data.starts(with: Data("#EXTM3U".utf8))
+
+        let safeId = track.video_id.replacingOccurrences(of: "/", with: "_")
+        let audio: Data
+        let ext: String
+        if isM3U8 {
+            guard let playlistText = String(data: data, encoding: .utf8) else { return false }
+            (audio, ext) = try await downloadHlsAudio(manifest: playlistText, baseURL: streamURL)
+        } else {
+            guard !mime.contains("webm") else { return false }
+            audio = data
+            ext = mime.contains("mpeg") ? "mp3" : "m4a"
+        }
+        guard audio.count >= 16_384 else { return false }
+        try Task.checkCancellation()
+        let filename = "\(safeId).\(ext)"
+        let dest = dir.appendingPathComponent(filename)
+        try audio.write(to: dest, options: .atomic)
+
+        var saved = false
+        defer { if !saved { try? FileManager.default.removeItem(at: dest) } }
+        let playable = try await AVURLAsset(url: dest).load(.isPlayable)
+        try Task.checkCancellation()
+        guard playable else { return false }
+
+        let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+        let meta = DownloadedTrackMeta(
+            videoId: track.video_id,
+            filename: filename,
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            artURL: track.art_url,
+            durationSecs: track.duration_secs,
+            byteSize: size,
+            downloadedAt: Int64(Date().timeIntervalSince1970)
+        )
+        tracks[track.video_id] = meta
+        downloadedIds.insert(track.video_id)
+        recomputeTotalBytes()
+        saveIndex()
+        saved = true
+        return true
     }
 
     private func loadIndex() {
@@ -441,7 +488,16 @@ public final class OfflineDownloadManager: ObservableObject {
         totalBytes = tracks.values.reduce(0) { $0 + $1.byteSize }
     }
 
+    private func syncArtwork() {
+        artworkRevision += 1
+        let addresses = tracks.values.map(\.artURL) + collections.values.map(\.artURL)
+        Task(priority: .utility) { [artwork, artworkRevision] in
+            await artwork.sync(addresses, revision: artworkRevision)
+        }
+    }
+
     private func saveIndex() {
+        syncArtwork()
         let idx = DownloadsIndex(tracks: tracks, collections: collections)
         if let data = try? JSONEncoder().encode(idx) {
             try? data.write(to: indexURL, options: .atomic)
@@ -467,3 +523,4 @@ struct DownloadedBadge: View {
             .accessibilityLabel("Downloaded")
     }
 }
+#endif

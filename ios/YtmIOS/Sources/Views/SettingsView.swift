@@ -10,6 +10,7 @@ struct SettingsView: View {
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var welcome: WelcomeModel
 
+    @AppStorage(DownloadQuality.key) private var downloadQuality = DownloadQuality.best
     @State private var showingSignIn = false
     @State private var showingTakeoutCsv = false
     @State private var showingTakeoutJson = false
@@ -26,6 +27,23 @@ struct SettingsView: View {
 
                 Section("Appearance") {
                     CometPreferences()
+                }
+
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    Section {
+                        Picker("Download Quality", selection: $downloadQuality) {
+                            Text("Data saver (~48 kbps)").tag(DownloadQuality.saver)
+                            Text("Standard (~128 kbps)").tag(DownloadQuality.standard)
+                            Text("High (~256 kbps)").tag(DownloadQuality.high)
+                            Text("Best available").tag(DownloadQuality.best)
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    } header: {
+                        Text("Download Quality")
+                    } footer: {
+                        Text("New downloads use the closest available quality. Existing downloads and streaming are unchanged.")
+                    }
                 }
 
                 Section("YouTube Music") {

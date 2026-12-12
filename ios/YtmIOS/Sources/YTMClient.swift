@@ -659,6 +659,10 @@ public final class YTMClient: ObservableObject {
     }
     #endif
 
+    func downloadURL(videoId: String, quality: DownloadQuality) async throws -> URL {
+        try await api.audioURL(videoId: videoId, download: quality)
+    }
+
     /// Where a song's audio plays from.
     public func streamURL(videoId: String) async throws -> URL {
         try await api.audioURL(videoId: videoId)

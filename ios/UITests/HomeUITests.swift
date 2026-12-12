@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 /// Home, and Library with Smart Playlists in it, from screenshot runs' fixtures (signed out,
 /// Home's shelves seeded), on any simulator with iOS 26.1 or later (the compact bar).
@@ -92,15 +93,44 @@ final class HomeUITests: XCTestCase {
         XCTAssert(warmUp.waitForExistence(timeout: 10), "no Warm-up card")
         XCTAssert(reveal(warmUp, in: app), "the Warm-up card isn't reachable")
         warmUp.tap()
-        XCTAssert(app.navigationBars["Warm-up"].waitForExistence(timeout: 5), "the card doesn't open its playlist")
-        app.navigationBars["Warm-up"].buttons.firstMatch.tap()
+        XCTAssert(app.navigationBars.staticTexts["Warm-up"].waitForExistence(timeout: 5), "the card doesn't open its playlist")
+        app.navigationBars.buttons["Home"].tap()
         XCTAssert(app.navigationBars["Home"].waitForExistence(timeout: 5), "no way back to Home")
 
         app.buttons["Account and Settings"].tap()
         XCTAssert(app.navigationBars["Settings"].waitForExistence(timeout: 5), "Settings doesn't open")
         let export = app.buttons["Export Sync Snapshot"]
-        XCTAssert(export.waitForExistence(timeout: 5) || reveal(export, in: app), "no Export Sync Snapshot")
-        XCTAssert(app.buttons["Import Mac Sync Snapshot"].exists, "no Import Mac Sync Snapshot")
+        XCTAssert(reveal(export, in: app), "no Export Sync Snapshot")
+        XCTAssert(reveal(app.buttons["Import Mac Sync Snapshot"], in: app), "no Import Mac Sync Snapshot")
+    }
+
+    @MainActor
+    func testDownloadQualityPersistsAcrossLaunches() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "Download Quality is an iPhone setting")
+        func openSettings() -> XCUIApplication {
+            let app = launchHome()
+            app.buttons["Account and Settings"].tap()
+            XCTAssert(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+            XCTAssert(app.buttons["Best available"].waitForExistence(timeout: 5))
+            return app
+        }
+        var app = openSettings()
+        XCTAssert(app.buttons["Best available"].isSelected)
+        for name in ["Data saver (~48 kbps)", "Standard (~128 kbps)", "High (~256 kbps)", "Best available"] {
+            XCTAssert(app.buttons[name].isHittable, name)
+        }
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Download Quality"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        app.buttons["Data saver (~48 kbps)"].tap()
+        XCTAssert(app.buttons["Data saver (~48 kbps)"].isSelected)
+        app.terminate()
+        app = openSettings()
+        XCTAssert(app.buttons["Data saver (~48 kbps)"].isSelected)
+        app.buttons["Best available"].tap()
+        XCTAssert(app.buttons["Best available"].isSelected)
     }
 
     func testLibraryDownloadFilterIsSeparateFromCategories() {

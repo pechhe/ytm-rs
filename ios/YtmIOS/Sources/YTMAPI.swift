@@ -1,6 +1,113 @@
 import CryptoKit
 import Foundation
 
+enum DownloadQuality: String, Sendable {
+    case saver, standard, high, best
+
+    static let key = "downloadQuality"
+    static var current: Self {
+        UserDefaults.standard.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .best
+    }
+
+    var target: Int? {
+        switch self {
+        case .saver: 48_000
+        case .standard: 128_000
+        case .high: 256_000
+        case .best: nil
+        }
+    }
+
+    func prefers(_ rate: Int?, over other: Int?) -> Bool {
+        guard let rate else { return false }
+        guard let other else { return true }
+        if let target {
+            let a = abs(rate - target), b = abs(other - target)
+            if a != b { return a < b }
+        }
+        return rate > other
+    }
+}
+
+struct DownloadAudio {
+    let url: URL
+    let rate: Int?
+
+    // The service's AAC tiers, only when the manifest or format lacks a measured rate.
+    private static func nominalRate(_ itag: Int?) -> Int? {
+        switch itag {
+        case 139, 233: DownloadQuality.saver.target
+        case 140, 234: DownloadQuality.standard.target
+        case 141: DownloadQuality.high.target
+        default: nil
+        }
+    }
+
+    private static func validURL(_ raw: String?, relativeTo base: URL? = nil) -> URL? {
+        guard let raw, !raw.isEmpty, let url = URL(string: raw, relativeTo: base)?.absoluteURL,
+              url.scheme == "https", url.host != nil else { return nil }
+        return url
+    }
+
+    static func select(_ data: [String: Any], quality: DownloadQuality,
+                       hls: [DownloadAudio], player: WebMusicSolver.PlayerInfo? = nil) async -> DownloadAudio? {
+        var best = hls.max { quality.prefers($1.rate, over: $0.rate) }
+        let formats = (data["adaptiveFormats"] as? [[String: Any]] ?? []) + (data["formats"] as? [[String: Any]] ?? [])
+        for format in formats {
+            let mime = (format["mimeType"] as? String ?? "").lowercased()
+            let itag = format["itag"] as? Int
+            guard mime.hasPrefix("audio/mp4") || mime.hasPrefix("audio/aac") || mime.hasPrefix("audio/mpeg")
+                    || (mime.isEmpty && nominalRate(itag) != nil),
+                  !mime.contains("codecs") || mime.contains("mp4a") || mime.contains("mp3") else { continue }
+            let rate = [format["averageBitrate"], format["bitrate"]].compactMap { $0 as? Int }.first { $0 > 0 }
+                ?? nominalRate(itag)
+            guard best == nil || quality.prefers(rate, over: best?.rate) else { continue }
+            let raw: String?
+            if let player {
+                raw = try? await WebMusicSolver.shared.resolveFormatURL(format, player: player)?.absoluteString
+            } else {
+                raw = format["url"] as? String
+            }
+            if let url = validURL(raw) { best = DownloadAudio(url: url, rate: rate) }
+        }
+        return best
+    }
+
+    static func renditions(_ text: String, base: URL) -> [DownloadAudio] {
+        var result = [DownloadAudio]()
+        var variant: [String: String]?
+        for line in text.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces) }) {
+            if line.hasPrefix("#EXT-X-MEDIA:") || line.hasPrefix("#EXT-X-STREAM-INF:") {
+                var fields = [String: String]()
+                // Quoted URI, NAME and CODECS values can themselves contain commas.
+                for match in line.matches(of: #/([A-Z0-9-]+)=("[^"]*"|[^,]*)/#) {
+                    fields[String(match.1)] = match.2.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                }
+                if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                    variant = fields
+                } else if fields["TYPE"] == "AUDIO", let url = validURL(fields["URI"], relativeTo: base) {
+                    let rate = nominalRate(fields["GROUP-ID"].flatMap(Int.init))
+                    let audio = DownloadAudio(url: url, rate: rate)
+                    if fields["DEFAULT"] == "YES" { result.insert(audio, at: 0) }
+                    else { result.append(audio) }
+                }
+            } else if !line.isEmpty && !line.hasPrefix("#"), let fields = variant {
+                variant = nil
+                // A video variant's BANDWIDTH includes video; never attribute it to its AUDIO group.
+                guard fields["RESOLUTION"] == nil, fields["VIDEO"] == nil,
+                      let codecs = fields["CODECS"]?.lowercased(), codecs.hasPrefix("mp4a"), !codecs.contains(","),
+                      let url = validURL(line, relativeTo: base) else { continue }
+                let rate = [fields["AVERAGE-BANDWIDTH"], fields["BANDWIDTH"]].compactMap { $0.flatMap(Int.init) }.first { $0 > 0 }
+                result.append(DownloadAudio(url: url, rate: rate))
+            }
+        }
+        if result.isEmpty && text.contains("#EXTINF:") {
+            return [DownloadAudio(url: base, rate: nil)]
+        }
+        return result
+    }
+}
+
 /// YouTube Music's InnerTube API, as the Mac app talks to it (`src/webmusic.rs`,
 /// `src/ytmapi.rs`, `src/innertube.rs`): signed-in web requests, every page of a library
 /// list, and audio as HLS from the visionOS player, which AVPlayer plays as it is.
@@ -687,6 +794,10 @@ public final class YTMAPI: @unchecked Sendable {
     /// age-restricted tracks, and Premium-only tracks fall back seamlessly to authenticated
     /// visionOS, iOS Music, and Web Music players (supporting both HLS and direct AAC streams).
     public func audioURL(videoId: String) async throws -> URL {
+        try await audioURL(videoId: videoId, download: nil)
+    }
+
+    func audioURL(videoId: String, download quality: DownloadQuality?) async throws -> URL {
         if lock.withLock({ visitorData == nil }) { _ = try? await readPage() }
         let (visitor, hasCookie, webVer) = lock.withLock { (visitorData, cookie != nil, clientVersion) }
         guard let visitor else { throw YTMError.noVisitor }
@@ -696,6 +807,34 @@ public final class YTMAPI: @unchecked Sendable {
             "userAgent": ua, "osName": "visionOS", "osVersion": "26.5.23O471", "hl": "en", "gl": "GB", "visitorData": visitor,
         ]
 
+        var fallback: DownloadAudio?
+        var playlists = [URL: [DownloadAudio]]()
+        func consider(_ json: [String: Any], player: WebMusicSolver.PlayerInfo? = nil) async throws -> URL? {
+            guard let quality else { return try await extractAudioURL(from: json) }
+            try Task.checkCancellation()
+            guard (json["playabilityStatus"] as? [String: Any])?["status"] as? String == "OK",
+                  let sd = json["streamingData"] as? [String: Any] else { return nil }
+            var hls = [DownloadAudio]()
+            if let raw = sd["hlsManifestUrl"] as? String, let master = URL(string: raw), master.scheme == "https" {
+                if let cached = playlists[master] {
+                    hls = cached
+                } else if let (data, response) = try? await session.data(from: master),
+                          let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                    hls = DownloadAudio.renditions(String(decoding: data, as: UTF8.self), base: response.url ?? master)
+                    playlists[master] = hls
+                }
+            }
+            guard let audio = await DownloadAudio.select(sd, quality: quality, hls: hls, player: player),
+                  fallback == nil || quality.prefers(audio.rate, over: fallback?.rate) else { return nil }
+            fallback = audio
+            // Stop at the requested tier (allowing encoder variation), not just the first usable URL.
+            guard let rate = audio.rate else { return nil }
+            if let target = quality.target {
+                return abs(rate - target) <= target / 20 ? audio.url : nil
+            }
+            return rate >= 256_000 ? audio.url : nil
+        }
+
         // 1. Fast path: unauthenticated visionOS (public catalogue)
         var lastReason: String?
         if let json = try? await playerRequest(
@@ -703,9 +842,21 @@ public final class YTMAPI: @unchecked Sendable {
             clientNameHeader: "101", clientVersion: "1.02",
             clientObj: visionClient, userAgent: ua, authenticated: false
         ) {
-            if let url = try await extractAudioURL(from: json) { return url }
+            if let url = try await consider(json) { return url }
             lastReason = (json["playabilityStatus"] as? [String: Any])?["reason"] as? String
         }
+
+        func signedInAudio() async throws -> URL? {
+            guard hasCookie,
+                  let (json, player) = try? await webMusicPlayer(videoId: videoId, visitor: visitor, webVersion: webVer)
+            else { return nil }
+            if quality != nil { return try await consider(json, player: player) }
+            return try? await webMusicSolvedAudioURL(json: json, player: player)
+        }
+
+        // Premium may offer higher quality than the anonymous catalogue.
+        let tryPremiumFirst = quality == .high || quality == .best
+        if tryPremiumFirst, let url = try await signedInAudio() { return url }
 
         // 2. YouTube Videos / Music Videos / Made-for-Kids: IOS_PRODUCER + IOS (no JS solver needed!)
         let iosProdUA = "com.google.ios.youtubeproducer/0.146.1 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
@@ -719,7 +870,7 @@ public final class YTMAPI: @unchecked Sendable {
             videoId: videoId, origin: "https://www.youtube.com",
             clientNameHeader: "92", clientVersion: "0.146.1",
             clientObj: iosProdClient, userAgent: iosProdUA, authenticated: false
-        ), let url = try await extractAudioURL(from: json) {
+        ), let url = try await consider(json) {
             return url
         }
 
@@ -734,24 +885,21 @@ public final class YTMAPI: @unchecked Sendable {
             videoId: videoId, origin: "https://www.youtube.com",
             clientNameHeader: "5", clientVersion: "20.10.4",
             clientObj: iosClient, userAgent: iosUA, authenticated: false
-        ), let url = try await extractAudioURL(from: json) {
+        ), let url = try await consider(json) {
             return url
         }
 
         // 3. Signed-in WEB_REMIX with signatureTimestamp + native JavaScriptCore EJS solver!
         //    Exact same path Mac uses for private YouTube Music uploads, Premium 256 kbps, and restricted tracks.
-        if hasCookie {
-            if let url = try? await webMusicSolvedAudioURL(videoId: videoId, visitor: visitor, webVersion: webVer) {
-                return url
-            }
-        }
+        if !tryPremiumFirst, let url = try await signedInAudio() { return url }
+        if let fallback { return fallback.url }
 
         throw YTMError.unplayable(lastReason ?? "YouTube Music won't play this song.")
     }
 
     /// Signed-in WEB_REMIX player call with `signatureTimestamp` (`sts`) + JavaScriptCore `n`/`sig` solver.
     /// Plays private YouTube Music uploads, Premium tracks, and age/region-restricted videos natively on iOS.
-    private func webMusicSolvedAudioURL(videoId: String, visitor: String, webVersion: String) async throws -> URL? {
+    private func webMusicPlayer(videoId: String, visitor: String, webVersion: String) async throws -> ([String: Any], WebMusicSolver.PlayerInfo)? {
         let player = try await WebMusicSolver.shared.preparePlayer()
         let origin = "https://music.youtube.com"
         let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
@@ -799,6 +947,10 @@ public final class YTMAPI: @unchecked Sendable {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else { return nil }
         let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return (json, player)
+    }
+
+    private func webMusicSolvedAudioURL(json: [String: Any], player: WebMusicSolver.PlayerInfo) async throws -> URL? {
         guard (json["playabilityStatus"] as? [String: Any])?["status"] as? String == "OK" else { return nil }
         guard let sd = json["streamingData"] as? [String: Any] else { return nil }
 
