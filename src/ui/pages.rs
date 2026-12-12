@@ -752,15 +752,14 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     if app.explore.is_none() && app.home.is_some() && !app.loading {
         app.backend.request(crate::backend::Req::Explore(app.preferred_artist_ids()));
     }
-    #[cfg(not(target_os = "macos"))]
-    if super::comet::titles(app) {
+    if !cfg!(target_os = "macos") && super::comet::titles(app) {
         super::comet::mark(ui, super::comet::Mark::Home, tr!("settings-home"), 52.0);
         ui.add_space(10.0);
     }
     let chip_selected = app.home.as_ref().is_some_and(|h| h.chips.iter().any(|c| c.selected));
     let rows = Rows::new(app, now);
 
-    // ---- Part 1: Local shelves (full local control, flat heading hierarchy)
+    // ---- Part 1: Local shelves (flat heading hierarchy on macOS; "Your Music" elsewhere)
     let mut showed_jump_back_in = false;
     if !chip_selected {
         let local_home = app.local_home.clone();
@@ -772,6 +771,9 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 || !lh.recent_uploads.is_empty()
         }) || has_new_albums;
         if has_local {
+            if !cfg!(target_os = "macos") {
+                page_title(ui, crate::tr!("home-your-music"));
+            }
             if let Some(lh) = &local_home {
                 if !lh.jump_back_in.is_empty() {
                     let tracks: Vec<Track> = lh.jump_back_in.iter().map(crate::library_db::TrackRecordExt::to_track).collect();
@@ -779,7 +781,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                     song_grid(ui, &rows, &app.liked, &mut app.actions, "local-jump-back", crate::tr!("home-jump-back-in"), None, &tracks, row_count, false);
                     showed_jump_back_in = true;
                 }
-                if lh.listen_later.len() == 1 {
+                if cfg!(target_os = "macos") && lh.listen_later.len() == 1 {
                     listen_later_single_row(ui, &app.liked, &mut app.actions, &lh.listen_later[0]);
                 } else if !lh.listen_later.is_empty() {
                     let cards: Vec<Card> = lh.listen_later.iter().map(listen_later_home_card).collect();
@@ -815,10 +817,13 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     // ---- Part 2: YouTube Music's recommendation engine + Moods & Charts
+    if !cfg!(target_os = "macos") {
+        page_title(ui, crate::tr!("home-discover"));
+    }
     if let Some(h) = &app.home
         && !h.chips.is_empty()
     {
-        ui.add_space(6.0);
+        ui.add_space(if cfg!(target_os = "macos") { 6.0 } else { 4.0 });
         let g = arrive::group(ui, "home-chips");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
@@ -1019,7 +1024,11 @@ fn listen_later_single_row(
     paint_cover(ui, cover, &card.thumbs, theme::thumb_radius(), 1.0);
     if h > 0.05 {
         ui.painter().rect_filled(cover, theme::thumb_radius(), theme::shade(0.40 * h));
-        widgets::play_triangle(ui, cover.center(), 7.5, Color32::WHITE.gamma_multiply(h));
+        if active == Some(true) {
+            widgets::icon_at(ui, cover.center(), icon::PAUSE, 15.0, Color32::WHITE.gamma_multiply(h));
+        } else {
+            widgets::play_triangle(ui, cover.center(), 7.5, Color32::WHITE.gamma_multiply(h));
+        }
     }
 
     let text_left = cover.right() + 12.0;

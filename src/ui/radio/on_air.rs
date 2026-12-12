@@ -1,7 +1,8 @@
 //! Live: the one page of live radio. Your stations run down the left, each with its own
 //! logo, and a press on one tunes in; the station on fills the right, with the picture of
-//! the show being heard, what there is to do with it, the tape the buffer holds and the
-//! songs heard. Narrow, the stations go across the top instead.
+//! the show being heard, what there is to do with it, a compact rewind (the full tape the
+//! buffer holds behind Timeline) and the songs heard. Narrow, the stations go across the
+//! top instead.
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
 
@@ -16,6 +17,9 @@ const ART: f32 = 152.0;
 const ART_NARROW: f32 = 104.0;
 /// A card narrower than this inside has the smaller art and title.
 const CARD_NARROW: f32 = 480.0;
+/// The compact rewind's row; under this wide, its buttons go on a row of their own.
+const SEEK_H: f32 = 36.0;
+const SEEK_STACKED: f32 = 520.0;
 
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let accent = app.accent_color();
@@ -55,12 +59,15 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     });
 }
 
-/// The station on, with its tape under it; or, with none on, what to do about that.
+/// The station on, with its tape under it while Timeline's open; or, with none on, what to
+/// do about that.
 fn now(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
     if snap.station.is_some() {
         card(ui, |ui| hero(app, ui, snap, accent));
-        ui.add_space(12.0);
-        tape::tape(app, ui, snap, accent);
+        if tape_open(app) && snap.span.is_some() {
+            ui.add_space(12.0);
+            tape::tape(app, ui, snap, accent);
+        }
         ui.add_space(18.0);
     } else {
         card(ui, |ui| empty(app, ui));
@@ -184,4 +191,68 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
             follow::pill_for(app, ui, snap, s);
         }
     });
+    ui.add_space(14.0);
+    seek_row(app, ui, snap, accent);
+}
+
+/// Under the card's buttons: Live or how far behind it, the held stream as a line to drag
+/// along (the player bar's own), Go live, and Timeline, which opens the full tape under the
+/// card in place of the line and Go live (the tape has its own). While nothing's held,
+/// only what's happening (connecting, or nothing once it's failed: Try again is above).
+fn seek_row(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
+    let Some((_, live)) = snap.span else {
+        nothing_held(ui, snap);
+        return;
+    };
+    let open = tape_open(app);
+    let track = app.look().chrome.progress_track;
+    let pos = app.radio_ui.scrub.or_else(|| drawn(app, ui, snap).map(|s| s.pos)).unwrap_or(live);
+    let badge = playback_badge(snap, is_live(app, snap));
+    let behind = badge == Some(PlaybackBadge::Behind);
+    // Narrow, the line has the row to itself, over its buttons.
+    let stacked = !open && ui.available_width() < SEEK_STACKED;
+    let (top, _) = ui.allocate_exact_size(vec2(ui.available_width(), SEEK_H), Sense::hover());
+    let buttons = if stacked { ui.allocate_exact_size(vec2(ui.available_width(), SEEK_H), Sense::hover()).0 } else { top };
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    right.spacing_mut().item_spacing.x = 8.0;
+    let glyph = if open { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN };
+    if pill(&mut right, crate::tr!("radio-timeline"), Some(glyph), open).on_hover_text(crate::tr!("radio-timeline-tip")).clicked() {
+        app.radio_ui.tape_open = Some(!open);
+        // The row was drawn before it was known to be pressed.
+        ui.ctx().request_repaint();
+    }
+    if !open {
+        // Always there, so the line keeps its length; only of use while behind.
+        right.scope(|ui| {
+            if !behind {
+                ui.multiply_opacity(0.4);
+            }
+            if pill(ui, crate::tr!("radio-go-live"), Some(icon::SKIP_FORWARD), behind).clicked() && behind {
+                go_live(app);
+            }
+        });
+    }
+    // Room for the wider of Live and how far behind, so the line doesn't move as it changes.
+    let widest = |text: &str| widgets::galley(ui, text, theme::semibold(13.0), theme::text(), f32::INFINITY).size().x;
+    let mut room = widest(&crate::tr!("radio-behind-short", time = "00:00")).max(widest(crate::tr!("radio-live")) + 14.0);
+    let y = top.center().y;
+    match badge {
+        Some(PlaybackBadge::Live) => {
+            live_dot(ui, pos2(top.left() + 4.0, y), accent, playing(snap));
+            widgets::text_at(ui, pos2(top.left() + 14.0, y - 8.0), crate::tr!("radio-live"), theme::semibold(13.0), accent, room);
+        }
+        Some(PlaybackBadge::Behind) => {
+            let label = behind_label(snap, behind_ms(snap, pos), None);
+            room = room.max(widest(&label));
+            widgets::text_at(ui, pos2(top.left(), y - 8.0), &label, theme::semibold(13.0), theme::text_dim(), room);
+        }
+        None => {}
+    }
+    if !open {
+        let end = if stacked { top.right() - 6.0 } else { right.min_rect().left() - 16.0 };
+        let line = Rect::from_min_max(pos2(top.left() + room + 16.0, y - 2.0), pos2(end, y + 2.0));
+        if line.width() >= 40.0 {
+            super::bar::rewind(app, ui, line, snap, accent, track);
+        }
+    }
 }

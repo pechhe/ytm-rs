@@ -56,6 +56,12 @@ pub struct RadioUi {
     seen: Option<u64>,
     /// The timeline being dragged: where to, in ms since the epoch.
     scrub: Option<i64>,
+    /// Which rewind is being dragged (the bar's, Live's or the tape's): only it ends or
+    /// drops the drag, while the others draw where it's dragged to.
+    scrub_by: Option<egui::Id>,
+    /// Live's full tape is open, as chosen this run; else open by default only off macOS,
+    /// where a compact rewind sits in the card instead (see `tape_open`).
+    tape_open: Option<bool>,
     /// Where the rewind bars draw the playhead and what's held, steadied.
     timeline: timeline::Timeline,
     /// The playhead or live state was moved during this pass (see `pass_ends`).
@@ -1669,17 +1675,36 @@ fn drawn(app: &mut App, ui: &Ui, snap: &Snapshot) -> Option<timeline::Shown> {
 fn drag(app: &mut App, resp: &egui::Response, ms_at: impl Fn(f32) -> i64) -> Option<i64> {
     if let Some(p) = resp.interact_pointer_pos() {
         app.radio_ui.scrub = Some(ms_at(p.x));
+        app.radio_ui.scrub_by = Some(resp.id);
+    }
+    // Another rewind's drag is left to it: the bar's and Live's are drawn in the same pass.
+    if app.radio_ui.scrub_by != Some(resp.id) {
+        // Unless it's over and its rewind went (a page left mid-drag) without ending it. On
+        // release its own rewind still has the pointer, so it seeks even if drawn after this.
+        if !resp.ctx.input(|i| i.pointer.any_down()) {
+            app.radio_ui.scrub = None;
+            app.radio_ui.scrub_by = None;
+        }
+        return app.radio_ui.scrub;
     }
     if (resp.drag_stopped() || resp.clicked())
         && let Some(at) = app.radio_ui.scrub.take()
     {
+        app.radio_ui.scrub_by = None;
         seek(app, at);
         return Some(at);
     }
     if !resp.dragged() && !resp.is_pointer_button_down_on() {
         app.radio_ui.scrub = None;
+        app.radio_ui.scrub_by = None;
     }
     app.radio_ui.scrub
+}
+
+/// Whether Live's full tape is open: as chosen this run, else closed on macOS (the card's
+/// compact rewind instead) and open elsewhere, as it always was.
+fn tape_open(app: &App) -> bool {
+    app.radio_ui.tape_open.unwrap_or(!cfg!(target_os = "macos"))
 }
 
 /// A small label in a rounded glass box, centred on `at`'s x and sitting on its y.

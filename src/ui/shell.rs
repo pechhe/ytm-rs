@@ -1780,7 +1780,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         // Room for the account button, and the window buttons when they're over this row;
         // in a narrow window the box gives way rather than run under them.
         let reserve = if in_notch { 0.0 } else { 50.0 } + super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 20.0);
-        let narrowest = if super::titlebar::custom() { 120.0 } else { 240.0 };
+        let narrowest = if super::titlebar::custom() || cfg!(target_os = "macos") { 120.0 } else { 240.0 };
         let sl = &app.look().app.search_look;
         if cfg!(target_os = "macos")
             && let Some((mark, label)) = toolbar_section_mark(&app.page)
@@ -1788,7 +1788,8 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
             let row = ui.max_rect().x_range();
             let after_nav = ui.cursor().left();
             let pad = 18.0 + ui.spacing().item_spacing.x * 2.0;
-            let budget = toolbar_mark_budget(row, after_nav, reserve, narrowest, tb.capsule_px, pad);
+            // Hide the section mark before squeezing the search box below 240px.
+            let budget = toolbar_mark_budget(row, after_nav, reserve, 240.0, tb.capsule_px, pad);
             if super::comet::titles(app) {
                 if let Some(h) = toolbar_mark_height(budget, mark.ratio()) {
                     super::comet::visit(ui.ctx(), &app.page);
@@ -4441,5 +4442,14 @@ mod tests {
         assert!(toolbar_mark_height(cramped, ratio).is_none());
         assert!(cramped >= 44.0);
         assert!(toolbar_mark_budget(egui::Rangef::new(0.0, 480.0), 140.0, 70.0, 240.0, None, pad) < 44.0);
+
+        // Slim Mac window (e.g. 680x780 with expanded sidebar, ~400px content row):
+        // mark stays hidden and search shrinks gracefully without overlapping the right reserve.
+        let slim = egui::Rangef::new(0.0, 400.0);
+        assert!(toolbar_mark_budget(slim, 110.0, 70.0, 240.0, None, pad) < 0.0);
+        let (lead, w) = search_box_layout(slim, 122.0, 70.0, (120.0, 460.0), None, true);
+        assert_eq!(lead, 0.0);
+        assert_eq!(w, 208.0);
+        assert!(122.0 + lead + w <= slim.max - 70.0);
     }
 }

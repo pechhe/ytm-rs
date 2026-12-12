@@ -300,8 +300,8 @@ fn labels(ui: &Ui, snap: &Snapshot, behind: i64, badge: Option<PlaybackBadge>, a
 }
 
 /// The held buffer as a line to drag along: played up to where it's heard, the songs
-/// captured in it as ticks, and the time under the pointer over it.
-fn rewind(app: &mut App, ui: &mut Ui, line: Rect, snap: &Snapshot, accent: egui::Color32, track: f32) {
+/// captured in it as ticks, and the time under the pointer over it. Live's card has one too.
+pub(super) fn rewind(app: &mut App, ui: &mut Ui, line: Rect, snap: &Snapshot, accent: egui::Color32, track: f32) {
     let p = ui.painter().clone();
     p.rect_filled(line, 2.0, theme::glass(track));
     let Some(shown) = drawn(app, ui, snap) else { return };
