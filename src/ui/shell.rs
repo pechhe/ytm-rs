@@ -283,38 +283,35 @@ pub(super) fn album_light(painter: &egui::Painter, area: Rect, accent: Color32) 
     overlay_light(painter, area, &glow, accent);
 }
 
-/// The chrome's exact colour at height `y` of `screen`, so rounded card corners blend
-/// seamlessly into the base layer with zero notch artifact.
-fn chrome_at(app: &App, ctx: &egui::Context, screen: Rect, y: f32) -> Color32 {
-    let [top, bottom] = chrome_stops(app, ctx);
-    theme::lerp_color(top, bottom, ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0))
-}
-
 /// Rounds off the page card's corners over whatever the page drew into them (egui clips
 /// only to rectangles), then draws its hairline rim cleanly around all four corners.
 pub fn card_corners(app: &App, ui: &Ui, card: Rect) {
     let ctx = ui.ctx();
     let screen = ctx.content_rect();
+    let [top, bottom] = chrome_stops(app, ctx);
+    let h = screen.height().max(1.0);
+    let chrome_at = |y: f32| theme::lerp_color(top, bottom, ((y - screen.top()) / h).clamp(0.0, 1.0));
     let painter = ui.painter().with_clip_rect(card.expand(1.0));
     let r = CARD_RADIUS;
     const STEPS: usize = 12;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(4 * (STEPS + 2));
+    mesh.indices.reserve(4 * STEPS * 3);
     // Each corner: its square, less the quarter circle inside it, painted in the exact chrome colour at that Y.
     for (corner, sx, sy) in [(card.left_top(), 1.0, 1.0), (card.right_top(), -1.0, 1.0), (card.left_bottom(), 1.0, -1.0), (card.right_bottom(), -1.0, -1.0)] {
+        let base = mesh.vertices.len() as u32;
         let centre = corner + vec2(sx * r, sy * r);
-        let mut points = vec![corner];
+        mesh.colored_vertex(corner, chrome_at(corner.y));
         for i in 0..=STEPS {
             let a = i as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
-            points.push(centre - vec2(sx * r * a.cos(), sy * r * a.sin()));
+            let p = centre - vec2(sx * r * a.cos(), sy * r * a.sin());
+            mesh.colored_vertex(p, chrome_at(p.y));
         }
-        let mut mesh = egui::Mesh::default();
-        for p in &points {
-            mesh.colored_vertex(*p, chrome_at(app, ctx, screen, p.y));
+        for i in 1..=STEPS as u32 {
+            mesh.add_triangle(base, base + i, base + i + 1);
         }
-        for i in 1..points.len() as u32 - 1 {
-            mesh.add_triangle(0, i, i + 1);
-        }
-        painter.add(mesh);
     }
+    painter.add(mesh);
     painter.rect_stroke(card, r, egui::Stroke::new(1.0, theme::card_edge()), egui::StrokeKind::Inside);
 }
 
@@ -327,6 +324,8 @@ pub fn overlay_light(painter: &egui::Painter, area: Rect, o: &crate::preset::Ove
     let c = area.min + vec2(area.width() * o.x, area.height() * o.y);
     let (rx, ry) = (area.width() * o.rx, area.height() * o.ry);
     let mut m = egui::Mesh::default();
+    m.vertices.reserve(RINGS.len() * STEPS);
+    m.indices.reserve((RINGS.len() - 1) * STEPS * 6);
     for &(t, a) in &RINGS {
         for i in 0..STEPS {
             let (sin, cos) = (i as f32 / STEPS as f32 * std::f32::consts::TAU).sin_cos();

@@ -1,5 +1,7 @@
 //! English wordmarks. The translated title stays available to assistive technology.
-use super::{App, widgets};
+use std::time::Duration;
+
+use super::{App, pace, widgets};
 use crate::theme;
 use egui::{Rect, Sense, Ui, vec2};
 
@@ -83,6 +85,10 @@ pub(super) fn visit(ctx: &egui::Context, page: &super::Page) {
     });
 }
 
+fn entrance_wait(elapsed: f64, frame: usize) -> Duration {
+    Duration::from_secs_f64(((frame + 1) as f64 / 60.0 - elapsed).max(0.0))
+}
+
 /// Shared with iOS: 48 frames in an 8 × 6 sheet. The last cell is the still icon.
 fn entrance(ui: &Ui, sheet: egui::Image<'_>, slot: Rect) {
     let ctx = ui.ctx();
@@ -96,13 +102,14 @@ fn entrance(ui: &Ui, sheet: egui::Image<'_>, slot: Rect) {
         let visit = data.get_temp_mut_or_default::<Visit>(visit_id());
         *visit.started.get_or_insert(now)
     });
+    let elapsed = now - start;
     let frame = if super::welcome::reduce_motion() {
         47
     } else {
-        (((now - start) * 60.0) as usize).min(47)
+        ((elapsed * 60.0) as usize).min(47)
     };
     if frame < 47 {
-        ctx.request_repaint();
+        pace::repaint_after(ctx, entrance_wait(elapsed, frame));
     }
     let cell = vec2(1. / 8., 1. / 6.);
     let origin = egui::pos2((frame % 8) as f32 / 8., (frame / 8) as f32 / 6.);
@@ -140,4 +147,16 @@ pub(super) fn preview(app: &mut App, ui: &mut Ui) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (app, ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entrance_waits_for_the_next_60fps_cell() {
+        assert!((entrance_wait(0.0, 0).as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
+        assert!((entrance_wait(0.01, 0).as_secs_f64() - (1.0 / 60.0 - 0.01)).abs() < 1e-6);
+        assert_eq!(entrance_wait(0.5, 0), Duration::ZERO);
+    }
 }

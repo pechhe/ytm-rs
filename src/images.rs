@@ -49,7 +49,10 @@ impl HttpImages {
     pub fn new(backend: Backend) -> Self {
         let dir = backend.data_dir().join("thumbs");
         let _ = std::fs::create_dir_all(&dir);
-        trim(&dir, DISK_BUDGET);
+        let trim_dir = dir.clone();
+        backend.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || trim(&trim_dir, DISK_BUDGET)).await;
+        });
         Self { backend, cache: Default::default(), dir, turns: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)) }
     }
 }
@@ -249,6 +252,7 @@ impl TextureLoader for Textures {
             && !uri.starts_with(crate::radio::logos::URI)
             && !uri.starts_with("bytes://theme-cover/")
             && !uri.starts_with("bytes://app-icon/")
+            && !(uri.starts_with("bytes://") && uri.contains("assets/comet/"))
         {
             return Err(LoadError::NotSupported);
         }

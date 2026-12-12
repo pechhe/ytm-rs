@@ -335,12 +335,12 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
     // aside: rows are dragged among the ones on show, then counted back in the whole list.
     let reordered = find.reordered(page);
     let movable = movable && !selecting && !find.searching(page) && !reordered;
-    let n = shown.as_ref().map_or(tracks.len(), Vec::len);
+    let n = shown.as_ref().map_or(tracks.len(), |s| s.len());
     // Reserve a 32px slot for the frozen clickable column headers on sortable song lists.
     let show_col_head = !tracks.is_empty() && !sort_options(page).is_empty() && !find.holding(page);
     let head_slot = show_col_head.then(|| ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover()).0);
     // Rows on show changing mid-drag (find typed into) make it another list: the drag ends.
-    let (drag_list, top) = (egui::Id::unique(("list", page)).with(&shown), ui.cursor().top());
+    let (drag_list, top) = (egui::Id::unique(("list", page)).with(shown.as_ref().map(|_| find.order_hash())), ui.cursor().top());
     let g = arrive::group(ui, ("list", page));
     widgets::visible_rows(ui, n, |ui, k| {
         let i = shown.as_ref().map_or(k, |s| s[k]);
@@ -360,7 +360,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
             if arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
                 if selecting || mods.shift {
                     // A run of picks is of the rows on show, in their order on screen.
-                    sel.pick(page, i, mods.shift, shown.as_deref());
+                    sel.pick(page, i, mods.shift, shown.as_deref().map(Vec::as_slice));
                 } else if let Some(s) = shown.as_ref().filter(|_| reordered || find.searching(page)) {
                     // What's on show plays, in its order. (Hidden explicit songs alone: the queue
                     // leaves those out.)
@@ -664,7 +664,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
     // With a list narrowed by find, "all" is what's on show.
     let dates = super::find::date_index(ctx);
     let shown = app.find.rows_with_dates(page, tracks, dates.as_deref());
-    let n = shown.as_ref().map_or(tracks.len(), Vec::len);
+    let n = shown.as_ref().map_or(tracks.len(), |s| s.len());
     // In the order on screen.
     let picked: Vec<Track> = match &shown {
         Some(s) => s.iter().filter(|i| app.selection.rows.contains(i)).map(|&i| tracks[i].clone()).collect(),
@@ -731,7 +731,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
         let page = page.clone();
         app.selection.start(&page);
         if !all {
-            app.selection.rows = shown.map_or_else(|| (0..n).collect(), |s| s.into_iter().collect());
+            app.selection.rows = shown.map_or_else(|| (0..n).collect(), |s| s.iter().copied().collect());
         }
     }
     if done || !acts.is_empty() {

@@ -2127,8 +2127,14 @@ impl App {
         let id = egui::Id::unique("ambient-accent-rgb");
         // Chrome, rounded corners and the card sample the same fade each frame.
         let frame = ctx.cumulative_frame_nr();
-        let (last, cur) = ctx.data(|d| d.get_temp::<(u64, [f32; 3])>(id)).unwrap_or((frame, target_rgb));
-        let dt = if last == frame { 0.0 } else { ctx.input(|i| i.stable_dt).clamp(0.0, 0.1) };
+        let cached = ctx.data(|d| d.get_temp::<(u64, [f32; 3])>(id));
+        if let Some((last, cur)) = cached
+            && last == frame
+        {
+            return Color32::from_rgb(cur[0].round() as u8, cur[1].round() as u8, cur[2].round() as u8);
+        }
+        let cur = cached.map_or(target_rgb, |(_, c)| c);
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         let alpha = 1.0 - (-dt / 0.42).exp();
         let next = [
             cur[0] + (target_rgb[0] - cur[0]) * alpha,

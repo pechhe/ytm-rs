@@ -105,6 +105,11 @@ impl Sort {
         }
     }
 
+    /// Whether this sort order depends on `TrackDateIndex`.
+    fn uses_dates(self) -> bool {
+        matches!(self, Self::DateAdded | Self::DateAddedDesc | Self::LastPlayed | Self::LastPlayedDesc)
+    }
+
     /// Which column header is actively sorted and whether it is ascending (true = ▲, false = ▼).
     /// Returns `None` when sort is off (`Default`).
     pub fn column(self, newest_first: bool) -> Option<(SortCol, bool)> {
@@ -234,7 +239,8 @@ struct Memo {
     sort: Sort,
     list: ListKey,
     dates_version: u64,
-    rows: Vec<usize>,
+    rows: Arc<Vec<usize>>,
+    order_hash: u64,
 }
 
 /// Which songs, in which order: where they're kept, how many, and their ids (a row moved
@@ -252,30 +258,39 @@ fn list_key(tracks: &[Track]) -> ListKey {
 impl ListFind {
     /// The rows of `tracks` to show on `page`, in the order shown; `None` when it's
     /// neither narrowed nor sorted.
+    #[cfg(test)]
     pub fn rows(&self, page: &Page, tracks: &[Track]) -> Option<Vec<usize>> {
-        self.rows_with_dates(page, tracks, None)
+        self.rows_with_dates(page, tracks, None).map(|r| r.as_ref().clone())
     }
 
-    pub fn rows_with_dates(&self, page: &Page, tracks: &[Track], dates: Option<&TrackDateIndex>) -> Option<Vec<usize>> {
+    pub fn rows_with_dates(&self, page: &Page, tracks: &[Track], dates: Option<&TrackDateIndex>) -> Option<Arc<Vec<usize>>> {
         let asked = if self.page.as_ref() == Some(page) { self.query.as_str() } else { "" };
         let sort = self.sort(page);
         if asked.trim().is_empty() && sort == Sort::Default && !(self.hide_explicit && tracks.iter().any(|t| t.explicit)) {
             return None;
         }
         let list = list_key(tracks);
-        let dates_version = dates.map_or(0, |d| d.version);
+        let dates_version = if sort.uses_dates() { dates.map_or(0, |d| d.version) } else { 0 };
         let mut memo = self.memo.borrow_mut();
         if let Some(m) = memo.as_ref().filter(|m| {
             m.query == asked && m.hide_explicit == self.hide_explicit && m.sort == sort && m.list == list && m.dates_version == dates_version
         }) {
-            return Some(m.rows.clone());
+            return Some(Arc::clone(&m.rows));
         }
         let query = fold(asked);
         let words: Vec<&str> = query.split_whitespace().collect();
         let mut rows: Vec<usize> = tracks.iter().enumerate().filter(|(_, t)| !(self.hide_explicit && t.explicit) && matches(t, &words)).map(|(i, _)| i).collect();
         sort_rows(&mut rows, tracks, sort, dates);
-        *memo = Some(Memo { query: asked.to_owned(), hide_explicit: self.hide_explicit, sort, list, dates_version, rows: rows.clone() });
+        let rows = Arc::new(rows);
+        let mut order = DefaultHasher::new();
+        rows.hash(&mut order);
+        *memo = Some(Memo { query: asked.to_owned(), hide_explicit: self.hide_explicit, sort, list, dates_version, rows: Arc::clone(&rows), order_hash: order.finish() });
         Some(rows)
+    }
+
+    /// Keep a drag attached to the same order across frames without hashing every row again.
+    pub fn order_hash(&self) -> u64 {
+        self.memo.borrow().as_ref().map_or(0, |m| m.order_hash)
     }
 
     /// All of `tracks` in the order `page` sorts them, for its Play button; `None` when
@@ -379,7 +394,10 @@ impl ListFind {
         icon_at(ui, pos2(rect.left() + 18.0, rect.center().y), icon::SEARCH, 15.0, theme::text_dim());
         let clearable = !self.query.is_empty();
         let end = rect.right() - if clearable { 36.0 } else { 12.0 };
-        let count = self.searching(page).then(|| self.rows(page, tracks)).flatten().map(|s| ui.painter().layout_no_wrap(crate::tr!("ui-find-count", found = s.len(), total = total), theme::regular(12.5), theme::text_faint()));
+        let count = self.searching(page).then(|| {
+            let dates = date_index(ui.ctx());
+            self.rows_with_dates(page, tracks, dates.as_deref())
+        }).flatten().map(|s| ui.painter().layout_no_wrap(crate::tr!("ui-find-count", found = s.len(), total = total), theme::regular(12.5), theme::text_faint()));
         let count_w = count.as_ref().map_or(0.0, |g| g.size().x + 8.0);
         let inner = Rect::from_min_max(pos2(rect.left() + 34.0, rect.top() + 3.0), pos2((end - count_w).max(rect.left() + 60.0), rect.bottom() - 3.0));
         if let Some(g) = count {
@@ -516,7 +534,7 @@ fn matches(t: &Track, words: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEEP_SORTS, LibTab, ListFind, Page, Sort, Track, has_words, run};
+    use super::{Arc, KEEP_SORTS, LibTab, ListFind, Page, Sort, Track, TrackDateIndex, has_words, run};
     use crate::model::{Card, Link, Target};
 
     /// The playlist picker's search: each word anywhere in the name, case and accents aside.
@@ -721,5 +739,23 @@ mod tests {
         // A renamed playlist isn't left in its old place.
         cards[1].title = "Aardvark".into();
         assert_eq!(f.cards(&page, &cards), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn rows_memo_shares_arc_and_ignores_dates_on_non_date_sorts() {
+        let page = Page::Playlist("a".into());
+        let tracks = songs();
+        let mut f = ListFind::default();
+        f.set_sort(&page, Sort::Title);
+        let dates = TrackDateIndex { version: 7, ..Default::default() };
+        let first = f.rows_with_dates(&page, &tracks, Some(&dates)).unwrap();
+        let order = f.order_hash();
+        let second = f.rows_with_dates(&page, &tracks, None).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(f.order_hash(), order);
+        f.set_sort(&page, Sort::TitleDesc);
+        let reversed = f.rows_with_dates(&page, &tracks, None).unwrap();
+        assert_ne!(first, reversed);
+        assert_ne!(order, f.order_hash());
     }
 }
