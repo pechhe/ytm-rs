@@ -1259,7 +1259,7 @@ struct SpecialPlaylistDetailView: View {
     @EnvironmentObject private var downloads: OfflineDownloadManager
     let kind: SpecialPlaylistRoute
 
-    @State private var scrollOffset: CGFloat = 0
+    @State private var coverScroll = CoverScroll()
     @State private var showMixControls = false
 
     private var title: String {
@@ -1288,10 +1288,6 @@ struct SpecialPlaylistDetailView: View {
         }
     }
 
-    private var navTitleOpacity: Double {
-        Double(min(max((scrollOffset - 160) / 50, 0), 1))
-    }
-
     var body: some View {
         let list = tracks
         let isDone = downloads.isCollectionDownloaded(colId)
@@ -1300,30 +1296,21 @@ struct SpecialPlaylistDetailView: View {
 
         ScrollView {
             LazyVStack(spacing: 0) {
-                GeometryReader { geo in
-                    let minY = geo.frame(in: .named("sp-scroll")).minY
-                    let collapse = max(0, -minY)
-                    let scale = max(0.65, 1.0 - collapse / 360.0)
-                    let alpha = max(0.0, 1.0 - collapse / 170.0)
-                    HStack {
-                        Spacer()
-                        Group {
-                            if kind == .liked {
-                                LikedTileArtwork(size: 200, corner: 12)
-                            } else {
-                                UploadsTileArtwork(size: 200, corner: 12)
-                            }
-                        }
-                        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-                        .scaleEffect(scale)
-                        .opacity(alpha)
-                        Spacer()
-                    }
-                    .onChange(of: minY) { _, newY in
-                        scrollOffset = max(0, -newY)
+                Group {
+                    if kind == .liked {
+                        LikedTileArtwork(size: 200, corner: 12)
+                    } else {
+                        UploadsTileArtwork(size: 200, corner: 12)
                     }
                 }
-                .frame(height: 212)
+                .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                .visualEffect { content, geo in
+                    let collapse = max(0, -geo.frame(in: .named("sp-scroll")).minY)
+                    return content
+                        .scaleEffect(max(0.65, 1.0 - collapse / 360.0))
+                        .opacity(max(0.0, 1.0 - collapse / 170.0))
+                }
+                .frame(maxWidth: .infinity, minHeight: 212, alignment: .top)
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text(title)
@@ -1444,6 +1431,11 @@ struct SpecialPlaylistDetailView: View {
                 }
             }
             .padding(.bottom, 96)
+            .onGeometryChange(for: CGFloat.self) { geo in
+                geo.frame(in: .named("sp-scroll")).minY
+            } action: { minY in
+                coverScroll.update(minY: minY)
+            }
         }
         .coordinateSpace(name: "sp-scroll")
         .artworkAmbientBackground(
@@ -1454,10 +1446,7 @@ struct SpecialPlaylistDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .opacity(navTitleOpacity)
+                coverScroll.title(Text(title))
             }
         }
         .sheet(isPresented: $showMixControls) {
@@ -1637,7 +1626,7 @@ struct PlayShuffleButtons: View {
 }
 
 /// How long `tracks` play for, for a playlist's footer.
-func songsSummary(_ tracks: [TrackRecordDTO]) -> String {
+func songsSummary(_ tracks: some Collection<TrackRecordDTO>) -> String {
     let secs = tracks.reduce(0) { $0 + Int($1.duration_secs ?? 0) }
     let songs = String(localized: "\(tracks.count) songs")
     guard secs > 0 else { return songs }
@@ -1655,13 +1644,21 @@ struct PlaylistDetailView: View {
     let playlistId: String
     let title: String
 
-    @State private var scrollOffset: CGFloat = 0
+    @State private var coverScroll = CoverScroll()
     @State private var showMixControls = false
 
-    private var items: [QueueItem] {
+    private typealias Row = (track: TrackRecordDTO, origin: PlaylistOrigin)
+
+    // Queue identity belongs to a play action, not a render. Keep duplicate
+    // songs distinct by retaining each playlist entry alongside its track.
+    private var items: [Row] {
         (client.playlistEntries[playlistId] ?? []).compactMap { entry in
-            store.tracksById[entry.videoId].map { QueueItem($0, from: PlaylistOrigin(playlistId: playlistId, entry: entry)) }
+            store.tracksById[entry.videoId].map { ($0, PlaylistOrigin(playlistId: playlistId, entry: entry)) }
         }
+    }
+
+    private func queue(_ rows: [Row]) -> [QueueItem] {
+        rows.map { QueueItem($0.track, from: $0.origin) }
     }
 
     private var isDjMix: Bool {
@@ -1672,7 +1669,7 @@ struct PlaylistDetailView: View {
         client.playlists.first(where: { $0.id == playlistId })?.artURL
     }
 
-    private var coverURLs: [String] {
+    private func coverURLs(for items: [Row]) -> [String] {
         var urls: [String] = []
         var seen = Set<String>()
         for item in items {
@@ -1684,51 +1681,40 @@ struct PlaylistDetailView: View {
         return urls
     }
 
-    private var navTitleOpacity: Double {
-        Double(min(max((scrollOffset - 160) / 50, 0), 1))
-    }
-
     var body: some View {
         let items = self.items
+        let playlistArtURL = self.playlistArtURL.flatMap { $0.isEmpty ? nil : $0 }
+        let coverURLs = playlistArtURL == nil ? coverURLs(for: items) : []
         let isDone = downloads.isCollectionDownloaded(playlistId)
         let progress = downloads.collectionProgress[playlistId]
         let djOn = isDjMix
 
         ScrollView {
             LazyVStack(spacing: 0) {
-                GeometryReader { geo in
-                    let minY = geo.frame(in: .named("pl-scroll")).minY
-                    let collapse = max(0, -minY)
-                    let scale = max(0.65, 1.0 - collapse / 360.0)
-                    let alpha = max(0.0, 1.0 - collapse / 170.0)
-                    HStack {
-                        Spacer()
-                        Group {
-                            if let art = playlistArtURL, !art.isEmpty {
-                                ArtworkView(url: Artwork.url(art, px: 544)?.absoluteString ?? art, placeholder: "music.note.list", size: 210, corner: 10)
-                            } else if coverURLs.count >= 4 {
-                                MosaicArtwork(urls: coverURLs, size: 210, corner: 10)
-                            } else {
-                                ArtworkView(url: coverURLs.first, placeholder: "music.note.list", size: 210, corner: 10)
-                            }
-                        }
-                        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-                        .scaleEffect(scale)
-                        .opacity(alpha)
-                        Spacer()
-                    }
-                    .onChange(of: minY) { _, newY in
-                        scrollOffset = max(0, -newY)
+                Group {
+                    if let art = playlistArtURL {
+                        ArtworkView(url: Artwork.url(art, px: 544)?.absoluteString ?? art, placeholder: "music.note.list", size: 210, corner: 10)
+                    } else if coverURLs.count >= 4 {
+                        MosaicArtwork(urls: coverURLs, size: 210, corner: 10)
+                    } else {
+                        ArtworkView(url: coverURLs.first, placeholder: "music.note.list", size: 210, corner: 10)
                     }
                 }
-                .frame(height: 222)
+                .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                .visualEffect { content, geo in
+                    let collapse = max(0, -geo.frame(in: .named("pl-scroll")).minY)
+                    return content
+                        .scaleEffect(max(0.65, 1.0 - collapse / 360.0))
+                        .opacity(max(0.0, 1.0 - collapse / 170.0))
+                }
+                .frame(maxWidth: .infinity, minHeight: 222, alignment: .top)
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text(title)
                         .font(.title2.bold())
                         .lineLimit(2)
 
-                    Text(songsSummary(items.map(\.track)))
+                    Text(songsSummary(items.lazy.map(\.track)))
                         .font(.footnote)
                         .foregroundStyle(Color.primary.opacity(0.76))
 
@@ -1810,7 +1796,7 @@ struct PlaylistDetailView: View {
 
                         Button {
                             if djOn { player.djMixEnabled = true }
-                            player.playList(items.shuffled(), startAt: 0, context: .playlist(playlistId, name: title))
+                            player.playList(queue(items).shuffled(), startAt: 0, context: .playlist(playlistId, name: title))
                         } label: {
                             Image(systemName: "shuffle")
                                 .font(.title3.weight(.semibold))
@@ -1822,7 +1808,7 @@ struct PlaylistDetailView: View {
 
                         Button {
                             if djOn { player.djMixEnabled = true }
-                            player.playList(items, startAt: 0, context: .playlist(playlistId, name: title))
+                            player.playList(queue(items), startAt: 0, context: .playlist(playlistId, name: title))
                         } label: {
                             Image(systemName: "play.fill")
                                 .font(.body.weight(.bold))
@@ -1846,19 +1832,25 @@ struct PlaylistDetailView: View {
                     )
                     .padding(.top, 24)
                 } else {
-                    ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                    ForEach(items.indices, id: \.self) { idx in
+                        let item = items[idx]
                         SongRow(track: item.track, origin: item.origin)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 3)
                             .contentShape(Rectangle())
                             .songRowActions(item.track.toInput(), from: item.origin) {
                                 if djOn { player.djMixEnabled = true }
-                                return player.pick(items, startAt: idx, context: .playlist(playlistId, name: title))
+                                return player.pick(queue(items), startAt: idx, context: .playlist(playlistId, name: title))
                             }
                     }
                 }
             }
             .padding(.bottom, 96)
+            .onGeometryChange(for: CGFloat.self) { geo in
+                geo.frame(in: .named("pl-scroll")).minY
+            } action: { minY in
+                coverScroll.update(minY: minY)
+            }
         }
         .coordinateSpace(name: "pl-scroll")
         .artworkAmbientBackground(
@@ -1868,10 +1860,7 @@ struct PlaylistDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .opacity(navTitleOpacity)
+                coverScroll.title(Text(title))
             }
         }
         .sheet(isPresented: $showMixControls) {

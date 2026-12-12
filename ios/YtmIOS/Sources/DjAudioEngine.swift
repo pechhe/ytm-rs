@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MediaPlayer
+import Observation
 import UIKit
 
 /// Track time, not wall time: the outgoing player is the clock for both decks.
@@ -124,8 +125,16 @@ public final class DjAudioEngine: ObservableObject {
     @Published public private(set) var mixNowPending: (out: String, inn: String)?
     /// True while a dual-deck DJ transition is actively blending two songs together.
     @Published public private(set) var isMixing: Bool = false
-    /// 0...1 progress of the active dual-deck blend (for the live "Mixing…" pill).
-    @Published public private(set) var mixProgress: Double = 0
+    // Only the mixing pill reads the fade. Publishing every 30 ms through
+    // the engine would invalidate every song row and the entire tab shell.
+    @Observable fileprivate final class Blend {
+        var progress = 0.0
+    }
+    private let blend = Blend()
+    public private(set) var mixProgress: Double {
+        get { blend.progress }
+        set { blend.progress = newValue }
+    }
     @Published public private(set) var playbackError: String?
     /// The list playing (a playlist's name): Now Playing's top bar, and "Next from".
     @Published public private(set) var contextName: String?

@@ -401,11 +401,7 @@ struct SongListView: View {
     let route: SongListRoute
     @State private var songs: [TrackInputDTO]?
     @State private var problem: String?
-    @State private var scrollOffset: CGFloat = 0
-
-    private var navTitleOpacity: Double {
-        Double(min(max((scrollOffset - 160) / 50, 0), 1))
-    }
+    @State private var coverScroll = CoverScroll()
 
     var body: some View {
         let isAlbumRoute: Bool = {
@@ -416,24 +412,15 @@ struct SongListView: View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 if let art = route.artURL {
-                    GeometryReader { geo in
-                        let minY = geo.frame(in: .named("alb-scroll")).minY
-                        let collapse = max(0, -minY)
-                        let scale = max(0.65, 1.0 - collapse / 360.0)
-                        let alpha = max(0.0, 1.0 - collapse / 170.0)
-                        HStack {
-                            Spacer()
-                            ArtworkView(url: Artwork.url(art, px: 544)?.absoluteString ?? art, placeholder: "square.stack", size: 210, corner: 10)
-                                .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-                                .scaleEffect(scale)
-                                .opacity(alpha)
-                            Spacer()
+                    ArtworkView(url: Artwork.url(art, px: 544)?.absoluteString ?? art, placeholder: "square.stack", size: 210, corner: 10)
+                        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                        .visualEffect { content, geo in
+                            let collapse = max(0, -geo.frame(in: .named("alb-scroll")).minY)
+                            return content
+                                .scaleEffect(max(0.65, 1.0 - collapse / 360.0))
+                                .opacity(max(0.0, 1.0 - collapse / 170.0))
                         }
-                        .onChange(of: minY) { _, newY in
-                            scrollOffset = max(0, -newY)
-                        }
-                    }
-                    .frame(height: 222)
+                        .frame(maxWidth: .infinity, minHeight: 222, alignment: .top)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -480,7 +467,8 @@ struct SongListView: View {
                         .foregroundStyle(.secondary)
                         .padding(.top, 24)
                 } else if let songs {
-                    ForEach(Array(songs.enumerated()), id: \.offset) { idx, song in
+                    ForEach(songs.indices, id: \.self) { idx in
+                        let song = songs[idx]
                         let heard = isAlbumRoute && store.listenLaterListenedAlbumTracks.contains(song.video_id)
                         HStack(spacing: 6) {
                             if heard {
@@ -506,16 +494,18 @@ struct SongListView: View {
                 }
             }
             .padding(.bottom, 96)
+            .onGeometryChange(for: CGFloat.self) { geo in
+                geo.frame(in: .named("alb-scroll")).minY
+            } action: { minY in
+                coverScroll.update(minY: minY)
+            }
         }
         .coordinateSpace(name: "alb-scroll")
         .artworkAmbientBackground(artURL: route.artURL, intensity: 0.52)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text(route.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .opacity(navTitleOpacity)
+                coverScroll.title(Text(route.title))
             }
         }
         .toolbar {

@@ -178,6 +178,32 @@ struct PlayingAmbientModifier: ViewModifier {
     }
 }
 
+/// Only the toolbar label needs to follow the cover as it scrolls away.
+/// Don't invalidate the song list on each pixel of travel.
+@Observable final class CoverScroll {
+    private var titleOpacity = 0.0
+
+    func title(_ text: Text) -> some View {
+        FadingTitle(text: text, scroll: self)
+    }
+
+    private struct FadingTitle: View {
+        let text: Text
+        let scroll: CoverScroll
+
+        var body: some View {
+            text.font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .opacity(scroll.titleOpacity)
+        }
+    }
+
+    func update(minY: CGFloat) {
+        let opacity = Double(min(max((-minY - 160) / 50, 0), 1))
+        if opacity != titleOpacity { titleOpacity = opacity }
+    }
+}
+
 /// Applies a dynamic Spotify-style ambient gradient + optional Metal flow field based on a specific cover URL.
 struct ArtworkAmbientModifier: ViewModifier {
     let artURL: String?

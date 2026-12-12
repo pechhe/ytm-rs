@@ -79,11 +79,7 @@ struct ListenLaterView: View {
     @State private var filter: Filter = .all
     @State private var showListened = false
     @State private var expandedAlbums: Set<String> = []
-    @State private var scrollOffset: CGFloat = 0
-
-    private var navTitleOpacity: Double {
-        Double(min(max((scrollOffset - 160) / 50, 0), 1))
-    }
+    @State private var coverScroll = CoverScroll()
 
     private var hasSongs: Bool { store.listenLater.contains { $0.kind == .song } }
     private var hasAlbums: Bool { store.listenLater.contains { $0.kind == .album } }
@@ -94,23 +90,7 @@ struct ListenLaterView: View {
         return filter
     }
 
-    private func matches(_ item: ListenLaterItemDTO) -> Bool {
-        switch effectiveFilter {
-        case .all: true
-        case .songs: item.kind == .song
-        case .albums: item.kind == .album
-        }
-    }
-
-    private var unlistened: [ListenLaterItemDTO] {
-        store.listenLater.filter { !$0.isListened && matches($0) }
-    }
-
-    private var listened: [ListenLaterItemDTO] {
-        store.listenLater.filter { $0.isListened && matches($0) }
-    }
-
-    private var playableTracks: [TrackInputDTO] {
+    private func playableTracks(_ unlistened: [ListenLaterItemDTO]) -> [TrackInputDTO] {
         unlistened.flatMap { item -> [TrackInputDTO] in
             switch item.kind {
             case .song:
@@ -122,7 +102,7 @@ struct ListenLaterView: View {
     }
 
     private var summaryLine: String {
-        let open = store.listenLater.filter { !$0.isListened }.count
+        let open = store.listenLaterUnlistenedCount
         let done = store.listenLater.count - open
         if open == 0 && done == 0 { return String(localized: "Queue • Save songs & albums for later") }
         if done == 0 { return String(localized: "\(open) to listen") }
@@ -130,26 +110,25 @@ struct ListenLaterView: View {
     }
 
     var body: some View {
+        // Resolve the filter once, not once per item for every count and row.
+        let visible: [ListenLaterItemDTO] = switch effectiveFilter {
+        case .all: store.listenLater
+        case .songs: store.listenLater.filter { $0.kind == .song }
+        case .albums: store.listenLater.filter { $0.kind == .album }
+        }
+        let unlistened = visible.filter { !$0.isListened }
+        let listened = visible.filter(\.isListened)
         ScrollView {
             LazyVStack(spacing: 0) {
-                GeometryReader { geo in
-                    let minY = geo.frame(in: .named("ll-scroll")).minY
-                    let collapse = max(0, -minY)
-                    let scale = max(0.65, 1.0 - collapse / 360.0)
-                    let alpha = max(0.0, 1.0 - collapse / 170.0)
-                    HStack {
-                        Spacer()
-                        ListenLaterTileArtwork(size: 200, corner: 12)
-                            .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-                            .scaleEffect(scale)
-                            .opacity(alpha)
-                        Spacer()
+                ListenLaterTileArtwork(size: 200, corner: 12)
+                    .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                    .visualEffect { content, geo in
+                        let collapse = max(0, -geo.frame(in: .named("ll-scroll")).minY)
+                        return content
+                            .scaleEffect(max(0.65, 1.0 - collapse / 360.0))
+                            .opacity(max(0.0, 1.0 - collapse / 170.0))
                     }
-                    .onChange(of: minY) { _, newY in
-                        scrollOffset = max(0, -newY)
-                    }
-                }
-                .frame(height: 212)
+                    .frame(maxWidth: .infinity, minHeight: 212, alignment: .top)
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Listen Later")
@@ -230,7 +209,7 @@ struct ListenLaterView: View {
                         Spacer()
 
                         Button {
-                            playUnlistened(shuffled: true)
+                            playUnlistened(unlistened, shuffled: true)
                         } label: {
                             Image(systemName: "shuffle")
                                 .font(.title3.weight(.semibold))
@@ -241,7 +220,7 @@ struct ListenLaterView: View {
                         .disabled(unlistened.isEmpty)
 
                         Button {
-                            playUnlistened(shuffled: false)
+                            playUnlistened(unlistened, shuffled: false)
                         } label: {
                             Image(systemName: "play.fill")
                                 .font(.body.weight(.bold))
@@ -328,6 +307,11 @@ struct ListenLaterView: View {
                 }
             }
             .padding(.bottom, 96)
+            .onGeometryChange(for: CGFloat.self) { geo in
+                geo.frame(in: .named("ll-scroll")).minY
+            } action: { minY in
+                coverScroll.update(minY: minY)
+            }
         }
         .coordinateSpace(name: "ll-scroll")
         .artworkAmbientBackground(
@@ -338,10 +322,7 @@ struct ListenLaterView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text("Listen Later")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .opacity(navTitleOpacity)
+                coverScroll.title(Text("Listen Later"))
             }
         }
     }
@@ -610,8 +591,8 @@ struct ListenLaterView: View {
         }
     }
 
-    private func playUnlistened(shuffled: Bool) {
-        let tracks = playableTracks
+    private func playUnlistened(_ unlistened: [ListenLaterItemDTO], shuffled: Bool) {
+        let tracks = playableTracks(unlistened)
         if !tracks.isEmpty {
             ArtistPage.play(
                 shuffled ? tracks.shuffled() : tracks,

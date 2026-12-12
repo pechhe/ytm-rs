@@ -7,6 +7,9 @@
 	<array>
 		<string>com.henrypetch.ytmrs.radio-alerts</string>
 	</array>
+	<!-- Let iOS schedule UI animations at ProMotion rates on supported iPhones. -->
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>

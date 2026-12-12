@@ -373,10 +373,10 @@ public final class YtmCoreStore: ObservableObject {
     /// The albums known, the library's saved ones first.
     @Published public private(set) var savedAlbums: [SavedAlbumDTO] = []
     @Published public private(set) var albumLists: [AlbumListDTO] = []
-    @Published public private(set) var listenLater: [ListenLaterItemDTO] = []
-    @Published public private(set) var recentHistory: [PlayEventSyncDTO] = [] {
+    @Published public private(set) var listenLater: [ListenLaterItemDTO] = [] {
         didSet { rebuildListenLaterIndex() }
     }
+    @Published public private(set) var recentHistory: [PlayEventSyncDTO] = []
     @Published public private(set) var localHome: LocalHomeDTO = .empty
     @Published public private(set) var displayOverrides: [String: TrackDisplayOverrideDTO] = [:]
     @Published public private(set) var savedLabels: [SavedLabelDTO] = []
@@ -692,7 +692,9 @@ public final class YtmCoreStore: ObservableObject {
             ovMap.reserveCapacity(ov.count)
             for item in ov { ovMap[item.video_id] = item }
             if displayOverrides != ovMap { displayOverrides = ovMap }
-            refreshAlbums()
+            // Song changes can affect smart album sections, not the saved
+            // albums or list definitions. Don't reload those on every play.
+            refreshAlbumSections()
             refreshSmartPlaylistPreviews()
         }
     }
@@ -751,7 +753,7 @@ public final class YtmCoreStore: ObservableObject {
                 }
                 return out
             }
-            if round == smartPreviewsRound, let previews { smartPlaylistPreviews = previews }
+            if round == smartPreviewsRound, let previews, previews != smartPlaylistPreviews { smartPlaylistPreviews = previews }
         }
     }
 
@@ -770,11 +772,15 @@ public final class YtmCoreStore: ObservableObject {
         guard let handle else { return }
         savedAlbums = decodeJSON([SavedAlbumDTO].self, ytm_core_saved_albums_json(handle)) ?? []
         albumLists = decodeJSON([AlbumListDTO].self, ytm_core_album_lists_json(handle)) ?? []
+        refreshAlbumSections()
+    }
+
+    private func refreshAlbumSections() {
         albumSectionsRound += 1
         let round = albumSectionsRound
         Task {
             let sections = await offMain { Self.decodeCore([String: [AlbumSectionDTO]].self, ytm_core_album_lists_sections_json($0)) }
-            if round == albumSectionsRound, let sections { albumSections = sections }
+            if round == albumSectionsRound, let sections, sections != albumSections { albumSections = sections }
         }
     }
 
@@ -1311,20 +1317,21 @@ public final class YtmCoreStore: ObservableObject {
         }
     }
 
-    /// Finish streaming DJ analysis, save full v3 TrackAnalysis into SQLite, and refresh store state.
-    public func finalizeStreamingAnalysis(analyzer: OpaquePointer, videoId: String) -> DjAnalysisDTO? {
-        guard let handle else {
+    /// Finish consumes the analyzer exactly once. Keep the beat/key inference
+    /// and SQLite write off the UI thread, just like the PCM passes.
+    public func finalizeStreamingAnalysis(analyzer: OpaquePointer, videoId: String) async -> DjAnalysisDTO? {
+        guard handle != nil else {
             _ = takeString(ytm_core_dj_analyzer_finish_json(analyzer, nil, nil))
             return nil
         }
-        let out: String? = videoId.withCString { vidPtr in
-            takeString(ytm_core_dj_analyzer_finish_json(analyzer, handle, vidPtr))
+        let address = Int(bitPattern: analyzer)
+        let result = await offMain { handle in
+            videoId.withCString { id in
+                Self.decodeCore(DjAnalysisDTO.self, ytm_core_dj_analyzer_finish_json(OpaquePointer(bitPattern: address), handle, id))
+            }
         }
-        guard let out, let data = out.data(using: .utf8),
-              let decoded = try? decoder.decode(DjAnalysisDTO.self, from: data)
-        else { return nil }
-        refresh()
-        return decoded
+        if result != nil { scheduleRefresh() }
+        return result
     }
 
     public func importTakeoutLikedCSV(url: URL) -> TakeoutImportStatsDTO? {
