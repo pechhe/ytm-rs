@@ -591,7 +591,7 @@ struct CaptureList: View {
             Text("Heard on the radio").font(.title3.bold())
             if radio.captures.isEmpty {
                 Text("Nothing heard yet. Play a station and turn on What's this song?")
-                    .font(.subheadline).foregroundStyle(.secondary)
+                    .font(.subheadline).foregroundStyle(Color.primary.opacity(0.76))
             } else {
                 LazyVStack(spacing: 2) {
                     ForEach(radio.captures) { CaptureRow(capture: $0, highlighted: $0.id == radio.identified?.id) }

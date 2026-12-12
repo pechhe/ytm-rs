@@ -6,6 +6,7 @@ import SwiftUI
 struct RadioOnAirView: View {
     @EnvironmentObject private var radio: RadioModel
     @State private var addingStream = false
+    @ScaledMetric(relativeTo: .footnote) private var stationSize: CGFloat = 84
     /// The show's picture in the hero, once it's there to see.
     @State private var pictured: String?
 
@@ -30,7 +31,7 @@ struct RadioOnAirView: View {
                 } else {
                     Text("Pick a station to start listening. You can rewind up to three hours once it's on.")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.76))
                         .padding(.top, 8)
                 }
                 if let station = radio.currentStation {
@@ -102,17 +103,19 @@ struct RadioOnAirView: View {
                 Text("Your stations").font(.title3.bold())
                 Spacer()
                 Button { addingStream = true } label: {
-                    Label("Add a stream", systemImage: "link").font(.subheadline)
+                    Label("Add a stream", systemImage: "link")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
                 }
-                .foregroundStyle(.pink)
+                .buttonStyle(.plain)
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(radio.listed) { s in
                         let on = s.url == radio.currentStation?.url
                         VStack(alignment: .leading, spacing: 6) {
-                            StationTile(name: s.name, logo: s.logo, on: on, size: 84)
-                            Text(verbatim: s.name).font(.caption.weight(.semibold)).lineLimit(1).frame(width: 84, alignment: .leading)
+                            StationTile(name: s.name, logo: s.logo, on: on, size: stationSize)
+                            Text(verbatim: s.name).font(.footnote.weight(.semibold)).lineLimit(2).frame(width: stationSize, alignment: .leading)
                         }
                         .contentShape(Rectangle())
                         .onTapGesture { radio.pick(s) }

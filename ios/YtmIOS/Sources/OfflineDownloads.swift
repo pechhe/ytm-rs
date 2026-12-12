@@ -453,10 +453,17 @@ public final class OfflineDownloadManager: ObservableObject {
 struct DownloadedBadge: View {
     var size: CGFloat = 13
 
+    // The vivid green for dark artwork washes out on the light canvas.
+    static let green = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 30 / 255, green: 215 / 255, blue: 96 / 255, alpha: 1)
+            : UIColor(red: 0.0, green: 0.36, blue: 0.17, alpha: 1)
+    })
+
     var body: some View {
         Image(systemName: "arrow.down.circle.fill")
             .font(.system(size: size, weight: .semibold))
-            .foregroundStyle(Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255))
+            .foregroundStyle(Self.green)
             .accessibilityLabel("Downloaded")
     }
 }

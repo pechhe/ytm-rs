@@ -404,7 +404,7 @@ struct LibraryView: View {
                 Image(systemName: "plus")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             AccountButton { showingSettings = true }
@@ -415,7 +415,7 @@ struct LibraryView: View {
     }
 
     private var filterBar: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(LibraryCategory.allCases) { cat in
@@ -429,10 +429,10 @@ struct LibraryView: View {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
                                 .background(
-                                    selected ? Color.accentColor : Color.secondary.opacity(0.14),
+                                    selected ? Color.primary : Color.primary.opacity(0.08),
                                     in: Capsule()
                                 )
-                                .foregroundStyle(selected ? .white : .primary)
+                                .foregroundStyle(selected ? Color(uiColor: .systemBackground) : .primary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -451,13 +451,13 @@ struct LibraryView: View {
                         .padding(.vertical, 7)
                         .background(
                             downloadedOnly
-                                ? Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255).opacity(0.24)
+                                ? DownloadedBadge.green.opacity(0.12)
                                 : Color.secondary.opacity(0.14),
                             in: Capsule()
                         )
                         .foregroundStyle(
                             downloadedOnly
-                                ? Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255)
+                                ? DownloadedBadge.green
                                 : .primary
                         )
                     }
@@ -477,64 +477,68 @@ struct LibraryView: View {
                             downloads.clearAllDownloads()
                             client.notice = "Cleared offline downloads"
                         }
-                        .font(.caption.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                     }
                 }
                 .padding(.horizontal, 16)
             }
 
-            if true {
-                HStack {
+            HStack {
+                Button {
+                    Haptics.selection()
+                    sortMode = sortMode.next
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.footnote.weight(.semibold))
+                        Text(sortMode.rawValue)
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.primary.opacity(0.84))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if category == .playlists && !gridLayout {
                     Button {
-                        Haptics.selection()
-                        sortMode = sortMode.next
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.up.arrow.down")
-                                .font(.caption.weight(.semibold))
-                            Text(sortMode.rawValue)
-                                .font(.caption.weight(.semibold))
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if !reordering { sortMode = .custom }
+                            reordering.toggle()
                         }
-                        .foregroundStyle(.secondary)
+                    } label: {
+                        Text(reordering ? "Done" : "Reorder")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Color.primary.opacity(0.84))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-
-                    Spacer()
-
-                    if category == .playlists && !gridLayout {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                if !reordering { sortMode = .custom }
-                                reordering.toggle()
-                            }
-                        } label: {
-                            Text(reordering ? "Done" : "Reorder")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(reordering ? Color.accentColor : .secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 10)
-                    }
-
-                    if category == .playlists || category == .albums {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                reordering = false
-                                gridLayout.toggle()
-                            }
-                        } label: {
-                            Image(systemName: gridLayout ? "list.bullet" : "square.grid.2x2")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(gridLayout ? "List view" : "Grid view")
-                    }
+                    .padding(.trailing, 10)
                 }
-                .padding(.horizontal, 16)
+
+                if category == .playlists || category == .albums {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            reordering = false
+                            gridLayout.toggle()
+                        }
+                    } label: {
+                        Image(systemName: gridLayout ? "list.bullet" : "square.grid.2x2")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.primary.opacity(0.84))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(gridLayout ? "List view" : "Grid view")
+                }
             }
+            .padding(.horizontal, 16)
         }
-        .padding(.vertical, 8)
+        .padding(.top, 6)
     }
 
     @ViewBuilder private var categoryBody: some View {
@@ -575,7 +579,7 @@ struct LibraryView: View {
                         switch item {
                         case .regular(let pl):
                             NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
-                                GridTile(title: pl.title, subtitle: pl.subtitle ?? "Playlist", pinned: isPinned(pl.id), downloaded: downloads.isCollectionDownloaded(pl.id)) {
+                                GridTile(title: pl.title, subtitle: pl.subtitle.isEmpty ? "Playlist" : pl.subtitle, pinned: isPinned(pl.id), downloaded: downloads.isCollectionDownloaded(pl.id)) {
                                     ArtworkView(url: pl.artURL, placeholder: "music.note.list", size: 160, corner: 12)
                                 }
                             }
@@ -1109,7 +1113,7 @@ extension LibraryView {
             NavigationLink(value: PlaylistRoute(id: pl.id, title: pl.title)) {
                 LibraryRow(
                     title: pl.title,
-                    subtitle: pl.subtitle ?? "Playlist",
+                    subtitle: pl.subtitle.isEmpty ? "Playlist" : pl.subtitle,
                     pinned: pinned,
                     isSmart: false,
                     downloaded: downloads.isCollectionDownloaded(pl.id),
@@ -1325,8 +1329,8 @@ struct SpecialPlaylistDetailView: View {
                     Text(title)
                         .font(.title2.bold())
                     Text(songsSummary(list))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.footnote)
+                        .foregroundStyle(Color.primary.opacity(0.76))
 
                     HStack(spacing: 14) {
                         Button {
@@ -1465,6 +1469,7 @@ struct SpecialPlaylistDetailView: View {
 }
 
 private struct LibraryRow<Cover: View>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let title: String
     let subtitle: String
     let pinned: Bool
@@ -1477,12 +1482,12 @@ private struct LibraryRow<Cover: View>: View {
         HStack(spacing: 12) {
             cover()
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                 HStack(spacing: 5) {
                     if pinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 10))
-                            .foregroundStyle(Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255))
+                            .foregroundStyle(DownloadedBadge.green)
                     }
                     if isSmart {
                         Image(systemName: "sparkles")
@@ -1495,9 +1500,9 @@ private struct LibraryRow<Cover: View>: View {
                         ProgressView().controlSize(.mini)
                     }
                     Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .font(.footnote)
+                        .foregroundStyle(Color.primary.opacity(0.76))
+                        .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                 }
             }
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
@@ -1506,6 +1511,7 @@ private struct LibraryRow<Cover: View>: View {
 }
 
 private struct GridTile<Cover: View>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let title: String
     let subtitle: String
     let pinned: Bool
@@ -1518,17 +1524,17 @@ private struct GridTile<Cover: View>: View {
                 .frame(maxWidth: .infinity)
                 .aspectRatio(1, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text(title).font(.subheadline.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
             HStack(spacing: 4) {
                 if pinned {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255))
+                        .foregroundStyle(DownloadedBadge.green)
                 }
                 if downloaded {
                     DownloadedBadge(size: 11)
                 }
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(subtitle).font(.footnote).foregroundStyle(Color.primary.opacity(0.76)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
             }
         }
     }
@@ -1723,8 +1729,8 @@ struct PlaylistDetailView: View {
                         .lineLimit(2)
 
                     Text(songsSummary(items.map(\.track)))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.footnote)
+                        .foregroundStyle(Color.primary.opacity(0.76))
 
                     HStack(spacing: 14) {
                         Button {
@@ -1937,6 +1943,8 @@ struct AccountButton: View {
     var body: some View {
         Button(action: open) {
             Image(systemName: client.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("Account and Settings")
     }

@@ -786,7 +786,7 @@ struct QueueSheet: View {
                     Section("History") {
                         ForEach(hist) { item in
                             SongRow(track: item.track, origin: item.origin)
-                                .opacity(0.46)
+                                .opacity(0.78)
                                 .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
                                 .listRowSeparator(.hidden)
                                 .songRowActions(item.track.toInput(), from: item.origin) {
@@ -848,6 +848,7 @@ struct QueueSheet: View {
                 }
             }
             .listStyle(.plain)
+            .headerProminence(.increased)
             .navigationTitle("Queue")
             .navigationBarTitleDisplayMode(.inline)
         }

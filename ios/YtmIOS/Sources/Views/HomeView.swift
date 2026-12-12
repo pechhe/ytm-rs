@@ -6,7 +6,6 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var store: YtmCoreStore
-    @EnvironmentObject private var player: DjAudioEngine
     @State private var path = NavigationPath()
     @State private var showingSettings = false
     @State private var showingSignIn = false
@@ -41,7 +40,9 @@ struct HomeView: View {
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Discover")
-                            .font(.title2.bold())
+                            .font(.headline)
+                            .foregroundStyle(Color.primary.opacity(0.76))
+                            .accessibilityAddTraits(.isHeader)
                             .padding(.horizontal, 16)
                         if !client.homeChips.isEmpty {
                             HomeChips(chips: client.homeChips, loading: client.homeFiltering) { chip in
@@ -77,9 +78,11 @@ struct HomeView: View {
 
     @ViewBuilder private var localYourMusic: some View {
         let lh = store.localHome
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 16) {
             Text("Your Music")
-                .font(.title2.bold())
+                .font(.headline)
+                .foregroundStyle(Color.primary.opacity(0.76))
+                .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, 16)
 
             if !lh.jump_back_in.isEmpty {
@@ -88,36 +91,30 @@ struct HomeView: View {
 
             let openListenLater = store.listenLater.filter { !$0.isListened }
             if !openListenLater.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("Listen Later (\(openListenLater.count))")
                             .font(.title3.bold())
+                            .accessibilityAddTraits(.isHeader)
                         Spacer()
                         NavigationLink("See All") { ListenLaterView() }
-                            .font(.subheadline.weight(.medium))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(minHeight: 44)
                     }
                     .padding(.horizontal, 16)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: 14) {
-                            ForEach(openListenLater.prefix(12)) { item in
-                                if item.kind == .album {
-                                    NavigationLink(value: item.albumSongRoute()) {
-                                        LocalListenLaterCard(item: item)
-                                    }
-                                    .buttonStyle(.plain)
-                                } else {
-                                    Button {
-                                        if let rec = store.ensureRecord(for: item.toTrackInput()) {
-                                            player.playList([rec], startAt: 0, context: .named("Listen Later"))
-                                        }
-                                    } label: {
-                                        LocalListenLaterCard(item: item)
-                                    }
-                                    .buttonStyle(.plain)
+                    if openListenLater.count == 1, let item = openListenLater.first {
+                        LocalListenLaterCard(item: item, single: true)
+                            .padding(.horizontal, 16)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 14) {
+                                ForEach(openListenLater.prefix(12)) { item in
+                                    LocalListenLaterCard(item: item, single: false)
                                 }
                             }
+                            .padding(.horizontal, 16)
                         }
-                        .padding(.horizontal, 16)
                     }
                 }
             }
@@ -198,7 +195,7 @@ struct HomeView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 16)
         }
     }
 }
@@ -228,7 +225,7 @@ private struct HomeErrorBanner: View {
         }
         .padding(12)
         .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 16)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("Home error")
     }
@@ -261,7 +258,7 @@ private struct HomeChips: View {
                 }
             }
         }
-        .contentMargins(.horizontal, 20, for: .scrollContent)
+        .contentMargins(.horizontal, 16, for: .scrollContent)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("Home chips")
         .accessibilityValue(loading ? String(localized: "Loading") : "")
@@ -285,10 +282,10 @@ private struct HomeShelfView: View {
                         .foregroundStyle(.secondary)
                 }
                 Text(shelf.title)
-                    .font(.title2.bold())
+                    .font(.title3.bold())
                     .accessibilityAddTraits(.isHeader)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 16)
             switch shelf.kind {
             case let .cards(cards):
                 HomeCards(cards: cards, context: shelf.title)
@@ -328,7 +325,7 @@ private struct HomeSongColumns: View {
             }
             .scrollTargetLayout()
         }
-        .contentMargins(.horizontal, 20, for: .scrollContent)
+        .contentMargins(.horizontal, 16, for: .scrollContent)
         .scrollTargetBehavior(.viewAligned)
     }
 }
@@ -352,7 +349,7 @@ private struct HomeCards: View {
             }
             .scrollTargetLayout()
         }
-        .contentMargins(.horizontal, 20, for: .scrollContent)
+        .contentMargins(.horizontal, 16, for: .scrollContent)
         .scrollTargetBehavior(.viewAligned)
     }
 }
@@ -369,7 +366,7 @@ private struct HomeCard: View {
     let songs: [TrackInputDTO]
     let context: String
 
-    static let side: CGFloat = 150
+    static let side: CGFloat = 144
 
     /// Its line, with the separator the app's lines have.
     private var line: String { card.subtitle.replacingOccurrences(of: " • ", with: " · ") }
@@ -435,12 +432,12 @@ private struct HomeCard: View {
             ArtworkView(url: card.artURL, placeholder: placeholder, size: Self.side, corner: card.round ? Self.side / 2 : 10)
             VStack(alignment: card.round ? .center : .leading, spacing: 1) {
                 Text(card.title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                 if !line.isEmpty {
                     Text(line)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.76))
                         .lineLimit(1)
                 }
             }
@@ -481,7 +478,7 @@ private struct HomePlaceholder: View {
             }
         }
         .foregroundStyle(.fill.tertiary)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .clipped()
         .accessibilityElement()
@@ -500,25 +497,27 @@ private struct LocalTrackShelf: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title)
                 .font(.title3.bold())
+                .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, 16)
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
+                HStack(alignment: .top, spacing: 14) {
                     ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
                         let input = track.toInput()
                         Button {
                             player.playList(tracks, startAt: idx, context: .named(title))
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
-                                ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: 136, corner: 10)
+                                ArtworkView(url: track.art_url, placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note", size: HomeCard.side, corner: 10)
                                 Text(store.displayTitle(for: input))
                                     .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
+                                    .lineLimit(2)
                                 Text(store.displayArtist(for: input))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                    .font(.footnote)
+                                    .foregroundStyle(Color.primary.opacity(0.76))
+                                    .lineLimit(2)
                             }
-                            .frame(width: 136, alignment: .leading)
+                            .multilineTextAlignment(.leading)
+                            .frame(width: HomeCard.side, alignment: .leading)
                         }
                         .buttonStyle(.plain)
                         .contextMenu { SongMenuItems(track: input, origin: nil) }
@@ -531,19 +530,49 @@ private struct LocalTrackShelf: View {
 }
 
 private struct LocalListenLaterCard: View {
+    @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var player: DjAudioEngine
     let item: ListenLaterItemDTO
+    let single: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ArtworkView(url: item.art_url, placeholder: item.kind == .album ? "opticaldisc" : "music.note", size: 136, corner: 10)
-            Text(item.title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-            Text(item.artist)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+        if item.kind == .album {
+            NavigationLink(value: item.albumSongRoute()) { label }
+                .buttonStyle(.plain)
+        } else {
+            Button {
+                if let rec = store.ensureRecord(for: item.toTrackInput()) {
+                    player.playList([rec], startAt: 0, context: .named("Listen Later"))
+                }
+            } label: { label }
+            .buttonStyle(.plain)
         }
-        .frame(width: 136, alignment: .leading)
+    }
+
+    private var label: some View {
+        let layout = single ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+        return layout {
+            ArtworkView(url: item.art_url, placeholder: item.kind == .album ? "opticaldisc" : "music.note",
+                        size: single ? 56 : HomeCard.side, corner: 8)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                Text(item.artist)
+                    .font(.footnote)
+                    .foregroundStyle(Color.primary.opacity(0.76))
+                    .lineLimit(2)
+            }
+            if single {
+                Spacer(minLength: 4)
+                Image(systemName: item.kind == .album ? "chevron.right" : "play.fill")
+                    .foregroundStyle(Color.primary.opacity(0.8))
+                    .frame(width: 44)
+                    .accessibilityHidden(true)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .frame(width: single ? nil : HomeCard.side, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }

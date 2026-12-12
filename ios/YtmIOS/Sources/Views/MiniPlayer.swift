@@ -248,7 +248,7 @@ struct PlayerTitles: View {
                             .lineLimit(1)
                     } else {
                         Text(playing.subtitle)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.primary.opacity(0.8))
                             .lineLimit(1)
                     }
                 }

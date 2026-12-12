@@ -22,6 +22,8 @@ struct AmbientGradientCanvas: View, Animatable {
 
     @AppStorage(AmbientSettings.flowingKey) private var flowingEnabled: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var startDate = Date()
 
     var animatableData: AnimatablePair<Double, AnimatablePair<Double, Double>> {
@@ -89,6 +91,33 @@ struct AmbientGradientCanvas: View, Animatable {
     }
 
     var body: some View {
+        // Both the gradient and moving highlights sit behind system-colored labels.
+        // Keep Now Playing's own dark palette independent of the phone's appearance.
+        artwork
+            .overlay {
+                if !fullBleed {
+                    readabilityWash
+                }
+            }
+            .ignoresSafeArea()
+    }
+
+    private var readabilityWash: LinearGradient {
+        let high = contrast == .increased
+        let colors: [Color]
+        if scheme == .light {
+            // Lift the artwork hue itself toward white, not the near-black base
+            // (which would turn even colorful albums gray).
+            let scale = 0.24 / max(0.1, r, g, b)
+            let tint = Color(red: 0.76 + r * scale, green: 0.76 + g * scale, blue: 0.76 + b * scale)
+            colors = high ? [.white.opacity(0.92), .white] : [tint.opacity(0.9), .white.opacity(0.98)]
+        } else {
+            colors = [.black.opacity(high ? 0.46 : 0.20), .black.opacity(high ? 0.25 : 0.02)]
+        }
+        return LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
+    }
+
+    @ViewBuilder private var artwork: some View {
         let base = spotifyGradient()
         if flowingEnabled && !reduceMotion {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
@@ -105,9 +134,8 @@ struct AmbientGradientCanvas: View, Animatable {
                         )
                 }
             }
-            .ignoresSafeArea()
         } else {
-            base.ignoresSafeArea()
+            base
         }
     }
 }

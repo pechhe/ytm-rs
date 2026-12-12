@@ -442,8 +442,8 @@ struct SongListView: View {
                         .lineLimit(2)
                     if !route.subtitle.isEmpty {
                         Text(route.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.footnote)
+                            .foregroundStyle(Color.primary.opacity(0.76))
                     }
                     if let songs, !songs.isEmpty {
                         HStack(spacing: 14) {
@@ -486,7 +486,7 @@ struct SongListView: View {
                             if heard {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.subheadline)
-                                    .foregroundStyle(Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255))
+                                    .foregroundStyle(DownloadedBadge.green)
                             }
                             SongRow(song: song)
                         }

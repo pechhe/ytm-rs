@@ -155,8 +155,8 @@ struct ListenLaterView: View {
                     Text("Listen Later")
                         .font(.title2.bold())
                     Text(summaryLine)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.footnote)
+                        .foregroundStyle(Color.primary.opacity(0.76))
 
                     HStack(spacing: 12) {
                         // Auto-download toggle: keeps all unlistened Listen Later tracks downloaded automatically!
@@ -197,13 +197,13 @@ struct ListenLaterView: View {
                                 .padding(.vertical, 6)
                                 .background(
                                     downloads.autoDownloadListenLater
-                                        ? Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255).opacity(0.20)
+                                        ? DownloadedBadge.green.opacity(0.12)
                                         : Color.secondary.opacity(0.16),
                                     in: Capsule()
                                 )
                                 .foregroundStyle(
                                     downloads.autoDownloadListenLater
-                                        ? Color(red: 30 / 255, green: 215 / 255, blue: 96 / 255)
+                                        ? DownloadedBadge.green
                                         : .primary
                                 )
                             }
@@ -317,7 +317,7 @@ struct ListenLaterView: View {
                                 let doneSongs = listened.filter { $0.kind == .song }.map { $0.toTrackInput() }
                                 ForEach(listened) { item in
                                     itemRow(item, listened: true, songPlaylist: doneSongs)
-                                        .opacity(0.55)
+                                        .opacity(0.78)
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 4)
                                 }

@@ -3,6 +3,7 @@ import SwiftUI
 /// A song in a list: cover, title and artist, and its menu at the end. The song playing
 /// now has moving bars over its cover.
 struct SongRow: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var downloads: OfflineDownloadManager
@@ -42,9 +43,9 @@ struct SongRow: View {
                 }
             VStack(alignment: .leading, spacing: 2) {
                 Text(store.displayTitle(for: song))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(current ? Color.accentColor : .primary)
-                    .lineLimit(1)
+                    .font(.subheadline.weight(current ? .bold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                 HStack(spacing: 5) {
                     if downloads.isDownloaded(song.video_id) {
                         DownloadedBadge(size: 11)
@@ -52,9 +53,9 @@ struct SongRow: View {
                         ProgressView().controlSize(.mini)
                     }
                     Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
-                        .lineLimit(1)
+                        .font(.footnote)
+                        .foregroundStyle(ink ?? Color.primary.opacity(0.76))
+                        .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                 }
             }
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
@@ -68,13 +69,12 @@ struct SongRow: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.subheadline)
-                    .foregroundStyle(ink.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
-                    .frame(width: 30, height: 34)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ink ?? Color.primary.opacity(0.8))
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .tint(.secondary)
             .accessibilityLabel("More")
         }
         .accessibilityElement(children: .combine)
