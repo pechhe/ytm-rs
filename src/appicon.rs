@@ -101,8 +101,20 @@ impl Variant {
         Some(if img.width() == size { img } else { image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3) })
     }
 
+    /// Both eframe at launch and AppKit on playback changes replace the bundle icon.
+    /// Match its inset without shrinking the tray, badges or other platforms.
+    fn window_rgba(&self) -> Option<image::RgbaImage> {
+        #[cfg(target_os = "macos")]
+        if self.id == CLASSIC {
+            let mut canvas = image::RgbaImage::new(256, 256);
+            image::imageops::replace(&mut canvas, &self.rgba(206)?, 25, 25);
+            return Some(canvas);
+        }
+        self.rgba(256)
+    }
+
     pub fn icon_data(&self) -> Option<egui::IconData> {
-        let img = self.rgba(256)?;
+        let img = self.window_rgba()?;
         Some(egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() })
     }
 }
@@ -156,7 +168,7 @@ mod dock {
     /// The running app's Dock icon, as eframe sets it at launch. Not from a PNG, which can
     /// load the wrong libpng on some macOS versions (egui#7155).
     pub fn set(v: &super::Variant) {
-        let (Some(mtm), Some(img)) = (MainThreadMarker::new(), v.rgba(256)) else { return };
+        let (Some(mtm), Some(img)) = (MainThreadMarker::new(), v.window_rgba()) else { return };
         let (w, h) = (img.width() as usize, img.height() as usize);
         // SAFETY: no planes, so the rep allocates its own w×h RGBA rows, which are filled below.
         let Some(rep) = (unsafe {
@@ -787,6 +799,26 @@ mod tests {
             for size in [16, 24, 32, 56, 256] {
                 let img = v.rgba(size).unwrap_or_else(|| panic!("{} doesn't decode at {size}", v.id));
                 assert_eq!(img.dimensions(), (size, size), "{}", v.id);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dock_matches_the_bundled_icon_even_during_playback() {
+        for playing in [false, true] {
+            let icon = get(CLASSIC).shown(playing).icon_data().unwrap();
+            let img = image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba).unwrap();
+            // The .icns tile occupies the centered 828 of 1024 pixels; allow for rounding.
+            let edge = |x, y| img.get_pixel(x, y)[3] >= 128;
+            for i in 0..256 {
+                let horizontal = edge(i, 128);
+                let vertical = edge(128, i);
+                if !(24..232).contains(&i) {
+                    assert!(!horizontal && !vertical, "missing Dock inset at {i}, playing={playing}");
+                } else if (26..230).contains(&i) {
+                    assert!(horizontal && vertical, "undersized Dock icon at {i}, playing={playing}");
+                }
             }
         }
     }
