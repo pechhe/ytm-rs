@@ -55,14 +55,8 @@ struct SearchView: View {
                                 LabelDetailView(hit: label)
                             } label: {
                                 HStack(spacing: 12) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color.secondary.opacity(0.14))
-                                            .frame(width: 44, height: 44)
-                                        Image(systemName: "opticaldisc")
-                                            .font(.title3)
-                                            .foregroundStyle(.secondary)
-                                    }
+                                    ArtworkView(url: LabelCatalog.shared.pages[label.id]?.artwork, placeholder: "opticaldisc", size: 44, corner: 8)
+                                        .task(id: label.id) { await LabelCatalog.shared.load(label.id, cacheOnly: true) }
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(label.name).font(.body.weight(.medium)).lineLimit(1)
                                         Text(label.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)

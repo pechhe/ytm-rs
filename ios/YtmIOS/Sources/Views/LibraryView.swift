@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Spotify-style Mobile Library:
-/// - Sticky top filter chips: Playlists (default), Albums, Artists, Labels, Downloaded
+/// - Four categories, with an independent offline filter.
 /// - No flat "All Songs" dump — Liked Songs, Listen Later, and Uploads sit as pinned playlists
 /// - Recents / A-Z sort toggle + List / Grid toggle
 /// - Green downloaded badges across downloaded songs, playlists, and albums
@@ -15,6 +15,7 @@ struct LibraryView: View {
 
     @State private var category: LibraryCategory = .playlists
     @State private var downloadedOnly = false
+    @State private var confirmClearDownloads = false
     @State private var sortMode: LibrarySort = .custom
     @State private var gridLayout = false
     @State private var reordering = false
@@ -34,6 +35,14 @@ struct LibraryView: View {
     enum LibraryCategory: String, CaseIterable, Identifiable {
         case playlists, albums, artists, labels
         var id: String { rawValue }
+        var symbol: String {
+            switch self {
+            case .playlists: "music.note.list"
+            case .albums: "square.stack.fill"
+            case .artists: "music.mic"
+            case .labels: "opticaldisc.fill"
+            }
+        }
         var title: String {
             switch self {
             case .playlists: "Playlists"
@@ -242,9 +251,16 @@ struct LibraryView: View {
     }
 
     private var sortedLabels: [SavedLabelDTO] {
+        var labels = store.savedLabels
+        if category == .labels, downloadedOnly {
+            let offline = OfflineLabelIndex(downloads.tracks.values)
+            labels = labels.filter { label in
+                LabelCatalog.shared.pages[label.id]?.releases.contains(where: offline.contains) == true
+            }
+        }
         switch sortMode {
-        case .custom, .recents: return store.savedLabels
-        case .alphabetical: return store.savedLabels.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        case .custom, .recents: return labels
+        case .alphabetical: return labels.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
     }
 
@@ -279,7 +295,7 @@ struct LibraryView: View {
             }
             .navigationDestination(for: ListenLaterRoute.self) { _ in ListenLaterView() }
             .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
-            .navigationDestination(for: LabelHitDTO.self) { LabelDetailView(hit: $0) }
+            .navigationDestination(for: LabelHitDTO.self) { LabelDetailView(hit: $0, offlineOnly: downloadedOnly) }
 
             .sheet(isPresented: $showingSettings) { SettingsView() }
             .sheet(item: $newSmartAlbumList) { AlbumListEditorSheet(draft: $0, isNew: true) }
@@ -416,55 +432,34 @@ struct LibraryView: View {
 
     private var filterBar: some View {
         VStack(spacing: 4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(LibraryCategory.allCases) { cat in
-                        let selected = category == cat
-                        Button {
-                            Haptics.selection()
-                            withAnimation(.easeInOut(duration: 0.16)) { category = cat }
-                        } label: {
-                            Text(cat.title)
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .background(
-                                    selected ? Color.primary : Color.primary.opacity(0.08),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(selected ? Color(uiColor: .systemBackground) : .primary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // Independent "Downloaded" filter chip — filters the current Library tab in place!
+            HStack(spacing: 4) {
+                ForEach(LibraryCategory.allCases) { cat in
+                    let selected = category == cat
                     Button {
                         Haptics.selection()
-                        withAnimation(.easeInOut(duration: 0.16)) { downloadedOnly.toggle() }
-                    } label: {
-                        HStack(spacing: 5) {
-                            DownloadedBadge(size: 12)
-                            Text("Downloaded")
-                                .font(.subheadline.weight(.medium))
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            category = cat
+                            reordering = false
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(
-                            downloadedOnly
-                                ? DownloadedBadge.green.opacity(0.12)
-                                : Color.secondary.opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(
-                            downloadedOnly
-                                ? DownloadedBadge.green
-                                : .primary
-                        )
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: cat.symbol).font(.body.weight(.medium))
+                            Text(cat.title).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                        }
+                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(selected ? Color.primary : Color.clear, in: RoundedRectangle(cornerRadius: 14))
+                        .foregroundStyle(selected ? Color(uiColor: .systemBackground) : .primary)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(cat.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(4)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
+            .padding(.horizontal, 16)
 
             if downloadedOnly {
                 HStack(spacing: 8) {
@@ -473,11 +468,14 @@ struct LibraryView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     if !downloads.downloadedIds.isEmpty {
-                        Button("Clear all", role: .destructive) {
-                            downloads.clearAllDownloads()
-                            client.notice = "Cleared offline downloads"
-                        }
-                        .font(.footnote.weight(.semibold))
+                        Button("Clear all", role: .destructive) { confirmClearDownloads = true }
+                            .font(.footnote.weight(.semibold))
+                            .confirmationDialog("Remove all downloads from this iPhone?", isPresented: $confirmClearDownloads, titleVisibility: .visible) {
+                                Button("Remove All Downloads", role: .destructive) {
+                                    downloads.clearAllDownloads()
+                                    client.notice = "Cleared offline downloads"
+                                }
+                            }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -486,12 +484,12 @@ struct LibraryView: View {
             HStack {
                 Button {
                     Haptics.selection()
-                    sortMode = sortMode.next
+                    sortMode = category == .playlists ? sortMode.next : (sortMode == .alphabetical ? .recents : .alphabetical)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.up.arrow.down")
                             .font(.footnote.weight(.semibold))
-                        Text(sortMode.rawValue)
+                        Text(category != .playlists && sortMode == .custom ? LibrarySort.recents.rawValue : sortMode.rawValue)
                             .font(.footnote.weight(.semibold))
                     }
                     .foregroundStyle(Color.primary.opacity(0.84))
@@ -500,9 +498,25 @@ struct LibraryView: View {
                 }
                 .buttonStyle(.plain)
 
-                Spacer()
+                Spacer(minLength: 0)
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        reordering = false
+                        downloadedOnly.toggle()
+                    }
+                } label: {
+                    Image(systemName: downloadedOnly ? "arrow.down.circle.fill" : "arrow.down.circle")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(downloadedOnly ? DownloadedBadge.green : .primary)
+                        .frame(width: 44, height: 44)
+                        .background(downloadedOnly ? DownloadedBadge.green.opacity(0.12) : .clear, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Downloaded only")
+                .accessibilityAddTraits(downloadedOnly ? .isSelected : [])
 
-                if category == .playlists && !gridLayout {
+                if category == .playlists && !gridLayout && !downloadedOnly {
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             if !reordering { sortMode = .custom }
@@ -961,40 +975,31 @@ struct LibraryView: View {
 
     @ViewBuilder private var labelsContent: some View {
         ScrollView {
-            if sortedLabels.isEmpty {
+            let labels = sortedLabels
+            if labels.isEmpty {
                 ContentUnavailableView(
-                    "No Followed Labels",
+                    downloadedOnly ? "No Downloaded Releases" : "No Followed Labels",
                     systemImage: "opticaldisc",
-                    description: Text("Search for a record label (like Mule Musiq or Warp) and tap Follow Label to keep it here.")
+                    description: Text(downloadedOnly ? "No downloads match releases in your saved catalogs." : "Search for a record label and tap Follow Label to keep it here.")
                 )
                 .padding(.top, 48)
             } else {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(sortedLabels) { saved in
+                    ForEach(labels) { saved in
                         let hit = saved.toHit()
                         NavigationLink(value: hit) {
                             LibraryRow(
                                 title: hit.name,
-                                subtitle: hit.subtitle.isEmpty ? "Record Label" : hit.subtitle,
+                                subtitle: hit.subtitle,
                                 pinned: false,
-                                downloaded: false,
+                                downloaded: downloadedOnly,
                                 downloading: false
                             ) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(
-                                            LinearGradient(
-                                                colors: [Color(red: 0.42, green: 0.24, blue: 0.56).opacity(0.65), Color.white.opacity(0.08)],
-                                                startPoint: .topLeading,
-                                                endPoint: .bottomTrailing
-                                            )
-                                        )
-                                        .frame(width: 46, height: 46)
-                                    Image(systemName: "opticaldisc.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(.white.opacity(0.9))
-                                }
+                                ArtworkView(url: LabelCatalog.shared.pages[hit.id]?.artwork, placeholder: "opticaldisc", size: 56, corner: 8)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .task(id: hit.id) { await LabelCatalog.shared.load(hit.id, cacheOnly: downloadedOnly) }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 5)
                         }
@@ -1013,6 +1018,11 @@ struct LibraryView: View {
             }
         }
         .areaList()
+        .task(id: downloadedOnly) {
+            if downloadedOnly {
+                for label in store.savedLabels { await LabelCatalog.shared.load(label.id, cacheOnly: true) }
+            }
+        }
     }
 
     // MARK: - Downloaded (Offline)

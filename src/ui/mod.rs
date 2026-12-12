@@ -128,6 +128,7 @@ pub enum LibTab {
     Albums,
     /// Subscribed artists.
     Artists,
+    Labels,
     /// Saved podcast shows (with Settings › Playback › Show podcasts on).
     Podcasts,
     History,
@@ -140,7 +141,7 @@ pub enum LibTab {
 
 impl LibTab {
     /// The kinds of music the library keeps, its main tabs: Songs stands for its views.
-    pub(super) const KINDS: [Self; 5] = [Self::Playlists, Self::Saved, Self::Albums, Self::Artists, Self::Podcasts];
+    pub(super) const KINDS: [Self; 6] = [Self::Playlists, Self::Saved, Self::Albums, Self::Artists, Self::Labels, Self::Podcasts];
     /// Songs' views: all that's saved, the liked ones, and those of them still to sort.
     pub(super) const SONG_VIEWS: [Self; 3] = [Self::Saved, Self::Songs, Self::ToSort];
     /// Where songs have been rather than a kind of them: quieter, after the main tabs.
@@ -153,6 +154,7 @@ impl LibTab {
             Self::Songs => crate::tr!("nav-liked-songs"),
             Self::Albums => crate::tr!("nav-albums"),
             Self::Artists => crate::tr!("nav-artists"),
+            Self::Labels => crate::tr!("labels-tab"),
             Self::Podcasts => crate::tr!("nav-podcasts"),
             Self::History => crate::tr!("nav-history"),
             Self::Uploads => crate::tr!("nav-uploads"),
@@ -675,7 +677,10 @@ pub struct App {
     /// Playlists a sort was asked of, until they load in that order (or it fails).
     sorting: HashMap<String, lists::SortWait>,
     artist: Option<ArtistPage>,
-    label_page: Option<crate::labels::LabelPage>,
+    label_pages: HashMap<String, Arc<crate::labels::LabelPage>>,
+    label_pending: HashSet<String>,
+    label_errors: HashSet<String>,
+    saved_labels: Vec<crate::labels::LabelHit>,
     album_labels: HashMap<String, Option<crate::labels::LabelHit>>,
     album_label_requested: HashSet<String>,
     /// Subscribes and unsubscribes: the one under way, and what they settled.
@@ -1336,7 +1341,10 @@ impl App {
             lists: Lists::default(),
             sorting: HashMap::new(),
             artist: None,
-            label_page: None,
+            label_pages: HashMap::new(),
+            label_pending: HashSet::new(),
+            label_errors: HashSet::new(),
+            saved_labels: Vec::new(),
             album_labels: HashMap::new(),
             album_label_requested: HashSet::new(),
             subscriptions: actions::Subscriptions::default(),
@@ -1669,6 +1677,8 @@ impl App {
             Ok("library") => app.go(Page::Library(LibTab::Playlists)),
             Ok("albums") => app.go(Page::Library(LibTab::Albums)),
             Ok("artists") => app.go(Page::Library(LibTab::Artists)),
+            Ok("labels") => app.go(Page::Library(LibTab::Labels)),
+            Ok(s) if s.starts_with("label:") => app.go(Page::Label { id: s[6..].to_string(), name: String::new() }),
             Ok("uploads") => app.go(Page::Library(LibTab::Uploads)),
             Ok("songs") => app.go(Page::Library(LibTab::Saved)),
             Ok("liked") => app.go(Page::Library(LibTab::Songs)),
@@ -1841,7 +1851,20 @@ impl App {
     /// Reload the current page's data in place: no page transition, the page stays as
     /// it is until the new data arrives. Unlike a visit, it also reloads a list kept from
     /// the last few minutes and the search already shown.
+    fn request_label(&mut self, id: &str, more: bool, refresh: bool) {
+        if !refresh && !more && self.label_pages.get(id).is_some_and(|p| p.fresh()) { return; }
+        if self.label_pending.insert(id.to_owned()) {
+            self.label_errors.remove(id);
+            let more = if more { self.label_pages.get(id).cloned() } else { None };
+            self.backend.request(Req::LabelPage { id: id.to_owned(), more, refresh });
+        }
+    }
+
     fn refresh(&mut self) {
+        if let Page::Label { id, .. } = self.page.clone() {
+            self.request_label(&id, false, true);
+            return;
+        }
         let liked_out = matches!(self.page, Page::Library(LibTab::Songs | LibTab::Saved)) && !self.logged_in;
         if let Some(id) = self.page_list().filter(|_| !liked_out).map(str::to_owned)
             && let Some(s) = self.lists.load(&id, matches!(self.page, Page::Album(_)), false)
@@ -1918,7 +1941,16 @@ impl App {
                 None
             }
             Page::Artist(id) => Some(Req::Artist(id.clone())),
-            Page::Label { id, .. } => Some(Req::LabelPage(id.clone())),
+            Page::Label { id, .. } => {
+                self.request_label(id, false, false);
+                None
+            }
+            Page::Library(LibTab::Labels) => {
+                self.saved_labels = self.library_db.list_saved_labels().unwrap_or_default().into_iter()
+                    .map(|l| crate::labels::LabelHit { id: l.id, name: l.name, label_type: l.label_type,
+                        country: l.country, founded: l.founded, disambiguation: l.disambiguation }).collect();
+                None
+            }
             Page::Library(LibTab::History) if self.logged_in => Some(Req::History),
             Page::Library(LibTab::Uploads) if self.logged_in => Some(Req::Uploads),
             Page::Library(LibTab::Songs) => {
@@ -1949,7 +1981,8 @@ impl App {
             Page::Mood(p) => self.mood.as_ref().is_some_and(|m| &m.params == p),
             Page::Album(id) | Page::Playlist(id) => self.opened(id).is_some(),
             Page::Artist(id) => self.artist.as_ref().is_some_and(|a| &a.id == id),
-            Page::Label { id, .. } => self.label_page.as_ref().is_some_and(|l| &l.id == id),
+            Page::Label { id, .. } => self.label_pages.contains_key(id),
+            Page::Library(LibTab::Labels) => true,
             Page::Library(LibTab::History) => self.history.is_some(),
             Page::Library(LibTab::Uploads) => self.uploads.is_some(),
             Page::Library(LibTab::Songs) => self.opened(LIKED_MUSIC).is_some(),
@@ -3653,10 +3686,10 @@ mod start_page_tests {
     #[test]
     fn every_library_tab_has_a_place_among_its_tabs() {
         use LibTab::*;
-        for tab in [Playlists, Saved, Songs, Albums, Artists, Podcasts, History, Uploads, ToSort, Downloads] {
+        for tab in [Playlists, Saved, Songs, Albums, Artists, Labels, Podcasts, History, Uploads, ToSort, Downloads] {
             // A tab added to the library has to be added to the list above too.
             match tab {
-                Playlists | Saved | Songs | Albums | Artists | Podcasts | History | Uploads | ToSort | Downloads => {}
+                Playlists | Saved | Songs | Albums | Artists | Labels | Podcasts | History | Uploads | ToSort | Downloads => {}
             }
             let places = [LibTab::KINDS.contains(&tab), LibTab::SONG_VIEWS.contains(&tab) && tab != Saved, LibTab::PLACES.contains(&tab)];
             assert_eq!(places.iter().filter(|p| **p).count(), 1, "{tab:?}");

@@ -81,7 +81,7 @@ fn parse_ld_json(html: &str) -> Option<Value> {
     serde_json::from_str(rest[..end].trim()).ok()
 }
 
-fn parse_meta_content(html: &str, target_name: &str) -> Option<String> {
+pub(crate) fn parse_meta_content(html: &str, target_name: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let target_lower = target_name.to_ascii_lowercase();
     let mut offset = 0;

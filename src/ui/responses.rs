@@ -801,9 +801,13 @@ impl App {
                     *credits = found.map_or(SongCredits::Failed, SongCredits::Loaded);
                 }
             }
-            Resp::LabelPage(page) => {
-                self.label_page = Some(page);
-                self.loading = false;
+            Resp::LabelPage { id, page, pending } => {
+                if !pending { self.label_pending.remove(&id); }
+                if let Some(page) = page {
+                    self.label_pages.insert(id, std::sync::Arc::new(page));
+                } else {
+                    self.label_errors.insert(id);
+                }
             }
             Resp::LabelReleaseResolved { target, fallback_query } => {
                 if let Some(Target::Album(id)) = target {

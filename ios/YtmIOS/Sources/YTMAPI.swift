@@ -897,6 +897,32 @@ extension YTMAPI {
     }
 
     /// Artists matching `query`, best first.
+    /// Resolve a label entry without disturbing the user's Search tab.
+    func findLabelRelease(title: String, artist: String) async throws -> YtmRelease? {
+        let json = try await call("search", ["query": "\(artist) \(title)", "params": "EgWKAQIYAWoMEAMQBBAJEAoQBRAV"])
+        func match(_ value: Any) -> YtmRelease? {
+            if let row = value as? [String: Any] {
+                if let item = row["musicResponsiveListItemRenderer"] as? [String: Any] {
+                    guard let page = Self.browse(item), page.id.hasPrefix("MPREb") else { return nil }
+                    func column(_ index: Int) -> String {
+                        Self.runsText(Self.dig(item, ["flexColumns", index, "musicResponsiveListItemFlexColumnRenderer", "text"]))
+                    }
+                    let line = column(1)
+                    guard column(0).localizedStandardCompare(title) == .orderedSame,
+                          artist.isEmpty || line.localizedStandardContains(artist) else { return nil }
+                    let parts = line.components(separatedBy: " • ")
+                    return YtmRelease(id: page.id, title: title, kind: parts.first ?? "Album", year: Int(parts.last ?? ""),
+                                      artURL: Self.thumbs(item["thumbnail"]).last?["url"] as? String, playlistId: nil, explicit: false)
+                }
+                for node in row.values { if let found = match(node) { return found } }
+            } else if let items = value as? [Any] {
+                for node in items { if let found = match(node) { return found } }
+            }
+            return nil
+        }
+        return match(json)
+    }
+
     public func searchArtists(_ query: String) async throws -> [YtmArtistSummary] {
         let json = try await call("search", ["query": query, "params": "EgWKAQIgAWoMEAMQBBAJEAoQBRAV"])
         return Self.artists(in: json)

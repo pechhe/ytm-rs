@@ -1108,7 +1108,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let episodes: Vec<&Track> = r.episodes.iter().filter(|t| rows.shows(t)).collect();
     // A list whose rows are all hidden (explicit ones, say) can still have more to show.
     let more = r.tracks_more.is_some() || r.videos_more.is_some();
-    if !more && tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
+    if !more && tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.labels.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
         page_title(
             ui,
             match scope {
@@ -1193,7 +1193,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
             for label in &r.labels {
-                label_card(ui, label, acts);
+                label_card(ui, label, app.label_pages.get(&label.id).map(|p| p.as_ref()), acts, false);
             }
         });
     }
@@ -1951,10 +1951,18 @@ fn download_run(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::m
 
 // ------------------------------------------------------------------ record label
 
-fn label_card(ui: &mut Ui, label: &crate::labels::LabelHit, acts: &mut Vec<Action>) {
-    let w = 230.0;
-    let h = 76.0;
+fn label_art(ui: &Ui, badge: Rect, url: Option<&str>) {
+    ui.painter().rect_filled(badge, 10.0, theme::glass(0.10));
+    widgets::icon_at(ui, badge.center(), icon::DISC_3, badge.width() * 0.45, theme::text_dim());
+    if let Some(url) = url {
+        widgets::paint_when_ready(ui, url, badge, 10.0, Rect::from_min_max(pos2(0.,0.), pos2(1.,1.)));
+    }
+}
+
+fn label_card(ui: &mut Ui, label: &crate::labels::LabelHit, page: Option<&crate::labels::LabelPage>, acts: &mut Vec<Action>, saved: bool) -> bool {
+    let (w, h, side) = if saved { (340.0, 100.0, 72.0) } else { (250.0, 76.0, 48.0) };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if !ui.is_rect_visible(rect) { return false; }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if resp.hovered() { theme::glass(0.11) } else { theme::glass(0.06) };
     ui.painter().rect_filled(rect, 12.0, fill);
@@ -1964,67 +1972,57 @@ fn label_card(ui: &mut Ui, label: &crate::labels::LabelHit, acts: &mut Vec<Actio
         egui::Stroke::new(1.0, theme::glass(if resp.hovered() { 0.16 } else { 0.08 })),
         egui::StrokeKind::Inside,
     );
-    let badge = Rect::from_center_size(pos2(rect.left() + 34.0, rect.center().y), vec2(40.0, 40.0));
-    ui.painter().rect_filled(badge, 10.0, theme::glass(0.10));
-    widgets::icon_at(ui, badge.center(), icon::DISC_3, 20.0, theme::text_dim());
+    let badge = Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(side, side));
+    label_art(ui, badge, page.and_then(|p| p.artwork()));
     let tx = badge.right() + 12.0;
     let tw = (rect.right() - tx - 12.0).max(60.0);
-    widgets::text_at(ui, pos2(tx, rect.top() + 18.0), &label.name, theme::semibold(14.5), theme::text(), tw);
-    widgets::text_at(ui, pos2(tx, rect.top() + 40.0), &label.subtitle(), theme::regular(12.0), theme::text_dim(), tw);
+    let secondary = page.and_then(|p| p.disambiguation.as_deref()).unwrap_or_default();
+    let line = if secondary.is_empty() { label.subtitle() } else { secondary.to_string() };
+    widgets::text_at(ui, pos2(tx, rect.top() + 17.0), &label.name, theme::semibold(if saved { 17.0 } else { 14.5 }), theme::text(), tw);
+    widgets::text_at(ui, pos2(tx, rect.top() + 41.0), &line, theme::regular(12.5), theme::text_dim(), tw);
+    if saved && let Some(page) = page {
+        let genres = page.genres.iter().take(3).cloned().collect::<Vec<_>>().join(" · ");
+        let text = if genres.is_empty() { page.country.clone().unwrap_or_default() } else { genres };
+        widgets::text_at(ui, pos2(tx, rect.top() + 63.0), &text, theme::regular(12.0), theme::text_dim(), tw);
+    }
     if resp.clicked() {
         acts.push(Action::OpenLabel { id: label.id.clone(), name: label.name.clone() });
     }
+    true
 }
 
 fn label_page(app: &mut App, ui: &mut Ui, id: &str, fallback_name: &str, now: f64) {
-    if app.label_page.as_ref().is_none_or(|l| l.id != id) {
-        page_title(ui, fallback_name);
-        placeholder(app, ui, now, 2, CARD);
-        return;
+    let pending = app.label_pending.contains(id);
+    if app.label_errors.contains(id) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr!("labels-failed"));
+            if pill(ui, tr!("nav-refresh"), None, false).clicked() {
+                app.request_label(id, false, true);
+            }
+        });
     }
-    let Some(label) = app.label_page.clone() else { return };
-    ui.add_space(12.0);
-    egui::Frame::new()
-        .fill(theme::glass_panel(0.06))
-        .corner_radius(theme::panel_radius())
-        .inner_margin(egui::Margin::symmetric(24, 20))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(crate::tr!("labels-badge").to_uppercase())
-                    .font(theme::bold(11.5))
-                    .color(theme::text_faint()),
-            );
-            ui.add_space(4.0);
-            ui.label(RichText::new(&label.name).font(theme::bold(32.0)).color(theme::text()));
-            let mut meta = Vec::new();
-            if let Some(t) = &label.label_type {
-                meta.push(t.clone());
-            }
-            if let Some(c) = &label.country {
-                meta.push(c.clone());
-            }
-            if let Some(y) = &label.founded {
-                meta.push(format!("Est. {y}"));
-            }
-            if let Some(d) = &label.disambiguation {
-                meta.push(d.clone());
-            }
-            if !meta.is_empty() {
-                ui.add_space(4.0);
-                ui.label(RichText::new(meta.join(" • ")).font(theme::regular(14.0)).color(theme::text_dim()));
-            }
+    let Some(label) = app.label_pages.get(id).cloned() else {
+        page_title(ui, fallback_name);
+        if pending { placeholder(app, ui, now, 2, CARD); }
+        return;
+    };
+    ui.add_space(10.);
+    ui.horizontal_top(|ui| {
+        let side = (ui.available_width() * 0.22).clamp(86., 146.);
+        let (art, _) = ui.allocate_exact_size(vec2(side,side), Sense::hover());
+        label_art(ui, art, label.artwork());
+        ui.add_space(12.);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(tr!("labels-badge")).color(theme::text_dim()));
+            ui.label(RichText::new(&label.name).font(theme::bold(31.)).color(theme::text()));
+            let meta = [label.country.as_deref(), label.founded.as_deref(), label.disambiguation.as_deref()]
+                .into_iter().flatten().collect::<Vec<_>>();
+            if !meta.is_empty() { ui.label(RichText::new(meta.join(" · ")).color(theme::text_dim())); }
             if !label.genres.is_empty() {
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for g in &label.genres {
-                        let _ = chip(ui, g, false);
-                    }
-                });
+                ui.label(RichText::new(label.genres.join(" · ")).color(theme::text_dim()));
             }
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
                 let followed = app.library_db.is_label_saved(&label.id);
                 let (flabel, ficon, fprimary) = if followed {
                     (crate::tr!("labels-following"), icon::CHECK, true)
@@ -2045,27 +2043,48 @@ fn label_page(app: &mut App, ui: &mut Ui, id: &str, fallback_name: &str, now: f6
                             saved_at: ytm_core::library_db::now_unix(),
                         });
                     }
+                    super::handoff::push_library_delta(app);
                 }
                 ui.add_space(8.0);
                 if pill(ui, crate::tr!("labels-search-ytm"), Some(icon::SEARCH), false).clicked() {
                     app.actions.push(Action::Go(Page::Search(label.name.clone())));
                 }
+                if pending { ui.spinner(); }
+                else if pill(ui, tr!("nav-refresh"), None, false).clicked() { app.refresh(); }
             });
         });
-
-    ui.add_space(22.0);
-    let count_title = format!("{} ({})", crate::tr!("labels-catalogue"), label.releases.len());
-    shelf_header(ui, &count_title, None, None, None);
-    if label.releases.is_empty() {
-        ui.add_space(12.0);
-        ui.label(RichText::new(crate::tr!("labels-empty")).color(theme::text_dim()));
-        return;
+    });
+    ui.add_space(18.);
+    let key = ui.scope_id().with(("catalog", id));
+    let (mut query, mut order) = ui.ctx().data(|d| d.get_temp::<(String, usize)>(key)).unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(tr!("labels-catalogue")).font(theme::bold(20.0)));
+        ui.add_space(8.);
+        for (i, text) in [tr!("comment-newest"), tr!("labels-oldest"), tr!("ui-artist"), tr!("ui-title")].iter().enumerate() {
+            if chip(ui, text, order == i).clicked() { order = i; }
+        }
+        ui.add(egui::TextEdit::singleline(&mut query).hint_text(tr!("labels-filter")).desired_width(308.0));
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(key, (query.clone(), order)));
+    ui.add_space(14.);
+    let query = query.trim().to_lowercase();
+    let mut rows: Vec<_> = label.releases.iter().filter(|r| query.is_empty() ||
+        super::find::has_words(&format!("{} {} {} {}", r.title, r.artist, r.year.as_deref().unwrap_or_default(),
+            r.catalog_number.as_deref().unwrap_or_default()).to_lowercase(), &query)).collect();
+    match order {
+        1 => rows.reverse(),
+        2 => rows.sort_by_cached_key(|r| r.artist.to_lowercase()),
+        3 => rows.sort_by_cached_key(|r| r.title.to_lowercase()),
+        _ => {}
+    }
+    if rows.is_empty() {
+        ui.label(RichText::new(if query.is_empty() { tr!("labels-empty") } else { tr!("labels-none") }).color(theme::text_dim()));
     }
     let gap = 16.0;
     let avail = ui.available_width();
     let cols = ((avail + gap) / (CARD + gap)).floor().max(1.0) as usize;
     let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).clamp(150.0, 210.0);
-    for chunk in label.releases.chunks(cols) {
+    for chunk in rows.chunks(cols) {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for rel in chunk {
@@ -2074,12 +2093,19 @@ fn label_page(app: &mut App, ui: &mut Ui, id: &str, fallback_name: &str, now: f6
         });
         ui.add_space(18.0);
     }
+    if label.remaining > 0 {
+        if pending { ui.spinner(); }
+        else if pill(ui, tr!("labels-more"), Some(icon::PLUS), false).clicked() {
+            app.request_label(id, true, false);
+        }
+    }
 }
 
 fn label_release_card(ui: &mut Ui, rel: &crate::labels::LabelRelease, w: f32, acts: &mut Vec<Action>) {
     let h = w + 64.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !ui.is_rect_visible(rect) { return; }
     let art = Rect::from_min_size(rect.min, vec2(w, w));
     let thumbs: Vec<crate::model::Thumb> = rel
         .cover_url
@@ -2519,7 +2545,18 @@ fn library_tabs(app: &App, ui: &mut Ui, tab: LibTab) -> (Option<LibTab>, Option<
         ui.spacing_mut().item_spacing.x = 10.0;
         for t in LibTab::KINDS.into_iter().filter(|t| app.show_podcasts || *t != LibTab::Podcasts) {
             let songs = t == LibTab::Saved;
-            if chip(ui, t.label(), if songs { song_view } else { tab == t }).clicked() {
+            let glyph = match t {
+                LibTab::Playlists => Some(icon::LIST_MUSIC),
+                LibTab::Albums => Some(icon::DISC_3),
+                LibTab::Artists => Some(icon::MIC_VOCAL),
+                LibTab::Labels => Some(icon::LIBRARY),
+                LibTab::Saved => Some(icon::MUSIC),
+                LibTab::Podcasts => Some(icon::RADIO),
+                _ => None,
+            };
+            let selected = if songs { song_view } else { tab == t };
+            let button = pill(ui, t.label(), glyph, selected);
+            if button.clicked() {
                 // Songs opens the view it was last on; on one already, that one again.
                 picked = Some(if !songs { t } else if song_view { tab } else { last_view });
             }
@@ -2578,6 +2615,26 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
     }
     ui.add_space(12.0);
+    if tab == LibTab::Labels {
+        if app.saved_labels.is_empty() {
+            ui.label(RichText::new(tr!("labels-follow-hint")).color(theme::text_dim()));
+        }
+        let mut visible = Vec::new();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12., 12.);
+            for hit in &app.saved_labels {
+                if label_card(ui, hit, app.label_pages.get(&hit.id).map(|p| p.as_ref()), &mut app.actions, true)
+                    && !app.label_pages.contains_key(&hit.id) && !app.label_errors.contains(&hit.id) && !app.label_pending.contains(&hit.id)
+                {
+                    visible.push(hit.id.clone());
+                }
+            }
+        });
+        if app.label_pending.len() < 2 && let Some(id) = visible.first() {
+            app.request_label(id, false, false);
+        }
+        return;
+    }
     // Downloads and smart playlists are on this computer.
     let local_playlists = !app.logged_in && tab == LibTab::Playlists && !app.smart_ui.playlists.is_empty();
     // Album lists are on this computer too.
@@ -2745,7 +2802,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 LibTab::Albums => lib.map_or(&[], |lib| &lib.albums),
                 LibTab::Artists => lib.map_or(&[], |lib| &lib.artists),
                 LibTab::Podcasts => lib.map_or(&[], |lib| &lib.podcasts),
-                LibTab::Songs | LibTab::Saved | LibTab::ToSort | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
+                LibTab::Songs | LibTab::Saved | LibTab::ToSort | LibTab::History | LibTab::Uploads | LibTab::Downloads | LibTab::Labels => unreachable!(),
             };
             let page = &app.page;
             let (find, acts) = (&mut app.find, &mut app.actions);

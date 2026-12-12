@@ -420,7 +420,7 @@ pub enum Req {
     Credits(Track),
     /// Look up the canonical studio album audio version of a song/video/upload.
     FindAlbumVersion(Track),
-    LabelPage(String),
+    LabelPage { id: String, more: Option<Arc<crate::labels::LabelPage>>, refresh: bool },
     OpenLabelRelease { artist: String, title: String },
     AlbumLabel { album_id: String, artist: String, title: String },
     /// A playlist's collaboration settings and invite link.
@@ -485,7 +485,7 @@ impl Req {
             Req::DeleteUpload { .. } => crate::tr!("dialog-delete-upload"),
             Req::Credits(_) => crate::tr!("ui-song-info"),
             Req::FindAlbumVersion(_) => crate::tr!("track-find-album-version"),
-            Req::LabelPage(_) => crate::tr!("labels-section-title"),
+            Req::LabelPage { .. } => crate::tr!("labels-section-title"),
             Req::OpenLabelRelease { .. } => crate::tr!("labels-opening-release"),
             Req::AlbumLabel { .. } => crate::tr!("labels-section-title"),
             Req::Collaboration(_) => crate::tr!("ui-collaborate"),
@@ -885,7 +885,7 @@ pub enum Resp {
     Credits { video_id: String, credits: Option<Vec<ytm::Credit>> },
     /// Canonical studio album lookup result for a track.
     AlbumVersionFound(Option<Track>),
-    LabelPage(crate::labels::LabelPage),
+    LabelPage { id: String, page: Option<crate::labels::LabelPage>, pending: bool },
     LabelReleaseResolved { target: Option<Target>, fallback_query: String },
     AlbumLabel { album_id: String, label: Option<crate::labels::LabelHit> },
     Collaboration(ytm::Collaboration),
@@ -2447,10 +2447,18 @@ impl Backend {
                         .flatten();
                     Resp::AlbumVersionFound(found)
                 }
-                Req::LabelPage(mbid) => {
-                    let http = crate::proxy::http();
-                    let page = crate::labels::fetch_label_page(&http, &mbid).await?;
-                    Resp::LabelPage(page)
+                Req::LabelPage { id, more, refresh } => {
+                    if !refresh && more.is_none()
+                        && let Some(page) = crate::labels::LabelPage::cached(&self.data_dir, &id)
+                    {
+                        let pending = !page.fresh();
+                        let cached = Resp::LabelPage { id: id.clone(), page: Some(page), pending };
+                        if !pending { return Ok(Some(cached)); }
+                        let _ = self.tx.send(cached);
+                        (self.wake)();
+                    }
+                    let page = crate::labels::fetch_label_page(&self.http(), &self.data_dir, &id, more.as_deref()).await;
+                    Resp::LabelPage { id, page: page.ok(), pending: false }
                 }
                 Req::OpenLabelRelease { artist, title } => {
                     let target = crate::labels::resolve_release_on_ytm(api, &artist, &title)

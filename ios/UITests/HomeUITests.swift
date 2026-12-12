@@ -103,6 +103,28 @@ final class HomeUITests: XCTestCase {
         XCTAssert(app.buttons["Import Mac Sync Snapshot"].exists, "no Import Mac Sync Snapshot")
     }
 
+    func testLibraryDownloadFilterIsSeparateFromCategories() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", "library", "-YtmDemoIdle", "YES"]
+        app.launch()
+        let offline = app.buttons["Downloaded only"]
+        XCTAssertTrue(offline.waitForExistence(timeout: 15))
+        for name in ["Playlists", "Albums", "Artists", "Labels"] {
+            let category = app.buttons[name].firstMatch
+            XCTAssertTrue(category.isHittable)
+            XCTAssertTrue(app.frame.contains(category.frame))
+            XCTAssertLessThan(category.frame.maxY, offline.frame.minY)
+        }
+        offline.tap()
+        let labels = app.buttons["Labels"].firstMatch
+        labels.tap()
+        XCTAssertTrue(labels.isSelected)
+        XCTAssertTrue(offline.isSelected)
+        offline.tap()
+        XCTAssertFalse(offline.isSelected)
+        XCTAssertTrue(labels.isSelected)
+    }
+
     private func launchHome() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", "home", "-YtmDemoIdle", "YES", "-YtmShell", "tabs"]

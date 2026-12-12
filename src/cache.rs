@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 const DIRS: &[&str] = &[
     // Covers and thumbnails, kept so the next launch shows them at once.
     "thumbs",
+    "labels",
     // Romanized and translated lyrics.
     "translations",
     // What NTS Discover read: the mixtapes, genres, moods, lists and episodes.
