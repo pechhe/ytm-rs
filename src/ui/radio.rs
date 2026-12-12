@@ -179,6 +179,8 @@ pub(super) enum View {
     Following,
     Nts,
     Bbc6,
+    /// Every song "What's this song?" has named, on every station.
+    History,
 }
 
 impl RadioUi {
@@ -229,6 +231,7 @@ pub(super) fn tabs(app: &mut App, ui: &mut Ui) -> View {
                 (View::OnAir, crate::tr!("radio-view-on-air"), view == View::OnAir),
                 (View::CatchUp, crate::tr!("radio-view-catch-up"), archive),
                 (View::Following, crate::tr!("radio-view-following"), view == View::Following),
+                (View::History, crate::tr!("radio-view-history"), view == View::History),
             ] {
                 if widgets::text_tab(ui, name, None, selected).clicked() {
                     app.radio_ui.view = dest;
@@ -285,6 +288,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         View::Following => shows_hub::following_page(app, ui),
         View::Nts => nts::page(app, ui, snap),
         View::Bbc6 => shows_hub::bbc6_page(app, ui),
+        View::History => on_air::history(app, ui, snap),
     });
 }
 
@@ -631,6 +635,16 @@ fn heard_capture<'a>(app: &'a App, snap: &Snapshot) -> Option<&'a Capture> {
     let pos = snap.position_ms?;
     let station = &snap.station.as_ref()?.name;
     app.radio_ui.history.rows.iter().find(|c| c.raw.station == *station && (pos - HEARD_FOR_MS..=pos).contains(&c.raw.heard_at_ms))
+}
+
+/// The song "What's this song?" named last, while it's of the station on: heard on it since
+/// it was tuned in (in what's held of it). Not once another station's on (the engine keeps
+/// its last answer across stations), nor after Stop, nor once a song it named is removed.
+fn just_identified<'a>(history: &'a CaptureHistory, snap: &Snapshot) -> Option<&'a Capture> {
+    let id = snap.identified.as_deref()?;
+    let station = &snap.station.as_ref()?.name;
+    let (from, live) = snap.span?;
+    history.rows.iter().find(|c| c.raw.id == id).filter(|c| c.raw.station == *station && (from..=live).contains(&c.raw.heard_at_ms))
 }
 
 /// How long a captured song is taken to go on for, a song's usual length.
@@ -2196,6 +2210,27 @@ mod tests {
         assert!(PendingCapture::take_retry(&mut ui.pending_capture, &audio).is_none(), "the retry would replace the queue Next skips in");
         assert!(!ui.capture_resume_pending());
         assert_eq!(rx.try_recv().unwrap(), crate::remote::Cmd::Next);
+    }
+
+    #[test]
+    fn only_the_station_ons_latest_answer_is_shown_as_just_identified() {
+        let rinse = crate::radio::stations::presets().into_iter().find(|s| s.name == "Rinse FM").unwrap();
+        let nts = crate::radio::stations::presets().into_iter().find(|s| s.name == "NTS 1").unwrap();
+        let named = sample_capture("Rinse FM", 1_000, SONGS[0], true);
+        let id = named.id.clone();
+        let history = CaptureHistory::new(vec![named, sample_capture("Rinse FM", 500, SONGS[1], true)]);
+        let on = |station: &Station, from: i64| Snapshot { station: Some(station.clone()), span: Some((from, 2_000)), identified: Some(id.clone()), ..Default::default() };
+        assert_eq!(just_identified(&history, &on(&rinse, 0)).map(|c| c.raw.id.as_str()), Some(id.as_str()));
+        // Another station on: the engine still has Rinse's answer, which isn't this one's.
+        assert!(just_identified(&history, &on(&nts, 0)).is_none(), "another station");
+        // Back on Rinse, tuned in afresh after it aired.
+        assert!(just_identified(&history, &on(&rinse, 1_500)).is_none(), "tuned in again since");
+        // Stopped: no station, though the answer's kept.
+        assert!(just_identified(&history, &Snapshot { station: None, ..on(&rinse, 0) }).is_none(), "stopped");
+        // Nothing named yet, or what it named was removed from the history.
+        assert!(just_identified(&history, &Snapshot { identified: None, ..on(&rinse, 0) }).is_none(), "nothing named");
+        let removed = CaptureHistory::new(vec![sample_capture("Rinse FM", 500, SONGS[1], true)]);
+        assert!(just_identified(&removed, &on(&rinse, 0)).is_none(), "removed");
     }
 
     #[test]

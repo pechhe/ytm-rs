@@ -1,5 +1,5 @@
 //! What's on, from the station's schedule: the show being heard and the next under the
-//! station on, today's line-up beside the songs heard, the shows along the tape, and
+//! station on, today's line-up under the song just identified, the shows along the tape, and
 //! the show on now under each station's name. Stations without a schedule show what they
 //! did before.
 
@@ -162,14 +162,6 @@ pub(super) fn schedule(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: Colo
         schedule_row(app, ui, snap, s, followable, now, accent);
     }
     ui.add_space(18.0);
-}
-
-/// Whether [`schedule`] has anything to show for the station on.
-pub(super) fn has_schedule(snap: &Snapshot) -> bool {
-    snap.station.is_some() && snap.shows.as_ref().is_some_and(|lineup| {
-        let (today, tomorrow) = lineup.rest_of_day(&chrono::Local, now_ms(), SCHEDULE_ROWS, SCHEDULE_LEAST);
-        !today.is_empty() || !tomorrow.is_empty()
-    })
 }
 
 /// One show in the schedule: its start, its picture (the station's own where it has none),
