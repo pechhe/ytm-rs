@@ -241,12 +241,20 @@ private struct SplashView: View {
     @State private var tappedAt: Double?
     @State private var audio: AVAudioPlayer?
 
+    private static func remaining(_ progress: Double) -> Double {
+        let t = min(1, max(0, progress))
+        return 1 - t * t * (3 - 2 * t)
+    }
+
     var body: some View {
         let timing = SplashTiming.of(reduceMotion: reduceMotion && audio == nil)
         TimelineView(.animation(minimumInterval: 1 / 60)) { context in
             let t = max(0, context.date.timeIntervalSince(start))
             let leaving = timing.leaving(at: t, tappedAt: tappedAt)
-            let out = leaving.map { $0 * $0 * (3 - 2 * $0) } ?? 1
+            let progress = leaving ?? 1
+            // Let the mark go first. Overlap the two fades without adding a black pause.
+            let logo = Self.remaining(progress / 0.66)
+            let background = Self.remaining((progress - 0.34) / 0.66)
             ZStack {
                 if retro {
                     Color(red: 4 / 255, green: 3 / 255, blue: 9 / 255).ignoresSafeArea()
@@ -255,6 +263,7 @@ private struct SplashView: View {
                             let last = CGImageSourceGetCount(source) - 1
                             OpeningFrame(source: source, index: min(last, Int(t * 60)))
                                 .equatable()
+                                .opacity(logo)
                                 .frame(width: min(geo.size.width * 1.22, geo.size.height * 1.6, 1080))
                                 .position(x: geo.size.width / 2, y: geo.size.height / 2)
                         }
@@ -262,7 +271,9 @@ private struct SplashView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .opacity(1 - out)
+            // Fade the composite, not two overlapping black rectangles.
+            .compositingGroup()
+            .opacity(background)
             .onChange(of: leaving == nil) { _, gone in if gone { done() } }
         }
         .onAppear {

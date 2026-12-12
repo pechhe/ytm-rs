@@ -79,7 +79,7 @@ struct ListenLaterView: View {
     @State private var filter: Filter = .all
     @State private var showListened = false
     @State private var expandedAlbums: Set<String> = []
-    @State private var coverScroll = CoverScroll()
+    @State private var titleScrolled = false
 
     private var hasSongs: Bool { store.listenLater.contains { $0.kind == .song } }
     private var hasAlbums: Bool { store.listenLater.contains { $0.kind == .album } }
@@ -120,18 +120,11 @@ struct ListenLaterView: View {
         let listened = visible.filter(\.isListened)
         ScrollView {
             LazyVStack(spacing: 0) {
-                ListenLaterTileArtwork(size: 200, corner: 12)
-                    .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-                    .visualEffect { content, geo in
-                        let collapse = max(0, -geo.frame(in: .named("ll-scroll")).minY)
-                        return content
-                            .scaleEffect(max(0.65, 1.0 - collapse / 360.0))
-                            .opacity(max(0.0, 1.0 - collapse / 170.0))
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 212, alignment: .top)
-
                 VStack(alignment: .leading, spacing: 8) {
                     CometTitle(asset: "ListenLater", label: "Listen Later", height: 40, font: .title2.bold())
+                        .onGeometryChange(for: Bool.self) { $0.frame(in: .named("ll-scroll")).maxY < 0 } action: {
+                            titleScrolled = $0
+                        }
                     Text(summaryLine)
                         .font(.footnote)
                         .foregroundStyle(Color.primary.opacity(0.76))
@@ -306,11 +299,6 @@ struct ListenLaterView: View {
                 }
             }
             .padding(.bottom, 96)
-            .onGeometryChange(for: CGFloat.self) { geo in
-                geo.frame(in: .named("ll-scroll")).minY
-            } action: { minY in
-                coverScroll.update(minY: minY)
-            }
         }
         .coordinateSpace(name: "ll-scroll")
         .artworkAmbientBackground(
@@ -321,7 +309,7 @@ struct ListenLaterView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                coverScroll.title(Text("Listen Later"))
+                if titleScrolled { Text("Listen Later").font(.headline).lineLimit(1) }
             }
         }
     }

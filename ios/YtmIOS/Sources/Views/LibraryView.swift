@@ -305,6 +305,9 @@ struct LibraryView: View {
             #if DEBUG
             .onAppear {
                 if Demo.panel == "settings" { showingSettings = true }
+                if Demo.panel == "liked", path.isEmpty { path.append(SpecialPlaylistRoute.liked) }
+                if Demo.panel == "uploads", path.isEmpty { path.append(SpecialPlaylistRoute.uploads) }
+                if Demo.panel == "later", path.isEmpty { path.append(ListenLaterRoute()) }
                 if ["albumlist", "albumeditor"].contains(Demo.panel), path.isEmpty,
                    let list = store.albumLists.first(where: { $0.isSmart == (Demo.panel == "albumeditor") }) {
                     path.append(AlbumsRoute.list(list.id))
@@ -571,7 +574,7 @@ struct LibraryView: View {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
                     NavigationLink(value: SpecialPlaylistRoute.liked) {
                         GridTile(title: "Liked Songs", subtitle: "\(likedCount) songs", pinned: true, downloaded: downloads.isCollectionDownloaded("LM")) {
-                            LikedTileArtwork(size: 160, corner: 12)
+                            SpecialTileArtwork(kind: .liked, size: 160, corner: 12)
                         }
                     }
                     .buttonStyle(.plain)
@@ -583,10 +586,19 @@ struct LibraryView: View {
                             pinned: true,
                             downloaded: false
                         ) {
-                            ListenLaterTileArtwork(size: 160, corner: 12)
+                            SpecialTileArtwork(kind: .later, size: 160, corner: 12)
                         }
                     }
                     .buttonStyle(.plain)
+
+                    if !uploadTracks.isEmpty && (!downloadedOnly || playlistHasDownloads("uploads")) {
+                        NavigationLink(value: SpecialPlaylistRoute.uploads) {
+                            GridTile(title: "Uploads & Grabs", subtitle: "\(uploadTracks.count) tracks", pinned: true, downloaded: downloads.isCollectionDownloaded("uploads")) {
+                                SpecialTileArtwork(kind: .uploads, size: 160, corner: 12)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
 
                     ForEach(pinnedPlaylistItems + unifiedPlaylists) { item in
                         switch item {
@@ -638,7 +650,7 @@ struct LibraryView: View {
                             downloaded: downloads.isCollectionDownloaded("LM"),
                             downloading: downloads.isCollectionDownloading("LM")
                         ) {
-                            LikedTileArtwork(size: 46, corner: 7)
+                            SpecialTileArtwork(kind: .liked, size: 46, corner: 7)
                         }
                     }
                     .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
@@ -657,7 +669,7 @@ struct LibraryView: View {
                             downloaded: downloads.autoDownloadListenLater || downloads.isCollectionDownloaded("listen-later"),
                             downloading: downloads.isCollectionDownloading("listen-later")
                         ) {
-                            ListenLaterTileArtwork(size: 46, corner: 7)
+                            SpecialTileArtwork(kind: .later, size: 46, corner: 7)
                         }
                     }
                     .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
@@ -675,7 +687,7 @@ struct LibraryView: View {
                             downloaded: downloads.isCollectionDownloaded("uploads"),
                             downloading: downloads.isCollectionDownloading("uploads")
                         ) {
-                            UploadsTileArtwork(size: 46, corner: 7)
+                            SpecialTileArtwork(kind: .uploads, size: 46, corner: 7)
                         }
                     }
                     .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
@@ -1268,7 +1280,7 @@ struct SpecialPlaylistDetailView: View {
     @EnvironmentObject private var downloads: OfflineDownloadManager
     let kind: SpecialPlaylistRoute
 
-    @State private var coverScroll = CoverScroll()
+    @State private var titleScrolled = false
     @State private var showMixControls = false
 
     private var title: String {
@@ -1305,25 +1317,13 @@ struct SpecialPlaylistDetailView: View {
 
         ScrollView {
             LazyVStack(spacing: 0) {
-                Group {
-                    if kind == .liked {
-                        LikedTileArtwork(size: 200, corner: 12)
-                    } else {
-                        UploadsTileArtwork(size: 200, corner: 12)
-                    }
-                }
-                .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-                .visualEffect { content, geo in
-                    let collapse = max(0, -geo.frame(in: .named("sp-scroll")).minY)
-                    return content
-                        .scaleEffect(max(0.65, 1.0 - collapse / 360.0))
-                        .opacity(max(0.0, 1.0 - collapse / 170.0))
-                }
-                .frame(maxWidth: .infinity, minHeight: 212, alignment: .top)
-
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(title)
-                        .font(.title2.bold())
+                    CometTitle(asset: kind == .liked ? "LikedSongs" : "Uploads",
+                               label: kind == .liked ? "Liked Songs" : "Uploads & Grabs",
+                               height: 40, font: .title2.bold())
+                        .onGeometryChange(for: Bool.self) { $0.frame(in: .named("sp-scroll")).maxY < 0 } action: {
+                            titleScrolled = $0
+                        }
                     Text(songsSummary(list))
                         .font(.footnote)
                         .foregroundStyle(Color.primary.opacity(0.76))
@@ -1440,11 +1440,6 @@ struct SpecialPlaylistDetailView: View {
                 }
             }
             .padding(.bottom, 96)
-            .onGeometryChange(for: CGFloat.self) { geo in
-                geo.frame(in: .named("sp-scroll")).minY
-            } action: { minY in
-                coverScroll.update(minY: minY)
-            }
         }
         .coordinateSpace(name: "sp-scroll")
         .artworkAmbientBackground(
@@ -1455,7 +1450,7 @@ struct SpecialPlaylistDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                coverScroll.title(Text(title))
+                if titleScrolled { Text(title).font(.headline).lineLimit(1) }
             }
         }
         .sheet(isPresented: $showMixControls) {
@@ -1538,57 +1533,43 @@ private struct GridTile<Cover: View>: View {
     }
 }
 
-private struct LikedTileArtwork: View {
-    let size: CGFloat
-    let corner: CGFloat
+private struct SpecialTileArtwork: View {
+    enum Kind: String {
+        case liked = "LikedSongs"
+        case later = "ListenLater"
+        case uploads = "Uploads"
 
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(LinearGradient(colors: [Color(red: 0.32, green: 0.24, blue: 0.92), Color(red: 0.65, green: 0.80, blue: 0.88)], startPoint: .topLeading, endPoint: .bottomTrailing))
-            Image(systemName: "heart.fill")
-                .font(.system(size: size * 0.42, weight: .semibold))
-                .foregroundStyle(.white)
-        }
-        .frame(width: size, height: size)
-    }
-}
-
-struct ListenLaterTileArtwork: View {
-    @AppStorage(Comet.retro) private var retro = true
-    let size: CGFloat
-    let corner: CGFloat
-
-    var body: some View {
-        if retro, let image = Comet.image("ListenLater-symbol") {
-            Image(uiImage: image).resizable().frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: corner)).accessibilityHidden(true)
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .fill(LinearGradient(colors: [Color.orange, Color.pink], startPoint: .topLeading, endPoint: .bottomTrailing))
-                Image(systemName: "checklist")
-                    .font(.system(size: size * 0.40, weight: .semibold))
-                    .foregroundStyle(.white)
+        var plain: (symbol: String, colors: [Color]) {
+            switch self {
+            case .liked: ("heart.fill", [Color(red: 0.32, green: 0.24, blue: 0.92), Color(red: 0.65, green: 0.80, blue: 0.88)])
+            case .later: ("checklist", [.orange, .pink])
+            case .uploads: ("arrow.up.circle.fill", [.teal, .blue])
             }
-            .frame(width: size, height: size)
         }
     }
-}
 
-private struct UploadsTileArtwork: View {
+    @AppStorage(Comet.retro) private var retro = true
+    let kind: Kind
     let size: CGFloat
     let corner: CGFloat
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(LinearGradient(colors: [Color.teal, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing))
-            Image(systemName: "arrow.up.circle.fill")
-                .font(.system(size: size * 0.42, weight: .semibold))
-                .foregroundStyle(.white)
+        Group {
+            if retro, let image = Comet.image(kind.rawValue + "-symbol") {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                let plain = kind.plain
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(LinearGradient(colors: plain.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay {
+                        Image(systemName: plain.symbol)
+                            .font(.system(size: size * 0.42, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+            }
         }
         .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
