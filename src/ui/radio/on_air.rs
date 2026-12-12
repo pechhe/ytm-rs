@@ -1,92 +1,137 @@
-//! On air: the one page of live radio. The station on comes first, big, with the three
-//! hours the buffer holds as a tape under it; then the stations to pick from, and the
-//! songs heard beside the station's line-up and the shows followed.
+//! Live: the one page of live radio. Your stations run down the left, each with its own
+//! logo, and a press on one tunes in; the station on fills the right, with the picture of
+//! the show being heard, what there is to do with it, the tape the buffer holds and the
+//! songs heard. Narrow, the stations go across the top instead.
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
 
 use super::*;
 
+/// Narrower than this, the stations go across the top rather than down the side.
+const SIDE_BY_SIDE: f32 = 760.0;
+/// Between the stations and the station on.
+const GAP: f32 = 32.0;
+/// The on-air card's art, and a narrow card's.
+const ART: f32 = 152.0;
+const ART_NARROW: f32 = 104.0;
+/// A card narrower than this inside has the smaller art and title.
+const CARD_NARROW: f32 = 480.0;
+
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let accent = app.accent_color();
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        for s in all_stations(app).into_iter().take(5) {
-            let active = snap.station.as_ref().is_some_and(|on| on.url == s.url);
-            if widgets::chip(ui, &s.name, active).clicked() {
-                pick_station(app, snap, s);
-            }
-        }
-        if pill(ui, crate::tr!("radio-your-stations"), Some(icon::RADIO), app.radio_ui.manage_stations).clicked() {
-            app.radio_ui.manage_stations = !app.radio_ui.manage_stations;
-        }
-    });
-    ui.add_space(16.);
-    if app.radio_ui.manage_stations || snap.station.is_none() {
-        stations::section(app, ui, snap);
-        ui.add_space(14.);
-    }
-    if snap.station.is_some() {
-        hero(app, ui, snap, accent);
-        ui.add_space(10.0);
-        tape::tape(app, ui, snap, accent);
-        ui.add_space(14.0);
-    } else {
-        dim(ui, crate::tr!("radio-pick"), 14.0);
-        ui.add_space(20.0);
-    }
-
-    // Beside the songs heard: the line-up and the shows followed, when there are any.
-    let beside = shows::has_schedule(snap) || follow::any(app);
     let w = ui.available_width();
-    if !beside {
-        history(app, ui, snap);
-    } else if w < 820.0 {
-        shows::schedule(app, ui, snap, accent);
-        if follow::any(app) {
-            follow::list(app, ui);
-            ui.add_space(22.0);
+    ui.add_space(6.0);
+    if w < SIDE_BY_SIDE {
+        // The line-up and the shows followed before the songs heard, which can run long.
+        stations::strip(app, ui, snap);
+        ui.add_space(16.0);
+        now(app, ui, snap, accent);
+        if shows::has_schedule(snap) || follow::any(app) {
+            beside(app, ui, snap, accent);
+            ui.add_space(8.0);
         }
-        history(app, ui, snap);
-    } else {
-        let gap = 40.0;
-        let left = ((w - gap) * 0.6).floor();
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.vertical(|ui| {
-                ui.set_width(left);
-                history(app, ui, snap);
-            });
-            ui.add_space(gap);
-            ui.vertical(|ui| {
-                ui.set_width(w - left - gap);
-                shows::schedule(app, ui, snap, accent);
-                follow::list(app, ui);
-            });
+        heard(app, ui, snap);
+        return;
+    }
+    let left = (w * 0.32).clamp(280.0, 360.0).floor();
+    // The columns' own rows keep the spacing they'd have anywhere else.
+    let spacing = ui.spacing().item_spacing.x;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.vertical(|ui| {
+            ui.set_width(left);
+            ui.spacing_mut().item_spacing.x = spacing;
+            stations::list(app, ui, snap);
+            ui.add_space(22.0);
+            beside(app, ui, snap, accent);
         });
+        ui.add_space(GAP);
+        ui.vertical(|ui| {
+            ui.set_width(w - left - GAP);
+            ui.spacing_mut().item_spacing.x = spacing;
+            now(app, ui, snap, accent);
+            heard(app, ui, snap);
+        });
+    });
+}
+
+/// The station on, with its tape under it; or, with none on, what to do about that.
+fn now(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
+    if snap.station.is_some() {
+        card(ui, |ui| hero(app, ui, snap, accent));
+        ui.add_space(12.0);
+        tape::tape(app, ui, snap, accent);
+        ui.add_space(18.0);
+    } else {
+        card(ui, |ui| empty(app, ui));
+        ui.add_space(22.0);
     }
 }
 
-fn history(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
+/// Today's line-up on the station on, and the shows followed, when there are any.
+fn beside(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
+    shows::schedule(app, ui, snap, accent);
+    if follow::any(app) {
+        follow::list(app, ui);
+        ui.add_space(22.0);
+    }
+}
+
+fn heard(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     heading(ui, crate::tr!("radio-heard"));
     ui.add_space(8.0);
     capture_list(app, ui, snap, 0);
 }
 
-/// The station on: its art (or the show's), the show being heard as the title, and what
-/// there is to do with it.
+/// The panel the station on (or none) sits in.
+fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::new().fill(theme::glass_panel(0.05)).corner_radius(theme::panel_radius()).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        body(ui);
+    });
+}
+
+/// Nothing on: where the art goes, what to do, and the first station to play.
+fn empty(app: &mut App, ui: &mut Ui) {
+    let side = if ui.available_width() < CARD_NARROW { ART_NARROW } else { ART };
+    let first = all_stations(app).into_iter().next();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 22.0;
+        let (art, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+        widgets::fill_rounded(ui, art, art_radius(art), theme::glass(0.07));
+        widgets::icon_at(ui, art.center(), icon::RADIO, side * 0.3, theme::text_dim());
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            heading(ui, crate::tr!("radio-empty-title"));
+            ui.add_space(4.0);
+            dim(ui, crate::tr!("radio-pick"), 14.0);
+            if let Some(station) = first {
+                ui.add_space(14.0);
+                if pill(ui, &crate::tr!("radio-play-station", station = station.name.as_str()), Some(icon::PLAY), true).clicked() {
+                    tune(app, station);
+                }
+            }
+        });
+    });
+}
+
+/// The station on: the picture of the show being heard (the station's own logo while it
+/// loads, where the show has none, and once the stream has failed), the station beside its
+/// name, the show as the title with its hours, and what there is to do with it.
 fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
-    let narrow = ui.available_width() < 620.0;
-    let side: f32 = if narrow { 124.0 } else { 164.0 };
+    let narrow = ui.available_width() < CARD_NARROW;
+    let side = if narrow { ART_NARROW } else { ART };
     // Failed, the station stays the title, with what went wrong under it.
     let down = stream_failed(snap);
+    // The show at what's being heard, so rewound it's the show then, not now's.
     let show = shows::heard(snap).filter(|_| !down);
-    // Narrow, what there is to do goes under the art, with the whole width to itself.
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side + if narrow { 52.0 } else { 0.0 }), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
     let art = Rect::from_min_size(rect.min, vec2(side, side));
     let name = station_name(snap);
     let pictured = on_air_art(ui, art, snap, show);
-    let x = art.right() + 24.0;
-    let tw = rect.right() - x - 50.0;
+    let x = art.right() + if narrow { 16.0 } else { 22.0 };
+    // Clear of Stop in the corner.
+    let tw = (rect.right() - x - 40.0).max(40.0);
     let live = snap.live.health == Health::Live && is_live(app, snap);
     // Live, or rewound (how far is under the tape).
     let mut lx = x;
@@ -108,9 +153,9 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
             station_badge(ui, Rect::from_min_size(pos2(lx, rect.top() - 1.0), vec2(22.0, 22.0)), snap);
             lx += 22.0 + 8.0;
         }
-        widgets::text_at(ui, pos2(lx, rect.top()), &name, theme::semibold(14.5), theme::text_dim(), tw);
+        widgets::text_at(ui, pos2(lx, rect.top()), &name, theme::semibold(14.5), theme::text_dim(), (x + tw - lx).max(20.0));
     }
-    let big = if narrow { 28.0 } else { 34.0 };
+    let big = if narrow { 24.0 } else { 30.0 };
     widgets::text_at(ui, pos2(x, rect.top() + 21.0), title, theme::bold(big), theme::text(), tw);
     let under = rect.top() + 30.0 + big * 1.12;
     match show {
@@ -119,18 +164,24 @@ fn hero(app: &mut App, ui: &mut Ui, snap: &Snapshot, accent: egui::Color32) {
             widgets::text_at(ui, pos2(x, under), if down { &on } else { about }, theme::regular(14.5), theme::text_dim(), tw);
         }
     }
-    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(if narrow { rect.left() } else { x }, rect.bottom() - 38.0), rect.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    row.spacing_mut().item_spacing.x = 10.0;
-    let (label, glyph) = if failed(snap) { (crate::tr!("ui-try-again"), icon::PLAY) } else if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
-    if pill(&mut row, label, Some(glyph), false).clicked() {
-        toggle_pause(app, snap);
-    }
-    ask(app, &mut row, snap);
-    if let Some(s) = show {
-        follow::pill_for(app, &mut row, snap, s);
-    }
-    let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 40.0, rect.top() - 8.0), pos2(rect.right(), rect.top() + 32.0))));
+    let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 34.0, rect.top() - 8.0), pos2(rect.right() + 6.0, rect.top() + 32.0))));
     if widgets::icon_button(&mut corner, icon::X, 16.0, crate::tr!("radio-stop"), false).clicked() {
         stop(app);
     }
+    ui.add_space(14.0);
+    // Under the art, with the card's whole width, wrapping when it runs out.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 12.0);
+        let (label, glyph) = if failed(snap) { (crate::tr!("ui-try-again"), icon::PLAY) } else if snap.paused { (crate::tr!("ui-play"), icon::PLAY) } else { (crate::tr!("radio-pause"), icon::PAUSE) };
+        if pill(ui, label, Some(glyph), true).clicked() {
+            toggle_pause(app, snap);
+        }
+        if snap.position_ms.is_some() && !failed(snap) && pill(ui, crate::tr!("radio-back-30"), Some(icon::HISTORY), false).clicked() {
+            rewind_30(app, snap);
+        }
+        ask(app, ui, snap);
+        if let Some(s) = show {
+            follow::pill_for(app, ui, snap, s);
+        }
+    });
 }

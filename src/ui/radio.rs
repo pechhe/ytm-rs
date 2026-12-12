@@ -67,7 +67,6 @@ pub struct RadioUi {
     /// The station is what's in front: it was played after the last song started, so the
     /// player bar is the radio's while it's on (see `on_bar`).
     pub(super) front: bool,
-    manage_stations: bool,
     /// A new tuning, even to the same URL, supersedes any pending handoff acknowledgment.
     generation: u64,
     view: View,
@@ -208,10 +207,13 @@ impl RadioUi {
 pub(super) fn tabs(app: &mut App, ui: &mut Ui) -> View {
     centered(ui, |ui| {
         ui.add_space(6.0);
-        if super::comet::titles(app) {
-            super::comet::mark(ui, super::comet::Mark::Radio, crate::tr!("radio-title"), 50.);
-        } else {
-            heading(ui, crate::tr!("radio-title"));
+        // On macOS the window's toolbar names the page.
+        if !cfg!(target_os = "macos") {
+            if super::comet::titles(app) {
+                super::comet::mark(ui, super::comet::Mark::Radio, crate::tr!("radio-title"), 50.);
+            } else {
+                heading(ui, crate::tr!("radio-title"));
+            }
         }
         let view = app.radio_ui.view;
         let archive = matches!(view, View::CatchUp | View::Nts | View::Bbc6);
