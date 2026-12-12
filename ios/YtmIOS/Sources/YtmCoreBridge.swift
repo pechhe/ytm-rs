@@ -289,6 +289,8 @@ public struct DjTransitionPlanDTO: Codable, Hashable {
     public var beat_matched: Bool { ratio != 1 }
     /// Whether both decks overlap beats (false for Cut / EchoOut).
     public var overlaps: Bool { spec.volume != "Cut" && spec.volume != "EchoOut" }
+    /// Cuts hold the incoming audio until the midpoint of the planned move.
+    var launchSeconds: Double { (mix_out_ms + (overlaps ? 0 : len_ms * 0.5)) / 1000 }
     /// Where the outgoing song drops out for good (0...1 through it), if an effect takes
     /// it out: where the bass swaps (ytm-core's `TransitionSpec::drop_point`).
     public var dropPoint: Double? {

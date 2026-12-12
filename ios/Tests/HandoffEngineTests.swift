@@ -5,6 +5,28 @@ import XCTest
 /// Simulator tests hosted in the app so AVPlayer has an audio session.
 @MainActor
 final class HandoffEngineTests: XCTestCase {
+    func testMixLaunchKeepsTheChosenPhraseAndRecoversOnTheNextBar() {
+        XCTAssertEqual(DjMixTiming.launch(now: 18.4, cue: 20, bar: 1.5, end: 45), 20)
+        XCTAssertEqual(DjMixTiming.launch(now: 20.1, cue: 20, bar: 1.5, end: 45), 21.5)
+        XCTAssertLessThan(DjMixTiming.launch(now: 20.1, cue: 20, bar: 1.5, end: 21), 21)
+    }
+
+    func testBothDecksStayMatchedUntilIncomingIsAtNativeTempo() {
+        for nextBpm: Float in [118, 132] {
+            let ratio = 124 / nextBpm
+            for ramp in [false, true] {
+                var last = ratio
+                for step in 0...100 {
+                    let rates = DjMixTiming.rates(ratio: ratio, progress: Double(step) / 100, ramp: ramp)
+                    XCTAssertEqual(rates.outgoing * 124, rates.incoming * nextBpm, accuracy: 0.001)
+                    XCTAssertLessThan(abs(rates.incoming - last), 0.003)
+                    last = rates.incoming
+                }
+                XCTAssertEqual(last, 1)
+            }
+        }
+    }
+
     func testPauseAfterRenderingKeepsCarriedPlaybackReady() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

@@ -920,7 +920,7 @@ pub struct MixCheck {
 /// rendering where their kicks fall: the bass swap takes the incoming song's away.
 #[cfg(test)]
 pub fn untouched(plan: &Plan) -> Plan {
-    let spec = TransitionSpec { volume: VolumeLane::Overlap, eq: EqLane::None, filter: FilterLane::None, ..plan.spec };
+    let spec = TransitionSpec { volume: VolumeLane::Overlap, eq: EqLane::None, filter: FilterLane::None, fx: FxLane::None, ..plan.spec };
     Plan { spec, ..*plan }
 }
 
@@ -1106,6 +1106,54 @@ mod tests {
         let c = check_mix(&r, &timing, &p, 2, sr);
         assert!(c.beats_apart_ms <= 3.5, "small gap beats_apart={:.2}ms ({c:?})", c.beats_apart_ms);
         assert!(c.both_bass_db < -20.0, "{c:?}");
+    }
+
+    #[test]
+    fn beatmatched_kicks_land_together_with_different_lead_ins() {
+        // Judge individual attacks in the two rendered channels, not the most common
+        // phase (which can hide flams) or the clocks that the engine reports.
+        let sr = 44_100;
+        let drums = |lead: f64, beat: f64| {
+            let mut pcm = vec![0.0; sr as usize * 14];
+            for i in 0..24 {
+                let at = ((lead + i as f64 * beat) * sr as f64 / 1000.0).round() as usize;
+                for j in 0..sr as usize / 6 {
+                    let t = j as f32 / sr as f32;
+                    pcm[at + j] = 0.6 * (-t * 25.0).exp() * (2.0 * PI * 90.0 * t).sin();
+                }
+            }
+            pcm
+        };
+        let beat = 60_000.0 / 124.0;
+        let a = drums(200.0, beat);
+        // The same tempo with a tiny estimation error, both directions of stretch,
+        // and a two-deck ramp. No EQ or effects to obscure the attacks.
+        for bpm in [124.0002, 126.0, 122.0, 134.0] {
+            let ratio = 124.0 / bpm;
+            let b = drums(610.0, beat * ratio);
+            let spec = TransitionSpec { bars: 4, eq: EqLane::None, ..TransitionSpec::preset(Preset::Blend, true) };
+            let p = Plan {
+                mix_out_ms: 200.0 + 4.0 * beat, mix_in_ms: 610.0, len_ms: 16.0 * beat,
+                out_anchor_ms: 200.0, in_anchor_ms: 610.0, out_beat_ms: beat, in_beat_ms: beat * ratio,
+                tempo_ramp: bpm == 134.0, ..flat_plan(spec, ratio)
+            };
+            let r = render_mix(&a, &b, 1, sr, &p, p.mix_out_ms - 500.0, 1_000.0);
+            let attacks = |samples: &[f32]| {
+                let mut hits = Vec::new();
+                let start = r.begun_at.unwrap() + sr as usize / 4;
+                let end = r.out_ended_at.unwrap().0;
+                for (i, &v) in samples.iter().enumerate().take(end).skip(start) {
+                    if v.abs() > 0.08 && hits.last().is_none_or(|&last| i - last > sr as usize / 4) {
+                        hits.push(i);
+                    }
+                }
+                hits
+            };
+            let (out, inn) = (attacks(&r.out), attacks(&r.inn));
+            assert_eq!((out.len(), inn.len()), (15, 15), "{bpm}: {out:?} {inn:?}");
+            let errors: Vec<_> = out.iter().zip(inn).map(|(a, b)| a.abs_diff(b) as f64 * 1000.0 / sr as f64).collect();
+            assert!(errors.iter().all(|&ms| ms <= 3.0), "{bpm} BPM kick separation (ms): {errors:?}");
+        }
     }
 
     /// Decodes a file to stereo samples and its rate.
@@ -1367,7 +1415,7 @@ mod tests {
     /// A plan for a constant level into another: `spec` from 2 s on the outgoing song,
     /// over 4 bars of 500 ms beats, the incoming song at `ratio` from its start.
     fn flat_plan(spec: TransitionSpec, ratio: f64) -> Plan {
-        Plan { spec, mix_out_ms: 2_000.0, len_ms: 8_000.0, mix_in_ms: 0.0, out_beat_ms: 500.0, out_anchor_ms: 0.0, in_beat_ms: 500.0 * ratio, in_anchor_ms: 0.0, ratio, tempo_ramp: false, varispeed: (ratio - 1.0).abs() <= 0.025, echo_delay_ms: 375.0 }
+        Plan { spec, mix_out_ms: 2_000.0, len_ms: 8_000.0, mix_in_ms: 0.0, out_beat_ms: 500.0, out_anchor_ms: 0.0, in_beat_ms: 500.0 * ratio, in_anchor_ms: 0.0, ratio, tempo_ramp: false, varispeed: false, echo_delay_ms: 375.0 }
     }
 
     #[test]
@@ -1461,6 +1509,46 @@ mod tests {
         assert_eq!(deck.collect::<Vec<_>>(), pcm);
     }
 
+    /// Check the renderer independently of the analyzer. Locate the incoming song's
+    /// actual waveform around each planned beat, even if its loudest bass note is
+    /// somewhere else. Only for constant-speed matches (A is playing at unity).
+    fn beat_placement(src: &[f32], rendered: &[f32], begun: usize, p: &Plan, rate: u32) -> Vec<f64> {
+        let frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as usize;
+        let radius = frames(30.0);
+        let mut errors = Vec::new();
+        for i in 1..usize::from(p.spec.bars) * 4 {
+            let at = p.out_beat_ms * i as f64;
+            let source = frames(p.mix_in_ms + at * p.ratio);
+            let expected = begun + frames(at);
+            let n = frames(16.0);
+            if (source + n) * 2 > src.len() || expected + radius + n > rendered.len() {
+                break;
+            }
+            let reference: Vec<_> = src[2 * source..2 * (source + n)].as_chunks::<2>().0.iter().step_by(8).map(|[l, r]| (l + r) * 0.5).collect();
+            let energy: f32 = reference.iter().map(|x| x * x).sum();
+            if energy < 1e-6 {
+                continue;
+            }
+            let mut best = (0.0, expected);
+            for start in expected - radius..=expected + radius {
+                let mut dot = 0.0;
+                let mut power = 0.0;
+                for (x, y) in reference.iter().zip(rendered[start..].iter().step_by(8)) {
+                    dot += y * x;
+                    power += y * y;
+                }
+                let similarity = dot / (power * energy).sqrt().max(1e-9);
+                if similarity > best.0 {
+                    best = (similarity, start);
+                }
+            }
+            if best.0 > 0.8 {
+                errors.push(best.1.abs_diff(expected) as f64 * 1000.0 / rate as f64);
+            }
+        }
+        errors
+    }
+
     /// Phase 0 benchmark: analyses every `*.44100.raw` (interleaved f32 stereo, 44.1 kHz)
     /// file in `YTM_DJ_PCM_DIR` (default `/tmp/dj-advice-scratch/pcm`), prints per-track
     /// analysis accuracy, and renders all ordered pairs under Auto, measuring per-bar kick
@@ -1494,11 +1582,11 @@ mod tests {
             tracks.push((name, stereo, an));
         }
         if std::env::var("YTM_DJ_TRACKS_ONLY").is_ok() {
-            // Also run Fable's Phase 4 gate: mix a real track into itself at 1.00, 1.02 (VARI), and 1.05 (WSOLA)!
+            // Compare the two deck waveforms with the same material at three speeds.
             let (name, stereo, an) = &tracks[0];
             println!("
 === SELF-MIX LOCK CHECK ({name}) ===");
-            for &(stretch, label) in &[(1.00, "1.00x"), (1.02, "1.02x VARI"), (1.05, "1.05x WSOLA")] {
+            for &(stretch, label) in &[(1.00, "1.00x"), (1.02, "1.02x"), (1.05, "1.05x")] {
 
                 let b_rate = (rate as f64 * stretch).round() as u32;
                 let b_pcm = resample_stereo(stereo, b_rate, rate);
@@ -1567,6 +1655,7 @@ mod tests {
         }
 
         let mut total_pairs = 0usize;
+        let max_render: usize = std::env::var("YTM_DJ_MAX_RENDER").ok().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
         let mut beatmatched_pairs = 0usize;
         let mut overlap_pairs = 0usize;
         let mut bar_offsets: Vec<f64> = Vec::new();
@@ -1591,7 +1680,6 @@ mod tests {
                 if p.spec.overlaps() && p.spec.beatmatch {
                     beatmatched_pairs += 1;
                 }
-                let max_render: usize = std::env::var("YTM_DJ_MAX_RENDER").ok().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
                 if total_pairs > max_render {
                     continue;
                 }
@@ -1608,6 +1696,13 @@ mod tests {
                 let out_m: Vec<f32> = timing.out.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
                 let in_m: Vec<f32> = timing.inn.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
                 if p.spec.overlaps() {
+                    if p.spec.beatmatch && !p.tempo_ramp {
+                        let mut errors = beat_placement(sb, &in_m, begun, &p, rate);
+                        errors.sort_by(f64::total_cmp);
+                        if let Some(median) = errors.get(errors.len() / 2) {
+                            println!("  incoming waveform: {}/{} beats located, median displacement {median:.2}ms, worst {:.2}ms", errors.len(), n_bars * 4 - 1, errors.last().unwrap());
+                        }
+                    }
                     let mut pb: Vec<f64> = Vec::new();
                     for b in 0..n_bars {
                         let s0 = begun + b * bar_frames;
@@ -1656,9 +1751,10 @@ mod tests {
         let pct = |v: &[f64], p: f64| v.get(((v.len().saturating_sub(1)) as f64 * p).round() as usize).copied().unwrap_or(0.0);
         let under_8ms = bar_offsets.iter().filter(|&&x| x <= 8.0).count();
         println!("\n=== SUMMARY ===");
-        println!("  pairs={total_pairs} overlap={overlap_pairs} ({:.0}%) beatmatched={beatmatched_pairs} ({:.0}%)",
+        println!("  planned pairs={total_pairs} overlap={overlap_pairs} ({:.0}%) beatmatch requested={beatmatched_pairs} ({:.0}%)",
             overlap_pairs as f64 * 100.0 / total_pairs.max(1) as f64,
             beatmatched_pairs as f64 * 100.0 / total_pairs.max(1) as f64);
+        println!("  rendered pairs={}", total_pairs.min(max_render));
         if !bar_offsets.is_empty() {
             println!("  overlap per-bar kick err (n={}): med={:.2}ms p95={:.2}ms max={:.2}ms <=8ms={:.1}%",
                 bar_offsets.len(), pct(&bar_offsets, 0.5), pct(&bar_offsets, 0.95), pct(&bar_offsets, 1.0),

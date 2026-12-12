@@ -486,7 +486,8 @@ impl<S: rodio::Source> Tempo<S> {
         if self.end.is_some_and(|end| target >= end) {
             return false;
         }
-        let best = self.line_up(target, natural);
+        let grid = self.grid.as_ref().and_then(|g| g.get());
+        let best = self.line_up(target, natural, speed, grid);
         // The first half of this window over the last one's second half.
         let st = &mut self.stretch;
         for j in 0..h {
@@ -496,11 +497,12 @@ impl<S: rodio::Source> Tempo<S> {
                 st.tail[k] = self.buf[(best + h + j) * ch + c] * st.hann[h + j];
             }
         }
-        // On the song's clock: the hop covers `h × speed` of it, offset by any local
-        // WSOLA displacement (`best - target`) so DJ beat phase lock sees the real kick.
+        // A splice can move a cycle either way between beats. It is not tempo drift:
+        // feeding it back to the other deck makes the controller chase every splice.
+        // Off-grid playback still reports the source sample actually heard.
         let rate = self.rate.get() as f64;
         let (first, t) = (self.first as f64, self.t);
-        let disp = best as f64 - target as f64;
+        let disp = if grid.is_some() { 0.0 } else { best as f64 - target as f64 };
         self.mid_ms.extend((0..h).map(|j| (first + t + disp + j as f64 * speed as f64) * 1000.0 / rate));
         self.t += h as f64 * speed as f64;
         self.stretch.natural = best + h;
@@ -518,24 +520,40 @@ impl<S: rodio::Source> Tempo<S> {
 
     /// Where near `target` a window sounds most like the song carrying on from
     /// `natural`: normalised cross-correlation, roughly over every few frames first, then
-    /// exactly around the best of those. During a kick attack (on the beat grid or at a
-    /// sharp transient hit), plays contiguously from `natural` when already close to
-    /// `target` so the kick waveform is copied bit-for-bit without comb filtering, and
-    /// catches up smoothly between kicks.
-    fn line_up(&self, target: usize, natural: usize) -> usize {
+    /// exactly around the best of those. Near a beat both overlapping windows must
+    /// put the same attack at the same output frame, even after a stretch of silence.
+    fn line_up(&self, target: usize, natural: usize, speed: f32, grid: Option<(f64, f64)>) -> usize {
         let (ch, n, s) = (self.ch(), self.stretch.n, self.stretch.s);
         let mono = |f: usize| -> f32 { self.buf[f * ch..(f + 1) * ch].iter().sum() };
-        let drift = (natural as isize - target as isize).unsigned_abs();
-        // Grid-aware kick preservation: across a beat's attack (-6 ms .. +24 ms),
-        // play contiguously at `natural` whenever we're already within ~6 ms of `target`,
-        // so the kick is never spliced mid-transient, and catch up cleanly between beats.
+        let drift = natural.abs_diff(target);
         let max_hold = (self.rate.get() as usize * 6 / 1000).min(s);
-        if let Some((anchor_ms, beat_ms)) = self.grid.as_ref().and_then(|g| g.get()) {
-            let nat_ms = (self.first + natural as i64) as f64 * 1000.0 / self.rate.get() as f64;
-            let since = (nat_ms - anchor_ms).rem_euclid(beat_ms);
-            let until = beat_ms - since;
-            if (since <= 24.0 || until <= 6.0) && drift <= max_hold {
-                return natural;
+        let (mut lo, mut hi) = (target.saturating_sub(s), target + s);
+        // Normal DJ ratios, including reciprocal ramps. Extreme manual speeds
+        // and transposes can move a beat by more than a whole search window.
+        if let Some((anchor_ms, beat_ms)) = grid.filter(|_| (0.85..=1.15).contains(&speed)) {
+            let frames_per_ms = self.rate.get() as f64 / 1000.0;
+            let beat = beat_ms * frames_per_ms;
+            let since = (self.first as f64 + self.t - anchor_ms * frames_per_ms).rem_euclid(beat);
+            let until = beat - since;
+            let guard = 5.0 * frames_per_ms;
+            let distance = if since < until { -since } else { until };
+            let output = distance / speed as f64;
+            // Don't periodically splice a sustained note just because there is a
+            // grid. Only pin the waveform where there's actually an attack.
+            let attack = self.t + distance;
+            if (-(self.stretch.h as f64)..=n as f64 + guard).contains(&output)
+                && (attack < 5.0 * guard || self.hit_near((attack - guard) as usize, (attack + 2.0 * guard) as usize))
+            {
+                // The window plays at native pitch. Place its start exactly `output`
+                // samples before the source beat, not at the previous splice's offset.
+                return ((self.t + distance - output).round() as usize).clamp(lo, hi);
+            }
+            // Don't pull a future kick forward or repeat a previous attack on the
+            // adjacent, freely matched windows.
+            if distance < 0.0 && since > guard {
+                lo = lo.max((self.t - since + guard).ceil() as usize);
+            } else if until > n as f64 + guard {
+                hi = hi.min((self.t + until - guard - n as f64).floor() as usize);
             }
         } else if natural != target && drift <= max_hold && self.hit_near(natural.saturating_sub(s / 2), natural + n + s / 2) {
             return natural;
@@ -557,14 +575,14 @@ impl<S: rodio::Source> Tempo<S> {
                 f32::MIN
             }
         };
-        let (lo, hi) = (target.saturating_sub(s), target + s);
         let best_of = |from: usize, to: usize, by: usize, step: usize| {
             (from..=to).step_by(by).map(|c| (c, score(c, step))).fold((target, f32::MIN), |b, x| if x.1 > b.1 { x } else { b })
         };
         let (rough, sc) = best_of(lo, hi, COARSE, COARSE);
-        if sc == f32::MIN {
-            // Silence: anywhere fits.
-            return target;
+        if sc <= 0.0 {
+            // A silent reference scores zero against *any* non-silent candidate.
+            // Don't drag the first sound in the search range into the silence.
+            return target.clamp(lo, hi);
         }
         best_of(rough.saturating_sub(COARSE - 1).max(lo), (rough + COARSE - 1).min(hi), 1, 1).0
     }
@@ -1063,9 +1081,12 @@ mod tests {
             speed.set_keep_pitch(keep_pitch);
             let fac = Arc::new(AtomicU32::new(factor.to_bits()));
             let pos = Arc::new(AtomicU64::new(0));
-            let t = Tempo::with_dj(sine(440.0, 2.0), speed, Duration::ZERO, pos, Some(fac), None, None);
+            let grid = TempoGrid::from_pair(150.0, 480.0);
+            let t = Tempo::with_dj(sine(440.0, 2.0), speed, Duration::ZERO, pos, Some(fac), Some(grid), None);
             let out = left(&t.collect::<Vec<_>>());
             let mid = &out[out.len() / 4..out.len() * 3 / 4];
+            // Grid points in a held note shouldn't sound like rhythmic volume dips.
+            assert!(mid.as_chunks::<480>().0.iter().all(|w| w.iter().any(|v| v.abs() > 0.42)));
             let got = hz(mid);
             assert!((got - want_hz).abs() < 3.0, "keep={keep_pitch} factor={factor}: got {got:.1} Hz, want {want_hz:.1} Hz");
         }
