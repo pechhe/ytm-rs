@@ -66,7 +66,8 @@ pub struct RadioUi {
     song_playing: bool,
     /// The station is what's in front: it was played after the last song started, so the
     /// player bar is the radio's while it's on (see `on_bar`).
-    front: bool,
+    pub(super) front: bool,
+    manage_stations: bool,
     /// A new tuning, even to the same URL, supersedes any pending handoff acknowledgment.
     generation: u64,
     view: View,
@@ -169,6 +170,7 @@ fn in_front(was: bool, song_started: bool, song_playing: bool, station_playing: 
 pub(super) enum View {
     #[default]
     OnAir,
+    CatchUp,
     Following,
     Nts,
     Bbc6,
@@ -206,23 +208,39 @@ impl RadioUi {
 pub(super) fn tabs(app: &mut App, ui: &mut Ui) -> View {
     centered(ui, |ui| {
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
+        if super::comet::titles(app) {
+            super::comet::mark(ui, super::comet::Mark::Radio, crate::tr!("radio-title"), 50.);
+        } else {
             heading(ui, crate::tr!("radio-title"));
-            ui.add_space(12.0);
-            for (view, label) in [
-                (View::OnAir, crate::tr!("radio-view-on-air")),
-                (View::Following, crate::tr!("radio-view-following")),
-                (View::Nts, crate::tr!("radio-view-nts")),
-                (View::Bbc6, crate::tr!("radio-view-bbc6")),
+        }
+        let view = app.radio_ui.view;
+        let archive = matches!(view, View::CatchUp | View::Nts | View::Bbc6);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 22.;
+            for (dest, name, selected) in [
+                (View::OnAir, crate::tr!("radio-view-on-air"), view == View::OnAir),
+                (View::CatchUp, crate::tr!("radio-view-catch-up"), archive),
+                (View::Following, crate::tr!("radio-view-following"), view == View::Following),
             ] {
-                if widgets::chip(ui, label, app.radio_ui.view == view).clicked() {
-                    app.radio_ui.view = view;
+                if widgets::text_tab(ui, name, None, selected).clicked() {
+                    app.radio_ui.view = dest;
                     app.radio_ui.scrub = None;
-                    // The tabs before this one were drawn for the view it replaces.
-                    ui.ctx().request_repaint();
                 }
             }
         });
+        if archive {
+            ui.horizontal_wrapped(|ui| {
+                for (dest, name) in [
+                    (View::CatchUp, crate::tr!("radio-all")),
+                    (View::Nts, crate::tr!("radio-view-nts")),
+                    (View::Bbc6, crate::tr!("radio-view-bbc6")),
+                ] {
+                    if widgets::chip(ui, name, view == dest).clicked() {
+                        app.radio_ui.view = dest;
+                    }
+                }
+            });
+        }
         ui.add_space(8.0);
     });
     app.radio_ui.view
@@ -255,6 +273,7 @@ pub(super) fn prepare(app: &mut App, ui: &Ui) -> Snapshot {
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     centered(ui, |ui| match app.radio_ui.view {
         View::OnAir => on_air::page(app, ui, snap),
+        View::CatchUp => shows_hub::latest(app, ui),
         View::Following => shows_hub::following_page(app, ui),
         View::Nts => nts::page(app, ui, snap),
         View::Bbc6 => shows_hub::bbc6_page(app, ui),

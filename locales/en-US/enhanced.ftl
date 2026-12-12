@@ -320,7 +320,17 @@ radio-add = Add
 
 ## Radio views
 
-radio-view-on-air = On air
+comet-retro = Retro
+comet-plain = Plain
+comet-look = Choose your look
+comet-startup = Play a sound on startup
+comet-preview = Preview sound
+comet-search = Search
+comet-liked = Liked Music
+radio-view-on-air = Live
+radio-view-catch-up = Catch up
+radio-all = All
+radio-latest = Latest episodes
 radio-view-nts = NTS
 radio-add-url-hint = https://…/stream
 radio-whats-this = What's this song?
@@ -514,7 +524,7 @@ labels-following = Following
 radio-view-following = Following
 radio-view-bbc6 = BBC 6 Music
 radio-following-hub-about = All your followed shows across NTS, BBC Radio 6 Music, and other stations — with upcoming live airings and catch-up episodes.
-radio-following-hub-empty = Follow shows from On Air, NTS, or BBC 6 Music to see them all here.
+radio-following-hub-empty = Follow a show in Live or Catch up to see it here.
 radio-browse-nts-episodes = Browse NTS episodes
 radio-bbc6-about = Recent BBC Radio 6 Music broadcasts from the last 10 days, ready to stream in Peach Music or follow.
 radio-bbc6-search-hint = Search 6 Music shows and presenters…

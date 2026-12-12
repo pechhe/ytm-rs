@@ -13,6 +13,7 @@ mod bar_swipe;
 mod collections;
 mod colorpick;
 mod comments;
+mod comet;
 mod related;
 mod dev;
 mod dialogs;
@@ -870,10 +871,8 @@ pub struct App {
     bg_brightness: f32,
     /// How fast the interface animates, as a multiple of the theme's.
     anim_speed: f32,
-    /// Subtle animated domain-warped silk flow field (from the startup splash) tinted to the playing song.
-    flowing_bg: bool,
-    /// GPU handle cached each frame for the continuous flowing background shader.
-    splash_gpu: Option<crate::splash::Gpu>,
+    retro: bool,
+    startup_sound: bool,
     /// One colour behind the pages and Now playing, instead of the album art or gradient.
     flat_bg: bool,
     /// The colour, once picked. None uses the theme's own flat colour.
@@ -1509,8 +1508,8 @@ impl App {
             accent_source: AccentSource::from_key(&get("custom_accent").unwrap_or_default()),
             accent_controls: get("accent_controls").is_some_and(|v| v == "1"),
             anim_bg: get("anim_bg").is_none_or(|v| v == "1"),
-            flowing_bg: get("flowing_bg").is_none_or(|v| v == "1"),
-            splash_gpu: None,
+            retro: get("retro").is_none_or(|v| v == "1"),
+            startup_sound: get("startup_sound").is_some_and(|v| v == "1"),
             bg_speed: shell::load_factor(get("bg_speed"), shell::BG_SPEED),
             bg_brightness: shell::load_factor(get("bg_brightness"), shell::BG_BRIGHTNESS),
             anim_speed: shell::load_anim_speed(get("anim_speed")),
@@ -2122,11 +2121,14 @@ impl App {
     /// Smoothly interpolated accent colour (~0.35s ease-out) so switching tracks transitions
     /// the ambient backdrop gradually instead of snapping instantaneously.
     pub(crate) fn animated_accent(&self, ctx: &egui::Context) -> Color32 {
-        let target = self.accent_color();
+        // Album light follows the cover even when buttons have a fixed theme color.
+        let target = self.accent;
         let target_rgb = [target.r() as f32, target.g() as f32, target.b() as f32];
         let id = egui::Id::unique("ambient-accent-rgb");
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
-        let cur = ctx.data(|d| d.get_temp::<[f32; 3]>(id)).unwrap_or(target_rgb);
+        // Chrome, rounded corners and the card sample the same fade each frame.
+        let frame = ctx.cumulative_frame_nr();
+        let (last, cur) = ctx.data(|d| d.get_temp::<(u64, [f32; 3])>(id)).unwrap_or((frame, target_rgb));
+        let dt = if last == frame { 0.0 } else { ctx.input(|i| i.stable_dt).clamp(0.0, 0.1) };
         let alpha = 1.0 - (-dt / 0.42).exp();
         let next = [
             cur[0] + (target_rgb[0] - cur[0]) * alpha,
@@ -2140,7 +2142,7 @@ impl App {
             ctx.request_repaint();
             next
         };
-        ctx.data_mut(|d| d.insert_temp(id, settled));
+        ctx.data_mut(|d| d.insert_temp(id, (frame, settled)));
         Color32::from_rgb(settled[0].round() as u8, settled[1].round() as u8, settled[2].round() as u8)
     }
 
@@ -2513,18 +2515,15 @@ impl eframe::App for App {
         } else if playing && widgets::equalizer_shown(ctx) {
             // The playing row's bars need a steady, full rate to read as smooth.
             pace::repaint_after(ctx, Duration::from_millis(16));
-        } else if self.flowing_bg && !self.flat_bg && !welcome::reduce_motion() {
-            pace::repaint_after(ctx, Duration::from_millis(20));
-        } else if playing && self.anim_bg && !self.flat_bg && shell::pages_bg_moves(self.look()) {
+        } else if playing && self.retro && self.anim_bg && !self.flat_bg && !shell::card_on(self) && shell::pages_bg_moves(self.look()) {
             pace::repaint_after(ctx, Duration::from_millis(66));
         } else if playing || self.buffering {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.splash_gpu = crate::splash::Gpu::of(frame);
         radio::pass_begins(&mut self.radio_ui);
         self.shortcuts(&ctx);
         // Full screen is now playing's: whatever closes it (L, a link to a page, the queue
@@ -2635,7 +2634,7 @@ impl eframe::App for App {
             return;
         }
         // The splash over what's drawn, or the welcome in place of it.
-        if welcome::gate(self, ui, frame, now) {
+        if welcome::gate(self, ui, now) {
             return;
         }
         // Now playing all the way up paints over all of it, under the player bar too.
@@ -2776,7 +2775,7 @@ impl eframe::App for App {
                 .frame(side_frame)
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    if let (Some([a, px]), Some(bg)) = (app_style.nav_item.cover_tint.filter(|_| !light && !self.flat_bg), self.bg.as_ref()) {
+                    if let (Some([a, px]), Some(bg)) = (app_style.nav_item.cover_tint.filter(|_| self.retro && !light && !self.flat_bg), self.bg.as_ref()) {
                         // The cover's blur showing through the top of the sidebar, fading out.
                         let r = ui.max_rect().expand2(egui::vec2(14.0, 0.0));
                         let band = egui::Rect::from_min_size(egui::pos2(r.left(), screen.top()), egui::vec2(r.width(), px));
@@ -2850,37 +2849,8 @@ impl eframe::App for App {
                         // Smoothly animated playing-track ambient wash across the top of the raised card.
                         if let Some(c) = tint {
                             ui.painter().rect_filled(card, card_cr, c);
-                        } else {
-                            let accent = self.animated_accent(ui.ctx());
-                            if self.flowing_bg && !self.flat_bg && let Some(gpu) = self.splash_gpu {
-                                let t = if welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 1.45 };
-                                let tint = [accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0];
-                                // Full-card opening-splash silk field tinted dynamically to the current track
-                                crate::splash::field(
-                                    ui.painter(),
-                                    gpu,
-                                    card,
-                                    crate::splash::Look { time: t, dark: !light, calm: 0.0, alpha: if light { 0.64 } else { 0.80 }, tint },
-                                );
-                                // Smooth readability scrim: vibrant & luminous across top header/hero, gently calmer behind track rows
-                                let top_veil = theme::with_alpha(theme::card(), if light { 0.14 } else { 0.16 });
-                                let bot_veil = theme::with_alpha(theme::card(), if light { 0.66 } else { 0.72 });
-                                shell::vgradient(ui.painter(), card, top_veil, bot_veil);
-                            } else {
-                                let wash_h = (card.height() * 0.56).max(280.0);
-                                let wash_rect = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), wash_h));
-                                let top_col = theme::with_alpha(accent, if light { 0.16 } else { 0.32 });
-                                shell::vgradient(ui.painter(), wash_rect, top_col, Color32::TRANSPARENT);
-                            }
-                            let radial = crate::preset::Overlay {
-                                color: "accent".into(),
-                                alpha: if light { 0.08 } else { 0.12 },
-                                x: 0.35,
-                                y: 0.0,
-                                rx: 0.75,
-                                ry: 0.45,
-                            };
-                            shell::overlay_light(ui.painter(), card, &radial, accent);
+                        } else if self.retro && !self.flat_bg {
+                            shell::album_light(ui.painter(), card, self.animated_accent(ui.ctx()));
                         }
                         self.page_insets = [0.0, if floating_bar { self.bar_height() } else { 0.0 }];
                         shell::top_bar(self, ui);
@@ -3144,7 +3114,8 @@ impl eframe::App for App {
         }
         storage.set_string("accent_controls", b(self.accent_controls));
         storage.set_string("anim_bg", b(self.anim_bg));
-        storage.set_string("flowing_bg", b(self.flowing_bg));
+        storage.set_string("retro", b(self.retro));
+        storage.set_string("startup_sound", b(self.startup_sound));
         storage.set_string("queue_width", format!("{:.0}", self.queue_w));
         storage.set_string("bg_speed", format!("{:.2}", self.bg_speed));
         storage.set_string("bg_brightness", format!("{:.2}", self.bg_brightness));

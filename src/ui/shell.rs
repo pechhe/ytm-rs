@@ -171,7 +171,7 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
     let b = &look.background;
     let painter = ui.painter().clone();
     // One colour, even where Windows' material would otherwise show through.
-    if app.flat_bg {
+    if app.flat_bg || !app.retro {
         painter.rect_filled(screen, 0.0, base_color(app));
         return;
     }
@@ -250,6 +250,9 @@ pub const CARD_GAP: f32 = 8.0;
 /// Ambient-tinted base chrome gradient endpoints (smoothly animated as songs change).
 fn chrome_stops(app: &App, ctx: &egui::Context) -> [Color32; 2] {
     let [top, bottom] = theme::chrome();
+    if !app.retro || app.flat_bg {
+        return [top, bottom];
+    }
     let accent = app.animated_accent(ctx);
     let tinted_top = theme::lerp_color(top, accent, if theme::light() { 0.12 } else { 0.22 });
     let tinted_bottom = theme::lerp_color(bottom, accent, if theme::light() { 0.04 } else { 0.07 });
@@ -262,26 +265,22 @@ pub fn chrome(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) {
     background_clock(app, now);
     let [tinted_top, tinted_bottom] = chrome_stops(app, ui.ctx());
     vgradient(ui.painter(), screen, tinted_top, tinted_bottom);
-    if app.flowing_bg && !app.flat_bg && let Some(gpu) = app.splash_gpu {
-        let accent = app.animated_accent(ui.ctx());
-        let tint = [accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0];
-        let t = if super::welcome::reduce_motion() { 6.0 } else { 6.0 + now as f32 * 1.45 };
-        crate::splash::field(
-            ui.painter(),
-            gpu,
-            screen,
-            crate::splash::Look {
-                time: t,
-                dark: !theme::light(),
-                calm: 0.0,
-                alpha: if theme::light() { 0.72 } else { 0.88 },
-                tint,
-            },
-        );
-        // Subtle calm shade over chrome so sidebar labels stay super crisp while the silk visibly flows behind them
-        let veil = if theme::light() { Color32::from_rgba_unmultiplied(255, 255, 255, 42) } else { Color32::from_black_alpha(78) };
-        ui.painter().rect_filled(screen, 0.0, veil);
-    }
+}
+
+/// A stationary pool of color just above the title. Only the hue changes with the art.
+pub(super) fn album_light(painter: &egui::Painter, area: Rect, accent: Color32) {
+    let strength = if theme::light() { 0.40 } else { 0.82 };
+    let band = Rect::from_min_size(area.min, vec2(area.width(), area.height() * 0.64));
+    vgradient(painter, band, theme::with_alpha(accent, 0.11 * strength), Color32::TRANSPARENT);
+    let glow = crate::preset::Overlay {
+        color: "accent".into(),
+        alpha: 0.60 * strength,
+        x: 0.20,
+        y: -0.13,
+        rx: 0.76,
+        ry: 0.66,
+    };
+    overlay_light(painter, area, &glow, accent);
 }
 
 /// The chrome's exact colour at height `y` of `screen`, so rounded card corners blend
@@ -700,16 +699,21 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             menu_button(app, ui);
             ui.add_space(8.0);
             ui.multiply_opacity(a);
-            let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-            crate::appicon::get(crate::appicon::CLASSIC).paint_at(ui, r);
-            ui.add_space(8.0);
-            let logo = app.look().app.top_bar.clone();
-            let text_r = if logo.logo_text.is_empty() {
-                ui.label(egui::RichText::new(crate::APP_NAME).font(theme::bold(17.0)).color(theme::text())).rect
+            let r = if app.retro {
+                super::comet::mark(ui, super::comet::Mark::Brand, crate::APP_NAME, 38.)
             } else {
-                logo_name(ui, &logo, app.accent_color())
+                let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                crate::appicon::get(crate::appicon::CLASSIC).paint_at(ui, r);
+                ui.add_space(8.0);
+                let logo = app.look().app.top_bar.clone();
+                let text_r = if logo.logo_text.is_empty() {
+                    ui.label(egui::RichText::new(crate::APP_NAME).font(theme::bold(17.0)).color(theme::text())).rect
+                } else {
+                    logo_name(ui, &logo, app.accent_color())
+                };
+                r.union(text_r)
             };
-            let resp = ui.interact(r.union(text_r), ui.scope_id().with("logo-home"), if collapsed { Sense::hover() } else { Sense::click() });
+            let resp = ui.interact(r, ui.scope_id().with("logo-home"), if collapsed { Sense::hover() } else { Sense::click() });
             let resp = named(resp, crate::tr!("settings-home"));
             let resp = if collapsed { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
             if resp.clicked() && !collapsed {
@@ -781,43 +785,42 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         }
         rect
     };
-    let listen_later_label = super::listen_later::sidebar_label(app);
-    let mut listen_later_dropped: Option<crate::model::Track> = None;
     if tray {
         if let Some(page) = areas(app, ui, t) {
             go_to = Some(page);
         }
-        ui.add_space(6.0);
-        let ll_rect = nav(ui, icon::LIST_CHECKS, &listen_later_label, Page::ListenLater, p == Page::ListenLater, &mut go_to);
-        if let Some(over) = row_drag::target(ui, &mut app.row_drag, ll_rect) {
-            match over {
-                row_drag::Over::Held => {
-                    ui.painter().rect_filled(ll_rect, look.radius, theme::with_alpha(look.accent, 0.18));
-                    ui.painter().rect_stroke(ll_rect, look.radius, egui::Stroke::new(1.5, look.accent), egui::StrokeKind::Inside);
-                }
-                row_drag::Over::Dropped(track) => listen_later_dropped = Some((*track).clone()),
-            }
-        }
     } else {
         nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, matches!(p, Page::Home | Page::Explore | Page::Mood(_)), &mut go_to);
-        nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
-        let ll_rect = nav(ui, icon::LIST_CHECKS, &listen_later_label, Page::ListenLater, p == Page::ListenLater, &mut go_to);
-        if let Some(over) = row_drag::target(ui, &mut app.row_drag, ll_rect) {
-            match over {
-                row_drag::Over::Held => {
-                    ui.painter().rect_filled(ll_rect, look.radius, theme::with_alpha(look.accent, 0.18));
-                    ui.painter().rect_stroke(ll_rect, look.radius, egui::Stroke::new(1.5, look.accent), egui::StrokeKind::Inside);
-                }
-                row_drag::Over::Dropped(track) => listen_later_dropped = Some((*track).clone()),
-            }
-        }
-        let jam_label = jam_label(app);
+        nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(tab) if tab != LibTab::Songs), &mut go_to);
         nav(ui, icon::RADIO, crate::tr!("radio-title"), Page::Radio, p == Page::Radio, &mut go_to);
         nav(ui, icon::UPLOAD, crate::tr!("uploader-nav"), Page::Uploader, p == Page::Uploader, &mut go_to);
-        nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
+        nav(ui, icon::USERS, &jam_label(app), Page::Jam, p == Page::Jam, &mut go_to);
     }
-    if let Some(track) = listen_later_dropped {
-        app.actions.push(Action::SaveListenLaterSong(track));
+    ui.add_space(10.0);
+    let later = super::listen_later::sidebar_label(app);
+    for (glyph, label, page) in [
+        (icon::HEART, crate::tr!("comet-liked"), Page::Library(LibTab::Songs)),
+        (icon::HISTORY, later.as_str(), Page::ListenLater),
+    ] {
+        let liked = page != Page::ListenLater;
+        if liked && !logged_in {
+            continue;
+        }
+        let selected = page == p;
+        let r = nav(ui, glyph, label, page, selected, &mut go_to);
+        if let Some(over) = row_drag::target(ui, &mut app.row_drag, r) {
+            match over {
+                row_drag::Over::Held => {
+                    ui.painter().rect_filled(r, look.radius, theme::with_alpha(look.accent, 0.18));
+                    ui.painter().rect_stroke(r, look.radius, egui::Stroke::new(1.5, look.accent), egui::StrokeKind::Inside);
+                }
+                row_drag::Over::Dropped(track) if liked => {
+                    app.actions.push(Action::Like((*track).clone(), true, app.account_epoch));
+                    app.toast(crate::tr!("status-added-liked"));
+                }
+                row_drag::Over::Dropped(track) => app.actions.push(Action::SaveListenLaterSong((*track).clone())),
+            }
+        }
     }
 
     ui.add_space(14.0);
@@ -994,7 +997,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 })
                 .collect();
             merged.retain(|c| match &c.target {
-                Target::Playlist(id) if !crate::smart_playlist::is_smart_id(id) && id != "LM" => {
+                Target::Playlist(id) if id == super::lists::LIKED_MUSIC => false,
+                Target::Playlist(id) if !crate::smart_playlist::is_smart_id(id) => {
                     !smart_titles.contains(&c.title.to_lowercase())
                 }
                 _ => true,
@@ -2931,7 +2935,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     ui.painter().rect_filled(line, progress_r, theme::glass(chrome.progress_track));
     let frac = if total > 0.0 { pos / total } else { 0.0 };
     let filled = Rect::from_min_size(line.min, vec2(line.width() * frac, thick));
-    if chrome.progress_gradient.len() >= 2 {
+    if app.retro {
+        for (n, color) in [Color32::from_rgb(255,48,84), Color32::from_rgb(255,120,45),Color32::from_rgb(255,203,64)].into_iter().enumerate() {
+            let y = filled.center().y + (n as f32 - 1.) * 2.;
+            ui.painter().hline(filled.x_range(), y, egui::Stroke::new(1.45, color));
+        }
+    } else if chrome.progress_gradient.len() >= 2 {
         // Stops along the whole bar, cut off at the position: four vertices a stop.
         let stops = chrome.progress_gradient.len();
         let at = |i: usize| readable(crate::preset::paint(&chrome.progress_gradient[i], app.accent_color()));

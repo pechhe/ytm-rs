@@ -1,30 +1,17 @@
 import SwiftUI
 import UIKit
 
-enum AmbientSettings {
-    static let flowingKey = "flowingBackground"
-
-    static func registerDefaults() {
-        UserDefaults.standard.register(defaults: [flowingKey: true])
-    }
-}
-
-/// Smoothly animatable Spotify-style luminous gradient with the native Metal PeachFlow silk field
-/// layered directly ON TOP when Flowing Background is enabled.
+/// A stationary pool of light above the title. Only the artwork color interpolates.
 struct AmbientGradientCanvas: View, Animatable {
     var r: Double
     var g: Double
     var b: Double
     var intensity: Double = 0.55
-    /// True on Now Playing (rich colour carried all the way to the bottom, Spotify-style);
-    /// false on browse pages (luminous colour wash fading cleanly into a hue-tinted dark base).
     var fullBleed: Bool = false
 
-    @AppStorage(AmbientSettings.flowingKey) private var flowingEnabled: Bool = true
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(Comet.retro) private var retro = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @State private var startDate = Date()
 
     var animatableData: AnimatablePair<Double, AnimatablePair<Double, Double>> {
         get { AnimatablePair(r, AnimatablePair(g, b)) }
@@ -36,7 +23,6 @@ struct AmbientGradientCanvas: View, Animatable {
     }
 
     init(color: Color, intensity: Double = 0.55, fullBleed: Bool = false) {
-        AmbientSettings.registerDefaults()
         let ui = UIColor(color)
         var red: CGFloat = 0.36
         var green: CGFloat = 0.28
@@ -50,16 +36,22 @@ struct AmbientGradientCanvas: View, Animatable {
         self.fullBleed = fullBleed
     }
 
-    private func spotifyGradient() -> some View {
-        let topColor = Color(red: r, green: g, blue: b)
-        if fullBleed {
-            // Spotify Now Playing style: clean luminous hue at top carrying rich colour all the way down (never muddy black!).
+    var body: some View {
+        artwork.ignoresSafeArea()
+    }
+
+    @ViewBuilder private var artwork: some View {
+        let tint = Color(red: r, green: g, blue: b)
+        if !retro {
+            if fullBleed { Color.black } else { Color(.systemBackground) }
+        } else if fullBleed {
+            // Now Playing keeps color behind the controls in either appearance.
             let upperMid = Color(red: r * 0.84, green: g * 0.84, blue: b * 0.86)
             let lowerMid = Color(red: r * 0.56, green: g * 0.56, blue: b * 0.59)
             let bottom = Color(red: max(0.06, r * 0.34), green: max(0.06, g * 0.34), blue: max(0.08, b * 0.37))
-            return LinearGradient(
+            LinearGradient(
                 stops: [
-                    .init(color: topColor, location: 0.0),
+                    .init(color: tint, location: 0.0),
                     .init(color: upperMid, location: 0.36),
                     .init(color: lowerMid, location: 0.72),
                     .init(color: bottom, location: 1.0),
@@ -68,79 +60,21 @@ struct AmbientGradientCanvas: View, Animatable {
                 endPoint: .bottom
             )
         } else {
-            // Spotify browse/playlist header style: clean luminous top glow fading smoothly into a subtly tinted obsidian base.
-            let topLift = Color(
-                red: min(1.0, r * (0.55 + intensity * 0.65)),
-                green: min(1.0, g * (0.55 + intensity * 0.65)),
-                blue: min(1.0, b * (0.55 + intensity * 0.65))
-            )
-            let mid = Color(red: r * 0.44, green: g * 0.44, blue: b * 0.47)
-            let deep = Color(red: 0.048 + r * 0.08, green: 0.046 + g * 0.08, blue: 0.062 + b * 0.09)
-            let deepest = Color(red: 0.032 + r * 0.04, green: 0.030 + g * 0.04, blue: 0.042 + b * 0.05)
-            return LinearGradient(
-                stops: [
-                    .init(color: topLift, location: 0.0),
-                    .init(color: mid, location: 0.28),
-                    .init(color: deep, location: 0.64),
-                    .init(color: deepest, location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
-    }
-
-    var body: some View {
-        // Both the gradient and moving highlights sit behind system-colored labels.
-        // Keep Now Playing's own dark palette independent of the phone's appearance.
-        artwork
-            .overlay {
-                if !fullBleed {
-                    readabilityWash
-                }
+            let light = scheme == .light
+            let strength = (light ? 0.4 : 0.82) * min(1.15, intensity / 0.5)
+                * (contrast == .increased ? 0.55 : 1.0)
+            let base = light ? Color.white : Color(red: 0.043, green: 0.04, blue: 0.061)
+            base.overlay {
+                LinearGradient(colors: [tint.opacity(0.11 * strength), .clear],
+                               startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.64))
+                EllipticalGradient(colors: [tint.opacity(0.60 * strength), .clear],
+                                   center: UnitPoint(x: 0.20, y: -0.13), endRadiusFraction: 0.70)
             }
-            .ignoresSafeArea()
-    }
-
-    private var readabilityWash: LinearGradient {
-        let high = contrast == .increased
-        let colors: [Color]
-        if scheme == .light {
-            // Lift the artwork hue itself toward white, not the near-black base
-            // (which would turn even colorful albums gray).
-            let scale = 0.24 / max(0.1, r, g, b)
-            let tint = Color(red: 0.76 + r * scale, green: 0.76 + g * scale, blue: 0.76 + b * scale)
-            colors = high ? [.white.opacity(0.92), .white] : [tint.opacity(0.9), .white.opacity(0.98)]
-        } else {
-            colors = [.black.opacity(high ? 0.46 : 0.20), .black.opacity(high ? 0.25 : 0.02)]
-        }
-        return LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
-    }
-
-    @ViewBuilder private var artwork: some View {
-        let base = spotifyGradient()
-        if flowingEnabled && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                let elapsed = Float(timeline.date.timeIntervalSince(startDate)) + 6.0
-                GeometryReader { geo in
-                    base
-                        .colorEffect(
-                            ShaderLibrary.peachFlowField(
-                                .float2(Float(geo.size.width), Float(geo.size.height)),
-                                .float(elapsed),
-                                .float3(Float(r), Float(g), Float(b)),
-                                .float(Float(fullBleed ? 0.68 : 0.56))
-                            )
-                        )
-                }
-            }
-        } else {
-            base
         }
     }
 }
 
-/// Applies a dynamic Spotify-style ambient gradient + optional Metal flow field based on the playing track.
+/// Browsing follows the playing track.
 struct PlayingAmbientModifier: ViewModifier {
     @EnvironmentObject private var player: DjAudioEngine
     var intensity: Double = 0.50
@@ -204,7 +138,7 @@ struct PlayingAmbientModifier: ViewModifier {
     }
 }
 
-/// Applies a dynamic Spotify-style ambient gradient + optional Metal flow field based on a specific cover URL.
+/// Detail pages follow their own cover.
 struct ArtworkAmbientModifier: ViewModifier {
     let artURL: String?
     let fallback: Color

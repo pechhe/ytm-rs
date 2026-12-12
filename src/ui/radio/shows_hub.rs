@@ -147,6 +147,26 @@ pub(super) fn following_page(app: &mut App, ui: &mut Ui) {
     }
 }
 
+pub(super) fn latest(app: &mut App, ui: &mut Ui) {
+    app.radio_ui.on_demand.ensure_bbc6(&app.backend);
+    status_banner(app, ui);
+    heading(ui, crate::tr!("radio-latest"));
+    for (name, view) in [(crate::tr!("radio-view-nts"), View::Nts), (crate::tr!("radio-view-bbc6"), View::Bbc6)] {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).font(theme::semibold(16.)).color(theme::text()));
+            if pill(ui, crate::tr!("nav-show-all"), Some(icon::CHEVRON_RIGHT), false).clicked() {
+                app.radio_ui.view = view;
+            }
+        });
+        if view == View::Nts {
+            nts::recent(app, ui);
+            ui.add_space(14.);
+        } else {
+            bbc_episodes(app, ui, true);
+        }
+    }
+}
+
 pub(super) fn bbc6_page(app: &mut App, ui: &mut Ui) {
     app.radio_ui.on_demand.ensure_bbc6(&app.backend);
     status_banner(app, ui);
@@ -171,6 +191,10 @@ pub(super) fn bbc6_page(app: &mut App, ui: &mut Ui) {
     );
     ui.add_space(14.0);
 
+    bbc_episodes(app, ui, false);
+}
+
+fn bbc_episodes(app: &mut App, ui: &mut Ui, preview: bool) {
     let (loading, err, episodes) = app.radio_ui.on_demand.bbc6_snapshot();
     if loading && episodes.is_empty() {
         ui.horizontal(|ui| {
@@ -188,7 +212,7 @@ pub(super) fn bbc6_page(app: &mut App, ui: &mut Ui) {
         return;
     }
 
-    let q = app.radio_ui.bbc6_query.trim().to_lowercase();
+    let q = if preview { String::new() } else { app.radio_ui.bbc6_query.trim().to_lowercase() };
     let filtered: Vec<&OnDemandEpisode> = episodes
         .iter()
         .filter(|ep| {
@@ -210,7 +234,7 @@ pub(super) fn bbc6_page(app: &mut App, ui: &mut Ui) {
     let mut to_play: Option<OnDemandEpisode> = None;
     let mut to_toggle_follow: Option<(OnDemandEpisode, Option<String>)> = None;
 
-    for ep in filtered {
+    for ep in filtered.into_iter().take(if preview { 6 } else { usize::MAX }) {
         let show = ep.to_radio_show();
         let followed_id = app.radio.alerts.followed(BBC6_STATION_URL, &show);
         let (play_clicked, follow_clicked) = episode_row(ui, ep, true, followed_id.is_some());

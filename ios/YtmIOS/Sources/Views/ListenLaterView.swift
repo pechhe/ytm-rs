@@ -131,8 +131,7 @@ struct ListenLaterView: View {
                     .frame(maxWidth: .infinity, minHeight: 212, alignment: .top)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Listen Later")
-                        .font(.title2.bold())
+                    CometTitle(asset: "ListenLater", label: "Listen Later", height: 40, font: .title2.bold())
                     Text(summaryLine)
                         .font(.footnote)
                         .foregroundStyle(Color.primary.opacity(0.76))

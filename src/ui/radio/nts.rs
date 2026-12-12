@@ -38,12 +38,38 @@ impl NtsUi {
     }
 }
 
+/// A single row in Catch up; opening a card uses the full episode page.
+pub(super) fn recent(app: &mut App, ui: &mut Ui) {
+    match app.radio_ui.nts.data.list(&app.backend, &Browse::Recent, 1) {
+        Read::Loading => widgets::loader(ui),
+        Read::Failed(_) => offline(app, ui),
+        Read::Ready(page) => {
+            let (cols, width) = stations::grid_cols(ui.available_width(), 138., 14.);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.;
+                for card in page.listing.cards.iter().take(cols) {
+                    if episode_card(ui, card, width) {
+                        app.radio_ui.nts.episode = Some(card.path.clone());
+                        app.radio_ui.view = View::Nts;
+                    }
+                }
+            });
+        }
+    }
+}
+
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     if let Some(path) = app.radio_ui.nts.episode.clone() {
         episode_page(app, ui, &path);
         return;
     }
     ui.add_space(6.0);
+    heading(ui, crate::tr!("nts-episodes"));
+    ui.add_space(12.0);
+    browse_controls(app, ui);
+    ui.add_space(12.0);
+    episode_grid(app, ui);
+    ui.add_space(22.0);
     heading(ui, crate::tr!("nts-mixtapes"));
     ui.add_space(2.0);
     dim(ui, crate::tr!("nts-mixtapes-about"), 13.5);
@@ -61,12 +87,7 @@ pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
         })
         .collect();
     stations::tiles(app, ui, snap, &mixtapes, true);
-    ui.add_space(22.0);
-    heading(ui, crate::tr!("nts-episodes"));
-    ui.add_space(12.0);
-    browse_controls(app, ui);
-    ui.add_space(18.0);
-    episode_grid(app, ui);
+
 }
 
 /// Search, Recently added, and the genres and moods to browse by.

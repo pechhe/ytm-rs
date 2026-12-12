@@ -1,4 +1,153 @@
+import AVFoundation
+import ImageIO
 import SwiftUI
+
+// Shared Mac/iPhone artwork. The PNGs are English lettering, not translations.
+enum Comet {
+    static let retro = "peach.retro"
+    static let sound = "peach.startupSound"
+    // One draw per process, independent of SwiftUI rebuilding the view.
+    static let opening = ["Phase", "Drift", "Pulse", "Flywheel", "Cascade"].randomElement() ?? "Phase"
+
+    static func url(_ name: String, _ ext: String = "png") -> URL? {
+        Bundle.main.url(forResource: name, withExtension: ext, subdirectory: "comet")
+    }
+
+    static func image(_ name: String) -> UIImage? {
+        UIImage(named: "comet/\(name).png")
+    }
+
+    @MainActor
+    static func chime() -> AVAudioPlayer? {
+        let session = AVAudioSession.sharedInstance()
+        guard !session.isOtherAudioPlaying, !session.secondaryAudioShouldBeSilencedHint,
+              let url = url("Afterimage", "wav"), let audio = try? AVAudioPlayer(contentsOf: url),
+              audio.play() else { return nil }
+        return audio
+    }
+}
+
+/// Play the shared 8 × 6 sheet once, entirely on the compositor. The model
+/// layer always holds the last cell, including when Reduce Motion is on.
+private struct SectionSymbol: UIViewRepresentable {
+    let asset: String
+
+    final class SymbolView: UIView {
+        private static let cells = (0..<48).map { frame in
+            NSValue(cgRect: CGRect(x: CGFloat(frame % 8) / 8, y: CGFloat(frame / 8) / 6,
+                                   width: 1.0 / 8, height: 1.0 / 6))
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            layer.removeAnimation(forKey: "entrance")
+            guard window != nil, !UIAccessibility.isReduceMotionEnabled else { return }
+            let entrance = CAKeyframeAnimation(keyPath: "contentsRect")
+            entrance.values = Self.cells
+            entrance.calculationMode = .discrete
+            entrance.duration = 0.8
+            layer.add(entrance, forKey: "entrance")
+        }
+
+        func load(_ asset: String) {
+            guard let url = Comet.url(asset + "-entrance", "webp") else { return }
+            layer.contents = UIImage(contentsOfFile: url.path)?.cgImage
+            layer.contentsRect = Self.cells[47].cgRectValue
+            isOpaque = false
+        }
+    }
+
+    func makeUIView(context: Context) -> SymbolView {
+        let view = SymbolView()
+        view.load(asset)
+        return view
+    }
+
+    func updateUIView(_ view: SymbolView, context: Context) {
+        if context.environment.accessibilityReduceMotion {
+            view.layer.removeAnimation(forKey: "entrance")
+        }
+    }
+}
+
+struct CometTitle: View {
+    let asset: String
+    let label: LocalizedStringKey
+    var height: CGFloat = 44
+    var font: Font = .title.bold()
+    @AppStorage(Comet.retro) private var retro = true
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var type
+    var body: some View {
+        if retro, !type.isAccessibilitySize,
+           asset == "Peach-Music" || Bundle.main.preferredLocalizations.first?.hasPrefix("en") == true,
+           let image = Comet.image(asset + (scheme == .light ? "-light" : "")) {
+            HStack(spacing: 0) {
+                if asset != "Peach-Music" {
+                    SectionSymbol(asset: asset).frame(width: height, height: height)
+                }
+                Image(uiImage: image).resizable().scaledToFit().frame(height: height)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(label)).accessibilityAddTraits(.isHeader)
+        } else {
+            Text(label).font(font).accessibilityAddTraits(.isHeader)
+        }
+    }
+}
+
+struct CometPreferences: View {
+    @AppStorage(Comet.retro) private var retro = true
+    @AppStorage(Comet.sound) private var sound = false
+    @State private var preview: AVAudioPlayer?
+    @EnvironmentObject private var player: DjAudioEngine
+    @EnvironmentObject private var radio: RadioModel
+
+    var body: some View {
+        Picker("Choose your look", selection: $retro) {
+            Text("Retro").tag(true)
+            Text("Plain").tag(false)
+        }
+        .pickerStyle(.segmented)
+        Toggle("Play a sound on startup", isOn: $sound)
+        Button("Preview sound", systemImage: "speaker.wave.2") {
+            preview?.stop()
+            preview = Comet.chime()
+        }
+        .buttonStyle(.borderless)
+        .disabled(player.isPlaying || radio.currentStation != nil)
+        .onDisappear { preview?.stop() }
+    }
+}
+
+struct CometProgress: View {
+    let fraction: Double
+    @AppStorage(Comet.retro) private var retro = true
+    var body: some View {
+        if retro {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.primary.opacity(0.18)).frame(height: 3)
+                    Self.trails.frame(width: geo.size.width * min(1, max(0, fraction)))
+                }
+            }
+            .frame(height: 5)
+            .accessibilityElement()
+            .accessibilityValue(Text(fraction, format: .percent.precision(.fractionLength(0))))
+        } else {
+            ProgressView(value: fraction).tint(.primary)
+        }
+    }
+
+    static var trails: some View {
+        VStack(spacing: 0.5) {
+            Color(red: 1, green: 0.19, blue: 0.33)
+            Color(red: 1, green: 0.47, blue: 0.18)
+            Color(red: 1, green: 0.8, blue: 0.25)
+        }.frame(height: 5)
+    }
+}
+
 
 /// The splash at each launch and, once (for an install from before it too), the welcome:
 /// a few steps, each skippable, to sign in, pick stations and follow shows, each through
@@ -82,82 +231,76 @@ struct WelcomeGate: View {
     }
 }
 
-// MARK: - The look
-
-/// The peach flow field, drifting while `moving`.
-struct PeachField: View {
-    var calm: Double = 0
-    var moving = true
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 15, paused: !moving)) { context in
-            let t = moving ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 10_000) : 0
-            GeometryReader { g in
-                Rectangle()
-                    .colorEffect(ShaderLibrary.peachField(.float2(g.size), .float(Float(6 + t)), .float(scheme == .dark ? 1 : 0), .float(Float(calm))))
-            }
-        }
-        .ignoresSafeArea()
-        .accessibilityHidden(true)
-    }
-}
-
-/// The app's mark in 3D, turning from `since` while `moving`.
-struct PeachMark: View {
-    var since: Date = .now
-    var moving = true
-    @Environment(\.displayScale) private var scale
-
-    var body: some View {
-        TimelineView(.animation(paused: !moving)) { context in
-            let (y, x) = moving ? SplashTiming.spin(context.date.timeIntervalSince(since)) : (0, 0)
-            GeometryReader { g in
-                Rectangle()
-                    .colorEffect(ShaderLibrary.peachMark(.float2(g.size), .float(Float(scale)), .float2(Float(y), Float(x))))
-            }
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .accessibilityHidden(true)
-    }
-}
-
-/// The splash: the field and the mark turning in it, then fading as the mark grows into
-/// the app. A tap skips it; with Reduce Motion the mark is still and it's over sooner.
-struct SplashView: View {
+/// Share the Mac's 60 fps animation, holding its last frame during the fade.
+private struct SplashView: View {
     let done: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(Comet.retro) private var retro = true
+    @State private var source: CGImageSource?
     @State private var start = Date.now
     @State private var tappedAt: Double?
+    @State private var audio: AVAudioPlayer?
 
     var body: some View {
-        let timing = SplashTiming.of(reduceMotion: reduceMotion)
-        TimelineView(.animation) { context in
-            let t = context.date.timeIntervalSince(start)
+        let timing = SplashTiming.of(reduceMotion: reduceMotion && audio == nil)
+        TimelineView(.animation(minimumInterval: 1 / 60)) { context in
+            let t = max(0, context.date.timeIntervalSince(start))
             let leaving = timing.leaving(at: t, tappedAt: tappedAt)
             let out = leaving.map { $0 * $0 * (3 - 2 * $0) } ?? 1
-            let arrive = reduceMotion ? 1 : min(1, t / 0.4)
             ZStack {
-                PeachField(moving: !reduceMotion)
-                VStack(spacing: 16) {
-                    PeachMark(since: start, moving: !reduceMotion)
-                        .frame(width: 150, height: 150)
-                        .scaleEffect((0.94 + 0.06 * arrive) * (1 + 0.14 * out))
-                    Text(verbatim: "Peach Music").font(.title3.weight(.semibold))
-                        .offset(y: -10 * out)
+                if retro {
+                    Color(red: 4 / 255, green: 3 / 255, blue: 9 / 255).ignoresSafeArea()
+                    if let source {
+                        GeometryReader { geo in
+                            let last = CGImageSourceGetCount(source) - 1
+                            OpeningFrame(source: source, index: min(last, Int(t * 60)))
+                                .equatable()
+                                .frame(width: min(geo.size.width * 1.22, geo.size.height * 1.6, 1080))
+                                .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                        }
+                    }
                 }
-                .opacity(arrive)
-                .offset(y: -20)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(1 - out)
             .onChange(of: leaving == nil) { _, gone in if gone { done() } }
         }
+        .onAppear {
+            if retro {
+                let animation = reduceMotion ? nil : Comet.url(Comet.opening, "webp")
+                source = (animation ?? Comet.url("Still", "jpg")).flatMap { CGImageSourceCreateWithURL($0 as CFURL, nil) }
+            }
+            start = .now
+            if UserDefaults.standard.bool(forKey: Comet.sound) { audio = Comet.chime() }
+            if !retro && audio == nil { done() }
+        }
+        .onDisappear { audio?.stop() }
+        .allowsHitTesting(retro)
+        .accessibilityHidden(!retro)
         .contentShape(Rectangle())
-        .onTapGesture { if tappedAt == nil { tappedAt = Date.now.timeIntervalSince(start) } }
+        .onTapGesture {
+            audio?.stop()
+            if tappedAt == nil { tappedAt = Date.now.timeIntervalSince(start) }
+        }
         .accessibilityElement()
         .accessibilityLabel(Text(verbatim: "Peach Music"))
         .accessibilityAddTraits(.isButton)
         .accessibilityHint(Text("Skips the opening animation"))
+    }
+}
+
+private struct OpeningFrame: View, Equatable {
+    let source: CGImageSource
+    let index: Int
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.index == rhs.index && lhs.source === rhs.source
+    }
+
+    var body: some View {
+        if let frame = CGImageSourceCreateImageAtIndex(source, index, nil) {
+            Image(decorative: frame, scale: 1).resizable().scaledToFit()
+        }
     }
 }
 
@@ -172,7 +315,6 @@ struct WelcomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showingSignIn = false
-    @State private var opened = Date.now
 
     /// Accessibility text sizes: the footer's buttons stacked, the marks smaller.
     private var large: Bool { typeSize.isAccessibilitySize }
@@ -192,7 +334,7 @@ struct WelcomeView: View {
     var body: some View {
         let step = welcome.step ?? .done
         ZStack {
-            PeachField(calm: 0.4, moving: !reduceMotion)
+            AmbientGradientCanvas(color: .orange)
             VStack(spacing: 0) {
                 header(step)
                 Group {
@@ -355,9 +497,12 @@ struct WelcomeView: View {
     }
 
     private var intro: some View {
-        page(spacing: 28) {
-            PeachMark(since: opened, moving: !reduceMotion).frame(width: large ? 96 : 150, height: large ? 96 : 150)
+        page(spacing: 20) {
+            CometTitle(asset: "Peach-Music", label: "Peach Music", height: 66)
             heading("Welcome to Peach Music", "Your music, your radio, and the shows you love. A few quick steps and you're in. Skip any of them.")
+            Text("Choose your look").font(.headline)
+            CometPreferences()
+            Text("Change it anytime in Settings → Appearance.").font(.footnote).foregroundStyle(.secondary)
         }
     }
 
@@ -497,7 +642,7 @@ struct WelcomeView: View {
 
     private var done: some View {
         page(spacing: 24) {
-            PeachMark(since: opened, moving: !reduceMotion).frame(width: large ? 80 : 120, height: large ? 80 : 120)
+            CometTitle(asset: "Peach-Music", label: "Peach Music", height: 58)
             heading("You're All Set", "Here's what's ready.")
             VStack(alignment: .leading, spacing: 12) {
                 if client.isSignedIn {

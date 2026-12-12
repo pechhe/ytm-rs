@@ -607,11 +607,15 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
                     .font(theme::semibold(12.0))
                     .color(theme::text_dim()),
             );
-            ui.label(
-                RichText::new(crate::tr!("listen-later-title"))
-                    .font(theme::weighted(look.app.header_title_weight, look.app.header_title_px.min(44.0)))
-                    .color(theme::text()),
-            );
+            if super::comet::titles(app) {
+                super::comet::mark(ui, super::comet::Mark::Later, crate::tr!("listen-later-title"), 52.0);
+            } else {
+                ui.label(
+                    RichText::new(crate::tr!("listen-later-title"))
+                        .font(theme::weighted(look.app.header_title_weight, look.app.header_title_px.min(44.0)))
+                        .color(theme::text()),
+                );
+            }
             ui.add_space(4.0);
             let total_secs: u32 = playable_tracks.iter().filter_map(|t| t.duration).sum();
             let base_summary = if total_unlistened == 0 && total_listened == 0 {

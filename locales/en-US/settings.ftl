@@ -261,8 +261,6 @@ settings-always-show-seek-knob = Always show the seek knob
 settings-always-show-seek-knob-desc = The knob on the progress line stays up, not only when you point at it, in themes that have one.
 settings-centered-search-bar = Centered search bar
 settings-centered-search-bar-desc = Put the search box in the middle of the top bar, instead of beside the navigation buttons.
-settings-flowing-background = Flowing background
-settings-flowing-background-desc = Soft animated flow field tinted to the current song behind the sidebar and top of pages.
 settings-animated-background = Animated background
 settings-animated-background-desc = The album art slowly drifts behind everything, in themes whose background moves.
 settings-background-speed = Background speed
@@ -334,7 +332,7 @@ settings-preview = Preview
 settings-preview-desc = How it looks on the taskbar and in the tray.
 settings-app-icon-named = App icon: { $name }
 # The app icons' names. "YouTube Music" and "Fluent" stay as they are.
-settings-app-icon-classic = Classic
+settings-app-icon-classic = Groove
 settings-app-icon-smile-ring = Smile ring
 settings-app-icon-rust-gear = Rust gear
 settings-app-icon-waveform = Waveform

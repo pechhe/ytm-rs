@@ -8,18 +8,33 @@ use super::*;
 
 pub(super) fn page(app: &mut App, ui: &mut Ui, snap: &Snapshot) {
     let accent = app.accent_color();
-    ui.add_space(10.0);
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for s in all_stations(app).into_iter().take(5) {
+            let active = snap.station.as_ref().is_some_and(|on| on.url == s.url);
+            if widgets::chip(ui, &s.name, active).clicked() {
+                pick_station(app, snap, s);
+            }
+        }
+        if pill(ui, crate::tr!("radio-your-stations"), Some(icon::RADIO), app.radio_ui.manage_stations).clicked() {
+            app.radio_ui.manage_stations = !app.radio_ui.manage_stations;
+        }
+    });
+    ui.add_space(16.);
+    if app.radio_ui.manage_stations || snap.station.is_none() {
+        stations::section(app, ui, snap);
+        ui.add_space(14.);
+    }
     if snap.station.is_some() {
         hero(app, ui, snap, accent);
-        ui.add_space(24.0);
+        ui.add_space(10.0);
         tape::tape(app, ui, snap, accent);
-        ui.add_space(26.0);
+        ui.add_space(14.0);
     } else {
         dim(ui, crate::tr!("radio-pick"), 14.0);
         ui.add_space(20.0);
     }
-    stations::section(app, ui, snap);
-    ui.add_space(22.0);
+
     // Beside the songs heard: the line-up and the shows followed, when there are any.
     let beside = shows::has_schedule(snap) || follow::any(app);
     let w = ui.available_width();

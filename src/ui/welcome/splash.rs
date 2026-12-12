@@ -1,144 +1,188 @@
-//! The splash: the peach field and the mark turning in it, over the window from the first
-//! frame until the app is ready (a second at least, three at most), then fading as the
-//! mark grows into the app. A click skips it. With Reduce Motion the mark stays still and
-//! it's over sooner.
+//! Phase opens with one motion per launch, then holds through the final chord.
+//! Decode only while opening, and keep just one frame on the GPU.
+use std::time::Duration;
 
-use std::f32::consts::TAU;
-
-use egui::{Color32, Rect, Sense, pos2, vec2};
+use egui::{Color32, Rect, Sense, vec2};
 
 use super::super::App;
-use crate::splash::{Gpu, Look};
-use crate::theme;
 
-/// Seconds: shown at least this long, even with the app ready...
-const SHORTEST: f64 = 1.0;
-/// ... and gone after this long, ready or not.
-const LONGEST: f64 = 3.0;
-/// The fade into the app.
-const LEAVING: f64 = 0.45;
-/// The same with Reduce Motion.
-const SHORTEST_STILL: f64 = 0.35;
-const LONGEST_STILL: f64 = 1.0;
-const LEAVING_STILL: f64 = 0.15;
+const DURATION: f64 = 2.6;
+const FADE: f64 = 0.416;
+const STILL: f64 = 0.5;
+const FPS: f64 = 60.;
+const OPENINGS: &[&[u8]] = &[
+    include_bytes!("../../../assets/comet/Phase.webp"),
+    include_bytes!("../../../assets/comet/Drift.webp"),
+    include_bytes!("../../../assets/comet/Pulse.webp"),
+    include_bytes!("../../../assets/comet/Flywheel.webp"),
+    include_bytes!("../../../assets/comet/Cascade.webp"),
+];
 
-/// The splash's time: from its first frame, to when it began to leave, to gone.
+// The shared WebPs are exported as independent, opaque frames. Index their
+// ANMF chunks once so a busy startup can skip ahead without decoding a backlog.
+fn index_frames(mut bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut frames = Vec::new();
+    bytes = bytes.get(12..)?; // RIFF length and WEBP
+    while !bytes.is_empty() {
+        let size = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        if bytes.starts_with(b"ANMF") {
+            let frame = bytes.get(8..8 + size)?;
+            if frame.get(..6)? != [0; 6] || frame.get(15)? & 2 == 0 {
+                return None; // offset or blended frame
+            }
+            frames.push(frame.get(16..)?);
+        }
+        bytes = bytes.get(8 + size + size % 2..)?;
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+
+fn decode_frame(payload: &[u8]) -> Option<egui::ColorImage> {
+    // Present the selected frame's VP8 chunk as a still WebP to the image decoder.
+    let mut bytes = Vec::with_capacity(payload.len() + 12);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(payload.len() as u32 + 4).to_le_bytes());
+    bytes.extend_from_slice(b"WEBP");
+    bytes.extend_from_slice(payload);
+    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP)
+        .ok()?
+        .into_rgba8();
+    Some(egui::ColorImage::from_rgba_premultiplied(
+        [image.width() as usize, image.height() as usize],
+        &image,
+    ))
+}
+
 #[derive(Default)]
 pub(super) struct Clock {
     start: Option<f64>,
-    leave: Option<f64>,
     gone: bool,
-    /// Clicked: it leaves at the next frame.
-    skip: bool,
-}
-
-/// Where the splash is: shown for `t` seconds, `leaving` 0 to 1 once it goes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Phase {
-    pub t: f64,
-    pub leaving: f32,
+    frames: Option<Vec<&'static [u8]>>,
+    next: usize,
+    texture: Option<egui::TextureHandle>,
+    #[cfg(target_os = "macos")]
+    sound: Option<objc2::rc::Retained<objc2_app_kit::NSSound>>,
 }
 
 impl Clock {
-    /// The phase at `now`, with the app `ready` or not; `None` once it's gone.
-    pub(super) fn phase(&mut self, now: f64, ready: bool, still: bool) -> Option<Phase> {
+    pub(super) fn end(&mut self) {
+        self.gone = true;
+        self.frames = None;
+        self.texture = None;
+        #[cfg(target_os = "macos")]
+        if let Some(sound) = self.sound.take() {
+            sound.stop();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn play(&mut self) {
+        use objc2::AnyThread;
+        use objc2_app_kit::NSSound;
+        if let Some(sound) = self.sound.take() {
+            sound.stop();
+        }
+        let data = objc2_foundation::NSData::with_bytes(include_bytes!(
+            "../../../assets/comet/Afterimage.wav"
+        ));
+        self.sound = NSSound::initWithData(NSSound::alloc(), &data).filter(|s| s.play());
+    }
+
+    pub(super) fn phase(&mut self, now: f64, sound: bool, still: bool) -> Option<f64> {
         if self.gone {
             return None;
         }
-        let (shortest, longest, leaving) = if still { (SHORTEST_STILL, LONGEST_STILL, LEAVING_STILL) } else { (SHORTEST, LONGEST, LEAVING) };
-        let start = *self.start.get_or_insert(now);
-        let t = now - start;
-        if self.leave.is_none() && (self.skip || t >= longest || (ready && t >= shortest)) {
-            self.leave = Some(now);
+        if self.start.is_none() && !still {
+            let choice = getrandom::u32().unwrap_or_default() as usize % OPENINGS.len();
+            self.frames = index_frames(OPENINGS[choice]);
         }
-        let k = self.leave.map_or(0.0, |l| ((now - l) / leaving) as f32);
-        if k >= 1.0 {
-            self.gone = true;
+        let t = now - *self.start.get_or_insert(now);
+        if t >= if still && !sound { STILL } else { DURATION } {
+            self.end();
             return None;
         }
-        Some(Phase { t, leaving: k })
+        Some(t)
     }
 
-    /// Gone at once, as for a notification pressed: nothing over its station.
-    pub(super) fn end(&mut self) {
-        self.gone = true;
+    fn frame(&mut self, ctx: &egui::Context, time: f64) {
+        let Some(frames) = &self.frames else { return };
+        let target = ((time * FPS) as usize).min(frames.len() - 1);
+        if target < self.next {
+            return;
+        }
+        self.next = target + 1;
+        let Some(image) = decode_frame(frames[target]) else {
+            return;
+        };
+        if let Some(texture) = &mut self.texture {
+            texture.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            self.texture = Some(ctx.load_texture("phase", image, egui::TextureOptions::LINEAR));
+        }
     }
 }
 
-/// How the mark turns at `t` seconds: one turn that slows into facing front, tipping
-/// back upright, then a slow sway. `[about its upright, toward the viewer]`.
-pub(super) fn spin(t: f32) -> [f32; 2] {
-    let p = (t / 1.7).min(1.0);
-    let settled = 1.0 - (1.0 - p).powi(3);
-    let sway = 0.12 * (t * 1.1).sin();
-    [-TAU * (1.0 - settled) + sway, 0.4 * (1.0 - settled) + 0.05 * (t * 1.4).sin()]
-}
-
-/// The splash over everything drawn this frame, while it's up.
-pub(super) fn show(app: &mut App, ctx: &egui::Context, gpu: Option<Gpu>, now: f64, ready: bool) {
+pub(super) fn show(app: &mut App, ctx: &egui::Context, now: f64) {
+    if app.welcome.splash.gone {
+        return;
+    }
     let still = super::reduce_motion();
-    let Some(phase) = app.welcome.splash.phase(now, ready, still) else {
+    let sound =
+        cfg!(target_os = "macos") && app.startup_sound && !app.playing() && !app.radio_ui.front;
+    let clock = &mut app.welcome.splash;
+    #[cfg(target_os = "macos")]
+    if clock.start.is_none() && sound {
+        clock.play();
+    }
+    if !app.retro {
+        // Plain opens directly into the app, even with the optional chime enabled.
+        clock.gone = true;
+        return;
+    }
+    let Some(t) = clock.phase(now, sound, still) else {
         return;
     };
+    let fade = if still && !sound {
+        (t - 0.35) / 0.15
+    } else {
+        (t - (DURATION - FADE)) / FADE
+    };
+    let alpha = 1.0 - crate::theme::ease_in_out(fade.clamp(0., 1.) as f32);
+    if !still {
+        clock.frame(ctx, t);
+    }
     let screen = ctx.content_rect();
-    let dark = !theme::light();
-    let out = theme::ease_in_out(phase.leaving);
-    let alpha = 1.0 - out;
-    let mut skip = false;
-    egui::Area::new(egui::Id::unique("splash")).order(egui::Order::Tooltip).fixed_pos(screen.min).interactable(true).show(ctx, |ui| {
-        let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-        skip = resp.clicked();
-        let time = if still { 0.0 } else { phase.t as f32 };
-        field(ui, gpu, rect, Look { time: 6.0 + time, dark, calm: 0.0, alpha, ..Default::default() });
-        // The mark comes in quickly and grows a little as the splash goes.
-        let arrive = if still { 1.0 } else { theme::ease_out(((phase.t / 0.4) as f32).min(1.0)) };
-        let size = (rect.width().min(rect.height()) * 0.34).clamp(110.0, 280.0) * (0.94 + 0.06 * arrive) * (1.0 + 0.14 * out);
-        let center = rect.center() - vec2(0.0, 22.0);
-        let mark_rect = Rect::from_center_size(center, vec2(size, size));
-        let turn = if still { [0.0, 0.0] } else { spin(phase.t as f32) };
-        mark(ui, gpu, mark_rect, turn, Look { time, dark, calm: 0.0, alpha: alpha * arrive, ..Default::default() });
-        let name = egui::RichText::new(crate::APP_NAME).font(theme::semibold(22.0)).color(theme::with_alpha(theme::text(), alpha * arrive));
-        let g = ui.painter().layout_no_wrap(name.text().to_owned(), theme::semibold(22.0), theme::with_alpha(theme::text(), alpha * arrive));
-        ui.painter().galley(pos2(center.x - g.size().x / 2.0, mark_rect.bottom() + 14.0 - 14.0 * out), g, Color32::WHITE);
-    });
-    if skip {
-        app.welcome.splash.skip = true;
-    }
-    ctx.request_repaint();
-}
-
-/// The peach field over `rect`: the shader's, or a still gradient where there's none.
-pub(super) fn field(ui: &egui::Ui, gpu: Option<Gpu>, rect: Rect, look: Look) {
-    match gpu {
-        Some(gpu) => crate::splash::field(ui.painter(), gpu, rect, look),
-        None => {
-            let (top, bottom) =
-                if look.dark { (Color32::from_rgb(28, 13, 25), Color32::from_rgb(84, 26, 46)) } else { (Color32::from_rgb(252, 244, 234), Color32::from_rgb(255, 205, 175)) };
-            let a = look.alpha.clamp(0.0, 1.0);
-            let mut mesh = egui::Mesh::default();
-            mesh.colored_vertex(rect.left_top(), top.gamma_multiply(a));
-            mesh.colored_vertex(rect.right_top(), top.gamma_multiply(a));
-            mesh.colored_vertex(rect.left_bottom(), bottom.gamma_multiply(a));
-            mesh.colored_vertex(rect.right_bottom(), bottom.gamma_multiply(a));
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(1, 3, 2);
-            ui.painter().add(mesh);
-        }
-    }
-}
-
-/// The app's icon, for where there's no shader.
-const ICON: &[u8] = include_bytes!("../../../assets/icon/icon.png");
-
-/// The mark in 3D, turned `turn`; the icon itself where there's no shader.
-pub(super) fn mark(ui: &egui::Ui, gpu: Option<Gpu>, rect: Rect, turn: [f32; 2], look: Look) {
-    match gpu {
-        Some(gpu) => crate::splash::mark(ui.painter(), gpu, rect, turn, look),
-        None => {
-            // The icon has its own tile around the mark: a little bigger, for the mark to match.
-            let r = rect.expand(rect.width() * 0.25);
-            egui::Image::from_bytes("bytes://peach-music-icon.png", ICON).tint(Color32::WHITE.gamma_multiply(look.alpha.clamp(0.0, 1.0))).paint_at(ui, r);
-        }
+    egui::Area::new(egui::Id::unique("splash"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let width = (rect.width() * 1.22).min(rect.height() * 1.6).min(1080.);
+            let r = Rect::from_center_size(rect.center(), vec2(width, width / 1.6));
+            ui.painter()
+                .rect_filled(rect, 0., Color32::from_rgb(4, 3, 9).gamma_multiply(alpha));
+            let tint = Color32::WHITE.gamma_multiply(alpha);
+            if let Some(texture) = &clock.texture {
+                ui.painter().image(
+                    texture.id(),
+                    r,
+                    Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    tint,
+                );
+            } else {
+                egui::Image::new(egui::include_image!("../../../assets/comet/Still.jpg"))
+                    .tint(tint)
+                    .paint_at(ui, r);
+            }
+            if resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                clock.end();
+            }
+        });
+    if !still && t < DURATION - FADE {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
 }
 
@@ -147,55 +191,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stays_at_least_a_second_even_when_ready() {
-        let mut c = Clock::default();
-        assert_eq!(c.phase(10.0, true, false).map(|p| p.leaving), Some(0.0));
-        assert_eq!(c.phase(10.9, true, false).map(|p| p.leaving), Some(0.0));
-        // Ready and past its shortest: it starts to go, and is gone once faded.
-        assert_eq!(c.phase(11.0, true, false).map(|p| p.leaving), Some(0.0));
-        assert!(c.phase(11.2, true, false).is_some_and(|p| p.leaving > 0.0));
-        assert_eq!(c.phase(11.0 + LEAVING, true, false), None);
-        assert_eq!(c.phase(20.0, true, false), None);
+    fn each_opening_can_seek_straight_to_the_resolved_mark() {
+        for bytes in OPENINGS {
+            let frames = index_frames(bytes).unwrap();
+            let hold = ((DURATION - FADE) * FPS) as usize;
+            assert_eq!(decode_frame(frames[hold]).unwrap().size, [864, 540]);
+            assert_ne!(frames[0], frames[hold]);
+        }
     }
 
     #[test]
-    fn waits_for_the_app_but_no_longer_than_three_seconds() {
-        let mut c = Clock::default();
-        c.phase(0.0, false, false);
-        assert_eq!(c.phase(2.9, false, false).map(|p| p.leaving), Some(0.0));
-        // Not ready at three seconds: it goes anyway.
-        assert_eq!(c.phase(3.0, false, false).map(|p| p.leaving), Some(0.0));
-        assert!(c.phase(3.0 + LEAVING / 2.0, false, false).is_some_and(|p| p.leaving > 0.0));
-        assert_eq!(c.phase(3.0 + LEAVING, false, false), None);
+    fn sign_on_holds_the_chord_once_and_releases_the_last_frame() {
+        let mut clock = Clock::default();
+        assert_eq!(clock.phase(10., false, false), Some(0.));
+        let ctx = egui::Context::default();
+        clock.frame(&ctx, 0.);
+        clock.frame(&ctx, 1.5);
+        assert_eq!(clock.texture.as_ref().unwrap().size(), [864, 540]);
+        assert_eq!(clock.next, 91);
+        assert!(clock.phase(12.5, false, false).is_some());
+        assert_eq!(clock.phase(12.61, false, false), None);
+        assert!(clock.texture.is_none());
+        assert_eq!(clock.phase(13., false, false), None);
     }
 
     #[test]
-    fn a_click_skips_it() {
-        let mut c = Clock::default();
-        c.phase(0.0, false, false);
-        c.skip = true;
-        c.phase(0.2, false, false);
-        assert_eq!(c.phase(0.2 + LEAVING, false, false), None);
-    }
-
-    #[test]
-    fn with_reduce_motion_it_is_short() {
-        let mut c = Clock::default();
-        c.phase(0.0, true, true);
-        assert!(c.phase(SHORTEST_STILL, true, true).is_some());
-        assert_eq!(c.phase(SHORTEST_STILL + LEAVING_STILL, true, true), None);
-        let mut c = Clock::default();
-        c.phase(0.0, false, true);
-        assert!(c.phase(LONGEST_STILL, false, true).is_some());
-        assert_eq!(c.phase(LONGEST_STILL + LEAVING_STILL, false, true), None);
-    }
-
-    #[test]
-    fn the_mark_settles_facing_front() {
-        let [y, x] = spin(0.0);
-        assert!((y + TAU).abs() < 0.01 && (x - 0.4).abs() < 0.01);
-        // Past its turn only the sway is left.
-        let [y, x] = spin(1.7);
-        assert!(y.abs() <= 0.12 && x.abs() <= 0.05);
+    fn reduced_motion_is_brief_and_skipping_ends_even_a_chime() {
+        let mut clock = Clock::default();
+        assert_eq!(clock.phase(0., false, true), Some(0.));
+        assert_eq!(clock.phase(0.5, false, true), None);
+        let mut clock = Clock::default();
+        clock.phase(0., true, true);
+        assert!(clock.phase(1., true, true).is_some());
+        clock.end();
+        assert_eq!(clock.phase(1.01, true, true), None);
     }
 }

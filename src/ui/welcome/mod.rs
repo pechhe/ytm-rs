@@ -1,7 +1,7 @@
 //! The splash at every launch, and once (for a copy that was set up before this too) the
 //! welcome: a few steps, each skippable, to sign in, connect Spotify, pick stations and
 //! follow shows, each through what the app already has for it. Both are drawn from the
-//! app's root (`gate`) in the splash's look (`crate::splash`): the splash over whatever's
+//! app's root (`gate`): the splash over whatever's
 //! drawn beneath it, the welcome in place of the app.
 //!
 //! Leaving partway keeps the step it was on, and it opens there at the next launch. A
@@ -13,7 +13,7 @@ mod steps;
 
 use egui::Ui;
 
-use super::{App, Page};
+use super::App;
 use crate::radio::Station;
 use crate::transfer::Account;
 
@@ -145,6 +145,11 @@ pub(super) struct Welcome {
 impl Welcome {
     /// With the settings as saved (`welcome`), and how to read whether a Spotify sign-in
     /// is saved (read only if the welcome is to show).
+    #[cfg(target_os = "macos")]
+    pub(super) fn preview_sound(&mut self) {
+        self.splash.play();
+    }
+
     pub(super) fn new(saved: Option<&str>, spotify_saved: impl FnOnce() -> bool) -> Self {
         // Dev hook: YTM_WELCOME=<step> opens on that step, whatever was saved; `seen`, on
         // the app (the splash alone).
@@ -236,20 +241,16 @@ fn system_reduce_motion() -> bool {
 
 /// From the app's root, each frame the full window shows: the splash over what's drawn
 /// after, and the welcome. True when the welcome has the window, and the app isn't drawn.
-pub(super) fn gate(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) -> bool {
+pub(super) fn gate(app: &mut App, ui: &mut Ui, now: f64) -> bool {
     if dev_skip() {
         return false;
     }
-    let gpu = crate::splash::Gpu::of(frame);
     let welcome = app.welcome.step().is_some();
-    // Ready once the page opening has its first data, or failed to get it; the welcome
-    // needs nothing loaded.
-    let ready = welcome || !(app.loading || (app.page == Page::Home && app.home_loading));
-    splash::show(app, ui.ctx(), gpu, now, ready);
+    splash::show(app, ui.ctx(), now);
     if !welcome {
         return false;
     }
-    steps::show(app, ui, gpu, now);
+    steps::show(app, ui, now);
     true
 }
 

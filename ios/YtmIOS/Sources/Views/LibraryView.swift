@@ -390,8 +390,7 @@ struct LibraryView: View {
 
     private var libraryTopHeader: some View {
         HStack(spacing: 12) {
-            Text("Library")
-                .font(.title.bold())
+            CometTitle(asset: "Library", label: "Library")
             Spacer()
             if client.isSyncing {
                 ProgressView().controlSize(.small)
@@ -1556,18 +1555,24 @@ private struct LikedTileArtwork: View {
 }
 
 struct ListenLaterTileArtwork: View {
+    @AppStorage(Comet.retro) private var retro = true
     let size: CGFloat
     let corner: CGFloat
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(LinearGradient(colors: [Color.orange, Color.pink], startPoint: .topLeading, endPoint: .bottomTrailing))
-            Image(systemName: "checklist")
-                .font(.system(size: size * 0.40, weight: .semibold))
-                .foregroundStyle(.white)
+        if retro, let image = Comet.image("ListenLater-symbol") {
+            Image(uiImage: image).resizable().frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: corner)).accessibilityHidden(true)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(LinearGradient(colors: [Color.orange, Color.pink], startPoint: .topLeading, endPoint: .bottomTrailing))
+                Image(systemName: "checklist")
+                    .font(.system(size: size * 0.40, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: size, height: size)
         }
-        .frame(width: size, height: size)
     }
 }
 

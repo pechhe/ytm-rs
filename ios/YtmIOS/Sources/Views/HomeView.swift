@@ -6,6 +6,7 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var store: YtmCoreStore
+    @AppStorage(Comet.retro) private var retro = true
     @State private var path = NavigationPath()
     @State private var showingSettings = false
     @State private var showingSignIn = false
@@ -15,9 +16,13 @@ struct HomeView: View {
             content
                 .playingAmbientBackground(intensity: 0.36)
                 .navigationTitle("Home")
+                .navigationBarTitleDisplayMode(retro ? .inline : .automatic)
                 .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
                 .navigationDestination(for: PlaylistRoute.self) { PlaylistDetailView(playlistId: $0.id, title: $0.title) }
                 .toolbar {
+                    if retro {
+                        ToolbarItem(placement: .principal) { CometTitle(asset: "Home", label: "Home", height: 36, font: .headline) }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         AccountButton { showingSettings = true }
                     }

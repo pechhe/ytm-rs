@@ -540,6 +540,7 @@ private struct Scrubber: View {
 /// Mac's with none to give) there's only the empty track and the time elapsed, and no
 /// seeking.
 struct SeekBar: View {
+    @AppStorage(Comet.retro) private var retro = true
     let position: Double
     let duration: Double
     let seek: (Double) -> Void
@@ -554,7 +555,11 @@ struct SeekBar: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.25)).frame(height: 4)
                     if known {
-                        Capsule().fill(.white).frame(width: max(0, x), height: 4)
+                        if retro {
+                            CometProgress.trails.frame(width: max(0, x))
+                        } else {
+                            Capsule().fill(.white).frame(width: max(0, x), height: 4)
+                        }
                         Circle().fill(.white)
                             .frame(width: dragging == nil ? 12 : 16, height: dragging == nil ? 12 : 16)
                             .offset(x: x - (dragging == nil ? 6 : 8))

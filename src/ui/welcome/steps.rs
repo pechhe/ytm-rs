@@ -8,9 +8,8 @@ use egui::{Align, Color32, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use super::super::radio::{self, Art};
 use super::super::widgets::{self, pill};
 use super::super::{Action, App, Page, shell, titlebar};
-use super::{Step, splash};
+use super::Step;
 use crate::radio::{Show, Station};
-use crate::splash::{Gpu, Look};
 use crate::theme::{self, icon};
 use crate::transfer::Account;
 
@@ -35,16 +34,17 @@ enum Go {
     Import,
 }
 
-pub(super) fn show(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64) {
+pub(super) fn show(app: &mut App, ui: &mut Ui, now: f64) {
     let Some(step) = app.welcome.step() else {
         return;
     };
     let ctx = ui.ctx().clone();
     let screen = ctx.content_rect();
     let still = super::reduce_motion();
-    let dark = !theme::light();
-    let time = if still { 0.0 } else { now as f32 };
-    splash::field(ui, gpu, screen, Look { time: 6.0 + time, dark, calm: if dark { 0.3 } else { 0.42 }, alpha: 1.0, ..Default::default() });
+    ui.painter().rect_filled(screen, 0., theme::bg());
+    if app.retro && !app.flat_bg {
+        shell::album_light(ui.painter(), screen, app.animated_accent(&ctx));
+    }
     titlebar::drag_area(ui, Rect::from_min_size(screen.min, vec2(screen.width(), titlebar::HEIGHT)), "welcome");
     let facts = super::facts(app);
     let mut go = None;
@@ -82,13 +82,13 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64) {
     col.set_clip_rect(screen);
     col.multiply_opacity(k);
     match step {
-        Step::Welcome => welcome(&mut col, gpu, now, opened, still, dark),
+        Step::Welcome => welcome(app, &mut col),
         Step::YouTube => youtube(app, &mut col),
         Step::Spotify => spotify(app, &mut col),
         Step::Stations => stations(app, &mut col),
         Step::Shows => shows(app, &mut col, now),
         Step::Done => {
-            if done(app, &mut col, gpu, now, still, dark, facts) {
+            if done(app, &mut col, facts) {
                 go = Some(Go::Import);
             }
         }
@@ -143,12 +143,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64) {
     titlebar::resize_edges(&ctx);
     shell::toast(app, &ctx, now);
     super::super::dev_screenshot(&ctx, now);
-    // The field drifts slowly: a few frames a second reads as smooth. The mark turns on
-    // the first and last steps.
-    if !still {
-        let ms = if matches!(step, Step::Welcome | Step::Done) { 33 } else { 66 };
-        ctx.request_repaint_after(std::time::Duration::from_millis(ms));
-    }
+
 }
 
 /// Enter is Next (or Start listening) unless a control has the keyboard: then it's that
@@ -234,16 +229,26 @@ fn ticked(ui: &mut Ui, text: &str, on: bool) {
     });
 }
 
-fn mark_spin(now: f64, opened: f64, still: bool) -> [f32; 2] {
-    if still { [0.0, 0.0] } else { splash::spin((now - opened + 1.2) as f32) }
-}
-
-fn welcome(ui: &mut Ui, gpu: Option<Gpu>, now: f64, opened: f64, still: bool, dark: bool) {
-    let (r, _) = ui.allocate_exact_size(vec2(176.0, 176.0), Sense::hover());
-    splash::mark(ui, gpu, r, mark_spin(now, opened, still), Look { time: now as f32, dark, calm: 0.0, alpha: ui.opacity(), ..Default::default() });
-    ui.add_space(26.0);
-    title(ui, &crate::tr!("welcome-title", app = crate::APP_NAME));
+fn welcome(app: &mut App, ui: &mut Ui) {
+    if app.retro {
+        super::super::comet::mark(ui, super::super::comet::Mark::Brand, crate::APP_NAME, 76.);
+    } else {
+        title(ui, &crate::tr!("welcome-title", app = crate::APP_NAME));
+    }
+    ui.add_space(12.);
     line(ui, crate::tr!("welcome-line"));
+    ui.add_space(18.);
+    line(ui, crate::tr!("comet-look"));
+    ui.horizontal(|ui| {
+        ui.add_space((ui.available_width() / 2. - 86.).max(0.));
+        super::super::comet::choice(app, ui);
+    });
+    #[cfg(target_os = "macos")]
+    ui.horizontal(|ui| {
+        ui.add_space((ui.available_width() / 2. - 158.).max(0.));
+        ui.checkbox(&mut app.startup_sound, crate::tr!("comet-startup"));
+        super::super::comet::preview(app, ui);
+    });
 }
 
 fn youtube(app: &mut App, ui: &mut Ui) {
@@ -457,10 +462,10 @@ fn show_rows(app: &App, ui: &mut Ui, lineups: &[(Station, Option<std::sync::Arc<
 }
 
 /// True when Copy playlists from Spotify is clicked.
-fn done(app: &mut App, ui: &mut Ui, gpu: Option<Gpu>, now: f64, still: bool, dark: bool, facts: super::Facts) -> bool {
-    let opened = app.welcome.opened.map_or(now, |o| o.0);
-    let (r, _) = ui.allocate_exact_size(vec2(132.0, 132.0), Sense::hover());
-    splash::mark(ui, gpu, r, mark_spin(now, opened, still), Look { time: now as f32, dark, calm: 0.0, alpha: ui.opacity(), ..Default::default() });
+fn done(app: &mut App, ui: &mut Ui, facts: super::Facts) -> bool {
+    if app.retro {
+        super::super::comet::mark(ui, super::super::comet::Mark::Brand, crate::APP_NAME, 64.);
+    }
     ui.add_space(22.0);
     title(ui, crate::tr!("welcome-done-title"));
     line(ui, crate::tr!("welcome-done-line"));

@@ -16,7 +16,6 @@ struct SettingsView: View {
     @State private var importStatus: String?
     /// Nothing stored is the default layout, as the shell reads it.
     @AppStorage(ShellStyle.key) private var shellStyle: String?
-    @AppStorage(AmbientSettings.flowingKey) private var flowingBackground: Bool = true
 
     var body: some View {
         NavigationStack {
@@ -25,15 +24,8 @@ struct SettingsView: View {
                     NavigationLink { DevicesSettingsView() } label: { Label("Devices", systemImage: "laptopcomputer.and.iphone") }
                 }
 
-                Section {
-                    Toggle(isOn: $flowingBackground) {
-                        Label("Flowing Background", systemImage: "water.waves")
-                    }
-                    .onChange(of: flowingBackground) { _, _ in Haptics.selection() }
-                } header: {
-                    Text("Appearance")
-                } footer: {
-                    Text("Adds a subtle animated flow field tinted to what's playing across the app.")
+                Section("Appearance") {
+                    CometPreferences()
                 }
 
                 Section("YouTube Music") {

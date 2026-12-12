@@ -110,20 +110,12 @@ struct SplashTiming {
     let leaving: Double
 
     static func of(reduceMotion: Bool) -> SplashTiming {
-        reduceMotion ? SplashTiming(shortest: 0.35, leaving: 0.15) : SplashTiming(shortest: 1.1, leaving: 0.45)
+        reduceMotion ? SplashTiming(shortest: 0.35, leaving: 0.15) : SplashTiming(shortest: 2.184, leaving: 0.416)
     }
 
     /// How far it's gone (0 to 1) `t` seconds after it showed, or nil once it's gone.
     func leaving(at t: Double, tappedAt: Double?) -> Double? {
         let from = min(shortest, tappedAt ?? .infinity)
         return t >= from + leaving ? nil : max(0, (t - from) / leaving)
-    }
-
-    /// How the mark turns `t` seconds in, `(about its upright, toward the viewer)` in
-    /// radians: one turn slowing into facing front, then a slow sway (as on the Mac).
-    static func spin(_ t: Double) -> (Double, Double) {
-        let p = min(t / 1.7, 1)
-        let settled = 1 - pow(1 - p, 3)
-        return (-2 * .pi * (1 - settled) + 0.12 * sin(t * 1.1), 0.4 * (1 - settled) + 0.05 * sin(t * 1.4))
     }
 }

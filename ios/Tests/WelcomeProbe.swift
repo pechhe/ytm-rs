@@ -76,10 +76,7 @@ struct WelcomeProbe {
         check(t.leaving(at: 0.3 + t.leaving, tappedAt: 0.3) == nil, "a tap skips it")
         let still = SplashTiming.of(reduceMotion: true)
         check(still.shortest + still.leaving <= 0.5, "Reduce Motion is short")
-        let (y0, x0) = SplashTiming.spin(0)
-        check(abs(y0 + 2 * .pi) < 0.01 && abs(x0 - 0.4) < 0.01, "starts turned")
-        let (y1, x1) = SplashTiming.spin(1.7)
-        check(abs(y1) <= 0.12 && abs(x1) <= 0.05, "settles facing front")
+        check(abs(t.shortest + t.leaving - 2.6) < 0.0001, "holds through the last chord")
 
         if failures.isEmpty {
             print("PASS: welcome steps, progress, picks, shows and splash timing")

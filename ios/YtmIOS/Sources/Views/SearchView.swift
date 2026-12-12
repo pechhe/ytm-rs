@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SearchView: View {
+    @AppStorage(Comet.retro) private var retro = true
     @EnvironmentObject private var store: YtmCoreStore
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var player: DjAudioEngine
@@ -88,6 +89,12 @@ struct SearchView: View {
             }
             .playingAmbientBackground(intensity: 0.32)
             .navigationTitle("Search")
+            .navigationBarTitleDisplayMode(retro ? .inline : .automatic)
+            .toolbar {
+                if retro {
+                    ToolbarItem(placement: .principal) { CometTitle(asset: "Search", label: "Search", height: 36, font: .headline) }
+                }
+            }
             .areaList()
         }
         // Under the title, always: the tab bar's own search field doesn't show beside the player.

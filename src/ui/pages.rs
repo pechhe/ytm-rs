@@ -20,6 +20,7 @@ pub(super) const CARD: f32 = 180.0;
 
 pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     arrive::page(ui.ctx(), app.page_changed);
+    super::comet::visit(ui.ctx(), &app.page);
     let t = if theme::anim_off() { 1.0 } else { theme::ease_out(((now - app.page_changed) / theme::secs(0.32)) as f32) };
     let rise = app.look().app.page_rise_px * (1.0 - t);
     if rise > 0.0 {
@@ -751,6 +752,10 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     if app.explore.is_none() && app.home.is_some() && !app.loading {
         app.backend.request(crate::backend::Req::Explore(app.preferred_artist_ids()));
     }
+    if super::comet::titles(app) {
+        super::comet::mark(ui, super::comet::Mark::Home, tr!("settings-home"), 52.0);
+        ui.add_space(10.0);
+    }
     let chip_selected = app.home.as_ref().is_some_and(|h| h.chips.iter().any(|c| c.selected));
     let rows = Rows::new(app, now);
 
@@ -1078,6 +1083,10 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     if let Some(section) = app.search_all_shown() {
         search_all(app, ui, q, section, pick, now);
         return;
+    }
+    if super::comet::titles(app) {
+        super::comet::mark(ui, super::comet::Mark::Search, tr!("comet-search"), 52.0);
+        ui.add_space(10.0);
     }
     if app.logged_in {
         scope_tabs(app, ui, q);
@@ -2579,7 +2588,11 @@ fn library_tabs(app: &App, ui: &mut Ui, tab: LibTab) -> (Option<LibTab>, Option<
 }
 
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
-    page_title(ui, tr!("nav-library"));
+    if super::comet::titles(app) {
+        super::comet::mark(ui, super::comet::Mark::Library, tr!("nav-library"), 52.0);
+    } else {
+        page_title(ui, tr!("nav-library"));
+    }
     ui.add_space(12.0);
     let (mut picked, beside) = library_tabs(app, ui, tab);
     // The grid's buttons go beside the tabs where the row has room for them, else under it.
@@ -4284,12 +4297,18 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             settings_backdrop(app, ui);
         }
         divider(ui);
+        setting_row(ui, tr!("comet-look"), None, |ui| super::comet::choice(app, ui));
+        divider(ui);
+        #[cfg(target_os = "macos")]
+        {
+            setting_row(ui, tr!("comet-startup"), None, |ui| {
+                toggle(ui, &mut app.startup_sound, tr!("comet-startup"));
+                super::comet::preview(app, ui);
+            });
+            divider(ui);
+        }
         setting_row(ui, tr!("settings-animated-background"), Some(tr!("settings-animated-background-desc")), |ui| {
             toggle(ui, &mut app.anim_bg, tr!("settings-animated-background"));
-        });
-        divider(ui);
-        setting_row(ui, tr!("settings-flowing-background"), Some(tr!("settings-flowing-background-desc")), |ui| {
-            toggle(ui, &mut app.flowing_bg, tr!("settings-flowing-background"));
         });
         divider(ui);
         setting_row(ui, tr!("settings-background-speed"), Some(tr!("settings-background-speed-desc")), |ui| {

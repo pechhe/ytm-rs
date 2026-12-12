@@ -23,6 +23,7 @@ struct RadioView: View {
     @EnvironmentObject private var radio: RadioModel
     @EnvironmentObject private var alerts: RadioAlerts
     @State private var page: Page = .onAir
+    @AppStorage(Comet.retro) private var retro = true
 
     var body: some View {
         NavigationStack {
@@ -36,16 +37,29 @@ struct RadioView: View {
             }
             .onChange(of: alerts.opened) { page = .onAir }
             .playingAmbientBackground(intensity: 0.34)
+            .safeAreaInset(edge: .top) {
+                if retro {
+                    Picker("Radio", selection: $page) {
+                        ForEach(Page.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                }
+            }
             .navigationTitle("Radio")
             .navigationBarTitleDisplayMode(.inline)
             .areaList()
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    Picker("Radio", selection: $page) {
-                        ForEach(Page.allCases) { Text($0.title).tag($0) }
+                    if retro {
+                        CometTitle(asset: "Radio", label: "Radio", height: 36, font: .headline)
+                    } else {
+                        Picker("Radio", selection: $page) {
+                            ForEach(Page.allCases) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .fixedSize()
                     }
-                    .pickerStyle(.segmented)
-                    .fixedSize()
                 }
                 if radio.currentStation != nil {
                     ToolbarItem(placement: .topBarLeading) {

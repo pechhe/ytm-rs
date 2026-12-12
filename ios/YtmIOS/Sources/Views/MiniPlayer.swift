@@ -408,8 +408,7 @@ struct PlayerProgress: View {
             let drawn = radio.shown
             HStack(spacing: 10) {
                 Text(verbatim: held > 0 ? "−" + Self.time(held) : "")
-                ProgressView(value: drawn.map { $0.ratio($0.position) } ?? 0)
-                    .tint(.primary)
+                CometProgress(fraction: drawn.map { $0.ratio($0.position) } ?? 0)
                     .animation(drawn?.jumped == false ? .linear(duration: 0.25) : nil, value: drawn)
                 LiveMark()
             }
@@ -436,8 +435,7 @@ struct PlayerProgress: View {
             if duration > 0 {
                 let position = min(max(0, position), duration)
                 Text(time(position))
-                ProgressView(value: position, total: duration)
-                    .tint(.primary)
+                CometProgress(fraction: position / duration)
                 Text("−" + time(duration - position))
             } else {
                 Text(time(position))
