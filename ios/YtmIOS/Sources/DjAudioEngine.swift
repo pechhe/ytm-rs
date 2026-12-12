@@ -87,6 +87,8 @@ public final class PlaybackClock: ObservableObject {
 public final class DjAudioEngine: ObservableObject {
     public let clock = PlaybackClock()
     @Published public private(set) var currentItem: QueueItem?
+    /// Direction of the last song change, including the lock screen's Previous.
+    private(set) var movedBack = false
     /// Songs played earlier in this session, shown greyed out above Now Playing in Queue.
     @Published public private(set) var history: [QueueItem] = []
     /// "Next in queue": songs added by hand (Add to queue, Play next), in their order.
@@ -418,7 +420,7 @@ public final class DjAudioEngine: ObservableObject {
     /// lists animate, and the playlist entry it's from); `fresh` are the ones just given,
     /// matched after those (before, when they went in at the top: `freshFirst`). The song
     /// playing, still playing, keeps its own whatever went in: Play next on it queues a copy.
-    private func sync(fresh: [QueueItem] = [], freshFirst: Bool = false) {
+    private func sync(fresh: [QueueItem] = [], freshFirst: Bool = false, backwards: Bool = false) {
         guard let snapshot = core.snapshot else { return }
         let stays = currentItem.flatMap { $0.track.video_id == snapshot.current?.video_id ? $0 : nil }
         let held = (stays == nil ? [currentItem].compactMap { $0 } : []) + upNext + nextFrom
@@ -431,6 +433,7 @@ public final class DjAudioEngine: ObservableObject {
             return QueueItem(record(track), from: known[track.video_id]?.origin)
         }
         let prevItem = currentItem
+        if stays == nil { movedBack = backwards }
         currentItem = stays ?? snapshot.current.map(item)
         if let prevItem, prevItem.track.video_id != currentItem?.track.video_id,
            history.last?.track.video_id != prevItem.track.video_id {
@@ -757,7 +760,7 @@ public final class DjAudioEngine: ObservableObject {
             return
         }
         if core.previous() {
-            sync()
+            sync(backwards: true)
             startCurrentTrack()
         }
     }

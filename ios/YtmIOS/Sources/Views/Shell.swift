@@ -146,7 +146,13 @@ private struct NowPlayingPrefetch: View {
 
     var body: some View {
         let art = handoff.remoteIsThePlayer ? handoff.remote?.track?.artwork_url : player.currentTrack?.art_url
-        Color.clear.task(id: art) { await ArtworkLoader.shared.prepareNowPlaying(art) }
+        let upcoming = handoff.remoteIsThePlayer ? nil : player.upcomingTrack?.art_url
+        Color.clear
+            .task(id: art) { await ArtworkLoader.shared.prepareNowPlaying(art) }
+            .task(id: upcoming, priority: .utility) {
+                guard let upcoming, upcoming != art else { return }
+                await ArtworkLoader.shared.prepareNowPlaying(upcoming)
+            }
     }
 }
 

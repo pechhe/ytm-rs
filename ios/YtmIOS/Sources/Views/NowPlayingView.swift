@@ -289,10 +289,20 @@ struct NowPlayingView: View {
     /// The cover, as big a square as the screen leaves room for: it's laid out before the
     /// gaps, which then share what's left.
     private func cover(_ track: TrackRecordDTO) -> some View {
-        ArtworkImage(url: Artwork.url(track.art_url, px: Artwork.nowPlayingPx), placeholder: track.is_upload ? "arrow.up.circle.fill" : "music.note")
+        Color.clear
             .aspectRatio(1, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+            .overlay {
+                GeometryReader { geometry in
+                    let side = geometry.size.width
+                    TrackGlide(track: track, backwards: player.movedBack, stride: side * 1.12, fades: false) { song in
+                        ArtworkImage(url: Artwork.url(song.art_url, px: Artwork.nowPlayingPx),
+                                     placeholder: song.is_upload ? "arrow.up.circle.fill" : "music.note")
+                            .frame(width: side, height: side)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+                    }
+                }
+            }
             .frame(maxWidth: .infinity)
             .layoutPriority(1)
     }
@@ -311,23 +321,36 @@ struct NowPlayingView: View {
         let input = track.toInput()
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.title2.bold())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                // The artist opens their page, as in Apple Music.
-                Button {
-                    Haptics.tap()
-                    artistRoute = ArtistRoute.of(input)
-                } label: {
-                    Text(track.artist)
-                        .font(.body)
-                        .foregroundStyle(.white.opacity(0.7))
-                        .lineLimit(1)
+                // Reserve both lines even for a short, empty or scaled-down title.
+                VStack(spacing: 2) {
+                    Text(verbatim: " ").font(.title2.bold())
+                    Text(verbatim: " ").font(.body)
                 }
-                .buttonStyle(.plain)
-                .disabled(ArtistRoute.of(input) == nil)
-                .accessibilityHint("Opens the artist's page")
+                .hidden()
+                .frame(maxWidth: .infinity)
+                .overlay {
+                    TrackGlide(track: track, backwards: player.movedBack, stride: 12, fades: true) { song in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(song.title)
+                                .font(.title2.bold())
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                            Button {
+                                Haptics.tap()
+                                artistRoute = ArtistRoute.of(song.toInput())
+                            } label: {
+                                Text(song.artist)
+                                    .font(.body)
+                                    .foregroundStyle(.white.opacity(0.7))
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(ArtistRoute.of(song.toInput()) == nil)
+                            .accessibilityHint("Opens the artist's page")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
                 if let problem = player.playbackError {
                     ProblemText(text: problem)
                         .font(.subheadline)
@@ -515,6 +538,90 @@ struct NowPlayingView: View {
             .accessibilityLabel("Queue")
         }
         .padding(.horizontal, -10)
+    }
+}
+
+/// Move one strip, not two independent transitions. Another skip can retarget the
+/// strip mid-flight without separating the covers or restarting the outgoing image.
+private struct TrackGlide<Content: View>: View {
+    private struct Page: Identifiable {
+        let id: Int
+        let track: TrackRecordDTO
+    }
+
+    let track: TrackRecordDTO
+    let backwards: Bool
+    let stride: CGFloat
+    let fades: Bool
+    let content: (TrackRecordDTO) -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pages: [Page]
+    @State private var origin = 0
+    @State private var position = 0
+    @State private var revision = 0
+
+    init(track: TrackRecordDTO, backwards: Bool, stride: CGFloat, fades: Bool,
+         @ViewBuilder content: @escaping (TrackRecordDTO) -> Content) {
+        self.track = track
+        self.backwards = backwards
+        self.stride = stride
+        self.fades = fades
+        self.content = content
+        _pages = State(initialValue: [Page(id: 0, track: track)])
+    }
+
+    var body: some View {
+        let step = reduceMotion ? 0 : stride
+        let dissolve = fades || reduceMotion
+        ZStack {
+            ForEach(pages) { page in
+                let current = page.id == position
+                let fade: Animation = current ? .easeIn(duration: 0.16).delay(0.08) : .easeOut(duration: 0.08)
+                content(page.track)
+                    .animation(fades ? fade : .easeInOut(duration: 0.25)) { view in
+                        view.opacity(current || !dissolve ? 1 : 0)
+                    }
+                    .offset(x: CGFloat(page.id - origin) * step)
+                    .allowsHitTesting(current)
+                    .accessibilityHidden(!current)
+                    .transition(.identity)
+            }
+        }
+        .compositingGroup()
+        .offset(x: CGFloat(origin - position) * step)
+        .onChange(of: track) { old, song in
+            guard let last = pages.last else { return }
+            if old.video_id == song.video_id {
+                pages[pages.count - 1] = Page(id: last.id, track: song)
+                return
+            }
+            // Install the incoming page at its starting offset first. Inserting it
+            // inside withAnimation can put it straight at the final position.
+            let target = last.id + (backwards ? -1 : 1)
+            withTransaction(Transaction(animation: nil)) {
+                pages.removeAll { $0.id == target }
+                pages.append(Page(id: target, track: song))
+                revision += 1
+            }
+        }
+        .task(id: revision) { @MainActor [change = revision] in
+            guard pages.count > 1 else { return }
+            // Let the song update finish before starting the strip's animation clock.
+            await Task.yield()
+            guard !Task.isCancelled, revision == change, let target = pages.last?.id else { return }
+            let animation: Animation = reduceMotion ? .easeInOut(duration: 0.25)
+                : .timingCurve(0.25, 0.78, 0.23, 1, duration: 0.36)
+            withAnimation(animation, completionCriteria: .removed) {
+                position = target
+            } completion: {
+                guard revision == change else { return }
+                // Keep the composited strip near its bounds even after many skips.
+                withTransaction(Transaction(animation: nil)) {
+                    pages.removeAll { $0.id != position }
+                    origin = position
+                }
+            }
+        }
     }
 }
 

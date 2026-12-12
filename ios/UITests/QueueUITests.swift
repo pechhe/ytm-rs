@@ -6,6 +6,38 @@ import XCTest
 final class QueueUITests: XCTestCase {
     override func setUp() { continueAfterFailure = false }
 
+    func testNowPlayingNextAndPreviousKeepTransportInPlace() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoTrack", "1", "-YtmShell", "tabs"]
+        app.launch()
+        let next = app.buttons["Next"].firstMatch
+        let previous = app.buttons["Previous"].firstMatch
+        let short = app.staticTexts["Happier Than Ever"].firstMatch
+        let long = app.staticTexts["One More Time (Radio Edit)"].firstMatch
+        XCTAssertTrue(short.waitForExistence(timeout: 15))
+        let titleFrame = short.frame
+        let nextFrame = next.frame
+        let previousFrame = previous.frame
+
+        func check(_ title: XCUIElement, after action: String) {
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            XCTAssertEqual(title.frame.minX, titleFrame.minX, accuracy: 1)
+            XCTAssertEqual(title.frame.midY, titleFrame.midY, accuracy: 1)
+            XCTAssertEqual(next.frame.size, nextFrame.size)
+            XCTAssertEqual(previous.frame.size, previousFrame.size)
+            XCTAssertEqual(next.frame.midX, nextFrame.midX, accuracy: 1)
+            XCTAssertEqual(previous.frame.midX, previousFrame.midX, accuracy: 1)
+            XCTAssertEqual(next.frame.midY, nextFrame.midY, accuracy: 1)
+            XCTAssertEqual(previous.frame.midY, previousFrame.midY, accuracy: 1)
+            keep(action)
+        }
+
+        next.tap()
+        check(long, after: "Next — One More Time")
+        previous.tap()
+        check(short, after: "Previous — Happier Than Ever")
+    }
+
     func testSongTappedWhileSongsAreQueuedAsksThenJoinsNextInQueue() throws {
         let app = XCUIApplication()
         // Late Night Drives open, its first song showing, Glue and Blinding Lights queued.
