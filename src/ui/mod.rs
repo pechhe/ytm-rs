@@ -2082,6 +2082,9 @@ impl App {
 
     /// iCloud Drive path for automatic library & global play-history backup on macOS.
     pub(crate) fn icloud_backup_path() -> Option<std::path::PathBuf> {
+        if std::env::var_os("YTM_DATA_DIR").is_some() {
+            return None;
+        }
         #[cfg(target_os = "macos")]
         if let Some(dirs) = directories::UserDirs::new() {
             let root = dirs
