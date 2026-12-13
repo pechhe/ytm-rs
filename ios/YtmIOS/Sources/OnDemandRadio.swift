@@ -85,7 +85,7 @@ public final class OnDemandRadioPlayer: ObservableObject {
             do {
                 let url = try await self.resolveStreamURL(for: episode)
                 guard !Task.isCancelled, self.current?.id == episode.id else { return }
-                self.startAVPlayer(url: url, episode: episode)
+                try self.startAVPlayer(url: url)
             } catch {
                 guard !Task.isCancelled, self.current?.id == episode.id else { return }
                 self.isLoading = false
@@ -140,10 +140,8 @@ public final class OnDemandRadioPlayer: ObservableObject {
         player = nil
     }
 
-    private func startAVPlayer(url: URL, episode: OnDemandEpisode) {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(true)
+    private func startAVPlayer(url: URL) throws {
+        try PlaybackSession.shared.activateAudio()
 
         let item = AVPlayerItem(url: url)
         let av = AVPlayer(playerItem: item)

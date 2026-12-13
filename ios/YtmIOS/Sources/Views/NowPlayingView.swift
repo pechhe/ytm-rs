@@ -1,4 +1,6 @@
 import AVKit
+import Combine
+import MediaPlayer
 import SwiftUI
 
 /// The playing song, full screen: its cover over a gradient of the cover's own colour,
@@ -598,57 +600,166 @@ private struct FoldGlyph: Shape {
     }
 }
 
-/// Route through the system picker, independently of cross-device playback.
-/// The native control owns the entire pill, including VoiceOver and presentation.
+/// iOS owns both the route and its volume. Never change the players' gains:
+/// those belong to the two decks during a DJ mix.
 private struct AudioOutput: View {
-    @State private var output = AVAudioSession.sharedInstance().currentRoute.outputs.first
+    @Environment(\.scenePhase) private var phase
+    @State private var outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+    @State private var volume = AVAudioSession.sharedInstance().outputVolume
+    @State private var dragging = false
 
-    private var local: Bool {
-        output == nil || output?.portType == .builtInSpeaker || output?.portType == .builtInReceiver
+    private var remote: [AVAudioSessionPortDescription] {
+        outputs.filter { $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver }
     }
 
     private var name: String {
-        if local { return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
-        return output?.portName ?? String(localized: "Audio output")
+        if let port = remote.first {
+            return remote.count == 1 ? port.portName : "\(port.portName) + \(remote.count - 1)"
+        }
+        guard !outputs.isEmpty else { return String(localized: "Audio output") }
+        return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+    }
+
+    private var subtitle: LocalizedStringKey {
+        if dragging { return "Volume" }
+        return remote.contains(where: { $0.portType == .airPlay }) ? "AirPlay" : "Audio output"
     }
 
     var body: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 8) {
             Image(systemName: "airplayaudio")
                 .font(.system(size: 21, weight: .medium))
-                .foregroundStyle(local ? Color.white : .pink)
+                .foregroundStyle(remote.isEmpty ? Color.white : .pink)
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: name)
                     .font(.subheadline.weight(.semibold))
                     .minimumScaleFactor(0.8)
-                Text(output?.portType == .airPlay ? "AirPlay" : "Audio output")
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .lineLimit(1)
-            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(volume, format: .percent.precision(.fractionLength(0)))
+                .font(.footnote.weight(.semibold))
+                .monospacedDigit()
+                .fixedSize()
         }
+        .lineLimit(1)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, minHeight: 54, maxHeight: 54, alignment: .leading)
-        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .frame(maxWidth: .infinity, minHeight: 54, maxHeight: 54)
+        .background {
+            GeometryReader { geo in
+                Color.white.opacity(dragging ? 0.34 : 0.21)
+                    .frame(width: geo.size.width * CGFloat(volume))
+            }
+            .background(.white.opacity(0.07))
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        }
         .accessibilityHidden(true)
-        .overlay { PickerControl().accessibilityValue(Text(verbatim: name)) }
+        .overlay {
+            PickerControl(name: name, volume: $volume, dragging: $dragging, refresh: refresh)
+        }
+        .onAppear(perform: refresh)
+        .onChange(of: phase) { _, phase in if phase == .active { refresh() } }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .merge(with: NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification))
+            .receive(on: DispatchQueue.main)) { _ in refresh() }
+        .onReceive(AVAudioSession.sharedInstance().publisher(for: \.outputVolume)
             .receive(on: DispatchQueue.main)) { _ in
-                output = AVAudioSession.sharedInstance().currentRoute.outputs.first
+                if !dragging { volume = AVAudioSession.sharedInstance().outputVolume }
             }
     }
 
+    private func refresh() {
+        let session = AVAudioSession.sharedInstance()
+        outputs = session.currentRoute.outputs
+        dragging = false
+        volume = session.outputVolume
+    }
+
     private struct PickerControl: UIViewRepresentable {
-        func makeUIView(context: Context) -> AVRoutePickerView {
-            let picker = AVRoutePickerView()
-            picker.tintColor = .clear
-            picker.activeTintColor = .clear
-            picker.prioritizesVideoDevices = false
-            return picker
+        let name: String
+        @Binding var volume: Float
+        @Binding var dragging: Bool
+        let refresh: () -> Void
+
+        func makeUIView(context: Context) -> Control { Control(self) }
+
+        func updateUIView(_ view: Control, context: Context) {
+            view.control = self
+            // AVKit exposes its button, not the containing picker, to VoiceOver.
+            let button = view.picker.subviews.first { $0 is UIButton } ?? view.picker
+            button.accessibilityLabel = String(localized: "Audio output")
+            button.accessibilityValue = name
+            button.accessibilityIdentifier = "AudioOutput"
         }
 
-        func updateUIView(_ picker: AVRoutePickerView, context: Context) {}
+        final class Control: UIView, AVRoutePickerViewDelegate {
+            var control: PickerControl
+            let picker = AVRoutePickerView()
+            private let systemVolume = MPVolumeView()
+            private var start: Float = 0
+
+            init(_ control: PickerControl) {
+                self.control = control
+                super.init(frame: .zero)
+                // Keep the real system slider mounted under the custom fill. The
+                // picker gets taps; recognizing a pan cancels its button touch.
+                systemVolume.alpha = 0.02
+                addSubview(systemVolume)
+                picker.tintColor = .clear
+                picker.activeTintColor = .clear
+                picker.prioritizesVideoDevices = false
+                picker.delegate = self
+                addSubview(picker)
+                let pan = UIPanGestureRecognizer(target: self, action: #selector(slide))
+                pan.maximumNumberOfTouches = 1
+                addGestureRecognizer(pan)
+            }
+
+            required init?(coder: NSCoder) { nil }
+
+            override func layoutSubviews() {
+                super.layoutSubviews()
+                systemVolume.frame = bounds
+                picker.frame = bounds
+            }
+
+            func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+                control.refresh()
+            }
+
+            override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+                guard let pan = gesture as? UIPanGestureRecognizer else { return true }
+                let v = pan.velocity(in: self)
+                return abs(v.x) > abs(v.y)
+            }
+
+            @objc private func slide(_ pan: UIPanGestureRecognizer) {
+                if pan.state == .began {
+                    start = AVAudioSession.sharedInstance().outputVolume
+                    control.dragging = true
+                }
+                guard control.dragging else { return } // route changed mid-drag
+                // MPVolumeView may have no usable slider on a fixed-volume output.
+                guard let slider = systemVolume.subviews.compactMap({ $0 as? UISlider }).first,
+                      slider.isEnabled, !slider.isHidden, bounds.width > 0,
+                      pan.state != .cancelled && pan.state != .failed else {
+                    control.refresh()
+                    return
+                }
+                let delta = Float(pan.translation(in: self).x / bounds.width)
+                let value = min(1, max(0, start + delta))
+                slider.setValue(value, animated: false)
+                slider.sendActions(for: .valueChanged)
+                control.volume = value
+                if pan.state == .ended {
+                    slider.sendActions(for: .touchUpInside)
+                    control.refresh()
+                }
+            }
+        }
     }
 }
 

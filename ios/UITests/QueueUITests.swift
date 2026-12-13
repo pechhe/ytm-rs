@@ -38,6 +38,23 @@ final class QueueUITests: XCTestCase {
         check(short, after: "Previous — Happier Than Ever")
     }
 
+    #if targetEnvironment(simulator)
+    func testOutputSlideKeepsTransportAvailable() {
+        let app = launchQueued("playlist")
+        let queue = openNowPlaying(app)
+        let output = app.buttons["AudioOutput"].firstMatch
+        XCTAssertTrue(output.waitForExistence(timeout: 5))
+        XCTAssertFalse((output.value as? String ?? "").isEmpty, "No device name for VoiceOver")
+        // Drag across the label as well as the icon. Lifting must not present
+        // the route picker or dismiss Now Playing. Never adjust a real device.
+        let from = output.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        let to = output.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+        from.press(forDuration: 0.12, thenDragTo: to)
+        queue.tap()
+        XCTAssertTrue(app.collectionViews["NowPlayingQueue"].waitForExistence(timeout: 5))
+    }
+    #endif
+
     func testPlaylistSwipesPlayNextAndAddToQueue() {
         let app = launchQueued("playlist")
         checkSwipes(in: app.scrollViews, app: app, distance: 80,

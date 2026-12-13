@@ -108,18 +108,24 @@ final class PlaybackSession: ObservableObject {
 
     private static let log = Logger(subsystem: "com.henrypetch.ytmrs", category: "playback")
 
-    /// Takes the audio session for music or the radio, or throws `Refused`.
-    func activate(_ next: Owner) throws {
+    /// Follow the system music destination, not the default output for short sounds.
+    /// Keep the routing context intact across tracks, resumes and radio handovers.
+    func activateAudio() throws {
         do {
-            // Playback already routes to AirPlay and Bluetooth speakers. Those options are only
-            // valid for playAndRecord: on a phone, asking for them here fails with OSStatus -50.
-            try session.setCategory(.playback, mode: .default)
+            if session.category != .playback || session.mode != .default ||
+                session.routeSharingPolicy != .longFormAudio {
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            }
             try session.setActive(true)
         } catch {
             // The code itself, for Console: the player shows only what it means.
             Self.log.error("The audio session was refused: \(error as NSError, privacy: .public)")
             throw Refused(error)
         }
+    }
+
+    func activate(_ next: Owner) throws {
+        try activateAudio()
         if owner != next {
             let previous = current
             owner = next
