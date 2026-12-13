@@ -143,6 +143,10 @@ enum Demo {
     static var broken: Bool { UserDefaults.standard.bool(forKey: "YtmDemoBroken") }
     static var audioBusy: Bool { UserDefaults.standard.bool(forKey: "YtmDemoAudioBusy") }
     static var idle: Bool { UserDefaults.standard.bool(forKey: "YtmDemoIdle") }
+    /// `-YtmDemoQueueHistory YES`: the queue's History holds nine songs played before, the
+    /// same each run (Phoenix's two, then Late Night Drives' others, the latest last) and
+    /// nothing from the library's own history; what plays next is as it would be without it.
+    static var queueHistory: Bool { UserDefaults.standard.bool(forKey: "YtmDemoQueueHistory") }
     /// `-YtmDemoStation <name>`: the station `-YtmDemoRadio` tunes in, rather than the first.
     static var station: String? { UserDefaults.standard.string(forKey: "YtmDemoStation") }
     /// `-YtmDemoRadioPage stations|tape|nts`: the Radio page shown, rather than On air.
@@ -233,8 +237,14 @@ enum Demo {
             // `-YtmDemoQueued YES`: two songs queued by hand, in "Next in queue".
             let queued = UserDefaults.standard.bool(forKey: "YtmDemoQueued")
                 ? ids.suffix(2).compactMap { byId[$0].map { QueueItem($0) } } : []
-            player.showDemoQueue(queue, at: UserDefaults.standard.integer(forKey: "YtmDemoTrack"),
-                                 context: .playlist("PLdemo1", name: "Late Night Drives"), queued: queued)
+            let start = UserDefaults.standard.integer(forKey: "YtmDemoTrack")
+            let showing = queue.indices.contains(start) ? queue[start].track.video_id : nil
+            let history = queueHistory
+                ? twoNamesakes.map { QueueItem(TrackRecordDTO(queued: $0)) }
+                    + queue.reversed().filter { $0.track.video_id != showing }.map { QueueItem($0.track) }
+                : []
+            player.showDemoQueue(queue, at: start, context: .playlist("PLdemo1", name: "Late Night Drives"),
+                                 queued: queued, history: history)
             if audioBusy { player.startDemoSong() }
         }
         if broken, !radio {

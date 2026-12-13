@@ -125,6 +125,7 @@
     "DJ settings": {},
     "Done": {},
     "Download Quality": {},
+    "Drag to change when it plays.": {},
     "Edit": {},
     "Edit Smart Playlist": {},
     "End value (e.g. 2025-08-31, 132)": {},
@@ -169,6 +170,7 @@
     "Heavy": {},
     "High": {},
     "High (~256 kbps)": {},
+    "History": {},
     "Imported %lld liked timestamps": {
       "localizations": {
         "en": {
@@ -220,7 +222,11 @@
     "Low": {},
     "Make playlist": {},
     "Medium": {},
+    "Move down": {},
+    "Move up": {},
+    "Next from": {},
     "No episodes found.": {},
+    "Nothing up next": {},
     "NTS": {},
     "NTS has no tracklist for this episode.": {},
     "NTS sent something this app can't read.": {},
@@ -336,8 +342,10 @@
     "Change it anytime in Settings → Appearance.": {},
     "Choose your look": {},
     "Play a sound on startup": {},
+    "Play next and Add to queue put songs here.": {},
     "Preview sound": {},
     "Plain": {},
+    "Reorder %@": {},
     "Retro": {},
     "Pick a station to start listening. You can rewind up to three hours once it's on.": {},
     "Picked %lld of %lld": {},

@@ -117,10 +117,11 @@ final class QueueUITests: XCTestCase {
         checkQueue(["Glue", "Blinding Lights"], in: app)
     }
 
-    private func launchQueued(_ panel: String) -> XCUIApplication {
+    private func launchQueued(_ panel: String, manual: Bool = true, history: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", panel, "-YtmDemoQueued", "YES",
+        app.launchArguments = ["-YtmDemo", "YES", "-YtmDemoPanel", panel, "-YtmDemoQueued", manual ? "YES" : "NO",
                                "-YtmShell", "tabs"]
+        if history { app.launchArguments += ["-YtmDemoQueueHistory", "YES"] }
         app.launch()
         // On a fresh install the demo writes the songs before the library refreshes,
         // so its first attempt to build the queue can see an empty library.
@@ -175,31 +176,136 @@ final class QueueUITests: XCTestCase {
     private func checkQueue(_ titles: [String], in app: XCUIApplication) {
         XCTAssertFalse(app.staticTexts["You have songs queued"].exists, "drag treated as a tap")
         XCTAssertTrue(playing("Let It Happen", in: app))
-        showQueue(app)
-        let headings = ["History", "Now Playing", "Next in queue", "Next from: Late Night Drives"]
-        let list = app.collectionViews.containing(NSPredicate(format: "label IN %@", headings)).firstMatch
-        XCTAssertTrue(list.waitForExistence(timeout: 5))
-        let nextInQueue = list.staticTexts["Next in queue"]
-        let nextFrom = list.staticTexts["Next from: Late Night Drives"]
-        // History can push either heading offscreen. Drag without coasting so the sticky
-        // Next in queue header never scrolls over the first songs.
-        for _ in 0..<8 {
-            if nextFrom.exists && nextFrom.isHittable { break }
-            let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
-            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -100)),
-                        withVelocity: .slow, thenHoldForDuration: 0.15)
+        checkManualRows(titles, in: openQueue(app))
+    }
+
+    private func handle(_ title: String, in list: XCUIElement) -> XCUIElement {
+        list.descendants(matching: .any).matching(identifier: "Reorder \(title)").firstMatch
+    }
+
+    /// Count every row between the headings, not copies in History or Next from.
+    /// On short screens keep the last checked row in view as the pages overlap.
+    private func checkManualRows(_ titles: [String], in list: XCUIElement) {
+        let heading = list.staticTexts["Next in queue"]
+        let continuation = list.staticTexts["Next from: Late Night Drives"]
+        XCTAssertTrue(heading.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        var checked = 0
+        for _ in 0...titles.count {
+            let visibleEnd = continuation.exists && continuation.isHittable
+            let bottom = visibleEnd ? continuation.frame.minY : list.frame.maxY
+            let top: CGFloat
+            if checked == 0 {
+                top = heading.frame.maxY
+            } else {
+                let anchor = handle(titles[checked - 1], in: list)
+                XCTAssertTrue(anchor.exists, "Lost the last checked song while scrolling")
+                top = anchor.frame.maxY
+            }
+            let rows = list.cells.allElementsBoundByIndex.filter {
+                let y = $0.frame.midY
+                return top < y && y < bottom
+            }.sorted { $0.frame.midY < $1.frame.midY }
+            for row in rows {
+                guard checked < titles.count else { return XCTFail("Extra queued row: \(row)") }
+                let title = titles[checked]
+                XCTAssertTrue(row.staticTexts[title].exists, "Expected \(title) in \(row)")
+                XCTAssertTrue(handle(title, in: row).exists, "Missing handle for \(title)")
+                checked += 1
+            }
+            if visibleEnd {
+                XCTAssertEqual(checked, titles.count)
+                return
+            }
+            XCTAssertGreaterThan(checked, 0)
+            scrollForward(in: list)
         }
-        XCTAssertTrue(nextInQueue.isHittable && nextFrom.isHittable, "Both queue headings must be visible")
-        // The same songs also appear in Next from. Count only rows between the two headings.
-        let top = nextInQueue.frame.maxY
-        let bottom = nextFrom.frame.minY
-        let queued = list.cells.allElementsBoundByIndex.filter { row in
-            let y = row.frame.midY
-            return top < y && y < bottom
+        XCTFail("Couldn't reach Next from")
+    }
+
+    func testQueueOpensOnUpcomingAndScrollsBackThroughHistory() {
+        let app = launchQueued("playlist", history: true)
+        let list = openQueue(app)
+        let next = app.buttons["Next"].firstMatch
+        let queue = app.buttons["Queue"]
+        let history = list.staticTexts["History"]
+        let heading = list.staticTexts["Next in queue"]
+
+        func checkStart() {
+            XCTAssertTrue(heading.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertLessThan(heading.frame.midY - list.frame.minY, 60)
+            XCTAssertTrue(handle("Glue", in: list).isHittable)
+            XCTAssertFalse(history.exists && history.isHittable)
         }
-        XCTAssertEqual(queued.count, titles.count)
-        for (row, title) in zip(queued, titles) {
-            XCTAssertTrue(row.staticTexts[title].exists, "Expected \(title) in \(row)")
+
+        checkStart()
+        let title = currentTitle("Let It Happen", below: list, in: app)
+        let transport = next.frame
+        XCTAssertGreaterThan(transport.minY, title.maxY)
+        keep("Upcoming above the player")
+        for _ in 0..<6 {
+            if history.exists && history.isHittable { break }
+            list.swipeDown()
+            XCTAssertTrue(list.exists, "Scrolling the queue dismissed Now Playing")
+        }
+        XCTAssertTrue(history.isHittable)
+        XCTAssertFalse(heading.exists && heading.isHittable)
+        XCTAssertEqual(currentTitle("Let It Happen", below: list, in: app).midY, title.midY, accuracy: 1)
+        XCTAssertEqual(next.frame.midY, transport.midY, accuracy: 1)
+        XCTAssertTrue(next.isHittable)
+        keep("History above the fixed player")
+
+        queue.tap()
+        XCTAssertTrue(list.waitForNonExistence(timeout: 5))
+        queue.tap()
+        checkStart()
+        keep("Reopened on upcoming")
+    }
+
+    func testDraggingOnlyQueuedSongCannotMoveItIntoNextFrom() {
+        let app = launchQueued("playlist", manual: false)
+        let title = "One More Time (Radio Edit)"
+        let song = app.scrollViews.staticTexts[title].firstMatch
+        XCTAssertTrue(song.waitForExistence(timeout: 15))
+        drag(song, dx: -80)
+        checkConfirmation("Added to queue", title: title, in: app)
+
+        let list = openQueue(app)
+        checkManualRows([title], in: list)
+        let grip = handle(title, in: list)
+        let next = list.cells.staticTexts["Happier Than Ever"].firstMatch
+        XCTAssertTrue(grip.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(next.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let start = grip.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let end = start.withOffset(CGVector(dx: 0, dy: next.frame.midY - grip.frame.midY))
+        start.press(forDuration: 0.6, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+
+        checkManualRows([title], in: list)
+        checkContinuation("Happier Than Ever", in: list)
+        _ = currentTitle("Let It Happen", below: list, in: app)
+        keep("Only queued song stays above Next from")
+    }
+
+    func testDraggingQueueHandleChangesWhatPlaysNext() {
+        let app = launchQueued("playlist")
+        let list = openQueue(app)
+        let glue = handle("Glue", in: list)
+        let lights = handle("Blinding Lights", in: list)
+        XCTAssertTrue(glue.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(lights.isHittable)
+        XCTAssertLessThan(glue.frame.midY, lights.frame.midY)
+        let start = glue.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let end = lights.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        start.press(forDuration: 0.6, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+        checkManualRows(["Blinding Lights", "Glue"], in: list)
+        keep("Blinding Lights moved ahead of Glue")
+
+        // The playlist contains both songs too. Close the list before reading the active title.
+        app.buttons["Queue"].tap()
+        XCTAssertTrue(list.waitForNonExistence(timeout: 5))
+        for title in ["Blinding Lights", "Glue", "Happier Than Ever"] {
+            app.buttons["Next"].firstMatch.tap()
+            XCTAssertTrue(app.staticTexts[title].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5),
+                          "Expected \(title) to play")
         }
     }
 
@@ -224,15 +330,7 @@ final class QueueUITests: XCTestCase {
 
         // Still the song it was: Add to queue doesn't play it.
         XCTAssert(playing("Let It Happen", in: app), "the song playing changed")
-        let list = openQueue(app)
-        let nextInQueue = list.staticTexts["Next in queue"]
-        let nextFrom = list.staticTexts["Next from: Late Night Drives"]
-        XCTAssert(reveal(nextFrom, in: list), "no Next from")
-        // Glue, Blinding Lights, then Latch, the one just added, all before Next from.
-        let queued = ["Glue", "Blinding Lights", "Latch (feat. Sam Smith)"].map { list.staticTexts[$0].firstMatch.frame.minY }
-        XCTAssertLessThan(nextInQueue.frame.minY, queued[0])
-        XCTAssertEqual(queued, queued.sorted(), "Next in queue isn't in the order queued")
-        XCTAssertLessThan(queued[2], nextFrom.frame.minY, "the song added isn't in Next in queue")
+        checkManualRows(["Glue", "Blinding Lights", "Latch (feat. Sam Smith)"], in: openQueue(app))
         keep("Next in queue, then Next from")
     }
 
@@ -251,16 +349,8 @@ final class QueueUITests: XCTestCase {
 
         XCTAssert(playing("Delilah", in: app), "Play now didn't play it")
         let list = openQueue(app)
-        let nextFrom = list.staticTexts["Next from: Late Night Drives"]
-        XCTAssert(reveal(nextFrom, in: list), "no Next from")
-        let glue = list.staticTexts["Glue"].firstMatch
-        let lights = list.staticTexts["Blinding Lights"].firstMatch
-        XCTAssertLessThan(list.staticTexts["Next in queue"].frame.minY, glue.frame.minY, "Next in queue went")
-        XCTAssertLessThan(glue.frame.minY, lights.frame.minY)
-        XCTAssertLessThan(lights.frame.minY, nextFrom.frame.minY)
-        // Next from picks up after it in its list.
-        let after = list.staticTexts["10% (feat. Kali Uchis)"].firstMatch
-        XCTAssert(reveal(after, in: list) && nextFrom.frame.minY < after.frame.minY, "Next from isn't the rest of the list")
+        checkManualRows(["Glue", "Blinding Lights"], in: list)
+        checkContinuation("10% (feat. Kali Uchis)", in: list)
     }
 
     /// Clear empties "Next in queue" and leaves "Next from" as it was.
@@ -277,18 +367,19 @@ final class QueueUITests: XCTestCase {
         keep("Next in queue, with Clear")
         clear.tap()
 
-        // The list now, found by what's left in it.
-        XCTAssert(app.staticTexts["Next in queue"].waitForNonExistence(timeout: 5), "Next in queue is still there")
-        let after = app.collectionViews.containing(.staticText, identifier: "Next from: Late Night Drives").firstMatch
-        XCTAssert(after.waitForExistence(timeout: 5), "Next from went with it")
-        // Glue and Blinding Lights are Late Night Drives' too: only those copies, in Next from, are left.
-        let nextFrom = after.staticTexts["Next from: Late Night Drives"]
+        XCTAssertTrue(list.staticTexts["Next in queue"].waitForNonExistence(timeout: 5), "Next in queue is still there")
+        let nextFrom = list.staticTexts["Next from: Late Night Drives"]
+        XCTAssertTrue(nextFrom.wait(for: \.isHittable, toEqual: true, timeout: 5), "Next from went with it")
+        XCTAssertLessThan(nextFrom.frame.midY - list.frame.minY, 60)
         for title in ["Glue", "Blinding Lights"] {
-            let above = after.staticTexts.matching(identifier: title).allElementsBoundByIndex.filter { $0.frame.minY < nextFrom.frame.minY }
-            XCTAssert(above.isEmpty, "\(title) is still queued")
+            XCTAssertFalse(handle(title, in: list).exists)
+            let above = list.staticTexts.matching(identifier: title).allElementsBoundByIndex.filter {
+                $0.frame.minY < nextFrom.frame.minY
+            }
+            XCTAssertTrue(above.isEmpty, "\(title) is still queued")
         }
-        XCTAssert(after.staticTexts["Let It Happen"].exists, "the song playing changed")
-        XCTAssert(reveal(after.staticTexts["Latch (feat. Sam Smith)"].firstMatch, in: after), "Next from lost its songs")
+        _ = currentTitle("Let It Happen", below: list, in: app)
+        checkContinuation("Latch (feat. Sam Smith)", in: list)
         keep("Next in queue cleared, Next from kept")
     }
 
@@ -322,42 +413,44 @@ final class QueueUITests: XCTestCase {
             .waitForExistence(timeout: 5)
     }
 
-    /// `element`, scrolled to in `list` if it's further down.
-    private func reveal(_ element: XCUIElement, in list: XCUIElement) -> Bool {
-        for _ in 0..<3 where !element.waitForExistence(timeout: 2) {
-            list.swipeUp(velocity: .slow)
-        }
-        return element.exists
+    private func scrollForward(in list: XCUIElement) {
+        let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        let distance = min(100, list.frame.height * 0.35)
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -distance)),
+                    withVelocity: .slow, thenHoldForDuration: 0.15)
     }
 
-    /// Now Playing's queue, opened all the way.
-    private func showQueue(_ app: XCUIApplication) {
-        app.otherElements["Player"].coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)).tap()
-        let queue = app.buttons["Queue"]
-        XCTAssert(queue.waitForExistence(timeout: 5), "Now Playing didn't open")
-        queue.tap()
-        let sheet = app.navigationBars["Queue"]
-        XCTAssert(sheet.waitForExistence(timeout: 5), "the queue didn't open")
-        let upperQuarter = app.frame.minY + app.frame.height / 4
-        let expanded = NSPredicate { element, _ in
-            guard let bar = element as? XCUIElement, bar.exists else { return false }
-            return bar.frame.midY < upperQuarter
+    private func checkContinuation(_ title: String, in list: XCUIElement) {
+        let heading = list.staticTexts["Next from: Late Night Drives"]
+        for _ in 0..<6 {
+            let songs = list.cells.staticTexts.matching(identifier: title).allElementsBoundByIndex
+            let top = heading.exists ? heading.frame.maxY : list.frame.minY
+            if songs.contains(where: { $0.isHittable && $0.frame.midY > top }) {
+                XCTAssertFalse(handle(title, in: list).exists)
+                return
+            }
+            scrollForward(in: list)
         }
-        for _ in 0..<2 {
-            if expanded.evaluate(with: sheet) { return }
-            let start = sheet.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0)
-            let fullHeight = XCTNSPredicateExpectation(predicate: expanded, object: sheet)
-            if XCTWaiter.wait(for: [fullHeight], timeout: 2) == .completed { return }
+        XCTFail("Missing \(title) in Next from")
+    }
+
+    private func currentTitle(_ title: String, below list: XCUIElement, in app: XCUIApplication) -> CGRect {
+        let matches = app.staticTexts.matching(identifier: title).allElementsBoundByIndex
+        guard let active = matches.first(where: { $0.isHittable && $0.frame.midY > list.frame.maxY }) else {
+            XCTFail("Missing \(title) below the queue")
+            return .zero
         }
-        XCTFail("The queue sheet didn't expand to full height")
+        return active.frame
     }
 
     private func openQueue(_ app: XCUIApplication) -> XCUIElement {
-        showQueue(app)
-        let list = app.collectionViews.containing(.staticText, identifier: "Next in queue").firstMatch
-        XCTAssert(list.waitForExistence(timeout: 5), "no Next in queue")
+        app.otherElements["Player"].coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)).tap()
+        let queue = app.buttons["Queue"]
+        XCTAssertTrue(queue.wait(for: \.isHittable, toEqual: true, timeout: 5), "Now Playing didn't open")
+        queue.tap()
+        let list = app.collectionViews["NowPlayingQueue"]
+        XCTAssertTrue(list.waitForExistence(timeout: 5), "The inline queue didn't open")
+        XCTAssertTrue(list.staticTexts["Next in queue"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         return list
     }
 

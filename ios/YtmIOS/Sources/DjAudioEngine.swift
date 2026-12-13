@@ -140,6 +140,8 @@ public final class DjAudioEngine: ObservableObject {
     @Published public private(set) var playbackError: String?
     /// The list playing (a playlist's name): Now Playing's top bar, and "Next from".
     @Published public private(set) var contextName: String?
+    /// The playlist playing, when it is one (Liked Music too): the queue shows its cover by it.
+    @Published public private(set) var contextPlaylistId: String?
     @Published public private(set) var repeatMode: RepeatMode = .off
     /// Whether "Next from" plays in a random order ("Next in queue" keeps its own).
     public enum ShuffleMode: Int, Sendable { case off, normal, smart }
@@ -449,18 +451,21 @@ public final class DjAudioEngine: ObservableObject {
     /// playing, still playing, keeps its own whatever went in: Play next on it queues a copy.
     /// `moved`: the queue moved on (or back) to another song, even another copy of this one.
     /// `placed` went into "Next in queue" at that index; `entering` is the entry now playing
-    /// (picked from what's next); `dropping` just left.
+    /// (picked from what's next); `dropping` just left. `arranged` is "Next in queue" as it
+    /// was just reordered: each entry keeps its own place, even beside another copy of its song.
     private func sync(fresh: [QueueItem] = [], freshFirst: Bool = false, moved: Bool = false, backwards: Bool = false,
                       placed: (item: QueueItem, index: Int)? = nil, entering: QueueItem? = nil,
-                      dropping: Set<QueueItem.ID> = []) {
+                      dropping: Set<QueueItem.ID> = [], arranged: [QueueItem]? = nil) {
         guard let snapshot = core.snapshot else { return }
+        let kept = arranged.flatMap { $0.map(\.track.video_id) == snapshot.manual.map(\.video_id) ? $0 : nil }
+        let keptIds = Set((kept ?? []).map(\.id))
         let stays = moved ? nil : currentItem.flatMap { $0.track.video_id == snapshot.current?.video_id ? $0 : nil }
         // The song moving out of playing goes last, going forwards: a queued copy of it moving
         // in takes the copy's own entry, not the one playing before. Going back, it's put at
         // the top of what's next, so it goes first.
         let leaving = stays == nil ? [currentItem].compactMap { $0 } : []
         let held = (backwards ? leaving + upNext + nextFrom : upNext + nextFrom + leaving)
-            .filter { !dropping.contains($0.id) && $0.id != entering?.id }
+            .filter { !dropping.contains($0.id) && $0.id != entering?.id && !keptIds.contains($0.id) }
         var pool = Dictionary(grouping: freshFirst ? fresh + held : held + fresh, by: \.track.video_id)
         func item(_ track: TrackInputDTO) -> QueueItem {
             if let first = pool[track.video_id]?.first {
@@ -478,12 +483,13 @@ public final class DjAudioEngine: ObservableObject {
             history.append(prevItem)
             if history.count > 50 { history.removeFirst(history.count - 50) }
         }
-        upNext = snapshot.manual.enumerated().map { i, track in
+        upNext = kept ?? snapshot.manual.enumerated().map { i, track in
             if let placed, placed.index == i, placed.item.track.video_id == track.video_id { return placed.item }
             return item(track)
         }
         nextFrom = snapshot.auto.map(item)
         contextName = snapshot.context_name.flatMap { $0.isEmpty ? nil : $0 }
+        contextPlaylistId = snapshot.context.flatMap { ["playlist", "liked"].contains($0.kind) ? $0.id : nil }
         shuffleEnabled = snapshot.shuffle
         upcomingTrack = core.peekNext.map(record)
     }
@@ -495,13 +501,15 @@ public final class DjAudioEngine: ObservableObject {
 
     #if DEBUG
     /// Screenshot runs: `items` from `context` with the one at `index` showing, `queued` in
-    /// "Next in queue", nothing playing.
-    public func showDemoQueue(_ items: [QueueItem], at index: Int, context: QueueContextDTO, queued: [QueueItem] = []) {
+    /// "Next in queue", nothing playing; `history` as the songs played before it, oldest first.
+    public func showDemoQueue(_ items: [QueueItem], at index: Int, context: QueueContextDTO, queued: [QueueItem] = [],
+                              history: [QueueItem] = []) {
         guard !items.isEmpty else { return }
         remember(items + queued)
         core.playNow(context, items.map { $0.track.toInput() }, at: min(max(0, index), items.count - 1))
         core.addToQueue(queued.map { $0.track.toInput() })
         sync(fresh: items + queued)
+        self.history = history
         durationSecs = Double(currentTrack?.duration_secs ?? 200)
         positionSecs = 83
         recomputeTransitionPlan()
@@ -525,6 +533,18 @@ public final class DjAudioEngine: ObservableObject {
     public func remove(queued index: Int) {
         guard upNext.indices.contains(index) else { return }
         unqueue(upNext[index].id)
+    }
+
+    /// Moves the song at `from` in "Next in queue" to `to`, its place once moved, so it plays
+    /// in that turn: that entry, so another copy of its song keeps its own place (and Undo of
+    /// a swipe still takes out the entry it made).
+    public func move(queued from: Int, to: Int) {
+        guard upNext.indices.contains(from), upNext.indices.contains(to), from != to else { return }
+        var order = upNext
+        order.insert(order.remove(at: from), at: to)
+        guard core.moveManual(from, to) else { return }
+        sync(arranged: order)
+        recomputeTransitionPlan()
     }
 
     /// Takes the song at `index` out of "Next from".

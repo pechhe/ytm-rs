@@ -2,8 +2,9 @@ import SwiftUI
 
 /// The playing song, full screen: its cover over a gradient of the cover's own colour,
 /// the transport, and the DJ and queue buttons. Sized to fit without scrolling. It zooms
-/// out of the player, and a drag down takes it back in. While the radio is the player,
-/// it's the station's instead, and while the Mac is, the Mac's.
+/// out of the player, and a drag down takes it back in. Queue puts the queue in the cover's
+/// place, the song's title, seek bar and controls staying where they are. While the radio
+/// is the player, it's the station's instead, and while the Mac is, the Mac's.
 struct NowPlayingView: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var radio: RadioModel
@@ -19,7 +20,11 @@ struct NowPlayingView: View {
     @State private var showDj = false
     /// The show's picture on the radio, once it's there to see.
     @State private var pictured: String?
+    /// The queue in the cover's place.
     @State private var showQueue = false
+    /// Where the top bar ends and the title begins, in `contentSpace`: the queue goes between.
+    @State private var barBottom: CGFloat = 0
+    @State private var titleTop: CGFloat = 0
     @State private var showComments = false
     @State private var dismissDragY: CGFloat = 0
     /// The artist page open over Now Playing, and one picked from the song menu or the
@@ -40,29 +45,10 @@ struct NowPlayingView: View {
 
         .devicePicker()
         .offset(y: dismissDragY)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
-                .onChanged { value in
-                    // Only respond to clear downward drags (never hijack horizontal seek drags).
-                    guard value.translation.height > 12,
-                          abs(value.translation.height) > abs(value.translation.width) * 1.4
-                    else { return }
-                    dismissDragY = value.translation.height
-                }
-                .onEnded { value in
-                    let dy = value.translation.height
-                    let pred = value.predictedEndTranslation.height
-                    let isDown = dy > 0 && abs(dy) > abs(value.translation.width) * 1.3
-                    if isDown && (dy > 90 || pred > 180) {
-                        Haptics.medium()
-                        dismiss()
-                    } else {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            dismissDragY = 0
-                        }
-                    }
-                }
-        )
+        // With the queue showing, a drag down on it scrolls back through History: only the
+        // rest of the screen takes Now Playing back in (`content`).
+        .simultaneousGesture(dismissDrag, including: queueShowing ? .subviews : .all)
+        .interactiveDismissDisabled(queueShowing)
         .environment(\.colorScheme, .dark)
         .task(id: player.currentTrack?.art_url) {
             let art = player.currentTrack?.art_url
@@ -94,13 +80,6 @@ struct NowPlayingView: View {
                     .presentationDetents([.medium, .large])
             }
         }
-        .sheet(isPresented: $showQueue, onDismiss: openPendingArtist) {
-            QueueSheet().presentationDetents([.medium, .large])
-                .environment(\.openArtist) { route in
-                    pendingArtist = route
-                    showQueue = false
-                }
-        }
         .artistPages($artistRoute)
         .songNotices()
         #if DEBUG
@@ -113,6 +92,41 @@ struct NowPlayingView: View {
             }
         }
         #endif
+    }
+
+    /// The queue is up, over this iPhone's song.
+    private var queueShowing: Bool {
+        showQueue && !handoff.remoteIsThePlayer && !radio.isThePlayer(over: player) && player.currentTrack != nil
+    }
+
+    /// A clear drag down takes Now Playing back in; a short one springs back.
+    private var dismissDrag: some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onChanged { value in
+                // Only respond to clear downward drags (never hijack horizontal seek drags).
+                guard value.translation.height > 12,
+                      abs(value.translation.height) > abs(value.translation.width) * 1.4
+                else { return }
+                dismissDragY = value.translation.height
+            }
+            .onEnded { value in
+                let dy = value.translation.height
+                let pred = value.predictedEndTranslation.height
+                let isDown = dy > 0 && abs(dy) > abs(value.translation.width) * 1.3
+                if isDown && (dy > 90 || pred > 180) {
+                    Haptics.medium()
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        dismissDragY = 0
+                    }
+                }
+            }
+    }
+
+    private func toggleQueue() {
+        Haptics.selection()
+        withAnimation(.smooth(duration: 0.32)) { showQueue.toggle() }
     }
 
     /// The cover's colour, there from the first frame: fetched while the song was in the
@@ -168,18 +182,27 @@ struct NowPlayingView: View {
 
     /// The cover takes what height the rest leaves it, as wide as the screen at most. A
     /// taller screen's height to spare is shared out between the gaps, the cover's up to a
-    /// cap so it stays near the top, and the rest below it.
+    /// cap so it stays near the top, and the rest below it. The queue covers the cover's
+    /// place and the gaps around it, the cover kept there unseen, so the title and controls
+    /// are laid out the same either way and never move.
     private func content(_ track: TrackRecordDTO) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 topBar(context: player.contextName ?? track.album ?? String(localized: "Now Playing"))
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.contentSpace)).maxY } action: { barBottom = $0 }
                 gap(min: 8, max: 36)
                 cover(track)
+                    .opacity(showQueue ? 0 : 1)
+                    .scaleEffect(showQueue ? 0.92 : 1)
+                    .allowsHitTesting(!showQueue)
+                    .accessibilityHidden(showQueue)
+                    .layoutPriority(1)
             }
             .layoutPriority(1)
 
             gap(min: 16, max: .infinity)
             titleRow(track)
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.contentSpace)).minY } action: { titleTop = $0 }
             gap(min: 14, max: 36)
             Scrubber()
             if player.djMixEnabled && player.upcomingTrack != nil && player.repeatMode != .one {
@@ -195,7 +218,21 @@ struct NowPlayingView: View {
                 .padding(.bottom, 8)
         }
         .padding(.horizontal, 24)
+        .simultaneousGesture(dismissDrag, including: showQueue ? .all : .subviews)
+        .coordinateSpace(.named(Self.contentSpace))
+        // Over the cover's place, from under the top bar to just above the title; edge to
+        // edge, so its rows swipe as any list's do.
+        .overlay(alignment: .top) {
+            if showQueue {
+                NowPlayingQueue()
+                    .frame(height: max(0, titleTop - barBottom - 12))
+                    .padding(.top, barBottom + 2)
+                    .transition(.opacity)
+            }
+        }
     }
+
+    private static let contentSpace = "NowPlayingContent"
 
     static let radioBackdrop = UIColor(red: 0.45, green: 0.08, blue: 0.2, alpha: 1)
 
@@ -330,25 +367,37 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity)
                 .overlay {
                     TrackGlide(track: track, backwards: player.movedBack, stride: 12, fades: true) { song in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(song.title)
-                                .font(.title2.bold())
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                            Button {
-                                Haptics.tap()
-                                artistRoute = ArtistRoute.of(song.toInput())
-                            } label: {
-                                Text(song.artist)
-                                    .font(.body)
-                                    .foregroundStyle(.white.opacity(0.7))
-                                    .lineLimit(1)
+                        HStack(spacing: 12) {
+                            // With the queue in its place, the cover beside the title, small.
+                            if showQueue {
+                                ArtworkImage(url: Artwork.url(song.art_url, px: Artwork.nowPlayingPx),
+                                             placeholder: song.is_upload ? "arrow.up.circle.fill" : "music.note")
+                                    .frame(width: 48, height: 48)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .shadow(color: .black.opacity(0.3), radius: 6, y: 3)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.7, anchor: .leading)))
+                                    .accessibilityHidden(true)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(ArtistRoute.of(song.toInput()) == nil)
-                            .accessibilityHint("Opens the artist's page")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(song.title)
+                                    .font(.title2.bold())
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                Button {
+                                    Haptics.tap()
+                                    artistRoute = ArtistRoute.of(song.toInput())
+                                } label: {
+                                    Text(song.artist)
+                                        .font(.body)
+                                        .foregroundStyle(.white.opacity(0.7))
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(ArtistRoute.of(song.toInput()) == nil)
+                                .accessibilityHint("Opens the artist's page")
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 if let problem = player.playbackError {
@@ -531,11 +580,17 @@ struct NowPlayingView: View {
             }
             HandoffDevicesButton()
             Spacer()
-            Button { showQueue = true } label: {
-                Image(systemName: "list.bullet").font(.title3.weight(.semibold)).frame(width: 44, height: 44)
+            Button(action: toggleQueue) {
+                Image(systemName: "list.bullet")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(showQueue ? Color.black : Color.white)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(showQueue ? 0.92 : 0)))
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Queue")
+            .accessibilityAddTraits(showQueue ? .isSelected : [])
         }
         .padding(.horizontal, -10)
     }
@@ -861,110 +916,753 @@ struct DjSheet: View {
     }
 }
 
-/// What's playing and what's next: "Next in queue" (songs queued by hand), then "Next
-/// from" the list playing, as on the Mac. A tap plays that song, dropping the ones before
-/// it in its part; a swipe takes it out, and Clear empties "Next in queue".
-struct QueueSheet: View {
+/// The queue, in the cover's place in Now Playing: History, greyed, then "Next in queue"
+/// (songs queued by hand) and "Next from" the list playing, as on the Mac. It opens on
+/// what's next, History a scroll back up. A tap plays a song, dropping the ones before it
+/// in its part; a swipe takes it out; Clear empties "Next in queue", whose songs move by
+/// their handles (or VoiceOver's Move up and Move down) to change which plays first.
+struct NowPlayingQueue: View {
     @EnvironmentObject private var player: DjAudioEngine
     @EnvironmentObject private var store: YtmCoreStore
+    @EnvironmentObject private var client: YTMClient
 
-    private var globalHistoryItems: [QueueItem] {
-        let currentId = player.currentTrack?.video_id
-        var seen = Set<String>()
-        if let currentId { seen.insert(currentId) }
-        var out: [QueueItem] = []
-        let sessionHist = Array(player.history.suffix(10))
-        for item in sessionHist {
-            seen.insert(item.track.video_id)
-        }
-        var synced: [QueueItem] = []
-        for ev in store.recentHistory {
-            if seen.insert(ev.video_id).inserted {
-                let rec = store.tracksById[ev.video_id] ?? TrackRecordDTO(queued: ev.toTrackInput())
-                synced.append(QueueItem(rec))
-                if synced.count >= 10 { break }
-            }
-        }
-        out.append(contentsOf: synced.reversed())
-        out.append(contentsOf: sessionHist)
-        return out
-    }
+    /// The rows' heights once drawn, kept out of the view's state so measuring a row redraws
+    /// nothing; only `filler`, worked out from them, does.
+    @State private var heights = RowHeights()
+    /// Room after what's next, so its top can be scrolled to however little follows.
+    @State private var filler: CGFloat = 0
+    @State private var viewport: CGFloat = 0
+    /// Hidden until scrolled to what's next, so it never shows History first.
+    @State private var anchored = false
+    /// Where the heading opened on was last drawn, its top down the list.
+    @State private var anchorTop: (key: String, top: CGFloat)?
+    /// Asks for what's next to be scrolled to the top again, while it isn't yet.
+    @State private var anchorRequest = 0
+    @State private var drag: Reorder?
+    /// Scrolls the list while a song is held by its handle near the top or bottom.
+    @State private var edge = EdgeScroll()
+
+    private static let space = "NowPlayingQueue"
+    private static let rowInsets = EdgeInsets(top: 0, leading: 24, bottom: 0, trailing: 14)
+    private static let handleWidth: CGFloat = 40
+    /// What's next's rows counted one by one for `filler`; those after it, as the shortest.
+    private static let counted = 24
 
     var body: some View {
-        NavigationStack {
+        ScrollViewReader { proxy in
             List {
-                let hist = globalHistoryItems
-                if !hist.isEmpty {
-                    Section("History") {
-                        ForEach(hist) { item in
-                            SongRow(track: item.track, origin: item.origin)
-                                .opacity(0.78)
-                                .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
-                                .listRowSeparator(.hidden)
-                                .songRowActions(item.track.toInput(), from: item.origin) {
-                                    Haptics.tap()
-                                    player.playList([item], startAt: 0, context: .named("History"))
-                                    return nil
-                                }
-                        }
-                    }
-                }
-                if let current = player.currentItem {
-                    Section("Now Playing") {
-                        SongRow(track: current.track, origin: current.origin)
-                    }
-                }
+                history
                 if !player.upNext.isEmpty {
-                    Section {
-                        ForEach(Array(player.upNext.enumerated()), id: \.element.id) { i, item in
-                            SongRow(track: item.track, origin: item.origin)
-                                .songRowActions(item.track.toInput(), from: item.origin, remove: { player.remove(queued: i) }) {
-                                    player.jump(toQueued: i)
-                                    return nil
-                                }
-                        }
-                    } header: {
-                        HStack {
-                            Text("Next in queue")
-                            Spacer()
-                            Button("Clear") { player.clearManual() }
-                                .font(.subheadline)
-                                .textCase(nil)
-                        }
-                    }
+                    queueHeading
+                    ForEach(shownUpNext) { item in manualRow(item) }
                 }
                 if !player.nextFrom.isEmpty {
-                    Section {
-                        ForEach(Array(player.nextFrom.enumerated()), id: \.element.id) { i, item in
-                            HStack(spacing: 6) {
-                                SongRow(track: item.track, origin: item.origin)
-                                if player.isSmartPick(item.track.video_id) {
-                                    Image(systemName: "sparkles")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.pink)
-                                        .accessibilityLabel("Smart Shuffle pick")
-                                }
-                            }
-                            .songRowActions(item.track.toInput(), from: item.origin, remove: { player.remove(nextFrom: i) }) {
-                                player.jump(toNextFrom: i)
-                                return nil
-                            }
-                        }
-                    } header: {
-                        if let name = player.contextName {
-                            Text("Next from: \(name)")
-                        } else {
-                            Text("Next up")
-                        }
-                    }
+                    fromHeading
+                    ForEach(Array(player.nextFrom.enumerated()), id: \.element.id) { i, item in fromRow(item, at: i) }
                 }
+                if player.upNext.isEmpty && player.nextFrom.isEmpty {
+                    nothingNext
+                }
+                Color.clear
+                    .frame(height: filler)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .accessibilityHidden(true)
             }
             .listStyle(.plain)
-            .headerProminence(.increased)
-            .navigationTitle("Queue")
-            .navigationBarTitleDisplayMode(.inline)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 0)
+            .scrollDisabled(drag.map { $0.landing == nil } ?? false)
+            .accessibilityIdentifier("NowPlayingQueue")
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                viewport = height
+                fit()
+            }
+            .onChange(of: player.upNext.count + player.nextFrom.count) { _, _ in fit() }
+            // "Next in queue" changed under a song being dragged (one ended, say): the drag is
+            // dropped, moving nothing.
+            .onChange(of: player.upNext.map(\.id)) { _, _ in
+                if drag?.landing == nil, drag != nil { cancelDrag() }
+            }
+            // Opened, it's at the top of what's next: "Next in queue", or with none, "Next from".
+            // Asked again as the room under it grows and wherever its heading turns out to be,
+            // until the heading is at the top (`reached`), and only then shown.
+            .onChange(of: viewport > 0, initial: true) { _, ready in
+                guard ready && !anchored else { return }
+                proxy.scrollTo(anchorId, anchor: .top)
+                settle()
+            }
+            .onChange(of: filler) { _, _ in
+                if viewport > 0 && !anchored { proxy.scrollTo(anchorId, anchor: .top) }
+            }
+            .onChange(of: anchorRequest) { _, _ in
+                if !anchored { proxy.scrollTo(anchorId, anchor: .top) }
+            }
+            .onDisappear { cancelDrag() }
+            // Shown anyway should its heading never come to the top, rather than stay hidden.
+            .task {
+                try? await Task.sleep(for: .milliseconds(750))
+                if !Task.isCancelled { reveal() }
+            }
         }
-        // History's swipes are confirmed here, over the screen the sheet covers.
+        .opacity(anchored ? 1 : 0)
+        .overlay(alignment: .topLeading) { lifted }
+        .coordinateSpace(.named(Self.space))
+        .mask {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 10)
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: 22)
+            }
+        }
+        // History's swipes are confirmed here, over the queue's foot.
         .queueConfirmations()
+    }
+
+    private var anchorId: String {
+        !player.upNext.isEmpty ? "queue" : !player.nextFrom.isEmpty ? "from" : "nothing"
+    }
+
+    /// A heading drawn with its top `top` down the list.
+    private func reached(_ key: String, top: CGFloat) {
+        guard !anchored, key == anchorId else { return }
+        anchorTop = (key, top)
+        settle()
+    }
+
+    /// The heading opened on, at the top, shows the list; anywhere else, it's scrolled to again.
+    private func settle() {
+        guard !anchored, viewport > 0, let anchorTop, anchorTop.key == anchorId else { return }
+        if abs(anchorTop.top) <= 1 {
+            reveal()
+        } else {
+            anchorRequest &+= 1
+        }
+    }
+
+    private func reveal() {
+        guard !anchored else { return }
+        withAnimation(.easeOut(duration: 0.18)) { anchored = true }
+    }
+
+    // MARK: History
+
+    private struct Past: Identifiable {
+        let id: String
+        let item: QueueItem
+    }
+
+    /// Songs played before: the library's (synced from other devices too), then this
+    /// session's, the latest last, just above what's next. Ids stay the same from one redraw
+    /// to the next, so reading History keeps its place.
+    private var past: [Past] {
+        let session = Array(player.history.suffix(10))
+        var seen = Set(session.map(\.track.video_id))
+        if let current = player.currentTrack?.video_id { seen.insert(current) }
+        var synced: [Past] = []
+        var fromLibrary = true
+        #if DEBUG
+        if Demo.isOn && Demo.queueHistory { fromLibrary = false }
+        #endif
+        if fromLibrary {
+            for event in store.recentHistory where synced.count < 10 {
+                guard seen.insert(event.video_id).inserted else { continue }
+                let record = store.tracksById[event.video_id] ?? TrackRecordDTO(queued: event.toTrackInput())
+                synced.append(Past(id: "synced-\(event.id)", item: QueueItem(record)))
+            }
+        }
+        var ids = Set<String>()
+        return (synced.reversed() + session.map { Past(id: $0.id.uuidString, item: $0) }).filter { ids.insert($0.id).inserted }
+    }
+
+    @ViewBuilder private var history: some View {
+        let past = past
+        if !past.isEmpty {
+            Text("History")
+                .font(.headline)
+                .foregroundStyle(.white.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+                .heading()
+            ForEach(past) { entry in
+                SongRow(track: entry.item.track, origin: entry.item.origin)
+                    .opacity(0.5)
+                    .padding(.vertical, 5)
+                    .songRowActions(entry.item.track.toInput(), from: entry.item.origin) {
+                        Haptics.tap()
+                        player.playList([entry.item], startAt: 0, context: .named("History"))
+                        return nil
+                    }
+                    .row()
+            }
+        }
+    }
+
+    // MARK: What's next
+
+    private var queueHeading: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("Next in queue")
+                .font(.title3.bold())
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            Button("Clear") {
+                Haptics.tap()
+                // The room under what's next grows as the songs go, so the list doesn't
+                // jump back: "Next from" comes up to where "Next in queue" was.
+                withAnimation(.snappy(duration: 0.25)) {
+                    player.clearManual()
+                    fit()
+                }
+            }
+            .font(.body)
+            .foregroundStyle(.white.opacity(0.85))
+            .buttonStyle(.borderless)
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+        .measured("queue", in: heights, then: fit)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).minY } action: { reached("queue", top: $0) }
+        .background { ScrollViewFinder { [edge] list in edge.view = list }.accessibilityHidden(true) }
+        .id("queue")
+        .heading()
+    }
+
+    /// The cover of the playlist playing, where the library has it; none otherwise, rather
+    /// than a song's.
+    private var contextArt: String? {
+        guard let id = player.contextPlaylistId else { return nil }
+        return client.playlists.first { $0.id == id }?.artURL
+    }
+
+    /// "Next from", then the list's name under it, read as one: "Next from: <name>".
+    @ViewBuilder private var fromHeading: some View {
+        Group {
+            if let name = player.contextName {
+                HStack(spacing: 10) {
+                    if let art = contextArt {
+                        ArtworkView(url: art, placeholder: "music.note", size: 36, corner: 5)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Next from")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.6))
+                        Text(verbatim: name)
+                            .font(.headline)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text("Next from: \(name)"))
+            } else {
+                Text("Next up")
+                    .font(.title3.bold())
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .accessibilityAddTraits([.isHeader, .isStaticText])
+        .padding(.top, 16)
+        .padding(.bottom, 6)
+        .measured("from", in: heights, then: fit)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).minY } action: { reached("from", top: $0) }
+        .id("from")
+        .heading()
+    }
+
+    private var nothingNext: some View {
+        VStack(spacing: 4) {
+            Text("Nothing up next")
+                .font(.headline)
+            Text("Play next and Add to queue put songs here.")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.6))
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .accessibilityElement(children: .combine)
+        .measured("nothing", in: heights, then: fit)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).minY } action: { reached("nothing", top: $0) }
+        .id("nothing")
+        .heading()
+    }
+
+    /// A song queued by hand, with its handle at the trailing edge. While it's dragged, the
+    /// row keeps its place empty and the song follows the finger over the list (`lifted`).
+    private func manualRow(_ item: QueueItem) -> some View {
+        let song = item.track.toInput()
+        return face(item)
+            .songRowActions(song, from: item.origin, remove: {
+                player.unqueue(item.id)
+                fit()
+            }) {
+                if let i = player.upNext.firstIndex(where: { $0.id == item.id }) { player.jump(toQueued: i) }
+                return nil
+            }
+            .overlay(alignment: .trailing) { handle(item, title: store.displayTitle(for: song)) }
+            .opacity(drag?.id == item.id ? 0 : 1)
+            .measured(item.id.uuidString, in: heights, then: fit)
+            .row()
+    }
+
+    /// A manual row's song and the room its handle takes.
+    private func face(_ item: QueueItem) -> some View {
+        SongRow(track: item.track, origin: item.origin)
+            .padding(.vertical, 5)
+            .padding(.trailing, Self.handleWidth - 10)
+    }
+
+    private var grip: some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.body.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.6))
+            .frame(width: Self.handleWidth)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+    }
+
+    private func handle(_ item: QueueItem, title: String) -> some View {
+        let index = player.upNext.firstIndex { $0.id == item.id }
+        return grip
+            .reorderDrag(in: Self.space) { phase, y, grab in reorder(item, phase, y: y, grab: grab) }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text("Reorder \(title)"))
+            .accessibilityIdentifier("Reorder \(title)")
+            .accessibilityHint(Text("Drag to change when it plays."))
+            .accessibilityActions {
+                if let index, index > 0 {
+                    Button("Move up") { player.move(queued: index, to: index - 1) }
+                }
+                if let index, index < player.upNext.count - 1 {
+                    Button("Move down") { player.move(queued: index, to: index + 1) }
+                }
+            }
+    }
+
+    private func fromRow(_ item: QueueItem, at index: Int) -> some View {
+        HStack(spacing: 6) {
+            SongRow(track: item.track, origin: item.origin)
+            if player.isSmartPick(item.track.video_id) {
+                Image(systemName: "sparkles")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.pink)
+                    .accessibilityLabel("Smart Shuffle pick")
+            }
+        }
+        .padding(.vertical, 5)
+        .songRowActions(item.track.toInput(), from: item.origin, remove: {
+            if let i = player.nextFrom.firstIndex(where: { $0.id == item.id }) { player.remove(nextFrom: i) }
+        }) {
+            if let i = player.nextFrom.firstIndex(where: { $0.id == item.id }) { player.jump(toNextFrom: i) }
+            return nil
+        }
+        .measured(item.id.uuidString, in: heights, then: index < Self.counted ? fit : nil)
+        .row()
+    }
+
+    /// What's next's height, row by row as far as `counted` (headings too), the rest as the
+    /// shortest row; the room under it is what the list's height leaves.
+    private func fit() {
+        var keys: [String] = []
+        var rows = 0
+        if !player.upNext.isEmpty {
+            keys.append("queue")
+            keys += player.upNext.map(\.id.uuidString)
+            rows += player.upNext.count
+        }
+        if !player.nextFrom.isEmpty {
+            keys.append("from")
+            keys += player.nextFrom.prefix(Self.counted).map(\.id.uuidString)
+            rows += player.nextFrom.count
+        }
+        if keys.isEmpty { keys = ["nothing"] }
+        var total: CGFloat = 0
+        var shortest: CGFloat?
+        var counted = 0
+        for key in keys {
+            guard let height = heights[key] else { continue }
+            total += height
+            if !["queue", "from", "nothing"].contains(key) {
+                counted += 1
+                shortest = min(shortest ?? height, height)
+            }
+        }
+        // Rows not yet drawn count as the shortest drawn, or nothing before any is: the
+        // room comes out too large rather than too small, so the top can always be reached.
+        total += CGFloat(rows - counted) * (shortest ?? 0)
+        let room = max(0, viewport - total)
+        if abs(room - filler) > 0.5 { filler = room }
+    }
+
+    // MARK: Reordering
+
+    /// A song queued by hand being dragged by its handle, in `space`.
+    private struct Reorder {
+        let id: QueueItem.ID
+        let height: CGFloat
+        let startY: CGFloat
+        /// Its row's top when it was picked up.
+        let rowTop: CGFloat
+        /// How far it can go up (negative) and down, staying within "Next in queue".
+        let reach: ClosedRange<CGFloat>
+        /// "Next in queue"'s first row's top, and its rows' height.
+        let sectionTop: CGFloat
+        let span: CGFloat
+        var y: CGFloat
+        /// How far the list has scrolled under it since (`EdgeScroll`).
+        var scrolled: CGFloat = 0
+        /// "Next in queue" when it was picked up: changed since, letting go moves nothing.
+        let order: [QueueItem.ID]
+        /// Its place in "Next in queue" were it let go now.
+        var to: Int
+        /// Let go, the top of the row it's settling into.
+        var landing: CGFloat?
+
+        /// How far it has gone down the list, scrolling too, staying within "Next in queue".
+        var shift: CGFloat { min(max(y - startY + scrolled, reach.lowerBound), reach.upperBound) }
+        /// Its top on screen.
+        var top: CGFloat { landing ?? rowTop + shift - scrolled }
+    }
+
+    /// "Next in queue" as it's drawn: the song being dragged in the place it would go.
+    private var shownUpNext: [QueueItem] {
+        var items = player.upNext
+        guard let drag, let i = items.firstIndex(where: { $0.id == drag.id }) else { return items }
+        let moving = items.remove(at: i)
+        items.insert(moving, at: min(drag.to, items.count))
+        return items
+    }
+
+    private func height(of item: QueueItem) -> CGFloat {
+        heights[item.id.uuidString] ?? 58
+    }
+
+    private func reorder(_ item: QueueItem, _ phase: ReorderPhase, y: CGFloat, grab: CGFloat?) {
+        switch phase {
+        case .began:
+            guard drag?.landing != nil || drag == nil,
+                  let from = player.upNext.firstIndex(where: { $0.id == item.id }) else { return }
+            let sizes = player.upNext.map(height(of:))
+            let above = sizes[..<from].reduce(0, +)
+            let height = sizes[from]
+            let rowTop = y - min(max(grab ?? height / 2, 0), height)
+            let span = sizes.reduce(0, +)
+            Haptics.soft()
+            drag = Reorder(id: item.id, height: height, startY: y, rowTop: rowTop,
+                           reach: -above...(span - above - height),
+                           sectionTop: rowTop - above, span: span, y: y,
+                           order: player.upNext.map(\.id), to: from)
+            edge.step = { delta in scrolled(by: delta) }
+        case .moved:
+            guard var moving = drag, moving.id == item.id, moving.landing == nil else { return }
+            moving.y = y
+            drag = moving
+            retarget(moving)
+            edge.run(edgeSpeed(moving))
+        case .ended:
+            guard let moving = drag, moving.id == item.id, moving.landing == nil else { return }
+            stopScrolling()
+            guard player.upNext.map(\.id) == moving.order else { return cancelDrag() }
+            if let from = player.upNext.firstIndex(where: { $0.id == moving.id }), from != moving.to {
+                player.move(queued: from, to: moving.to)
+                Haptics.soft()
+            }
+            // Into its row's place, then the row shows it again.
+            let before = player.upNext.prefix { $0.id != moving.id }
+            let landing = moving.sectionTop - moving.scrolled + before.map(height(of:)).reduce(0, +)
+            withAnimation(.snappy(duration: 0.2)) {
+                drag?.landing = landing
+            } completion: {
+                if drag?.id == moving.id, drag?.landing != nil { drag = nil }
+            }
+        }
+    }
+
+    /// The drag over: the list stops scrolling for it, and lets go of what it held.
+    private func stopScrolling() {
+        edge.stop()
+        edge.step = nil
+    }
+
+    /// The drag dropped where it was picked up, moving nothing.
+    private func cancelDrag() {
+        stopScrolling()
+        drag = nil
+    }
+
+    /// The place the dragged song would go now, shown by the rows making room for it.
+    private func retarget(_ moving: Reorder) {
+        let to = place(of: moving)
+        if to != moving.to {
+            Haptics.selection()
+            withAnimation(.snappy(duration: 0.22)) { drag?.to = to }
+        }
+    }
+
+    /// The list scrolled `delta` under the song held near its edge: the song stays under
+    /// the finger, so it has gone that much further through "Next in queue".
+    private func scrolled(by delta: CGFloat) {
+        guard var moving = drag, moving.landing == nil else { return stopScrolling() }
+        moving.scrolled += delta
+        drag = moving
+        retarget(moving)
+        edge.run(edgeSpeed(moving))
+    }
+
+    /// How fast the list scrolls under the song held, in points a second (up negative): held
+    /// near the top or bottom, having been moved that way, faster the nearer the edge; none
+    /// once the rest of "Next in queue" that way is in view or it's in its first or last place.
+    private func edgeSpeed(_ moving: Reorder) -> CGFloat {
+        guard moving.landing == nil, viewport > 0 else { return 0 }
+        let zone = min(64, viewport / 4)
+        let gone = moving.y - moving.startY + moving.scrolled
+        let sectionTop = moving.sectionTop - moving.scrolled
+        func speed(_ depth: CGFloat) -> CGFloat {
+            let depth = min(max(depth, 0), 1)
+            return 80 + 620 * depth * depth
+        }
+        // The list's top fades over 10 points, its bottom over 22.
+        if moving.y < zone, moving.y < moving.startY - 4, gone > moving.reach.lowerBound, sectionTop < 10 {
+            return -speed((zone - moving.y) / zone)
+        }
+        if moving.y > viewport - zone, moving.y > moving.startY + 4, gone < moving.reach.upperBound,
+           sectionTop + moving.span > viewport - 22 {
+            return speed((moving.y - (viewport - zone)) / zone)
+        }
+        return 0
+    }
+
+    /// Where the dragged song would go: past each row whose middle it has crossed, its top
+    /// going up or its bottom going down.
+    private func place(of moving: Reorder) -> Int {
+        let items = player.upNext
+        guard let from = items.firstIndex(where: { $0.id == moving.id }) else { return moving.to }
+        let sizes = items.map(height(of:))
+        var tops: [CGFloat] = []
+        var y: CGFloat = 0
+        for size in sizes {
+            tops.append(y)
+            y += size
+        }
+        let top = tops[from] + moving.shift
+        let bottom = top + sizes[from]
+        var to = from
+        var j = from - 1
+        while j >= 0, top < tops[j] + sizes[j] / 2 {
+            to = j
+            j -= 1
+        }
+        j = from + 1
+        while j < items.count, bottom > tops[j] + sizes[j] / 2 {
+            to = j
+            j += 1
+        }
+        return to
+    }
+
+    /// The song being dragged, lifted over the list under the finger.
+    @ViewBuilder private var lifted: some View {
+        if let drag, let item = player.upNext.first(where: { $0.id == drag.id }) {
+            face(item)
+                .overlay(alignment: .trailing) { grip }
+                .padding(Self.rowInsets)
+                .frame(maxWidth: .infinity)
+                .frame(height: drag.height)
+                .background {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(.white.opacity(0.14))
+                        .padding(.horizontal, 10)
+                        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                }
+                .scaleEffect(drag.landing == nil ? 1.03 : 1)
+                .offset(y: drag.top)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Heights by row, written as rows are drawn without redrawing anything.
+private final class RowHeights {
+    private var values: [String: CGFloat] = [:]
+
+    subscript(key: String) -> CGFloat? {
+        get { values[key] }
+        set { values[key] = newValue }
+    }
+}
+
+private enum ReorderPhase { case began, moved, ended }
+
+/// Scrolls the queue's list frame by frame at the speed asked for, within its content,
+/// telling `step` how far each frame went: a song held by its handle near the list's edge
+/// moves on through the songs out of view without being let go.
+@MainActor
+private final class EdgeScroll: NSObject {
+    weak var view: UIScrollView?
+    var step: ((CGFloat) -> Void)?
+    private var link: CADisplayLink?
+    /// Points a second, up negative.
+    private var speed: CGFloat = 0
+
+    func run(_ speed: CGFloat) {
+        guard speed != 0, view != nil else { return stop() }
+        self.speed = speed
+        guard link == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        speed = 0
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        guard let view, speed != 0 else { return stop() }
+        let frame = min(max(link.targetTimestamp - link.timestamp, 0), 1.0 / 30)
+        let inset = view.adjustedContentInset
+        let lowest = -inset.top
+        let highest = max(lowest, view.contentSize.height - view.bounds.height + inset.bottom)
+        let from = view.contentOffset.y
+        let to = min(max(from + speed * CGFloat(frame), lowest), highest)
+        guard abs(to - from) > 0.01 else { return }
+        view.contentOffset.y = to
+        step?(to - from)
+    }
+}
+
+/// Finds the list it's drawn in, for `EdgeScroll`: the collection view a SwiftUI list is.
+private struct ScrollViewFinder: UIViewRepresentable {
+    let found: (UIScrollView) -> Void
+
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.isUserInteractionEnabled = false
+        probe.found = found
+        return probe
+    }
+
+    func updateUIView(_ probe: Probe, context: Context) { probe.found = found }
+
+    final class Probe: UIView {
+        var found: ((UIScrollView) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            var nearest: UIScrollView?
+            var view = superview
+            while let current = view {
+                if let list = current as? UICollectionView {
+                    found?(list)
+                    return
+                }
+                if nearest == nil, let scroll = current as? UIScrollView { nearest = scroll }
+                view = current.superview
+            }
+            if let nearest { found?(nearest) }
+        }
+    }
+}
+
+private extension View {
+    /// A row of the queue: edge to edge over Now Playing's colour.
+    func row() -> some View {
+        listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 0, trailing: 14))
+            .listRowBackground(Color.clear)
+            .listRowSeparatorTint(.white.opacity(0.12))
+    }
+
+    /// A heading of the queue's: a row with no line under it.
+    func heading() -> some View {
+        row().listRowSeparator(.hidden)
+    }
+
+    /// Notes the row's height under `key`; `then` runs when it changes.
+    func measured(_ key: String, in heights: RowHeights, then changed: (() -> Void)?) -> some View {
+        onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            guard heights[key] != height else { return }
+            heights[key] = height
+            changed?()
+        }
+    }
+
+    /// The handle's drag: `track` gets each phase with the finger's height in `space` and, as
+    /// it begins, how far down the handle it is (nil where that isn't known).
+    @ViewBuilder
+    func reorderDrag(in space: String, _ track: @escaping (ReorderPhase, CGFloat, CGFloat?) -> Void) -> some View {
+        if #available(iOS 18.0, *) {
+            gesture(HandlePress(space: space, track: track))
+        } else {
+            modifier(HandleDrag(space: space, track: track))
+        }
+    }
+}
+
+/// The handle's drag before iOS 18. A drag cancelled ends too: `onEnded` doesn't hear
+/// that, but `dragging` going back does.
+private struct HandleDrag: ViewModifier {
+    let space: String
+    let track: (ReorderPhase, CGFloat, CGFloat?) -> Void
+    @GestureState private var dragging = false
+
+    func body(content: Content) -> some View {
+        content
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named(space))
+                    .updating($dragging) { _, on, _ in on = true }
+                    .onChanged { value in
+                        track(.began, value.startLocation.y, nil)
+                        track(.moved, value.location.y, nil)
+                    }
+                    .onEnded { value in track(.ended, value.location.y, nil) }
+            )
+            .onChange(of: dragging) { _, on in
+                if !on { track(.ended, 0, nil) }
+            }
+    }
+}
+
+/// A press on a queue row's handle, taking the touch from the moment it lands: the list
+/// doesn't scroll, the row neither swipes nor plays, and its menu doesn't open, so the song
+/// moves straight away under the finger.
+@available(iOS 18.0, *)
+private struct HandlePress: UIGestureRecognizerRepresentable {
+    let space: String
+    let track: (ReorderPhase, CGFloat, CGFloat?) -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
+        let press = UILongPressGestureRecognizer()
+        press.minimumPressDuration = 0
+        press.allowableMovement = .greatestFiniteMagnitude
+        press.delegate = context.coordinator
+        return press
+    }
+
+    func handleUIGestureRecognizerAction(_ press: UILongPressGestureRecognizer, context: Context) {
+        let y = context.converter.location(in: .named(space)).y
+        switch press.state {
+        case .began: track(.began, y, context.converter.localLocation.y)
+        case .changed: track(.moved, y, nil)
+        case .ended, .cancelled: track(.ended, y, nil)
+        default: break
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        /// Everything else on the handle (the list's scroll, the row's swipe, tap and menu,
+        /// Now Playing's drag down) waits for this, which begins at once.
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            true
+        }
     }
 }

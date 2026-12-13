@@ -1404,8 +1404,15 @@ struct QueueSnapshotDTO: Decodable {
     /// "Next from": the rest of the list playing.
     let auto: [TrackInputDTO]
     let context_name: String?
+    /// The list playing, read loosely: a kind this doesn't know mustn't lose the queue.
+    let context: Context?
     let shuffle: Bool
     let needs_choice: Bool
+
+    struct Context: Decodable {
+        let id: String
+        let kind: String
+    }
     /// Where in `manual` the next Play next goes: after the ones since the song changed.
     let play_next_cursor: Int?
 }
@@ -1487,6 +1494,8 @@ final class YtmQueue {
     func jumpToAuto(_ index: Int) -> Bool { decode(TrackInputDTO.self, ytm_core_queue_jump_to_auto_json(raw, index)) != nil }
     func removeManual(_ index: Int) { _ = ytm_core_queue_remove_manual(raw, index) }
     func removeAuto(_ index: Int) { _ = ytm_core_queue_remove_auto(raw, index) }
+    /// Moves the song at `from` in "Next in queue" to `to`, its place once moved.
+    func moveManual(_ from: Int, _ to: Int) -> Bool { ytm_core_queue_move_manual(raw, from, to) }
     func clearManual() { _ = ytm_core_queue_clear_manual(raw) }
     func setShuffle(_ on: Bool) { _ = ytm_core_queue_set_shuffle(raw, on) }
     /// 0 off, 1 all, 2 one.
