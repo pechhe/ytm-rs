@@ -1406,6 +1406,8 @@ struct QueueSnapshotDTO: Decodable {
     let context_name: String?
     let shuffle: Bool
     let needs_choice: Bool
+    /// Where in `manual` the next Play next goes: after the ones since the song changed.
+    let play_next_cursor: Int?
 }
 
 /// What a song picked from a list did.

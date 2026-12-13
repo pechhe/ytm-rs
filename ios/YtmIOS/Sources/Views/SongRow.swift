@@ -147,7 +147,7 @@ private struct SongRowActions: ViewModifier {
             } message: { pending in
                 Text("What should “\(pending.item.track.title)” do?")
             }
-            .modifier(QueueSwipes(remove: remove, playNext: playNext, addToQueue: addToQueue))
+            .modifier(QueueSwipes(remove: remove, playNext: playNext, addToQueue: addToQueue, queue: queue))
             .contextMenu {
                 SongMenuItems(track: song, origin: origin)
             } preview: {
@@ -162,7 +162,6 @@ private struct SongRowActions: ViewModifier {
     /// Plays the song, or asks what it should do while songs are queued.
     private func pick() {
         SwipedToQueue.flush()
-        OpenSwipe.close(except: nil)
         pending = play()
     }
 
@@ -177,6 +176,18 @@ private struct SongRowActions: ViewModifier {
             player.addToQueue(rec, from: origin)
         }
     }
+
+    /// Plays the song next (`next`) or adds it to the queue, and says so above the player,
+    /// with Undo for the entry it became. What it acts on is taken as the row draws: a swipe
+    /// let go is queued a moment later, when the row may already be gone.
+    private var queue: (_ next: Bool) -> Void {
+        let (store, player, song, origin) = (store, player, song, origin)
+        return { next in
+            guard let rec = store.ensureRecord(for: song) else { return }
+            let entry = next ? player.playNext(rec, from: origin) : player.addToQueue(rec, from: origin)
+            QueueConfirmation.shared.show(next: next, title: store.displayTitle(for: song), entry: entry)
+        }
+    }
 }
 
 /// A song row's swipes: from its leading edge to play it next, from its trailing edge to add
@@ -185,6 +196,8 @@ private struct QueueSwipes: ViewModifier {
     let remove: (() -> Void)?
     let playNext: () -> Void
     let addToQueue: () -> Void
+    /// Plays it next (true) or adds it to the queue, confirmed above the player.
+    let queue: (_ next: Bool) -> Void
 
     @ViewBuilder func body(content: Content) -> some View {
         if let remove {
@@ -194,7 +207,7 @@ private struct QueueSwipes: ViewModifier {
                     Button(role: .destructive, action: remove) { Label("Remove from queue", systemImage: "trash") }
                 }
         } else if #available(iOS 18.0, *) {
-            content.modifier(QueueSwipe(playNext: playNext, addToQueue: addToQueue))
+            content.modifier(QueueSwipe(queue: queue))
         } else {
             content
                 .swipeActions(edge: .leading, allowsFullSwipe: true) { playNextButton }
@@ -213,65 +226,52 @@ private struct QueueSwipes: ViewModifier {
 
 /// A song swiped along its row, under the finger. Let go once the finger has gone
 /// `commitDistance`, it's played next (swiped from the leading edge) or added to the queue
-/// (from the trailing edge); a shorter but deliberate drag leaves it open on its button, and
-/// a brush, or a flick back, closes it. The system's row swipes leave a song open on its
+/// (from the trailing edge): the row settles a little way out with a tick where its icon
+/// was, holds there a moment, and slides home. Let go short of that, or the swipe cut off,
+/// and it slides home with nothing done. The system's row swipes leave a song open on its
 /// button a long way across, so this tracks a sideways pan itself, in place of the row's own.
 @available(iOS 18.0, *)
 private struct QueueSwipe: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
-    let playNext: () -> Void
-    let addToQueue: () -> Void
+    let queue: (_ next: Bool) -> Void
 
-    /// How far the row shows moved towards its trailing edge (negative: towards its leading).
-    @State private var offset: CGFloat = 0
-    /// Where the row was when this drag began: home, open on its button, or on its way.
-    @State private var start: CGFloat = 0
-    @State private var dragging = false
-    /// Pulled out past `commitDistance` in this swipe, from short of it: letting go now plays
-    /// it next or queues it. Kept on the way home, so its icon stays grown rather than
-    /// shrinking as it goes; a row grabbed again on its way home, still past it, isn't armed.
-    @State private var armed = false
-    /// Where on screen the row came to rest open, to close it once scrolled away from there.
-    @State private var restingAt: CGFloat?
+    /// Where the finger has the row, towards its trailing edge (negative: its leading).
+    @State private var follow: CGFloat = 0
+    /// Where the row is easing on its own, added to `follow`: out to rest, home, or, grabbed
+    /// again on its way, back under the finger.
+    @State private var glide: CGFloat = 0
+    /// The side this swipe has the finger past `commitDistance` on (true: leading), so
+    /// letting go now queues it.
+    @State private var armed: Bool?
+    /// Let go armed: its icon is a tick until the row is home.
+    @State private var done = false
     @State private var settling: Settling?
 
     private static let commitDistance: CGFloat = 60
-    /// Let go short of this, the row closes; past it, it rests open on its button.
-    private static let openDistance: CGFloat = 40
-    private static let buttonWidth: CGFloat = 50
-    /// How far past `commitDistance` the row can be pulled, however far the finger goes.
-    private static let give: CGFloat = 28
-    /// How far a button reaches past the row, to the screen's edge in a list that insets it.
+    /// Where a row let go armed rests while its tick shows.
+    private static let restDistance: CGFloat = 84
+    /// The row follows the finger this far, then gives less and less, up to `give` more.
+    private static let free: CGFloat = 120
+    private static let give: CGFloat = 50
+    /// How far a panel reaches past the row, to the screen's edge in a list that insets it.
     private static let bleed: CGFloat = 40
-    /// Each button's width: wide enough to fill the gap at the row's furthest.
-    private static let stripWidth: CGFloat = bleed + commitDistance + give + 12
+    /// Each panel's width: wide enough to fill the gap at the row's furthest.
+    private static let stripWidth: CGFloat = bleed + free + give + 12
+
+    private var offset: CGFloat { follow + glide }
 
     func body(content: Content) -> some View {
-        let resting = !dragging && abs(offset) == Self.buttonWidth
         content
-            .accessibilityAction(named: "Play next") { SwipedToQueue.flush(); playNext() }
-            .accessibilityAction(named: "Add to queue") { SwipedToQueue.flush(); addToQueue() }
-            // A tap on a row left open closes it rather than playing the song, and scrolling
-            // closes it too.
-            .overlay {
-                if resting {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture(perform: close)
-                        .accessibilityHidden(true)
-                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { y in
-                            if let restingAt { if abs(y - restingAt) > 1 { close() } } else { restingAt = y }
-                        }
-                }
-            }
+            .accessibilityAction(named: "Play next") { SwipedToQueue.flush(); queue(true) }
+            .accessibilityAction(named: "Add to queue") { SwipedToQueue.flush(); queue(false) }
             .offset(x: offset)
-            // Both buttons are always there, moved rather than resized or added, so a swipe
+            // Both panels are always there, moved rather than resized or added, so a swipe
             // changes nothing but where things are drawn.
             .background {
                 ZStack {
-                    button(leading: true, resting: resting)
-                    button(leading: false, resting: resting)
+                    panel(leading: true)
+                    panel(leading: false)
                 }
                 .clipped()
                 .padding(.horizontal, -Self.bleed)
@@ -280,41 +280,46 @@ private struct QueueSwipe: ViewModifier {
             .gesture(SidewaysPan(track: track))
             .onDisappear {
                 SwipedToQueue.flush()
-                OpenSwipe.forget(settling)
-                guard offset != 0 else { return }
                 settling?.stop()
-                dragging = false
-                armed = false
-                restingAt = nil
-                offset = 0
+                rest()
             }
     }
 
-    private func button(leading: Bool, resting: Bool) -> some View {
+    /// The panel in the gap the row leaves: tinted while the swipe is short, filled once
+    /// letting go would queue the song. Its icon stays where it is on the row, uncovered as
+    /// the row moves, and in the middle of the gap once the row's at `restDistance`.
+    private func panel(leading: Bool) -> some View {
         let shown = leading ? max(offset, 0) : max(-offset, 0)
-        let width = Self.stripWidth
+        let color: Color = leading ? .indigo : .orange
+        let full = done || armed == leading
+        let progress = min(1, shown / Self.commitDistance)
         // Its inner edge meets the row's. Faded in over the first few points, since in a list
         // that insets its rows it shows in the inset from the start.
-        let place = Self.bleed + shown - width
-        let grown = armed && shown > 0
-        // Centred in the gap while it opens, then riding along with the row.
-        let icon = (Self.buttonWidth - min(shown, Self.buttonWidth)) / 2
-        return (leading ? Color.indigo : Color.orange)
-            .frame(width: width)
+        let place = Self.bleed + shown - Self.stripWidth
+        return (full ? color : color.opacity(0.2))
+            .animation(.easeOut(duration: 0.14), value: full)
+            .frame(width: Self.stripWidth)
             .overlay(alignment: leading ? .trailing : .leading) {
-                Image(systemName: leading ? "text.insert" : "text.badge.plus")
-                    .font(.title3)
-                    .foregroundStyle(.white)
-                    .scaleEffect(grown ? 1.2 : 1)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: grown)
-                    .frame(width: Self.buttonWidth)
-                    .offset(x: leading ? icon : -icon)
-                    .opacity(min(1, max(0, (shown - 14) / 22)))
+                // On success the action's icon goes at once and the tick comes up in its
+                // place, rather than one symbol morphing into the other.
+                ZStack {
+                    Image(systemName: leading ? "text.insert" : "text.badge.plus")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(full ? Color.white : color)
+                        .animation(.easeOut(duration: 0.14), value: full)
+                        .scaleEffect(0.82 + 0.18 * progress)
+                        .opacity(done ? 0 : 0.45 + 0.55 * progress)
+                    Image(systemName: "checkmark")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .scaleEffect(done || reduceMotion ? 1 : 0.7)
+                        .opacity(done ? 1 : 0)
+                        .animation(done ? .easeOut(duration: 0.12) : nil, value: done)
+                }
+                .frame(width: Self.restDistance)
+                .offset(x: leading ? Self.restDistance - shown : shown - Self.restDistance)
             }
-            .contentShape(Rectangle())
-            .onTapGesture { commit(leading) }
-            // Only while it rests open, not on its way home after a tap.
-            .allowsHitTesting(resting && shown > 0)
+            .clipped()
             .offset(x: leading ? place : -place)
             .opacity(min(1, shown / 18))
             .frame(maxWidth: .infinity, alignment: leading ? .leading : .trailing)
@@ -322,151 +327,164 @@ private struct QueueSwipe: ViewModifier {
 
     /// `dx` and `vx` are along the screen, left to right.
     private func track(_ state: UIGestureRecognizer.State, dx: CGFloat, vx: CGFloat) {
-        let flip: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
-        let reach = start + dx * flip
+        let reach = dx * (layoutDirection == .rightToLeft ? -1 : 1)
         switch state {
         case .began:
-            settling?.stop()
+            // A swipe let go and still on its way out is queued now, before this one.
             SwipedToQueue.flush()
-            OpenSwipe.close(except: settling)
-            armed = false
-            restingAt = nil
-            start = offset
-            dragging = true
-            move(to: offset + dx * flip)
+            done = false
+            armed = nil
+            // Grabbed on its way, the row eases back under the finger rather than jumping
+            // there, and this swipe counts from where the finger starts.
+            handOff()
+            if glide != 0 { settle(to: 0, duration: 0.16) }
+            move(reach)
         case .changed:
-            move(to: reach)
+            move(reach)
         case .ended:
             // The last sample can carry the end of a short swipe.
-            move(to: reach)
-            dragging = false
-            release(reach: reach, velocity: vx * flip)
+            move(reach)
+            release()
         default:
-            dragging = false
-            settle(at: 0)
+            armed = nil
+            home()
         }
     }
 
-    /// Follows the finger to `commitDistance`, then gives less and less, up to `give` more.
-    private func move(to reach: CGFloat) {
-        let past = Self.commitDistance
+    /// Follows the finger to `free`, then gives less and less, up to `give` more.
+    private func move(_ reach: CGFloat) {
         let distance = abs(reach)
-        let shown = distance <= past ? distance : past + Self.give * (1 - exp(-(distance - past) / Self.give))
-        let x = reach < 0 ? -shown : shown
-        let fromShort = abs(offset) < past || (x > 0) != (offset > 0)
-        offset = x
-        if shown < past {
-            armed = false
-        } else if fromShort, !armed {
-            armed = true
-            Haptics.soft()
+        let shown = distance <= Self.free ? distance
+            : Self.free + Self.give * (1 - exp(-(distance - Self.free) * 0.3 / Self.give))
+        follow = reach < 0 ? -shown : shown
+        let side: Bool? = distance >= Self.commitDistance ? reach > 0 : nil
+        if side != armed {
+            armed = side
+            if side != nil { Haptics.soft() }
         }
     }
 
-    private func release(reach: CGFloat, velocity: CGFloat) {
-        let distance = abs(reach)
-        if armed {
-            commit(reach > 0)
-        } else if distance < Self.openDistance || distance >= Self.commitDistance
-                    || (reach * velocity < 0 && abs(velocity) > 500) {
-            settle(at: 0)
-        } else {
-            settle(at: reach > 0 ? Self.buttonWidth : -Self.buttonWidth)
-            if let settling { OpenSwipe.remember(settling, close: close) }
+    private func release() {
+        guard let leading = armed else { return home() }
+        done = true
+        SwipedToQueue.add { queue(leading) }
+        let hold = reduceMotion ? 0.8 : 0.56
+        handOff()
+        settle(to: leading ? Self.restDistance : -Self.restDistance, duration: reduceMotion ? 0.12 : 0.22) {
+            // Queued once the row is still: the change redraws much of the screen, which
+            // would stall the row on its way.
+            SwipedToQueue.flush()
+            settle(to: 0, duration: reduceMotion ? 0.12 : 0.32, after: hold, curve: .inOut, then: rest)
         }
     }
 
-    private func commit(_ leading: Bool) {
-        SwipedToQueue.add(leading ? playNext : addToQueue)
-        close()
+    private func home() {
+        handOff()
+        settle(to: 0, duration: reduceMotion ? 0.12 : 0.24, then: rest)
     }
 
-    private func close() {
-        OpenSwipe.forget(settling)
-        restingAt = nil
-        settle(at: 0)
+    /// Where the row is, all of it to `glide`, which `settle` moves.
+    private func handOff() {
+        settling?.stop()
+        let at = offset
+        follow = 0
+        glide = at
+    }
+
+    private func rest() {
+        follow = 0
+        glide = 0
+        armed = nil
+        done = false
     }
 
     /// Moves the row a frame at a time rather than by animation: in a `List`, a redraw of the
     /// row from elsewhere in the same moment drops its animation, and it jumps home.
-    private func settle(at x: CGFloat) {
+    private func settle(to x: CGFloat, duration: CFTimeInterval, after delay: TimeInterval = 0,
+                        curve: Settling.Curve = .out, then done: (() -> Void)? = nil) {
         let settling = settling ?? Settling()
         if self.settling == nil { self.settling = settling }
-        settling.run(from: offset, to: x, duration: reduceMotion ? 0.12 : 0.19) { value in
-            offset = value
-            guard value == 0, !dragging else { return }
-            armed = false
-            SwipedToQueue.flush()
-        }
+        settling.run(from: glide, to: x, duration: duration, after: delay, curve: curve,
+                     step: { glide = $0 }, then: done)
     }
 }
 
-/// A value easing from one place to another over a duration, one display frame at a time:
-/// quick at first without a kick, and no long creep at the end.
+/// A value easing from one place to another over a duration, one display frame at a time,
+/// after an optional wait.
 @MainActor
 private final class Settling: NSObject {
+    enum Curve {
+        /// Quick at first, without a long creep at the end: for what's already moving.
+        case out
+        /// Gently away and gently in: for what starts still.
+        case inOut
+    }
+
     private var link: CADisplayLink?
+    private var wait: Task<Void, Never>?
     private var from: CGFloat = 0
     private var to: CGFloat = 0
     private var duration: CFTimeInterval = 0
-    /// The first frame's time, so a busy moment after letting go delays the start rather than
-    /// skipping it.
+    private var curve = Curve.out
+    /// The first frame's time, so a busy moment delays the start rather than skipping it.
     private var began: CFTimeInterval?
     private var step: ((CGFloat) -> Void)?
+    private var done: (() -> Void)?
 
-    func run(from: CGFloat, to: CGFloat, duration: CFTimeInterval, step: @escaping (CGFloat) -> Void) {
+    func run(from: CGFloat, to: CGFloat, duration: CFTimeInterval, after delay: TimeInterval = 0,
+             curve: Curve = .out, step: @escaping (CGFloat) -> Void, then done: (() -> Void)? = nil) {
         stop()
-        guard from != to else { return step(to) }
-        (self.from, self.to, self.duration, self.step, began) = (from, to, duration, step, nil)
+        (self.from, self.to, self.duration, self.curve, self.step, self.done, began) = (from, to, duration, curve, step, done, nil)
+        guard delay > 0 else { return start() }
+        wait = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.start()
+        }
+    }
+
+    func stop() {
+        wait?.cancel()
+        wait = nil
+        link?.invalidate()
+        link = nil
+        step = nil
+        done = nil
+    }
+
+    private func start() {
+        wait = nil
+        guard from != to, duration > 0 else { return finish() }
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.link = link
     }
 
-    func stop() {
-        link?.invalidate()
-        link = nil
-        step = nil
+    /// Lands on `to`, then says so; what it's told then can run it again.
+    private func finish() {
+        let (step, done, to) = (step, done, to)
+        stop()
+        step?(to)
+        done?()
     }
 
     @objc private func tick(_ link: CADisplayLink) {
         let began = began ?? link.timestamp
         self.began = began
         let t = min(1, (link.targetTimestamp - began) / duration)
-        let eased = sin(t * .pi / 2)
-        let step = step
-        if t >= 1 { stop() }
-        step?(t >= 1 ? to : from + (to - from) * eased)
+        guard t < 1 else { return finish() }
+        let eased = switch curve {
+        case .out: 1 - pow(1 - t, 3)
+        case .inOut: t < 0.5 ? 4 * t * t * t : 1 - pow(2 - 2 * t, 3) / 2
+        }
+        step?(from + (to - from) * eased)
     }
 }
 
-/// The one song row resting open on its swipe button, by the row's `Settling`: it closes
-/// when another row is swiped or played.
-@MainActor
-private enum OpenSwipe {
-    private static var open: (row: ObjectIdentifier, close: () -> Void)?
-
-    static func remember(_ row: Settling, close: @escaping () -> Void) {
-        open = (ObjectIdentifier(row), close)
-    }
-
-    /// Forgets `row` if it's the one open, leaving another row's open state alone.
-    static func forget(_ row: Settling?) {
-        if let row, open?.row == ObjectIdentifier(row) { open = nil }
-    }
-
-    /// Closes the row open, unless it's `row`.
-    static func close(except row: Settling?) {
-        guard let closing = open, row.map(ObjectIdentifier.init) != closing.row else { return forget(row) }
-        open = nil
-        closing.close()
-    }
-}
-
-/// Queue changes swiped in, made in order once the row is home (or sooner, when another
-/// swipe or tap needs the queue as it will be): the change redraws much of the screen, which
-/// would stall the row on its way back.
+/// Queue changes swiped in, made in order once the row comes to rest (or sooner, when
+/// another swipe or tap needs the queue as it will be): the change redraws much of the
+/// screen, which would stall the row on its way.
 @MainActor
 private enum SwipedToQueue {
     private static var due: [() -> Void] = []
@@ -477,6 +495,164 @@ private enum SwipedToQueue {
         let now = due
         due = []
         for action in now { action() }
+    }
+}
+
+/// The last song swiped into the queue, said above the player for a few seconds with Undo;
+/// a later one takes its place. Only the confirmation reads it, so showing one redraws
+/// nothing else.
+@MainActor @Observable
+final class QueueConfirmation {
+    static let shared = QueueConfirmation()
+
+    struct Shown: Identifiable, Equatable {
+        let id = UUID()
+        /// Played next, rather than added to the queue.
+        let next: Bool
+        let title: String
+        /// The entry it became in "Next in queue", which Undo takes out; none when it played
+        /// at once or went to another device.
+        let entry: QueueItem.ID?
+
+        var message: String { next ? String(localized: "Playing next") : String(localized: "Added to queue") }
+    }
+
+    private(set) var shown: Shown?
+
+    func show(next: Bool, title: String, entry: QueueItem.ID?) {
+        let shown = Shown(next: next, title: title, entry: entry)
+        self.shown = shown
+        let said: String = "\(shown.message), \(title)"
+        AccessibilityNotification.Announcement(said).post()
+    }
+
+    /// Takes `id` away, unless another has taken its place.
+    func dismiss(_ id: Shown.ID) {
+        if shown?.id == id { shown = nil }
+    }
+}
+
+extension View {
+    /// Where a song swiped into the queue is confirmed: `clearance` above the bottom of the
+    /// safe area, just over the player, drawn over what's there rather than moving it.
+    func queueConfirmations(clearance: CGFloat = 0, margin: CGFloat = 16) -> some View {
+        overlay(alignment: .bottom) {
+            QueueConfirmationSlot(margin: margin)
+                .padding(.bottom, clearance + 8)
+        }
+    }
+}
+
+private struct QueueConfirmationSlot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let margin: CGFloat
+
+    var body: some View {
+        let shown = QueueConfirmation.shared.shown
+        ZStack {
+            // One confirmation, kept as a later one replaces it: it comes and goes, and its
+            // words change in place.
+            if let shown {
+                QueueConfirmationView(shown: shown)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
+            }
+        }
+        .padding(.horizontal, margin)
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : .smooth(duration: 0.26), value: shown != nil)
+    }
+}
+
+/// "Playing next" or "Added to queue", the song's title, and Undo while its entry is still
+/// waiting in "Next in queue". It goes after a few seconds (not while VoiceOver is on it),
+/// and once its entry plays, is taken out or is cleared.
+private struct QueueConfirmationView: View {
+    @EnvironmentObject private var player: DjAudioEngine
+    @AccessibilityFocusState private var focus: Part?
+    let shown: QueueConfirmation.Shown
+
+    private enum Part { case message, undo }
+    private struct Watched: Equatable { let id: UUID; let waiting: Bool }
+
+    var body: some View {
+        let waiting = shown.entry.map { id in player.upNext.contains { $0.id == id } } ?? false
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 11, weight: .heavy))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(shown.next ? Color.indigo : Color.orange, in: Circle())
+                .accessibilityHidden(true)
+            HStack(spacing: 6) {
+                Text(shown.message)
+                    .font(.subheadline.weight(.semibold))
+                    .layoutPriority(1)
+                Text(verbatim: shown.title)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .lineLimit(1)
+            // Replaced, the new words come up from faint where the old ones were.
+            .keyframeAnimator(initialValue: 1.0, trigger: shown.id) { words, opacity in
+                words.opacity(opacity)
+            } keyframes: { _ in
+                MoveKeyframe(0.25)
+                CubicKeyframe(1, duration: 0.2)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityFocused($focus, equals: .message)
+            if waiting {
+                Button(action: undo) {
+                    Text("Undo")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 30)
+                        .background(.fill.tertiary, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Undo")
+                .accessibilityFocused($focus, equals: .undo)
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, waiting ? 7 : 16)
+        .frame(minHeight: 44)
+        .modifier(ConfirmationBackground())
+        .accessibilityElement(children: .contain)
+        .task(id: shown.id) {
+            repeat {
+                try? await Task.sleep(for: .seconds(6))
+                if Task.isCancelled { return }
+            } while focus != nil
+            QueueConfirmation.shared.dismiss(shown.id)
+        }
+        // Only its own entry leaving takes it away, not a later one replacing it.
+        .onChange(of: Watched(id: shown.id, waiting: waiting)) { was, now in
+            if was.id == now.id, was.waiting, !now.waiting { QueueConfirmation.shared.dismiss(shown.id) }
+        }
+    }
+
+    private func undo() {
+        guard let entry = shown.entry else { return }
+        player.unqueue(entry)
+        QueueConfirmation.shared.dismiss(shown.id)
+    }
+}
+
+/// Glass like the bar it sits over, where there is glass; the mini player's material before.
+private struct ConfirmationBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular, in: .capsule)
+        } else {
+            content.background {
+                Capsule().fill(.regularMaterial)
+                    .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
+            }
+        }
     }
 }
 

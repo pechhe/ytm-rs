@@ -50,18 +50,57 @@ final class QueueUITests: XCTestCase {
                     right: "10% (feat. Kali Uchis)", left: "Delilah (pull me out of this)")
     }
 
-    func testSearchPartialSwipeRevealsPlayNextToTap() {
+    func testSearchPartialSwipesCloseWithoutQueueing() {
         let app = launchQueued("search")
         let title = "Happier Than Ever"
-        let row = app.collectionViews.cells.containing(.staticText, identifier: title).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 15))
-        let song = row.staticTexts[title]
-        let before = song.frame.minX
-        drag(song, dx: 52)
-        XCTAssertGreaterThan(song.frame.minX, before + 36, "the row didn't stay open")
-        // VoiceOver gets a named action instead of the revealed button.
-        row.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
-            .withOffset(CGVector(dx: 36, dy: 0)).tap()
+        let song = app.collectionViews.cells.staticTexts[title].firstMatch
+        XCTAssertTrue(song.waitForExistence(timeout: 15))
+        let restingX = song.frame.minX
+        // A quick drag can lose enough travel to miss the old 40–59 pt resting range.
+        // Move slowly and hold the endpoint, still short of commit even at full travel.
+        for distance: CGFloat in [59, -59] {
+            XCTAssertTrue(song.isHittable)
+            let start = song.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let end = start.withOffset(CGVector(dx: distance, dy: 0))
+            start.press(forDuration: 0.05, thenDragTo: end,
+                        withVelocity: XCUIGestureVelocity(rawValue: 120), thenHoldForDuration: 0.2)
+            let closed = NSPredicate { element, _ in
+                guard let title = element as? XCUIElement else { return false }
+                return abs(title.frame.minX - restingX) < 1
+            }
+            let returned = XCTNSPredicateExpectation(predicate: closed, object: song)
+            XCTAssertEqual(XCTWaiter.wait(for: [returned], timeout: 3), .completed, "row stayed open")
+            XCTAssertFalse(app.buttons["Undo"].exists)
+            XCTAssertFalse(app.descendants(matching: .any).matching(NSPredicate(
+                format: "label BEGINSWITH 'Playing next' OR label BEGINSWITH 'Added to queue'"
+            )).firstMatch.exists)
+        }
+        checkQueue(["Glue", "Blinding Lights"], in: app)
+    }
+
+    func testSearchUndoPlayNextKeepsPreviouslyAppendedCopy() {
+        let app = launchQueued("search")
+        let title = "Happier Than Ever"
+        let song = app.collectionViews.cells.staticTexts[title].firstMatch
+        XCTAssertTrue(song.waitForExistence(timeout: 15))
+        drag(song, dx: -80)
+        checkConfirmation("Added to queue", title: title, in: app)
+        drag(song, dx: 80)
+        checkConfirmation("Playing next", title: title, in: app)
+        undo(in: app)
+        checkQueue(["Glue", "Blinding Lights", title], in: app)
+    }
+
+    func testUndoAddToQueueKeepsPreviouslyInsertedCopy() {
+        let app = launchQueued("playlist")
+        let title = "Happier Than Ever"
+        let song = app.scrollViews.staticTexts[title].firstMatch
+        XCTAssertTrue(song.waitForExistence(timeout: 15))
+        drag(song, dx: 80)
+        checkConfirmation("Playing next", title: title, in: app)
+        drag(song, dx: -80)
+        checkConfirmation("Added to queue", title: title, in: app)
+        undo(in: app)
         checkQueue([title, "Glue", "Blinding Lights"], in: app)
     }
 
@@ -97,8 +136,33 @@ final class QueueUITests: XCTestCase {
         let list = lists.containing(.staticText, identifier: right).firstMatch
         XCTAssertTrue(list.waitForExistence(timeout: 15))
         drag(list.staticTexts[right].firstMatch, dx: distance)
+        checkConfirmation("Playing next", title: right, in: app)
         drag(list.staticTexts[left].firstMatch, dx: -distance)
+        checkConfirmation("Added to queue", title: left, in: app)
         checkQueue([right, "Glue", "Blinding Lights", left], in: app)
+    }
+
+    private func checkConfirmation(_ message: String, title: String, in app: XCUIApplication) {
+        let status = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label BEGINSWITH %@", message)).firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 4), "Missing \(message)")
+        let undo = app.buttons["Undo"].firstMatch
+        XCTAssertTrue(undo.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        XCTAssertEqual(undo.label, "Undo")
+        XCTAssertTrue(app.frame.intersects(status.frame), "\(message) was offscreen")
+        // The title may share the status label. Don't mistake the original row for the confirmation.
+        if !status.label.contains(title) {
+            let banner = status.frame
+            XCTAssertTrue(app.staticTexts.matching(identifier: title).allElementsBoundByIndex.contains {
+                banner.minY <= $0.frame.midY && $0.frame.midY <= banner.maxY
+            }, "\(message) didn't show \(title)")
+        }
+    }
+
+    private func undo(in app: XCUIApplication) {
+        let button = app.buttons["Undo"].firstMatch
+        button.tap()
+        XCTAssertTrue(button.waitForNonExistence(timeout: 3))
     }
 
     private func drag(_ title: XCUIElement, dx: CGFloat, dy: CGFloat = 0) {

@@ -213,6 +213,8 @@ private struct CompactShell: View {
         // Scrolling, or any drag, closes the tabs.
         .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in close() },
                              including: choosing ? .all : .subviews)
+        // Just over the bar, where its tabs open to.
+        .queueConfirmations(clearance: max(0, BarMetrics.clearance - screenInset), margin: BarMetrics.edge)
         // As far from the screen's bottom as from its sides, behind the keyboard.
         .overlay(alignment: .bottom) {
             CompactBar(playing: playing, area: $area, browsed: browsed,
@@ -401,6 +403,7 @@ private struct CardShell: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
                 }
             }
+            .queueConfirmations(clearance: playing == nil ? 0 : cardHeight)
     }
 }
 
@@ -429,6 +432,8 @@ private struct ClassicShell: View {
                                 .padding(.bottom, 6)
                         }
                     }
+                    .queueConfirmations(clearance: Playing.current(player, radio, handoff) == nil ? 0 : MiniPlayer.height + 6,
+                                        margin: 12)
                     .tabItem { Label(String(localized: tab.title), systemImage: tab.symbol) }
                     .tag(tab)
             }

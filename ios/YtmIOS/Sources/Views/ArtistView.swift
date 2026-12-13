@@ -34,6 +34,8 @@ private struct ArtistSheet: View {
                 .navigationDestination(for: SongListRoute.self) { SongListView(route: $0) }
         }
         .environment(\.openArtist) { path.append($0) }
+        // Over the app's own, which the sheet covers.
+        .queueConfirmations()
     }
 }
 

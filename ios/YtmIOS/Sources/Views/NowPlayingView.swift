@@ -964,5 +964,7 @@ struct QueueSheet: View {
             .navigationTitle("Queue")
             .navigationBarTitleDisplayMode(.inline)
         }
+        // History's swipes are confirmed here, over the screen the sheet covers.
+        .queueConfirmations()
     }
 }
