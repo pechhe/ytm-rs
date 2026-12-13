@@ -962,18 +962,18 @@ struct DjButton: View {
             .frame(width: 44, height: 44)
             .background(.white.opacity(pressed ? 0.12 : 0), in: Circle())
             .contentShape(Rectangle())
-            // One gesture, the hold first: a hold opens the settings and its release is
-            // no tap; only a touch let go sooner toggles.
+            // Recognize both from touch-down. Waiting for a hold to fail
+            // before starting tap recognition can lose the tap on release.
             .gesture(
                 LongPressGesture(minimumDuration: 0.4)
                     .updating($pressed) { down, state, _ in state = down }
-                    .exclusively(before: TapGesture())
-                    .onEnded { value in
-                        switch value {
-                        case .first:
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    .simultaneously(with: TapGesture())
+                    .onEnded { gesture in
+                        if gesture.first == true {
+                            Haptics.medium()
                             openSettings()
-                        case .second:
+                        } else if gesture.second != nil {
+                            Haptics.selection()
                             withAnimation(.easeInOut(duration: 0.2)) { player.djMixEnabled.toggle() }
                         }
                     }

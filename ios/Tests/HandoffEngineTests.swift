@@ -1,4 +1,5 @@
 import AVFoundation
+import MediaPlayer
 import XCTest
 @testable import EngineHost
 
@@ -24,6 +25,36 @@ final class HandoffEngineTests: XCTestCase {
                 }
                 XCTAssertEqual(last, 1)
             }
+        }
+    }
+
+    func testLockScreenFollowsBackToBackMixesWithRoundedDurations() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func song(_ title: String, seconds: Double) throws -> TrackRecordDTO {
+            let url = dir.appendingPathComponent(title + ".caf")
+            try makeTone(at: url, seconds: seconds, amplitude: 0)
+            return TrackRecordDTO(queued: TrackInputDTO(
+                video_id: url.absoluteString, title: title, artist: "Fixture", album: nil,
+                duration_secs: UInt32(seconds.rounded()), art_url: nil, is_upload: false
+            ))
+        }
+        // The second fade starts late: its song is already well into playback
+        // when the first mix hands over. Its clock stops at 5.8, not 6 seconds.
+        let songs = try [song("First", seconds: 3.8), song("Next", seconds: 5.8), song("Third", seconds: 10)]
+        let engine = DjAudioEngine()
+        defer { engine.pause() }
+        engine.playList(songs, context: .playlist("test", name: "Test"))
+        for title in ["Next", "Third"] {
+            let playing = await waitUntil(.seconds(10)) {
+                let info = MPNowPlayingInfoCenter.default().nowPlayingInfo
+                return engine.currentTrack?.title == title && engine.isRendering
+                    && info?[MPMediaItemPropertyTitle] as? String == title
+                    && (info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? 0) > 0
+            }
+            guard playing else { return XCTFail("Playback and Now Playing did not advance to \(title)") }
+            XCTAssertGreaterThan(engine.playerSeconds ?? 0, 0.5, "Keep the incoming song playing rather than restarting it")
         }
     }
 
@@ -112,14 +143,14 @@ final class HandoffEngineTests: XCTestCase {
         XCTAssertFalse(playback.current().state.playing, "A played-out station must not report playing")
     }
 
-    private func makeTone(at url: URL) throws {
+    private func makeTone(at url: URL, seconds: Double = 20, amplitude: Double = 0.2) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
         let file = try AVAudioFile(forWriting: url, settings: format.settings)
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 20 * 44_100))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(seconds * 44_100)))
         buffer.frameLength = buffer.frameCapacity
         let samples = try XCTUnwrap(buffer.floatChannelData)[0]
         for frame in 0..<Int(buffer.frameLength) {
-            samples[frame] = Float(sin(Double(frame) * 2 * .pi * 440 / 44_100) * 0.2)
+            samples[frame] = Float(sin(Double(frame) * 2 * .pi * 440 / 44_100) * amplitude)
         }
         try file.write(from: buffer)
     }

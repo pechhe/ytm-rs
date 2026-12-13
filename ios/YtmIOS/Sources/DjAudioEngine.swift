@@ -110,7 +110,7 @@ public final class DjAudioEngine: ObservableObject {
     public var durationSecs: Double {
         get { clock.durationSecs }
         set {
-            if abs(clock.durationSecs - newValue) >= 0.25 || newValue == 0 {
+            if abs(clock.durationSecs - newValue) >= 0.01 || newValue == 0 {
                 clock.durationSecs = newValue
             }
         }
@@ -118,7 +118,16 @@ public final class DjAudioEngine: ObservableObject {
     private var lastNowPlayingTick: Date = .distantPast
     /// Suppress stale AVPlayer periodic time ticks briefly while an async seek completes (prevents scrub bounce-back).
     private var seekSuppressUntil: Date = .distantPast
-    @Published public var djMixEnabled: Bool = true
+    @Published public var djMixEnabled: Bool = true {
+        didSet {
+            guard djMixEnabled != oldValue else { return }
+            if !djMixEnabled {
+                scrubMixReadyAt = nil
+                if isMixing { cancelActiveMix() }
+            }
+            recomputeTransitionPlan()
+        }
+    }
     /// Auto Mode (default ON): automatically picks the best transition style & length for each track pair.
     @Published public var djAutoMode: Bool = true
     @Published public var djPreset: DjPreset = .blend
@@ -158,7 +167,8 @@ public final class DjAudioEngine: ObservableObject {
     private var known: [String: QueueItem] = [:]
 
     private var activePlayer: AVPlayer?
-    private var incomingPlayer: AVPlayer?
+    private var incomingDeck: (player: AVPlayer, videoID: String)?
+    private var playbackStatusObserver: NSKeyValueObservation?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     /// The current song's cover, for the lock screen.
@@ -288,7 +298,7 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     private func yieldAudio() {
-        fadingToken = nil
+        cancelActiveMix()
         activePlayer?.pause()
         activePlayer?.volume = 1
         isPlaying = false
@@ -815,6 +825,16 @@ public final class DjAudioEngine: ObservableObject {
     /// next. One the queue has moved on from by then is left alone.
     private func playEnded(_ token: Int) {
         guard token == playToken, PlaybackSession.shared.owner == .music else { return }
+        // The real end outranks the fade clock. A rounded duration or a late
+        // preroll can leave that clock stopped before the mix completes.
+        if fadingToken == token, let deck = incomingDeck,
+           deck.player.timeControlStatus == .playing, deck.videoID == upcomingTrack?.video_id,
+           repeatMode != .one {
+            mixTask?.cancel()
+            promoteIncomingDeck(incoming: deck.player, outgoing: activePlayer, oldToken: token)
+            return
+        }
+        // Still preparing? Advance normally instead of waiting on a silent deck.
         creditListenLaterIfNeeded(token: token, finished: true)
         if repeatMode == .one {
             // Playing it again is a new playback.
@@ -868,7 +888,7 @@ public final class DjAudioEngine: ObservableObject {
     }
 
     public func recomputeTransitionPlan() {
-        guard let store, mixesIntoNext, let current = currentTrack, let upcoming = upcomingTrack else {
+        guard djMixEnabled, let store, mixesIntoNext, let current = currentTrack, let upcoming = upcomingTrack else {
             activeTransitionPlan = nil
             mixNowPending = nil
             return
@@ -1007,6 +1027,7 @@ public final class DjAudioEngine: ObservableObject {
                 // Shown under the song's title, which it needn't repeat.
                 playbackError = Self.problem(loading: error)
                 isPlaying = false
+                updateNowPlayingInfo()
             }
         }
     }
@@ -1085,12 +1106,20 @@ public final class DjAudioEngine: ObservableObject {
         } else if !held {
             player.play()
         }
+        observePlayback(player, token: token)
+    }
+
+    private func observePlayback(_ player: AVPlayer, token: Int) {
+        guard let item = player.currentItem else { return }
         updateNowPlayingInfo()
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.playEnded(token) }
+        }
+        // Don't let iOS extrapolate a running clock while the player is waiting.
+        playbackStatusObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                // A fade out moves on by itself.
-                guard let self, self.fadingToken != token else { return }
-                self.playEnded(token)
+                guard let self, token == self.playToken else { return }
+                self.updateNowPlayingInfo()
             }
         }
 
@@ -1156,11 +1185,11 @@ public final class DjAudioEngine: ObservableObject {
     public func cancelActiveMix() {
         mixTask?.cancel()
         mixTask = nil
-        incomingPlayer?.cancelPendingPrerolls()
-        incomingPlayer?.pause()
-        incomingPlayer = nil
+        incomingDeck?.player.cancelPendingPrerolls()
+        incomingDeck?.player.pause()
+        incomingDeck = nil
         activePlayer?.volume = 1.0
-        activePlayer?.rate = isPlaying ? 1.0 : 0.0
+        if let player = activePlayer, player.rate > 0 { player.rate = isPlaying ? 1 : 0 }
         fadingToken = nil
         isMixing = false
         mixProgress = 0
@@ -1354,7 +1383,7 @@ public final class DjAudioEngine: ObservableObject {
                 let incoming = AVPlayer(playerItem: item)
                 incoming.automaticallyWaitsToMinimizeStalling = false
                 incoming.volume = 0.0
-                self.incomingPlayer = incoming
+                self.incomingDeck = (incoming, nextTrack.video_id)
 
                 // Wait until item reaches .readyToPlay (bounded 3s) so zero-tolerance seek + preroll succeed.
                 let readyDeadline = Date().addingTimeInterval(3.0)
@@ -1419,10 +1448,9 @@ public final class DjAudioEngine: ObservableObject {
 
                 // Read the media clock each tick so late wakes don't accumulate.
                 while true {
-                    guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
-                        incoming.pause()
-                        return
-                    }
+                    // The end observer may already have promoted this deck.
+                    // Cancellation owns cleanup; a late tick must not pause it.
+                    guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else { return }
                     let curOut = outgoing?.currentTime().seconds ?? (mixStartOutSec + effectiveDuration)
                     let elapsed = max(0.0, curOut - mixStartOutSec)
                     // The outgoing clock can stop before a late preroll finishes.
@@ -1466,12 +1494,7 @@ public final class DjAudioEngine: ObservableObject {
                     try? await Task.sleep(nanoseconds: 30_000_000)
                 }
 
-                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else {
-                    incoming.pause()
-                    return
-                }
-
-                incoming.volume = 1.0
+                guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else { return }
                 self.promoteIncomingDeck(incoming: incoming, outgoing: outgoing, oldToken: token)
             } catch {
                 guard !Task.isCancelled, token == self.playToken, self.fadingToken == token else { return }
@@ -1496,7 +1519,8 @@ public final class DjAudioEngine: ObservableObject {
         }
         outgoing?.pause()
 
-        incomingPlayer = nil
+        incoming.volume = 1.0
+        incomingDeck = nil
         isMixing = false
         mixProgress = 0
         fadingToken = nil
@@ -1526,34 +1550,7 @@ public final class DjAudioEngine: ObservableObject {
         if let secs = incoming.currentTime().seconds.isFinite ? incoming.currentTime().seconds : nil {
             positionSecs = max(0, secs)
         }
-        updateNowPlayingInfo()
-
-        if let item = incoming.currentItem {
-            endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.fadingToken != newToken else { return }
-                    self.playEnded(newToken)
-                }
-            }
-        }
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
-        timeObserver = incoming.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor [weak self] in
-                guard let self, newToken == self.playToken, self.seekingToken != newToken, Date() >= self.seekSuppressUntil else { return }
-                self.positionSecs = time.seconds.isFinite ? time.seconds : 0
-                if let dur = incoming.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
-                    self.durationSecs = dur
-                    self.checkDjTransition(remaining: dur - self.positionSecs, token: newToken)
-                }
-                if self.isPlaying {
-                    self.creditListenLaterIfNeeded(token: newToken, finished: false)
-                }
-                let now = Date()
-                if now.timeIntervalSince(self.lastNowPlayingTick) >= 5.0 {
-                    self.updateNowPlayingInfo()
-                }
-            }
-        }
+        observePlayback(incoming, token: newToken)
     }
 
     private func updateNowPlayingInfo() {
@@ -1563,8 +1560,11 @@ public final class DjAudioEngine: ObservableObject {
             MPMediaItemPropertyArtist: track.artist,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: positionSecs,
             MPMediaItemPropertyPlaybackDuration: durationSecs,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying && isRendering ? Double(activePlayer?.rate ?? 0) : 0.0,
         ]
+        if !track.video_id.hasPrefix("file://") {
+            info[MPNowPlayingInfoPropertyExternalContentIdentifier] = track.video_id
+        }
         if let album = track.album {
             info[MPMediaItemPropertyAlbumTitle] = album
         }

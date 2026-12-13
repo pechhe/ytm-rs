@@ -1368,8 +1368,8 @@ struct SpecialPlaylistDetailView: View {
                             Haptics.medium()
                             store.toggleDjPlaylist(colId)
                             let nowOn = store.isDjPlaylist(colId)
+                            player.djMixEnabled = nowOn
                             if nowOn {
-                                player.djMixEnabled = true
                                 player.djAutoMode = true
                                 client.notice = "Auto DJ on for this playlist"
                             } else {
@@ -1390,7 +1390,6 @@ struct SpecialPlaylistDetailView: View {
                         Spacer()
 
                         Button {
-                            if djOn { player.djMixEnabled = true }
                             player.playList(list.shuffled(), startAt: 0, context: .playlist(colId, name: title))
                         } label: {
                             Image(systemName: "shuffle")
@@ -1402,7 +1401,6 @@ struct SpecialPlaylistDetailView: View {
                         .disabled(list.isEmpty)
 
                         Button {
-                            if djOn { player.djMixEnabled = true }
                             player.playList(list, startAt: 0, context: .playlist(colId, name: title))
                         } label: {
                             Image(systemName: "play.fill")
@@ -1433,7 +1431,6 @@ struct SpecialPlaylistDetailView: View {
                             .padding(.vertical, 3)
                             .contentShape(Rectangle())
                             .songRowActions(track.toInput()) {
-                                if djOn { player.djMixEnabled = true }
                                 return player.pick(list, startAt: idx, context: .playlist(colId, name: title))
                             }
                     }
@@ -1755,8 +1752,8 @@ struct PlaylistDetailView: View {
                             Haptics.medium()
                             store.toggleDjPlaylist(playlistId)
                             let nowOn = store.isDjPlaylist(playlistId)
+                            player.djMixEnabled = nowOn
                             if nowOn {
-                                player.djMixEnabled = true
                                 player.djAutoMode = true
                                 client.notice = "Auto DJ on for this playlist"
                             } else {
@@ -1791,7 +1788,6 @@ struct PlaylistDetailView: View {
                         Spacer()
 
                         Button {
-                            if djOn { player.djMixEnabled = true }
                             player.playList(queue(items).shuffled(), startAt: 0, context: .playlist(playlistId, name: title))
                         } label: {
                             Image(systemName: "shuffle")
@@ -1803,7 +1799,6 @@ struct PlaylistDetailView: View {
                         .disabled(items.isEmpty)
 
                         Button {
-                            if djOn { player.djMixEnabled = true }
                             player.playList(queue(items), startAt: 0, context: .playlist(playlistId, name: title))
                         } label: {
                             Image(systemName: "play.fill")
@@ -1835,7 +1830,6 @@ struct PlaylistDetailView: View {
                             .padding(.vertical, 3)
                             .contentShape(Rectangle())
                             .songRowActions(item.track.toInput(), from: item.origin) {
-                                if djOn { player.djMixEnabled = true }
                                 return player.pick(queue(items), startAt: idx, context: .playlist(playlistId, name: title))
                             }
                     }
@@ -1884,7 +1878,7 @@ private struct PlaylistDjMixSheet: View {
                             if on != store.isDjPlaylist(playlistId) {
                                 store.toggleDjPlaylist(playlistId)
                             }
-                            if on { player.djMixEnabled = true }
+                            player.djMixEnabled = on
                         }
                     ))
                     Toggle("Session DJ Mixing", isOn: $player.djMixEnabled)

@@ -260,6 +260,25 @@ final class QueueUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Glue"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
+    func testDJTapTurnsOffMixingAndHoldingOpensSettingsWithoutTurningItBackOn() {
+        let app = launchQueued("playlist")
+        let queue = openNowPlaying(app)
+        let dj = app.buttons["DJ mixing"]
+        dj.tap()
+        XCTAssertEqual(dj.value as? String, "Off")
+        queue.tap()
+        let list = app.collectionViews["NowPlayingQueue"]
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        XCTAssertFalse(list.buttons["MixNow"].exists)
+        dj.tap()
+        XCTAssertTrue(list.buttons["MixNow"].waitForExistence(timeout: 5))
+        dj.tap()
+        XCTAssertTrue(list.buttons["MixNow"].waitForNonExistence(timeout: 5))
+        dj.press(forDuration: 0.6)
+        XCTAssertTrue(app.staticTexts["Next transition"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["MixNow"].exists)
+    }
+
     func testMixActionAppearsUnderNextSongAndInDJPanelOnly() {
         let app = launchQueued("playlist")
         let queue = openNowPlaying(app)
