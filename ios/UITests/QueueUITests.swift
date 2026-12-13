@@ -206,6 +206,8 @@ final class QueueUITests: XCTestCase {
                 return top < y && y < bottom
             }.sorted { $0.frame.midY < $1.frame.midY }
             for row in rows {
+                // The first song's mix action occupies its own cell, not a queue slot.
+                if checked == 1 && row.buttons["MixNow"].exists { continue }
                 guard checked < titles.count else { return XCTFail("Extra queued row: \(row)") }
                 let title = titles[checked]
                 XCTAssertTrue(row.staticTexts[title].exists, "Expected \(title) in \(row)")
@@ -220,6 +222,42 @@ final class QueueUITests: XCTestCase {
             scrollForward(in: list)
         }
         XCTFail("Couldn't reach Next from")
+    }
+
+    func testMixActionAppearsUnderNextSongAndInDJPanelOnly() {
+        let app = launchQueued("playlist")
+        let queue = openNowPlaying(app)
+        let list = app.collectionViews["NowPlayingQueue"]
+        let actions = app.buttons.matching(identifier: "MixNow")
+        let pill = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Mix into '")).firstMatch
+        XCTAssertFalse(list.exists)
+        XCTAssertFalse(pill.exists)
+        XCTAssertEqual(actions.count, 0)
+        keep("Now Playing without the mix pill")
+
+        queue.tap()
+        let mix = list.buttons["MixNow"]
+        XCTAssertTrue(mix.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(actions.count, 1)
+        // History and the playlist can contain both songs. Only manual rows have handles.
+        let glue = list.cells.containing(.any, identifier: "Reorder Glue").element.staticTexts["Glue"]
+        let lights = list.cells.containing(.any, identifier: "Reorder Blinding Lights").element.staticTexts["Blinding Lights"]
+        XCTAssertTrue(glue.waitForExistence(timeout: 5))
+        XCTAssertTrue(lights.waitForExistence(timeout: 5))
+        XCTAssertLessThan(glue.frame.maxY, mix.frame.midY)
+        XCTAssertLessThan(mix.frame.midY, lights.frame.minY)
+        keep("Mix action under Glue only")
+
+        queue.tap()
+        XCTAssertTrue(list.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(pill.exists)
+        XCTAssertEqual(actions.count, 0)
+        app.buttons["DJ mixing"].press(forDuration: 0.6)
+        XCTAssertTrue(app.staticTexts["Next transition"].waitForExistence(timeout: 5))
+        XCTAssertTrue(actions.firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(actions.count, 1)
+        XCTAssertFalse(list.exists)
+        keep("Mix action in DJ settings with queue closed")
     }
 
     func testQueueOpensOnUpcomingAndScrollsBackThroughHistory() {
@@ -443,11 +481,15 @@ final class QueueUITests: XCTestCase {
         return active.frame
     }
 
-    private func openQueue(_ app: XCUIApplication) -> XCUIElement {
+    private func openNowPlaying(_ app: XCUIApplication) -> XCUIElement {
         app.otherElements["Player"].coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)).tap()
         let queue = app.buttons["Queue"]
         XCTAssertTrue(queue.wait(for: \.isHittable, toEqual: true, timeout: 5), "Now Playing didn't open")
-        queue.tap()
+        return queue
+    }
+
+    private func openQueue(_ app: XCUIApplication) -> XCUIElement {
+        openNowPlaying(app).tap()
         let list = app.collectionViews["NowPlayingQueue"]
         XCTAssertTrue(list.waitForExistence(timeout: 5), "The inline queue didn't open")
         XCTAssertTrue(list.staticTexts["Next in queue"].wait(for: \.isHittable, toEqual: true, timeout: 5))
