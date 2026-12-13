@@ -655,6 +655,19 @@ pub unsafe extern "C" fn ytm_core_queue_snapshot_json(handle: *const YtmQueueHan
     })
 }
 
+/// IDs in "Next from" order, including duplicates. Shuffle only changes this
+/// list, so the phone needn't copy every song's metadata back through JSON.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ytm_core_queue_auto_ids_json(handle: *const YtmQueueHandle) -> *mut c_char {
+    catch_ffi(std::ptr::null_mut(), || {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let ids: Vec<_> = h.queue.auto().iter().map(|track| track.video_id.as_str()).collect();
+        json_c_string(&ids)
+    })
+}
+
 /// Return the next `TrackInput` that `ytm_core_queue_advance_json` will play as JSON
 /// without mutating state, or NULL if nothing is next.
 #[unsafe(no_mangle)]
@@ -1201,7 +1214,14 @@ mod tests {
             assert!(ytm_core_queue_move_auto_to_manual(restored, 0, 0));
             assert!(ytm_core_queue_set_repeat(q, 0));
             assert!(ytm_core_queue_set_shuffle(q, true));
+            let auto_ids = || {
+                serde_json::from_str::<Vec<String>>(&take(ytm_core_queue_auto_ids_json(q)).unwrap()).unwrap()
+            };
+            let shuffled: QueueSnapshot =
+                serde_json::from_str(&take(ytm_core_queue_snapshot_json(q)).unwrap()).unwrap();
+            assert_eq!(auto_ids(), shuffled.auto.iter().map(|t| t.video_id.as_str()).collect::<Vec<_>>());
             assert!(!ytm_core_queue_toggle_shuffle(q));
+            assert_eq!(auto_ids(), ["v2", "v3"]);
             assert!(ytm_core_queue_move_manual(q, 0, 1));
             assert!(ytm_core_queue_remove_manual(q, 0));
             assert!(!ytm_core_queue_move_manual(q, 0, 5));

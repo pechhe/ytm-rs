@@ -224,6 +224,25 @@ final class QueueUITests: XCTestCase {
         XCTFail("Couldn't reach Next from")
     }
 
+    func testShuffleAndRepeatKeepTheManualQueueNext() {
+        let app = launchQueued("playlist")
+        let queue = openNowPlaying(app)
+        for mode in ["Shuffle off", "Shuffle on", "Smart Shuffle on", "Repeat off", "Repeat all", "Repeat one"] {
+            let button = app.buttons[mode].firstMatch
+            XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5), mode)
+            button.tap()
+        }
+        XCTAssertTrue(app.buttons["Shuffle off"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Repeat off"].waitForExistence(timeout: 5))
+        queue.tap()
+        let list = app.collectionViews["NowPlayingQueue"]
+        checkManualRows(["Glue", "Blinding Lights"], in: list)
+        queue.tap()
+        XCTAssertTrue(list.waitForNonExistence(timeout: 5))
+        app.buttons["Next"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Glue"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
     func testMixActionAppearsUnderNextSongAndInDJPanelOnly() {
         let app = launchQueued("playlist")
         let queue = openNowPlaying(app)

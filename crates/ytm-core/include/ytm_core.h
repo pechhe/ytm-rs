@@ -256,6 +256,7 @@ char *ytm_core_queue_export_json(const YtmQueueHandle *handle);
 bool ytm_core_queue_import_json(YtmQueueHandle *handle, const char *state_json);
 
 char *ytm_core_queue_snapshot_json(const YtmQueueHandle *handle);
+char *ytm_core_queue_auto_ids_json(const YtmQueueHandle *handle);
 char *ytm_core_queue_peek_next_json(const YtmQueueHandle *handle);
 bool ytm_core_queue_needs_choice(const YtmQueueHandle *handle);
 

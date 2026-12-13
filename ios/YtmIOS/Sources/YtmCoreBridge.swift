@@ -1452,6 +1452,7 @@ final class YtmQueue {
     }
 
     var snapshot: QueueSnapshotDTO? { decode(QueueSnapshotDTO.self, ytm_core_queue_snapshot_json(raw)) }
+    var autoIDs: [String]? { decode([String].self, ytm_core_queue_auto_ids_json(raw)) }
     /// The song moving on plays next (under repeat one, the current song).
     var peekNext: TrackInputDTO? { decode(TrackInputDTO.self, ytm_core_queue_peek_next_json(raw)) }
 

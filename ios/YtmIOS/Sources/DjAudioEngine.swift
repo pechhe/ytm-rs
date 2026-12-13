@@ -582,24 +582,38 @@ public final class DjAudioEngine: ObservableObject {
         case .one: 2
         }
         core.setRepeat(mode)
-        sync()
+        // Repeat changes what we'll play next, not the queue's contents.
+        upcomingTrack = core.peekNext.map(record)
         recomputeTransitionPlan()
+    }
+
+    /// Shuffle only reorders Next from (or drops unplayed recommendations).
+    /// Match duplicates in queue order, retaining each entry's ID and origin.
+    private func setShuffle(_ enabled: Bool) {
+        core.setShuffle(enabled)
+        defer { recomputeTransitionPlan() }
+        guard let ids = core.autoIDs else { return sync() }
+        var pool = Dictionary(grouping: nextFrom.indices.reversed()) { nextFrom[$0].track.video_id }
+        var ordered: [QueueItem] = []
+        ordered.reserveCapacity(ids.count)
+        for id in ids {
+            guard let index = pool[id]?.popLast() else { return sync() }
+            ordered.append(nextFrom[index])
+        }
+        nextFrom = ordered
+        shuffleEnabled = enabled
+        upcomingTrack = core.peekNext.map(record)
     }
 
     /// Spotify-style 3-state Shuffle cycle: Off -> Shuffle -> Smart Shuffle (YTM recommendations) -> Off.
     public func toggleShuffle() {
         switch shuffleMode {
         case .off:
-            core.setShuffle(true)
             shuffleMode = .normal
-            sync()
-            recomputeTransitionPlan()
+            setShuffle(true)
         case .normal:
             shuffleMode = .smart
-            if !shuffleEnabled {
-                core.setShuffle(true)
-                sync()
-            }
+            if !shuffleEnabled { setShuffle(true) }
             client?.notice = "Smart Shuffle on — mixing in YouTube Music picks"
             weaveSmartShufflePicks()
         case .smart:
@@ -607,10 +621,8 @@ public final class DjAudioEngine: ObservableObject {
             isLoadingSmartPicks = false
             removeUnplayedSmartPicks()
             smartPickIds.removeAll()
-            core.setShuffle(false)
             shuffleMode = .off
-            sync()
-            recomputeTransitionPlan()
+            setShuffle(false)
         }
     }
 

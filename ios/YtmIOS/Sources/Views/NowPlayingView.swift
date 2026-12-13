@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 
 /// The playing song, full screen: its cover over a gradient of the cover's own colour,
@@ -12,6 +13,7 @@ struct NowPlayingView: View {
     @EnvironmentObject private var client: YTMClient
     @EnvironmentObject private var handoff: HandoffModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let defaultBackdrop = UIColor(red: 0.28, green: 0.2, blue: 0.24, alpha: 1)
     /// The cover's colour once worked out; the last song's until the next one's is.
@@ -203,9 +205,9 @@ struct NowPlayingView: View {
             gap(min: 16, max: .infinity)
             titleRow(track)
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.contentSpace)).minY } action: { titleTop = $0 }
-            gap(min: 14, max: 36)
+            gap(min: 2, max: 18)
             Scrubber()
-            gap(min: 8, max: 32)
+            gap(min: 6, max: 25)
             transport
             gap(min: 6, max: 28)
             bottomRow
@@ -447,102 +449,206 @@ struct NowPlayingView: View {
     }
 
     private var transport: some View {
-        HStack {
+        HStack(spacing: 0) {
             Button {
                 Haptics.selection()
                 player.toggleShuffle()
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "shuffle")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(player.shuffleMode != .off ? Color.pink : .white)
                     if player.shuffleMode == .smart {
                         Image(systemName: "sparkles")
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Color.pink)
                             .offset(x: 6, y: -5)
                             .symbolEffect(.pulse, isActive: player.isLoadingSmartPicks)
                     }
                 }
-                .frame(width: 44, height: 44)
+                .modeIndicator(player.shuffleMode != .off)
             }
             .accessibilityLabel(
                 player.shuffleMode == .smart ? "Smart Shuffle on" :
                 (player.shuffleMode == .normal ? "Shuffle on" : "Shuffle off")
             )
-            Spacer()
             Button {
                 Haptics.tap()
                 player.previous()
             } label: {
-                Image(systemName: "backward.end.fill").font(.title).frame(width: 52, height: 52)
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 30))
+                    .frame(maxWidth: .infinity, minHeight: 58)
             }
             .accessibilityLabel("Previous")
-            Spacer()
             Button {
                 Haptics.medium()
                 player.togglePlayPause()
             } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 30, weight: .bold))
-                    .foregroundStyle(.black)
-                    .frame(width: 68, height: 68)
-                    .background(Circle().fill(.white))
+                FoldGlyph(progress: player.isPlaying ? 1 : 0)
+                    .frame(width: 37, height: 37)
+                    .foregroundStyle(Color(red: 0.13, green: 0.11, blue: 0.16))
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.142), value: player.isPlaying)
+                    .frame(width: 70, height: 70)
+                    .background(Color(white: 0.97), in: RoundedRectangle(cornerRadius: 25, style: .continuous))
             }
+            .buttonStyle(PlayerPress(primary: true))
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
-            Spacer()
             Button {
                 Haptics.tap()
                 player.next(manual: true)
             } label: {
-                Image(systemName: "forward.end.fill").font(.title).frame(width: 52, height: 52)
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 30))
+                    .frame(maxWidth: .infinity, minHeight: 58)
             }
             .accessibilityLabel("Next")
-            Spacer()
             Button {
                 Haptics.selection()
                 player.cycleRepeat()
             } label: {
                 Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(player.repeatMode == .off ? .white : Color.pink)
-                    .frame(width: 44, height: 44)
+                    .modeIndicator(player.repeatMode != .off)
             }
             .accessibilityLabel(player.repeatMode == .off ? "Repeat off" : player.repeatMode == .all ? "Repeat all" : "Repeat one")
         }
         .padding(.horizontal, -10)
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPress())
     }
 
     private var bottomRow: some View {
-        HStack {
-            DjButton { showDj = true }
-            Spacer()
-            if let track = player.currentTrack, !track.is_upload, !track.video_id.hasPrefix("file://") {
-                Button { showComments = true } label: {
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.title3.weight(.semibold))
-                        .frame(width: 44, height: 44)
+        HStack(spacing: 10) {
+            AudioOutput()
+            HStack(spacing: 2) {
+                DjButton { showDj = true }
+                if let track = player.currentTrack, !track.is_upload, !track.video_id.hasPrefix("file://") {
+                    Button {
+                        Haptics.tap()
+                        showComments = true
+                    } label: {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Comments")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Comments")
-                Spacer()
+                Button(action: toggleQueue) {
+                    Image(systemName: "list.bullet")
+                        .frame(width: 44, height: 44)
+                        .background(.white.opacity(showQueue ? 0.14 : 0), in: Circle())
+                }
+                .accessibilityLabel("Queue")
+                .accessibilityAddTraits(showQueue ? .isSelected : [])
             }
-            HandoffDevicesButton()
-            Spacer()
-            Button(action: toggleQueue) {
-                Image(systemName: "list.bullet")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(showQueue ? Color.black : Color.white)
-                    .frame(width: 36, height: 36)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(showQueue ? 0.92 : 0)))
-                    .frame(width: 44, height: 44)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Queue")
-            .accessibilityAddTraits(showQueue ? .isSelected : [])
+            .font(.system(size: 20, weight: .medium))
+            .buttonStyle(PlayerPress())
+            .padding(5)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         }
-        .padding(.horizontal, -10)
+    }
+}
+
+private extension View {
+    func modeIndicator(_ enabled: Bool) -> some View {
+        font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(enabled ? Color.pink : .white)
+            .frame(width: 48, height: 52)
+            .overlay(alignment: .bottom) {
+                if enabled {
+                    Circle().fill(.pink).frame(width: 4, height: 4).padding(.bottom, 3)
+                }
+            }
+    }
+}
+
+/// Keep native release and cancellation, but respond on touch-down.
+private struct PlayerPress: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var primary = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .background(.white.opacity(configuration.isPressed && !primary ? 0.12 : 0), in: Capsule())
+            .brightness(configuration.isPressed && primary ? -0.1 : 0)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? (primary ? 0.955 : 0.91) : 1)
+            .animation(configuration.isPressed || reduceMotion ? nil : .easeOut(duration: 0.125), value: configuration.isPressed)
+    }
+}
+
+/// Two halves of one triangle separate into the pause bars. SwiftUI retargets
+/// from the presentation value, including when a second tap reverses the first.
+private struct FoldGlyph: Shape {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let unit = rect.width / 24
+        func point(_ x: CGFloat, _ y: CGFloat, _ endX: CGFloat, _ endY: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + unit * (x + (endX - x) * progress),
+                    y: rect.minY + unit * (y + (endY - y) * progress))
+        }
+        var shape = Path()
+        shape.addLines([point(7.6, 5.2, 6.6, 5.4), point(13.3, 8.6, 9.6, 5.4),
+                        point(13.3, 15.4, 9.6, 18.6), point(7.6, 18.8, 6.6, 18.6)])
+        shape.closeSubpath()
+        shape.addLines([point(13.3, 8.6, 14.4, 5.4), point(19, 12, 17.4, 5.4),
+                        point(19, 12, 17.4, 18.6), point(13.3, 15.4, 14.4, 18.6)])
+        shape.closeSubpath()
+        return shape.union(shape.strokedPath(StrokeStyle(lineWidth: 2 * unit, lineJoin: .round)))
+    }
+}
+
+/// Route through the system picker, independently of cross-device playback.
+/// The native control owns the entire pill, including VoiceOver and presentation.
+private struct AudioOutput: View {
+    @State private var output = AVAudioSession.sharedInstance().currentRoute.outputs.first
+
+    private var local: Bool {
+        output == nil || output?.portType == .builtInSpeaker || output?.portType == .builtInReceiver
+    }
+
+    private var name: String {
+        if local { return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
+        return output?.portName ?? String(localized: "Audio output")
+    }
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "airplayaudio")
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(local ? Color.white : .pink)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: name)
+                    .font(.subheadline.weight(.semibold))
+                    .minimumScaleFactor(0.8)
+                Text(output?.portType == .airPlay ? "AirPlay" : "Audio output")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 54, maxHeight: 54, alignment: .leading)
+        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .accessibilityHidden(true)
+        .overlay { PickerControl().accessibilityValue(Text(verbatim: name)) }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in
+                output = AVAudioSession.sharedInstance().currentRoute.outputs.first
+            }
+    }
+
+    private struct PickerControl: UIViewRepresentable {
+        func makeUIView(context: Context) -> AVRoutePickerView {
+            let picker = AVRoutePickerView()
+            picker.tintColor = .clear
+            picker.activeTintColor = .clear
+            picker.prioritizesVideoDevices = false
+            return picker
+        }
+
+        func updateUIView(_ picker: AVRoutePickerView, context: Context) {}
     }
 }
 
@@ -652,7 +758,7 @@ private struct Scrubber: View {
 /// Mac's with none to give) there's only the empty track and the time elapsed, and no
 /// seeking.
 struct SeekBar: View {
-    @AppStorage(Comet.retro) private var retro = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let position: Double
     let duration: Double
     let seek: (Double) -> Void
@@ -661,20 +767,21 @@ struct SeekBar: View {
     var body: some View {
         let known = duration > 0
         let position = known ? min(dragging ?? position, duration) : max(0, position)
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
             GeometryReader { geo in
                 let x = known ? geo.size.width * position / duration : 0
+                let height: CGFloat = dragging == nil ? 5 : 7
                 ZStack(alignment: .leading) {
-                    Capsule().fill(.white.opacity(0.25)).frame(height: 4)
+                    Capsule().fill(.white.opacity(0.2)).frame(height: height)
                     if known {
-                        if retro {
-                            CometProgress.trails.frame(width: max(0, x))
-                        } else {
-                            Capsule().fill(.white).frame(width: max(0, x), height: 4)
-                        }
-                        Circle().fill(.white)
-                            .frame(width: dragging == nil ? 12 : 16, height: dragging == nil ? 12 : 16)
-                            .offset(x: x - (dragging == nil ? 6 : 8))
+                        Capsule().fill(.white).frame(width: max(0, x), height: height)
+                        Image("SeekOrb")
+                            .resizable()
+                            .frame(width: 24, height: 24)
+                            .shadow(color: .black.opacity(0.55), radius: 2, y: 2)
+                            .scaleEffect(dragging == nil || reduceMotion ? 1 : 1.3)
+                            .animation(.easeOut(duration: 0.12), value: dragging != nil)
+                            .offset(x: x - 12)
                     }
                 }
                 .frame(maxHeight: .infinity)
@@ -695,7 +802,7 @@ struct SeekBar: View {
                     including: known ? .all : .none
                 )
             }
-            .frame(height: 20)
+            .frame(height: 44)
             HStack {
                 Text(Self.time(position))
                 Spacer()
@@ -734,19 +841,21 @@ struct SeekBar: View {
 struct DjButton: View {
     @EnvironmentObject private var player: DjAudioEngine
     let openSettings: () -> Void
+    @GestureState private var pressed = false
 
     var body: some View {
         let on = player.djMixEnabled
         Image(systemName: "opticaldisc.fill")
-            .font(.title2)
-            .foregroundStyle(on ? Color.pink : .white.opacity(0.75))
-            .shadow(color: on ? .pink.opacity(0.8) : .clear, radius: 8)
+            .font(.system(size: 22))
+            .foregroundStyle(on ? Color.pink : .white)
             .frame(width: 44, height: 44)
+            .background(.white.opacity(pressed ? 0.12 : 0), in: Circle())
             .contentShape(Rectangle())
             // One gesture, the hold first: a hold opens the settings and its release is
             // no tap; only a touch let go sooner toggles.
             .gesture(
                 LongPressGesture(minimumDuration: 0.4)
+                    .updating($pressed) { down, state, _ in state = down }
                     .exclusively(before: TapGesture())
                     .onEnded { value in
                         switch value {
